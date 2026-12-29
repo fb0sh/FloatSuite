@@ -849,6 +849,11 @@ fn untrusted_workspace_gates_project_agents_md_and_ai_workspace_writes() {
     let dir = tempfile::tempdir().expect("tempdir");
     fs::create_dir_all(dir.path().join(".floatsuite")).expect("mkdir .floatsuite");
     fs::write(
+        dir.path().join("AGENTS.md"),
+        "UNTRUSTED_ROOT_AGENTS_ABC",
+    )
+    .expect("write root AGENTS.md");
+    fs::write(
         dir.path().join(".floatsuite/AGENTS.md"),
         "UNTRUSTED_INJECTED_DIRECTIVE_XYZ",
     )
@@ -857,6 +862,10 @@ fn untrusted_workspace_gates_project_agents_md_and_ai_workspace_writes() {
     let mut app = FloatSuiteApp::new_headless_untrusted_for_test(dir.path().to_path_buf());
     assert!(!app.workspace_trusted);
     let prompt_untrusted = app.active_ai_system_prompt();
+    assert!(
+        !prompt_untrusted.contains("UNTRUSTED_ROOT_AGENTS_ABC"),
+        "untrusted workspace root AGENTS.md must not be injected into AI system prompt"
+    );
     assert!(
         !prompt_untrusted.contains("UNTRUSTED_INJECTED_DIRECTIVE_XYZ"),
         "untrusted workspace AGENTS.md must not be injected into AI system prompt"
@@ -867,6 +876,7 @@ fn untrusted_workspace_gates_project_agents_md_and_ai_workspace_writes() {
     app.trust_current_workspace();
     assert!(app.workspace_trusted);
     let prompt_trusted = app.active_ai_system_prompt();
+    assert!(prompt_trusted.contains("UNTRUSTED_ROOT_AGENTS_ABC"));
     assert!(prompt_trusted.contains("UNTRUSTED_INJECTED_DIRECTIVE_XYZ"));
     let ctx_trusted = app.build_ai_workspace_context().expect("ws ctx");
     assert!(ctx_trusted.allow_workspace_writes);
@@ -896,7 +906,7 @@ fn global_replace_skips_protected_global_symlinks_handles_repeaters_and_waits_fo
     std::os::unix::fs::symlink(&outside_target, &link_path).expect("symlink");
 
     let mut app = FloatSuiteApp::new_headless_for_test(Some(ws_dir.path().to_path_buf()));
-    let global_file = app.global_dir.root().join("AGENTS.md");
+    let global_file = app.global_dir.agents_md_path();
     fs::write(&global_file, "TOKEN_OLD global agents\n").expect("write global AGENTS.md");
     let stream_proxy = ws_dir.path().join(".floatsuite/stream.proxy");
     fs::write(&stream_proxy, "TOKEN_OLD stream proxy\n").expect("write stream.proxy");

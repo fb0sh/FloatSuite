@@ -173,13 +173,13 @@ pub fn tool_definitions_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "list_files",
-                "description": "列出当前工作区目录、指定相对子目录、全局插件库 `~/.floatsuite/plugins` 或只读文档目录 `~/.floatsuite/docs` 中的文件和文件夹；如需列出工作区之外的绝对路径或 `~/...` 目录，也可直接传入路径并会弹窗向用户申请只读授权（`~/.floatsuite/config` 等敏感目录除外）。",
+                "description": "列出当前工作区目录、指定相对子目录、全局插件库 `~/.floatsuite/plugins`、只读文档目录 `~/.floatsuite/docs` 或 Agent 技能目录 `~/.floatsuite/agents/skills` 中的文件和文件夹；如需列出工作区之外的绝对路径或 `~/...` 目录，也可直接传入路径并会弹窗向用户申请只读授权（`~/.floatsuite/config`、`ca`、`agents/mcp.json` 等敏感路径除外）。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "path": {
                             "type": "string",
-                            "description": "相对工作区根目录的路径（留空或 '.' 表示根目录），或 `~/.floatsuite/plugins` / `~/.floatsuite/docs`，或工作区外的绝对/`~/...` 路径（需用户确认）"
+                            "description": "相对工作区根目录的路径（留空或 '.' 表示根目录），或 `~/.floatsuite/plugins` / `~/.floatsuite/docs` / `~/.floatsuite/agents/skills`，或工作区外的绝对/`~/...` 路径（需用户确认）"
                         },
                         "max_depth": {
                             "type": "integer",
@@ -194,13 +194,13 @@ pub fn tool_definitions_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "read_file",
-                "description": "读取当前工作区内指定相对路径的文本文件内容（带行号），支持按行范围分页读取；支持直接读取全局插件 `~/.floatsuite/plugins/<name>.plugin/...` 及只读文档 `~/.floatsuite/docs/*.md` / `~/.floatsuite/AGENTS.md`；如需读取工作区之外的绝对路径或 `~/...` 文件，也可传入路径并会弹窗向用户申请只读授权（`~/.floatsuite/config` 等敏感目录除外）。",
+                "description": "读取当前工作区内指定相对路径的文本文件内容（带行号），支持按行范围分页读取；支持直接只读访问全局插件 `~/.floatsuite/plugins/<name>.plugin/...`、文档 `~/.floatsuite/docs/*.md`、全局规则 `~/.floatsuite/agents/AGENTS.md` 与技能说明 `~/.floatsuite/agents/skills/...`；如需读取工作区之外的绝对路径或 `~/...` 文件，也可传入路径并会弹窗向用户申请只读授权（`~/.floatsuite/config`、`ca`、`agents/mcp.json` 等敏感路径除外）。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "path": {
                             "type": "string",
-                            "description": "相对工作区根目录的文件路径、全局插件路径 `~/.floatsuite/plugins/...`、只读文档 `~/.floatsuite/docs/...`，或工作区外绝对/`~/...` 路径（需用户确认）"
+                            "description": "相对工作区根目录的文件路径、全局插件路径 `~/.floatsuite/plugins/...`、只读文档 `~/.floatsuite/docs/...`、Agent 规则/技能 `~/.floatsuite/agents/AGENTS.md` / `~/.floatsuite/agents/skills/...`，或工作区外绝对/`~/...` 路径（需用户确认）"
                         },
                         "start_line": {
                             "type": "integer",
@@ -220,7 +220,7 @@ pub fn tool_definitions_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "search_files",
-                "description": "在当前工作区、全局插件库 `~/.floatsuite/plugins` 或只读文档 `~/.floatsuite/docs` / `~/.floatsuite/AGENTS.md` 的文本文件中按关键词搜索匹配行（不区分大小写）；也可传入工作区外的绝对/`~/...` 路径并在用户确认后只读搜索。",
+                "description": "在当前工作区、全局插件库 `~/.floatsuite/plugins`、只读文档 `~/.floatsuite/docs` 或 Agent 规则/技能 `~/.floatsuite/agents/AGENTS.md` / `~/.floatsuite/agents/skills` 的文本文件中按关键词搜索匹配行（不区分大小写）；也可传入工作区外的绝对/`~/...` 路径并在用户确认后只读搜索。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -230,7 +230,7 @@ pub fn tool_definitions_json() -> serde_json::Value {
                         },
                         "path": {
                             "type": "string",
-                            "description": "可选，限定搜索的相对子目录、文件路径、`~/.floatsuite/plugins` / `~/.floatsuite/docs`，或工作区外绝对/`~/...` 路径（需用户确认）"
+                            "description": "可选，限定搜索的相对子目录、文件路径、`~/.floatsuite/plugins` / `~/.floatsuite/docs` / `~/.floatsuite/agents/skills`，或工作区外绝对/`~/...` 路径（需用户确认）"
                         }
                     },
                     "required": ["query"],
@@ -423,7 +423,15 @@ pub fn summarize_tool_call(name: &str, args_json: &str) -> String {
                 None => "读取全部插件运行诊断".to_owned(),
             }
         }
-        other => format!("调用 {other}"),
+        other => {
+            if let Some(rest) = other.strip_prefix("mcp__")
+                && let Some((server, tool)) = rest.split_once("__")
+            {
+                format!("MCP {server} · {tool}")
+            } else {
+                format!("调用 {other}")
+            }
+        }
     }
 }
 
@@ -577,6 +585,7 @@ fn is_write_protected_internal(rel: &Path) -> bool {
         || s.starts_with("history.db")
         || s == "session.json"
         || s == "agents.md"
+        || s == "mcp.json"
         || s == "stream.proxy"
         || s == "config"
         || s == "chat"
@@ -589,7 +598,8 @@ fn is_global_root_protected_rel(rel: &Path) -> bool {
         return true;
     };
     let s = first.to_string_lossy().to_ascii_lowercase();
-    s == "agents.md"
+    s == "agents"
+        || s == "agents.md"
         || s == "config"
         || s == "docs"
         || s == "ca"
@@ -704,7 +714,7 @@ fn resolve_workspace_path(
 
     if rel_str == "~" || rel_str.starts_with("~/") || rel_str.starts_with("~\\") {
         return Err(format!(
-            "path '{raw_rel}' is outside allowed scope (allowed: workspace relative paths, ~/.floatsuite/plugins/*, and read-only ~/.floatsuite/docs/* / ~/.floatsuite/AGENTS.md)"
+            "path '{raw_rel}' is outside allowed scope (allowed: workspace relative paths, ~/.floatsuite/plugins/*, and read-only ~/.floatsuite/docs/* / ~/.floatsuite/agents/AGENTS.md / ~/.floatsuite/agents/skills/*)"
         ));
     }
 
@@ -949,17 +959,28 @@ fn resolve_external_read_candidate(
         return Some(Err(format!("failed to resolve external path '{raw_path}'")));
     };
 
-    // Never allow reading sensitive FloatSuite global directories (`config/` with API keys or
-    // `ca/` with CA private keys), even via approval.
+    // Never allow reading sensitive FloatSuite global directories (`config/` with API keys,
+    // `ca/` with CA private keys, or `agents/mcp.json` with MCP env/header secrets), even via
+    // external-read approval.
     if let Some(canon_global) = global_root.and_then(canonicalize_best_effort)
         && let Ok(rel) = canon.strip_prefix(&canon_global)
-        && let Some(Component::Normal(first)) = rel.components().next()
     {
-        let seg = first.to_string_lossy().to_ascii_lowercase();
-        if matches!(seg.as_str(), "config" | "ca") {
-            return Some(Err(format!(
-                "path '{raw_path}' is inside protected global directory (~/.floatsuite/{seg}/) and cannot be read by AI"
-            )));
+        let mut comps = rel.components();
+        if let Some(Component::Normal(first)) = comps.next() {
+            let seg = first.to_string_lossy().to_ascii_lowercase();
+            if matches!(seg.as_str(), "config" | "ca") {
+                return Some(Err(format!(
+                    "path '{raw_path}' is inside protected global directory (~/.floatsuite/{seg}/) and cannot be read by AI"
+                )));
+            }
+            if seg == "agents"
+                && let Some(Component::Normal(second)) = comps.next()
+                && second.to_string_lossy().eq_ignore_ascii_case("mcp.json")
+            {
+                return Some(Err(format!(
+                    "path '{raw_path}' is a protected MCP credential file (~/.floatsuite/agents/mcp.json) and cannot be read by AI"
+                )));
+            }
         }
     }
 
@@ -1182,11 +1203,64 @@ fn resolve_global_docs_read_path(
     allow_dir_root: bool,
 ) -> Option<Result<(PathBuf, PathBuf), String>> {
     let trimmed = raw_path.trim().replace('\\', "/");
-    if trimmed == "~/.floatsuite/AGENTS.md" {
+    if trimmed == "~/.floatsuite/agents/AGENTS.md" {
         return Some(
-            resolve_workspace_path(global_root, None, "AGENTS.md", false, false)
-                .map(|r| (r.full_path, PathBuf::from("~/.floatsuite/AGENTS.md"))),
+            resolve_workspace_path(global_root, None, "agents/AGENTS.md", false, false)
+                .map(|r| (r.full_path, PathBuf::from("~/.floatsuite/agents/AGENTS.md"))),
         );
+    }
+    if trimmed == "~/.floatsuite/AGENTS.md" {
+        let rel = if global_root.join("agents").join("AGENTS.md").exists() {
+            "agents/AGENTS.md"
+        } else {
+            "AGENTS.md"
+        };
+        let display = if rel == "agents/AGENTS.md" {
+            "~/.floatsuite/agents/AGENTS.md"
+        } else {
+            "~/.floatsuite/AGENTS.md"
+        };
+        return Some(
+            resolve_workspace_path(global_root, None, rel, false, false)
+                .map(|r| (r.full_path, PathBuf::from(display))),
+        );
+    }
+    if trimmed == "~/.floatsuite/agents/skills"
+        || trimmed == "~/.floatsuite/agents/skills/"
+        || trimmed.starts_with("~/.floatsuite/agents/skills/")
+    {
+        let sub = if trimmed == "~/.floatsuite/agents/skills"
+            || trimmed == "~/.floatsuite/agents/skills/"
+        {
+            if !allow_dir_root {
+                return None;
+            }
+            ""
+        } else {
+            trimmed.strip_prefix("~/.floatsuite/agents/skills/")?
+        };
+        let skills_root = global_root.join("agents").join("skills");
+        return match fs::symlink_metadata(&skills_root) {
+            Ok(meta) if meta.file_type().is_symlink() => Some(Err(
+                "global agents skills directory cannot be a symlink".to_owned(),
+            )),
+            Ok(_) => Some(
+                resolve_workspace_path(&skills_root, None, sub, allow_dir_root, false).map(|r| {
+                    let display = if r.clean_rel.as_os_str().is_empty() {
+                        PathBuf::from("~/.floatsuite/agents/skills")
+                    } else {
+                        PathBuf::from("~/.floatsuite/agents/skills").join(r.clean_rel)
+                    };
+                    (r.full_path, display)
+                }),
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Err(
+                "global agents skills directory does not exist".to_owned(),
+            )),
+            Err(e) => Some(Err(format!(
+                "failed to inspect global agents skills directory: {e}"
+            ))),
+        };
     }
     let sub = if trimmed == "~/.floatsuite/docs" || trimmed == "~/.floatsuite/docs/" {
         if !allow_dir_root {
@@ -3179,6 +3253,30 @@ export function render() {
             !execute_tool(
                 &ctx,
                 "write_file",
+                r#"{"path": "~/.floatsuite/agents/AGENTS.md", "content": "x"}"#
+            )
+            .ok
+        );
+        assert!(
+            !execute_tool(
+                &ctx,
+                "write_file",
+                r#"{"path": "~/.floatsuite/agents/mcp.json", "content": "{}"}"#
+            )
+            .ok
+        );
+        assert!(
+            !execute_tool(
+                &ctx,
+                "read_file",
+                r#"{"path": "~/.floatsuite/agents/mcp.json"}"#
+            )
+            .ok
+        );
+        assert!(
+            !execute_tool(
+                &ctx,
+                "write_file",
                 r#"{"path": "~/.floatsuite/AGENTS.md", "content": "x"}"#
             )
             .ok
@@ -3201,6 +3299,8 @@ export function render() {
         assert!(is_write_protected_internal(Path::new(".Floatsuite/history.flow-wal")));
         assert!(is_write_protected_internal(Path::new(".floatsuite/AGENTS.md")));
         assert!(is_write_protected_internal(Path::new(".FLOATSUITE/agents.md")));
+        assert!(is_write_protected_internal(Path::new(".floatsuite/mcp.json")));
+        assert!(is_write_protected_internal(Path::new(".FLOATSUITE/MCP.JSON")));
         assert!(is_write_protected_internal(Path::new(".floatsuite/stream.proxy")));
         assert!(is_write_protected_internal(Path::new(".floatsuite/config/ai.toml")));
         assert!(is_write_protected_internal(Path::new(".floatsuite/chat/hello.chat")));
@@ -3279,6 +3379,22 @@ export function render() {
                 &ctx_global_as_ws,
                 "write_file",
                 r#"{"path": "AGENTS.md", "content": "x"}"#
+            )
+            .ok
+        );
+        assert!(
+            !execute_tool(
+                &ctx_global_as_ws,
+                "write_file",
+                r#"{"path": "agents/AGENTS.md", "content": "x"}"#
+            )
+            .ok
+        );
+        assert!(
+            !execute_tool(
+                &ctx_global_as_ws,
+                "write_file",
+                r#"{"path": "agents/mcp.json", "content": "{}"}"#
             )
             .ok
         );
@@ -3411,17 +3527,30 @@ export function render(ctx) {
         let ws = tempfile::tempdir().expect("ws");
         let global = tempfile::tempdir().expect("global");
         let docs = global.path().join("docs");
+        let agents_dir = global.path().join("agents");
+        let skills_dir = agents_dir.join("skills").join("http-audit");
         fs::create_dir_all(&docs).expect("mkdir docs");
+        fs::create_dir_all(&skills_dir).expect("mkdir skills");
         fs::write(
             docs.join("TOML_UI.md"),
             "# UI DSL\nUse scroll container with maxHeight.\n",
         )
         .expect("write TOML_UI.md");
         fs::write(
-            global.path().join("AGENTS.md"),
+            agents_dir.join("AGENTS.md"),
             "# AGENTS\nRead ~/.floatsuite/docs/TOML_UI.md\n",
         )
-        .expect("write AGENTS.md");
+        .expect("write agents/AGENTS.md");
+        fs::write(
+            skills_dir.join("SKILL.md"),
+            "---\nname: http-audit\ndescription: Audit HTTP endpoints\n---\nCheck auth headers.\n",
+        )
+        .expect("write SKILL.md");
+        fs::write(
+            agents_dir.join("mcp.json"),
+            r#"{"mcpServers":{"s":{"url":"http://x","headers":{"Authorization":"Bearer secret"}}}}"#,
+        )
+        .expect("write mcp.json");
 
         let ctx = AiWorkspaceContext {
             workspace_root: ws.path().to_path_buf(),
@@ -3429,13 +3558,68 @@ export function render(ctx) {
             active_tab_summary: String::new(),
             plugin_manager: None,
             plugin_render_errors: HashMap::new(),
-            global_write_approver: None,
+            global_write_approver: Some(Arc::new(|_| AiWriteApprovalDecision::AllowOnce)),
             allow_workspace_writes: true,
         };
 
         let listed = execute_tool(&ctx, "list_files", r#"{"path": "~/.floatsuite/docs"}"#);
         assert!(listed.ok, "list_files on ~/.floatsuite/docs failed: {}", listed.tool_result);
         assert!(listed.tool_result.contains("TOML_UI.md"));
+
+        let listed_skills = execute_tool(
+            &ctx,
+            "list_files",
+            r#"{"path": "~/.floatsuite/agents/skills"}"#,
+        );
+        assert!(
+            listed_skills.ok && listed_skills.tool_result.contains("http-audit/SKILL.md"),
+            "list_files on ~/.floatsuite/agents/skills failed: {}",
+            listed_skills.tool_result
+        );
+
+        let read_skill = execute_tool(
+            &ctx,
+            "read_file",
+            r#"{"path": "~/.floatsuite/agents/skills/http-audit/SKILL.md"}"#,
+        );
+        assert!(
+            read_skill.ok && read_skill.tool_result.contains("Check auth headers"),
+            "read_file on skill failed: {}",
+            read_skill.tool_result
+        );
+
+        let read_agents = execute_tool(
+            &ctx,
+            "read_file",
+            r#"{"path": "~/.floatsuite/agents/AGENTS.md"}"#,
+        );
+        assert!(read_agents.ok && read_agents.tool_result.contains("TOML_UI"));
+
+        // mcp.json MUST remain strictly blocked from AI read even when approver approves all!
+        let read_mcp_tilde = execute_tool(
+            &ctx,
+            "read_file",
+            r#"{"path": "~/.floatsuite/agents/mcp.json"}"#,
+        );
+        assert!(
+            !read_mcp_tilde.ok,
+            "~/.floatsuite/agents/mcp.json must NEVER be readable by AI"
+        );
+        let read_mcp_abs = execute_tool(
+            &ctx,
+            "read_file",
+            &serde_json::json!({ "path": agents_dir.join("mcp.json").to_string_lossy() }).to_string(),
+        );
+        assert!(
+            !read_mcp_abs.ok,
+            "absolute path to ~/.floatsuite/agents/mcp.json must NEVER be readable by AI"
+        );
+        let escape_skills = execute_tool(
+            &ctx,
+            "read_file",
+            r#"{"path": "~/.floatsuite/agents/skills/../mcp.json"}"#,
+        );
+        assert!(!escape_skills.ok);
 
         let searched_dir = execute_tool(
             &ctx,
@@ -3464,11 +3648,18 @@ export function render(ctx) {
         let searched_agents = execute_tool(
             &ctx,
             "search_files",
-            r#"{"query": "TOML_UI", "path": "~/.floatsuite/AGENTS.md"}"#,
+            r#"{"query": "TOML_UI", "path": "~/.floatsuite/agents/AGENTS.md"}"#,
         );
         assert!(searched_agents.ok);
 
-        // Traversal & writes into docs remain strictly blocked.
+        let searched_agents_legacy = execute_tool(
+            &ctx,
+            "search_files",
+            r#"{"query": "TOML_UI", "path": "~/.floatsuite/AGENTS.md"}"#,
+        );
+        assert!(searched_agents_legacy.ok);
+
+        // Traversal & writes into docs / skills remain strictly blocked.
         let escape = execute_tool(
             &ctx,
             "search_files",
@@ -3481,6 +3672,12 @@ export function render(ctx) {
             r#"{"path": "~/.floatsuite/docs/TOML_UI.md", "content": "hacked"}"#,
         );
         assert!(!write_docs.ok);
+        let write_skill = execute_tool(
+            &ctx,
+            "write_file",
+            r#"{"path": "~/.floatsuite/agents/skills/http-audit/SKILL.md", "content": "hacked"}"#,
+        );
+        assert!(!write_skill.ok);
     }
 
     #[test]

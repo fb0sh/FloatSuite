@@ -1042,22 +1042,31 @@ fn chat_jsonl_main_area_tabs_and_global_agents_md_rules() {
     );
     h.frame();
 
-    // 1. `~/.floatsuite/AGENTS.md` is seeded on startup and read dynamically (user edits persist)
+    // 1. `~/.floatsuite/agents/AGENTS.md` is seeded on startup and read dynamically (user edits persist)
     let agents_path = h.app.global_dir.agents_md_path();
     assert!(
-        agents_path.is_file(),
-        "AGENTS.md must be seeded in global dir"
+        agents_path.is_file() && agents_path.ends_with("agents/AGENTS.md"),
+        "AGENTS.md must be seeded at ~/.floatsuite/agents/AGENTS.md"
+    );
+    assert!(
+        h.app.global_dir.agents_skills_dir().is_dir(),
+        "~/.floatsuite/agents/skills/ must be seeded"
+    );
+    assert!(
+        h.app.global_dir.agents_mcp_path().is_file(),
+        "~/.floatsuite/agents/mcp.json must be seeded"
     );
     let custom_rule = "CUSTOM_USER_RULE_998877: 始终先检查认证绕过。";
     fs::write(&agents_path, custom_rule).expect("write custom AGENTS.md");
     let prompt = h.app.active_ai_system_prompt();
     assert!(
         prompt.contains("CUSTOM_USER_RULE_998877"),
-        "active_ai_system_prompt must dynamically read ~/.floatsuite/AGENTS.md"
+        "active_ai_system_prompt must dynamically read ~/.floatsuite/agents/AGENTS.md"
     );
 
-    // Optional workspace `.floatsuite/AGENTS.md` is appended cleanly
+    // Optional project root `AGENTS.md` and `.floatsuite/AGENTS.md` are both auto-loaded cleanly
     let ws = h.app.workspace.clone().expect("ws");
+    fs::write(ws.root.join("AGENTS.md"), "PROJECT_ROOT_RULE_77").expect("write root AGENTS.md");
     fs::write(
         ws.floatsuite_dir().join("AGENTS.md"),
         "PROJECT_EXTRA_RULE_42",
@@ -1065,6 +1074,7 @@ fn chat_jsonl_main_area_tabs_and_global_agents_md_rules() {
     .expect("write project AGENTS.md");
     let prompt_with_ws = h.app.active_ai_system_prompt();
     assert!(prompt_with_ws.contains("CUSTOM_USER_RULE_998877"));
+    assert!(prompt_with_ws.contains("PROJECT_ROOT_RULE_77"));
     assert!(prompt_with_ws.contains("PROJECT_EXTRA_RULE_42"));
 
     // Opening AGENTS.md opens it in an editor tab

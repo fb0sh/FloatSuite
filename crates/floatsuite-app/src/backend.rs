@@ -52,6 +52,7 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::ai_tools::{self, AiWorkspaceContext};
+use crate::mcp_client::{McpManager, McpServerStatus, is_mcp_tool_name};
 
 /// Endpoint credentials + model parameters for one AI chat completion call
 /// (`.floatsuite/config/ai.toml`).
@@ -146,6 +147,9 @@ pub enum BackendEvent {
         downstream_name: String,
         target_summary: String,
         result: Result<(u16, u64), String>,
+    },
+    McpStatusUpdated {
+        servers: Vec<McpServerStatus>,
     },
     /// Coalesced batch of completed Fuzzer items (flushed every ~50ms or 32 items) plus terminal state.
     FuzzBatch {
@@ -1453,6 +1457,7 @@ async fn compact_wire_messages_in_loop(
         &compact_cfg,
         &compact_prompt,
         &compact_opts,
+        &[],
         0,
         upstream_rules,
         cancel_rx,
@@ -1518,6 +1523,7 @@ async fn send_ai_chat_round_async<F, U>(
     cfg: &AiChatConfig,
     message_values: &[serde_json::Value],
     opts: &AiRoundPayloadOpts,
+    extra_tools: &[serde_json::Value],
     prompt_tokens_hint: u64,
     upstream_rules: Option<floatsuite_core::proxy_rules::ProxyRuntimeRules>,
     cancel_rx: watch::Receiver<bool>,
@@ -1538,9 +1544,18 @@ where
     if opts.include_stream_usage {
         payload["stream_options"] = serde_json::json!({ "include_usage": true });
     }
-    if opts.include_tools {
-        payload["tools"] = ai_tools::tool_definitions_json();
-        payload["tool_choice"] = serde_json::json!("auto");
+    if opts.include_tools || !extra_tools.is_empty() {
+        let mut all_tools = Vec::new();
+        if opts.include_tools
+            && let Some(arr) = ai_tools::tool_definitions_json().as_array()
+        {
+            all_tools.extend(arr.iter().cloned());
+        }
+        all_tools.extend(extra_tools.iter().cloned());
+        if !all_tools.is_empty() {
+            payload["tools"] = serde_json::Value::Array(all_tools);
+            payload["tool_choice"] = serde_json::json!("auto");
+        }
     }
     let eff_max_tokens =
         compute_effective_max_tokens(cfg, prompt_tokens_hint, opts.max_tokens_override);
@@ -1807,6 +1822,7 @@ async fn send_ai_chat_agent_loop_async<F, U, T, M, C>(
     cfg: &AiChatConfig,
     messages: &[AiWireMessage],
     workspace_ctx: Option<AiWorkspaceContext>,
+    mcp_manager: Option<Arc<McpManager>>,
     upstream_rules: Option<floatsuite_core::proxy_rules::ProxyRuntimeRules>,
     cancel_rx: watch::Receiver<bool>,
     mut on_delta: F,
@@ -1822,9 +1838,15 @@ where
     M: FnMut(PathBuf),
     C: FnMut(u64),
 {
+    let mcp_tools: Vec<serde_json::Value> = if let Some(ref mgr) = mcp_manager {
+        mgr.openai_tool_definitions().await
+    } else {
+        Vec::new()
+    };
     let mut wire_messages: Vec<serde_json::Value> =
         messages.iter().map(AiWireMessage::to_json).collect();
-    let mut payload_opts = AiRoundPayloadOpts::for_agent_loop(workspace_ctx.is_some());
+    let mut payload_opts =
+        AiRoundPayloadOpts::for_agent_loop(workspace_ctx.is_some() || !mcp_tools.is_empty());
     let mut emitted_content_before = false;
     // Pi-aligned default: `0` means unlimited tool rounds (runs until the model finishes
     // naturally or the user cancels). Any positive value acts as an optional safety cap.
@@ -1879,6 +1901,7 @@ where
                 cfg,
                 &wire_messages,
                 &round_opts,
+                &mcp_tools,
                 prompt_tokens_hint,
                 upstream_rules.clone(),
                 cancel_rx.clone(),
@@ -2082,13 +2105,13 @@ where
                 rounds_used: round + 1,
             });
         }
-        let Some(ws_ctx) = workspace_ctx.as_ref() else {
+        if workspace_ctx.is_none() && mcp_manager.is_none() {
             return Ok(AiAgentLoopOutcome {
                 hit_tool_round_limit: false,
                 truncated_by_length: outcome.finish_reason.as_deref() == Some("length"),
                 rounds_used: round + 1,
             });
-        };
+        }
 
         let pre_round_wire_len = wire_messages.len();
         // Append assistant tool-call turn to conversation history for the next round,
@@ -2165,7 +2188,9 @@ where
                     idx + 1
                 };
                 let batch = &outcome.tool_calls[idx..batch_end];
-                if batch.len() > 1 {
+                if batch.len() > 1
+                    && let Some(ws_ctx) = workspace_ctx.as_ref()
+                {
                     let mut handles = Vec::with_capacity(batch.len());
                     for call in batch {
                         let summary = ai_tools::summarize_tool_call(&call.name, &call.arguments);
@@ -2254,37 +2279,74 @@ where
                         true,
                         false,
                     );
-                    let ctx_clone = ws_ctx.clone();
-                    let name_clone = call.name.clone();
-                    let args_clone = call.arguments.clone();
-                    let mut tool_handle = tokio::task::spawn_blocking(move || {
-                        ai_tools::execute_tool(&ctx_clone, &name_clone, &args_clone)
-                    });
-                    let mut c_watch = cancel_rx.clone();
-                    let tool_join = tokio::select! {
-                        res = &mut tool_handle => Some(res),
-                        _ = async {
-                            while !*c_watch.borrow() {
-                                if c_watch.changed().await.is_err() {
-                                    std::future::pending::<()>().await;
-                                }
+                    let tool_out = if is_mcp_tool_name(&call.name) {
+                        if let Some(ref mgr) = mcp_manager {
+                            mgr.call_tool(
+                                &call.name,
+                                &call.arguments,
+                                upstream_rules.clone(),
+                                cancel_rx.clone(),
+                            )
+                            .await
+                        } else {
+                            ai_tools::AiToolOutcome {
+                                ok: false,
+                                summary: summary.clone(),
+                                output_preview: "MCP 未启用".to_owned(),
+                                tool_result: format!(
+                                    "Error: MCP tool '{}' requested but MCP manager is unavailable.",
+                                    call.name
+                                ),
+                                mutated_path: None,
                             }
-                        } => None,
-                    };
-                    let Some(join_res) = tool_join else {
-                        tool_handle.abort();
-                        return Err((true, String::new()));
+                        }
+                    } else if let Some(ws_ctx) = workspace_ctx.as_ref() {
+                        let ctx_clone = ws_ctx.clone();
+                        let name_clone = call.name.clone();
+                        let args_clone = call.arguments.clone();
+                        let mut tool_handle = tokio::task::spawn_blocking(move || {
+                            ai_tools::execute_tool(&ctx_clone, &name_clone, &args_clone)
+                        });
+                        let mut c_watch = cancel_rx.clone();
+                        let tool_join = tokio::select! {
+                            res = &mut tool_handle => Some(res),
+                            _ = async {
+                                while !*c_watch.borrow() {
+                                    if c_watch.changed().await.is_err() {
+                                        std::future::pending::<()>().await;
+                                    }
+                                }
+                            } => None,
+                        };
+                        let Some(join_res) = tool_join else {
+                            tool_handle.abort();
+                            return Err((true, String::new()));
+                        };
+                        if *cancel_rx.borrow() {
+                            return Err((true, String::new()));
+                        }
+                        join_res.unwrap_or_else(|e| ai_tools::AiToolOutcome {
+                            ok: false,
+                            summary: summary.clone(),
+                            output_preview: format!("工具执行异常: {e}"),
+                            tool_result: format!("Error: tool execution panicked: {e}"),
+                            mutated_path: None,
+                        })
+                    } else {
+                        ai_tools::AiToolOutcome {
+                            ok: false,
+                            summary: summary.clone(),
+                            output_preview: "当前未打开工作区".to_owned(),
+                            tool_result: format!(
+                                "Error: built-in workspace tool '{}' requires an open workspace.",
+                                call.name
+                            ),
+                            mutated_path: None,
+                        }
                     };
                     if *cancel_rx.borrow() {
                         return Err((true, String::new()));
                     }
-                    let tool_out = join_res.unwrap_or_else(|e| ai_tools::AiToolOutcome {
-                        ok: false,
-                        summary: summary.clone(),
-                        output_preview: format!("工具执行异常: {e}"),
-                        tool_result: format!("Error: tool execution panicked: {e}"),
-                        mutated_path: None,
-                    });
                     let detail = tool_out.detail_preview();
                     if let Some(mutated) = tool_out.mutated_path {
                         on_mutated(mutated);
@@ -3136,6 +3198,7 @@ pub struct BackendBridge {
     global_watch_cancel: Option<Arc<AtomicBool>>,
     models_dev_cache: ModelsDevCache,
     ai_cancel_txs: Arc<Mutex<HashMap<u64, watch::Sender<bool>>>>,
+    mcp_manager: Arc<McpManager>,
 }
 
 impl BackendBridge {
@@ -3249,6 +3312,7 @@ impl BackendBridge {
             global_watch_cancel: None,
             models_dev_cache: Arc::new(Mutex::new(None)),
             ai_cancel_txs: Arc::new(Mutex::new(HashMap::new())),
+            mcp_manager: Arc::new(McpManager::new()),
         };
         bridge.start_global_watch(&global_root);
         bridge
@@ -3257,6 +3321,34 @@ impl BackendBridge {
     /// Returns the shared [`PluginManager`].
     pub fn plugin_manager(&self) -> &Arc<PluginManager> {
         &self.plugin_manager
+    }
+
+    /// Asynchronously reloads `~/.floatsuite/agents/mcp.json` (and optional trusted workspace
+    /// `.floatsuite/mcp.json`), connects enabled servers, and emits [`BackendEvent::McpStatusUpdated`].
+    pub fn refresh_mcp_servers_async(
+        &self,
+        global_mcp_path: PathBuf,
+        workspace_root: Option<PathBuf>,
+        workspace_trusted: bool,
+    ) {
+        let mgr = Arc::clone(&self.mcp_manager);
+        let upstream_rules = Some(self.desired_proxy_rules.clone());
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn(async move {
+            let servers = mgr
+                .sync_from_disk(
+                    &global_mcp_path,
+                    workspace_root.as_deref(),
+                    workspace_trusted,
+                    upstream_rules,
+                )
+                .await;
+            let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::McpStatusUpdated {
+                servers,
+            }));
+            wake();
+        });
     }
 
     /// Updates the active workspace generation stamped on all workspace-scoped async events.
@@ -3740,6 +3832,14 @@ impl BackendBridge {
         let wake = self.wake_callback();
         let workspace_gen = self.workspace_gen();
         let upstream_rules = Some(self.desired_proxy_rules.clone());
+        let mcp_manager = Arc::clone(&self.mcp_manager);
+        let global_mcp_path = self.config_dir.join("agents").join("mcp.json");
+        let mcp_ws_root = workspace_ctx
+            .as_ref()
+            .map(|c| c.workspace_root.clone());
+        let mcp_ws_trusted = workspace_ctx
+            .as_ref()
+            .is_some_and(|c| c.allow_workspace_writes);
         let workspace_ctx = workspace_ctx.map(|mut ctx| {
             let approve_tx = event_tx.clone();
             let approve_wake = Arc::clone(&wake);
@@ -3775,6 +3875,19 @@ impl BackendBridge {
             ctx
         });
         self.runtime.spawn(async move {
+            let mcp_statuses = mcp_manager
+                .sync_from_disk(
+                    &global_mcp_path,
+                    mcp_ws_root.as_deref(),
+                    mcp_ws_trusted,
+                    upstream_rules.clone(),
+                )
+                .await;
+            let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::McpStatusUpdated {
+                servers: mcp_statuses,
+            }));
+            wake();
+
             let delta_tx = event_tx.clone();
             let delta_wake = Arc::clone(&wake);
             let usage_tx = event_tx.clone();
@@ -3789,6 +3902,7 @@ impl BackendBridge {
                 &cfg,
                 &messages,
                 workspace_ctx,
+                Some(mcp_manager),
                 upstream_rules,
                 cancel_rx,
                 move |content, reasoning| {
@@ -3903,6 +4017,7 @@ impl BackendBridge {
                 &compact_cfg,
                 &wire_values,
                 &compact_opts,
+                &[],
                 0,
                 upstream_rules,
                 cancel_rx,
@@ -6714,6 +6829,7 @@ mod tests {
                 &messages,
                 Some(ws_ctx),
                 None,
+                None,
                 cancel_rx,
                 |c, _| final_content.push_str(&c),
                 |u| last_usage = u,
@@ -6925,6 +7041,7 @@ mod tests {
                 &cfg,
                 &messages,
                 Some(ws_ctx),
+                None,
                 None,
                 cancel_rx,
                 |c, _| final_text.push_str(&c),

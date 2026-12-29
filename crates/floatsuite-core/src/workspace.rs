@@ -19,6 +19,9 @@ use crate::proxy_rules::ProxyRuntimeRules;
 const WORKSPACE_META_DIR: &str = ".floatsuite";
 const CONFIG_DIR: &str = "config";
 const DOCS_DIR: &str = "docs";
+const AGENTS_DIR: &str = "agents";
+const SKILLS_DIR: &str = "skills";
+const MCP_CONFIG_FILENAME: &str = "mcp.json";
 const PLUGIN_SDK_DOC_FILENAME: &str = "PLUGIN_SDK.md";
 const TOML_UI_DOC_FILENAME: &str = "TOML_UI.md";
 const AGENT_TOOLS_DOC_FILENAME: &str = "AGENT_TOOLS.md";
@@ -37,10 +40,10 @@ pub const DEFAULT_TOML_UI_DOC_MD: &str = include_str!("toml_ui_doc.md");
 /// Built-in workspace AI tools & plugin verification guide synced to `~/.floatsuite/docs/AGENT_TOOLS.md`.
 pub const DEFAULT_AGENT_TOOLS_DOC_MD: &str = include_str!("agent_tools_doc.md");
 
-/// Built-in default AI assistant rules seeded to `~/.floatsuite/AGENTS.md` on first launch.
+/// Built-in default AI assistant rules seeded to `~/.floatsuite/agents/AGENTS.md` on first launch.
 ///
 /// Thin navigation & core-rules layer referencing `~/.floatsuite/docs/*.md`; never overwrites an
-/// existing `~/.floatsuite/AGENTS.md` so users can customize their own rules.
+/// existing `~/.floatsuite/agents/AGENTS.md` so users can customize their own rules.
 pub const DEFAULT_AGENTS_MD: &str = include_str!("default_agents.md");
 
 const DEFAULT_PROXY_META_TOML: &str = r#"
@@ -1226,10 +1229,31 @@ impl GlobalConfigDir {
             }
         }
 
-        // Seed `~/.floatsuite/AGENTS.md` only when absent so user rules are never overwritten.
-        let agents_md_path = root.join(AGENTS_MD_FILENAME);
+        // Seed `~/.floatsuite/agents/` (`AGENTS.md`, `skills/`, `mcp.json`), migrating legacy
+        // `~/.floatsuite/AGENTS.md` cleanly on upgrade without losing user customizations.
+        let agents_dir = root.join(AGENTS_DIR);
+        let skills_dir = agents_dir.join(SKILLS_DIR);
+        fs::create_dir_all(&skills_dir)?;
+        let agents_md_path = agents_dir.join(AGENTS_MD_FILENAME);
+        let legacy_agents_md_path = root.join(AGENTS_MD_FILENAME);
         if !agents_md_path.exists() {
-            let _ = atomic_write(&agents_md_path, DEFAULT_AGENTS_MD.as_bytes());
+            if legacy_agents_md_path.is_file() {
+                if fs::rename(&legacy_agents_md_path, &agents_md_path).is_err()
+                    && let Ok(bytes) = fs::read(&legacy_agents_md_path)
+                {
+                    let _ = atomic_write(&agents_md_path, &bytes);
+                    let _ = fs::remove_file(&legacy_agents_md_path);
+                }
+            } else {
+                let _ = atomic_write(&agents_md_path, DEFAULT_AGENTS_MD.as_bytes());
+            }
+        }
+        let mcp_json_path = agents_dir.join(MCP_CONFIG_FILENAME);
+        if !mcp_json_path.exists() {
+            let _ = atomic_write(
+                &mcp_json_path,
+                crate::agent_resources::DEFAULT_MCP_JSON.as_bytes(),
+            );
         }
 
         let proxy_path = cfg_dir.join(PROXY_CONFIG_FILENAME);
@@ -1303,13 +1327,28 @@ impl GlobalConfigDir {
         self.docs_dir().join(AGENT_TOOLS_DOC_FILENAME)
     }
 
-    /// Returns the path to `<global_root>/AGENTS.md` (user-editable AI system rules).
-    pub fn agents_md_path(&self) -> PathBuf {
-        self.root.join(AGENTS_MD_FILENAME)
+    /// Returns the path to `<global_root>/agents` (housing `AGENTS.md`, `skills/`, and `mcp.json`).
+    pub fn agents_dir(&self) -> PathBuf {
+        self.root.join(AGENTS_DIR)
     }
 
-    /// Reads the live `~/.floatsuite/AGENTS.md` rules file, falling back to [`DEFAULT_AGENTS_MD`]
-    /// when missing, unreadable, or blank.
+    /// Returns the path to `<global_root>/agents/skills` (user-level Agent Skills directory).
+    pub fn agents_skills_dir(&self) -> PathBuf {
+        self.agents_dir().join(SKILLS_DIR)
+    }
+
+    /// Returns the path to `<global_root>/agents/mcp.json` (user-level MCP server configuration).
+    pub fn agents_mcp_path(&self) -> PathBuf {
+        self.agents_dir().join(MCP_CONFIG_FILENAME)
+    }
+
+    /// Returns the path to `<global_root>/agents/AGENTS.md` (user-editable AI system rules).
+    pub fn agents_md_path(&self) -> PathBuf {
+        self.agents_dir().join(AGENTS_MD_FILENAME)
+    }
+
+    /// Reads the live `~/.floatsuite/agents/AGENTS.md` rules file, falling back to
+    /// [`DEFAULT_AGENTS_MD`] when missing, unreadable, or blank.
     pub fn read_agents_md(&self) -> String {
         match fs::read_to_string(self.agents_md_path()) {
             Ok(text) if !text.trim().is_empty() => text,
@@ -1350,6 +1389,9 @@ impl GlobalConfigDir {
     pub fn protected_paths(&self) -> Vec<PathBuf> {
         vec![
             self.root.clone(),
+            self.agents_dir(),
+            self.agents_skills_dir(),
+            self.agents_mcp_path(),
             self.agents_md_path(),
             self.config_dir(),
             self.plugins_dir(),
@@ -4937,5 +4979,26 @@ columns = 1
         assert_eq!(reopened.config.ai_context_window, 200_000);
         assert_eq!(reopened.config.ai_temperature, "0.2");
         assert_eq!(reopened.config.ai_models, vec![profile]);
+    }
+
+    #[test]
+    fn migrates_legacy_global_agents_md_and_seeds_skills_and_mcp_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let legacy = dir.path().join("AGENTS.md");
+        fs::write(&legacy, "USER_LEGACY_CUSTOM_RULE_5566").expect("write legacy AGENTS.md");
+
+        let global = GlobalConfigDir::open(dir.path().to_path_buf()).expect("open global");
+        let new_agents = global.agents_md_path();
+        assert!(new_agents.ends_with("agents/AGENTS.md"));
+        assert!(new_agents.is_file());
+        assert!(!legacy.exists(), "legacy ~/.floatsuite/AGENTS.md must be migrated away");
+        assert_eq!(global.read_agents_md(), "USER_LEGACY_CUSTOM_RULE_5566");
+
+        assert!(global.agents_skills_dir().is_dir());
+        assert!(global.agents_mcp_path().is_file());
+        assert!(global.is_protected_path(&global.agents_dir()));
+        assert!(global.is_protected_path(&global.agents_skills_dir()));
+        assert!(global.is_protected_path(&global.agents_mcp_path()));
+        assert!(global.is_protected_path(&new_agents));
     }
 }

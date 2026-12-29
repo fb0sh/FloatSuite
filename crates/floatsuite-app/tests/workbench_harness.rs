@@ -11121,6 +11121,115 @@ export function onEvent(eventId, payload) {
     });
 }
 
+#[test]
+fn pi_aligned_agents_md_skills_mcp_and_ai_sidebar_config_popover() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ws_root = dir.path().to_path_buf();
+
+    // Seed project root `AGENTS.md` and project `.agents/skills/proj-audit/SKILL.md`.
+    std::fs::write(ws_root.join("AGENTS.md"), "PROJECT_ROOT_GUIDELINE_PI_101")
+        .expect("write root AGENTS.md");
+    let proj_skill_dir = ws_root.join(".agents/skills/proj-audit");
+    std::fs::create_dir_all(&proj_skill_dir).expect("mkdir proj skill");
+    std::fs::write(
+        proj_skill_dir.join("SKILL.md"),
+        "---\nname: proj-audit\ndescription: Audit project endpoints\n---\nInspect all auth routes.\n",
+    )
+    .expect("write proj skill");
+
+    // Start untrusted: project AGENTS.md & project skills must NOT leak; global skills still work.
+    let mut h = Harness::with(
+        Setup::new().size(1360, 860),
+        FloatSuiteApp::new_headless_untrusted_for_test(ws_root.clone()),
+    );
+    let global_skill_dir = h.app.global_dir.agents_skills_dir().join("http-triage");
+    std::fs::create_dir_all(&global_skill_dir).expect("mkdir global skill");
+    std::fs::write(
+        global_skill_dir.join("SKILL.md"),
+        "---\nname: http-triage\ndescription: Triage HTTP packets\n---\nAlways check status & headers.\n",
+    )
+    .expect("write global skill");
+    h.frame();
+
+    let untrusted_prompt = h.app.active_ai_system_prompt();
+    assert!(!untrusted_prompt.contains("PROJECT_ROOT_GUIDELINE_PI_101"));
+    assert!(!untrusted_prompt.contains("proj-audit"));
+    assert!(
+        untrusted_prompt.contains("<available_skills>")
+            && untrusted_prompt.contains("<name>http-triage</name>")
+            && untrusted_prompt.contains("~/.floatsuite/agents/skills/http-triage/SKILL.md"),
+        "global skills must be injected with ~/.floatsuite/agents/skills location: {untrusted_prompt}"
+    );
+
+    // Trust workspace via the real modal button: both project AGENTS.md and project skills load automatically!
+    h.click(Role::Button, "信任此工作区并启用插件");
+    h.frame();
+    let trusted_prompt = h.app.active_ai_system_prompt();
+    assert!(trusted_prompt.contains("<project_context>"));
+    assert!(trusted_prompt.contains("PROJECT_ROOT_GUIDELINE_PI_101"));
+    assert!(trusted_prompt.contains("<name>proj-audit</name>"));
+    assert!(trusted_prompt.contains("<name>http-triage</name>"));
+
+    // Explicit `/skill:http-triage` command expands skill body into wire_content while keeping UI bubble concise.
+    h.app.send_ai_prompt("/skill:http-triage /api/login".to_owned(), None);
+    let user_msg = h
+        .app
+        .ai
+        .messages
+        .iter()
+        .find(|m| m.role == floatsuite_app::state::AiRole::User)
+        .expect("user message");
+    assert_eq!(user_msg.content, "/skill:http-triage /api/login");
+    assert!(
+        user_msg
+            .wire_content
+            .contains("<skill name=\"http-triage\"")
+            && user_msg.wire_content.contains("Always check status & headers.")
+            && user_msg.wire_content.contains("/api/login"),
+        "expected expanded skill XML in wire_content, got: {}",
+        user_msg.wire_content
+    );
+    h.app.stop_ai_chat();
+
+    // Open AI sidebar and click the new "Agent 配置" popover to open AGENTS.md & mcp.json!
+    h.app.ai_panel_visible = true;
+    h.frame();
+    h.click(Role::Button, "Agent 配置（AGENTS.md、Skills 与 MCP）");
+    h.frame();
+    assert!(
+        h.find(Role::Label, "/skill:http-triage").is_some(),
+        "Agent 配置 popover must list loaded skills"
+    );
+    h.click(Role::Button, "编辑全局 AGENTS.md");
+    h.frame();
+    let active_agents_path = h
+        .app
+        .active_tab_id
+        .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+        .and_then(|t| match t.kind {
+            TabKind::File(fid) => h.app.files.get(&fid).map(|f| f.path.clone()),
+            _ => None,
+        })
+        .expect("AGENTS.md file tab must open");
+    assert_eq!(active_agents_path, h.app.global_dir.agents_md_path());
+
+    h.click(Role::Button, "Agent 配置（AGENTS.md、Skills 与 MCP）");
+    h.frame();
+    h.click(Role::Button, "编辑全局 mcp.json");
+    h.frame();
+    let active_mcp_path = h
+        .app
+        .active_tab_id
+        .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+        .and_then(|t| match t.kind {
+            TabKind::File(fid) => h.app.files.get(&fid).map(|f| f.path.clone()),
+            _ => None,
+        })
+        .expect("mcp.json file tab must open");
+    assert_eq!(active_mcp_path, h.app.global_dir.agents_mcp_path());
+}
+
+
 
 
 

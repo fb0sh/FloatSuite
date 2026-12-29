@@ -774,6 +774,9 @@ fn dispatch_ai_sidebar_action(
             app.open_settings_tab(section);
         }
         ai_sidebar::AiSidebarAction::OpenAgentsMd => app.open_agents_md(),
+        ai_sidebar::AiSidebarAction::OpenMcpJson => app.open_agents_mcp_json(),
+        ai_sidebar::AiSidebarAction::OpenSkillsDir => app.open_agents_skills_dir(),
+        ai_sidebar::AiSidebarAction::RefreshMcp => app.refresh_mcp_servers(),
         ai_sidebar::AiSidebarAction::PromoteToMainTab => app.promote_ai_to_main_tab(),
         ai_sidebar::AiSidebarAction::DemoteToSidebar(tab_id) => {
             app.demote_ai_tab_to_sidebar(tab_id);

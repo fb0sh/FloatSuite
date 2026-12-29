@@ -3154,6 +3154,10 @@ pub struct AiState {
     pub truncated_by_length: bool,
     /// Pending user turn waiting for auto-compaction to finish before dispatching.
     pub pending_after_compact: Option<PendingAiTurnAfterCompact>,
+    /// Live status of configured MCP servers (`~/.floatsuite/agents/mcp.json` + trusted project).
+    pub mcp_servers: Vec<crate::mcp_client::McpServerStatus>,
+    /// Discovered Agent Skills (`~/.floatsuite/agents/skills/` + trusted project skills).
+    pub loaded_skills: Vec<floatsuite_core::agent_resources::AgentSkill>,
     token_cache: RefCell<AiTokenCache>,
 }
 
@@ -3210,8 +3214,8 @@ fn format_compact_tokens_short(tokens: u64) -> String {
     }
 }
 
-/// Built-in default AI assistant rules (seeded to `~/.floatsuite/AGENTS.md` on first launch;
-/// runtime prompts dynamically read `~/.floatsuite/AGENTS.md` so user customizations take effect).
+/// Built-in default AI assistant rules (seeded to `~/.floatsuite/agents/AGENTS.md` on first launch;
+/// runtime prompts dynamically read `~/.floatsuite/agents/AGENTS.md` so user customizations take effect).
 pub const AI_SYSTEM_PROMPT: &str = floatsuite_core::workspace::DEFAULT_AGENTS_MD;
 
 /// State for the embedded QuickJS plugin system and Plugins management tab.
@@ -3755,6 +3759,8 @@ impl FloatSuiteApp {
             temp_config_dir,
         };
         app.refresh_config_meta();
+        app.refresh_loaded_skills();
+        app.refresh_mcp_servers();
         app
     }
 
@@ -4080,6 +4086,8 @@ impl FloatSuiteApp {
         }
         self.last_session_fingerprint = self.compute_workspace_session_fingerprint();
         self.session_dirty_since = None;
+        self.refresh_loaded_skills();
+        self.refresh_mcp_servers();
         self.status_message = Some(if is_trusted {
             "工作区已打开".to_owned()
         } else {
@@ -5173,6 +5181,8 @@ impl FloatSuiteApp {
         self.workspace_trusted = true;
         self.trust_prompt_pending = false;
         self.reload_plugins_with_workspace_config();
+        self.refresh_loaded_skills();
+        self.refresh_mcp_servers();
         self.status_message = Some(format!("已信任工作区: {ws_name}"));
     }
 
@@ -5201,6 +5211,8 @@ impl FloatSuiteApp {
         self.plugin_badges.clear();
         self.notices.items.retain(|n| n.source_plugin_id.is_none());
         self.reload_plugins_with_workspace_config();
+        self.refresh_loaded_skills();
+        self.refresh_mcp_servers();
         self.status_message = Some(format!("已撤销工作区信任并停用插件: {ws_name}"));
     }
 
@@ -6461,28 +6473,117 @@ impl FloatSuiteApp {
         }
     }
 
-    /// Opens `~/.floatsuite/AGENTS.md` in a Markdown tab so the user can edit AI assistant rules.
+    /// Opens `~/.floatsuite/agents/AGENTS.md` in a Markdown tab so the user can edit AI assistant rules.
     pub fn open_agents_md(&mut self) {
         let path = self.global_dir.agents_md_path();
         self.open_file_tab(path);
     }
 
-    /// Reads the live system prompt from `~/.floatsuite/AGENTS.md` (plus optional project
-    /// `.floatsuite/AGENTS.md` supplement ONLY when the workspace is trusted) and caches its
-    /// estimated token count.
+    /// Opens `~/.floatsuite/agents/mcp.json` in a JSON tab so the user can configure MCP servers.
+    pub fn open_agents_mcp_json(&mut self) {
+        let path = self.global_dir.agents_mcp_path();
+        if !path.exists() {
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(
+                &path,
+                floatsuite_core::agent_resources::DEFAULT_MCP_JSON,
+            );
+        }
+        self.open_file_tab(path);
+    }
+
+    /// Reveals `~/.floatsuite/agents/skills/` in the OS file manager so the user can drop in
+    /// Agent Skills (`<name>/SKILL.md`).
+    pub fn open_agents_skills_dir(&mut self) {
+        let dir = self.global_dir.agents_skills_dir();
+        let _ = fs::create_dir_all(&dir);
+        self.reveal_in_file_manager(dir);
+    }
+
+    /// Scans global `~/.floatsuite/agents/skills/` (plus trusted workspace `.floatsuite/skills/`
+    /// and `.agents/skills/`) and refreshes `self.ai.loaded_skills`.
+    pub fn refresh_loaded_skills(&mut self) {
+        let ws_root = self.workspace.as_ref().map(|w| w.root.as_path());
+        let res = floatsuite_core::agent_resources::load_skills(
+            &self.global_dir.agents_skills_dir(),
+            ws_root,
+            self.workspace_trusted,
+        );
+        self.ai.loaded_skills = res.skills;
+    }
+
+    /// Asynchronously syncs configured MCP servers from `~/.floatsuite/agents/mcp.json`
+    /// (plus trusted `<workspace>/.floatsuite/mcp.json`) and emits `BackendEvent::McpStatusUpdated`.
+    pub fn refresh_mcp_servers(&mut self) {
+        self.backend.refresh_mcp_servers_async(
+            self.global_dir.root.clone(),
+            self.workspace.as_ref().map(|w| w.root.clone()),
+            self.workspace_trusted,
+        );
+    }
+
+    /// Reads the live system prompt from `~/.floatsuite/agents/AGENTS.md`, automatically appends
+    /// Pi-aligned project `AGENTS.md` / `CLAUDE.md` files (gated on `workspace_trusted`),
+    /// `<available_skills>` from `~/.floatsuite/agents/skills/` (+ trusted project skills), and
+    /// active MCP server summaries, then caches the estimated system token count.
     pub fn active_ai_system_prompt(&mut self) -> String {
+        use floatsuite_core::agent_resources::{
+            format_project_context_for_prompt, format_skills_for_prompt,
+            load_project_context_files, load_skills,
+        };
+
         let mut prompt = self.global_dir.read_agents_md();
+        let global_agents_md = self.global_dir.agents_md_path();
         if self.workspace_trusted
             && let Some(ws) = &self.workspace
         {
-            let ws_agents = ws.floatsuite_dir().join("AGENTS.md");
-            if let Ok(extra) = fs::read_to_string(&ws_agents)
-                && !extra.trim().is_empty()
-            {
-                prompt.push_str("\n\n## 当前工作区补充规则（.floatsuite/AGENTS.md）\n\n");
-                prompt.push_str(extra.trim());
+            let ctx_files = load_project_context_files(&ws.root, &global_agents_md);
+            let ctx_block = format_project_context_for_prompt(&ctx_files);
+            if !ctx_block.is_empty() {
+                prompt.push_str(&ctx_block);
             }
         }
+
+        let ws_root = self.workspace.as_ref().map(|w| w.root.as_path());
+        let skill_res = load_skills(
+            &self.global_dir.agents_skills_dir(),
+            ws_root,
+            self.workspace_trusted,
+        );
+        self.ai.loaded_skills = skill_res.skills;
+        let skills_block = format_skills_for_prompt(
+            &self.ai.loaded_skills,
+            &self.global_dir.root,
+            ws_root,
+        );
+        if !skills_block.is_empty() {
+            prompt.push_str(&skills_block);
+        }
+
+        let active_mcps: Vec<_> = self
+            .ai
+            .mcp_servers
+            .iter()
+            .filter(|s| s.enabled && s.connected && s.tool_count > 0)
+            .collect();
+        if !active_mcps.is_empty() {
+            prompt.push_str("\n\n<mcp_servers>\n");
+            for srv in active_mcps {
+                prompt.push_str(&format!(
+                    "  <server name=\"{}\" tools=\"{}\"",
+                    srv.name, srv.tool_count
+                ));
+                if !srv.description.trim().is_empty() {
+                    prompt.push_str(&format!(">{}</server>\n", srv.description.trim()));
+                } else {
+                    prompt.push_str(" />\n");
+                }
+            }
+            prompt.push_str("</mcp_servers>");
+        }
+
         self.ai.cached_system_tokens = estimate_tokens(&prompt);
         prompt
     }
@@ -8093,6 +8194,18 @@ impl FloatSuiteApp {
             )
         };
 
+        let ws_skills_changed = self.workspace.as_ref().is_some_and(|ws| {
+            let fs_skills = ws.floatsuite_dir().join("skills");
+            let dot_agents_skills = ws.root.join(".agents").join("skills");
+            changed_paths
+                .iter()
+                .any(|p| p.starts_with(&fs_skills) || p.starts_with(&dot_agents_skills))
+        });
+        let ws_mcp_changed = self.workspace.as_ref().is_some_and(|ws| {
+            let ws_mcp = ws.floatsuite_dir().join("mcp.json");
+            changed_paths.iter().any(|p| p == &ws_mcp)
+        });
+
         let site_changed = self.workspace.as_ref().is_some_and(|ws| {
             let sd = ws.site_dir();
             changed_paths.iter().any(|p| p == &sd || p.starts_with(&sd))
@@ -8178,6 +8291,12 @@ impl FloatSuiteApp {
         if plugins_changed {
             self.reload_plugins_with_workspace_config();
         }
+        if ws_skills_changed {
+            self.refresh_loaded_skills();
+        }
+        if ws_mcp_changed {
+            self.refresh_mcp_servers();
+        }
 
         self.refresh_file_tree_async();
     }
@@ -8196,6 +8315,12 @@ impl FloatSuiteApp {
         let plugins_changed = changed_paths
             .iter()
             .any(|p| p.starts_with(self.global_dir.plugins_dir()));
+        let agents_skills_changed = changed_paths
+            .iter()
+            .any(|p| p.starts_with(self.global_dir.agents_skills_dir()));
+        let agents_mcp_changed = changed_paths
+            .iter()
+            .any(|p| p == &self.global_dir.agents_mcp_path());
 
         let changed_canon: Vec<PathBuf> = changed_paths
             .iter()
@@ -8234,6 +8359,12 @@ impl FloatSuiteApp {
 
         if plugins_changed {
             self.reload_plugins_with_workspace_config();
+        }
+        if agents_skills_changed {
+            self.refresh_loaded_skills();
+        }
+        if agents_mcp_changed {
+            self.refresh_mcp_servers();
         }
         if config_changed {
             let fingerprint_changed =
@@ -9961,16 +10092,30 @@ impl FloatSuiteApp {
             return;
         }
         let cfg = self.build_ai_chat_config();
+        let prompt_after_skill = if prompt.trim_start().starts_with("/skill:") {
+            self.refresh_loaded_skills();
+            let ws_root = self.workspace.as_ref().map(|w| w.root.as_path());
+            floatsuite_core::agent_resources::expand_skill_command(
+                &prompt,
+                &self.ai.loaded_skills,
+                &self.global_dir.root,
+                ws_root,
+            )
+            .map(|(_skill_name, expanded)| expanded)
+            .unwrap_or_else(|| prompt.clone())
+        } else {
+            prompt.clone()
+        };
         let prompt_for_wire = match self.workspace.as_ref() {
-            Some(ws) if !attached_mentions.is_empty() || prompt.contains('@') => {
+            Some(ws) if !attached_mentions.is_empty() || prompt_after_skill.contains('@') => {
                 crate::ai_tools::expand_prompt_file_mentions_with_attached(
                     &ws.root,
                     Some(&self.global_dir.root),
                     &attached_mentions,
-                    &prompt,
+                    &prompt_after_skill,
                 )
             }
-            _ => prompt.clone(),
+            _ => prompt_after_skill,
         };
         let mention_label = (!attached_mentions.is_empty()).then(|| {
             attached_mentions
@@ -13375,9 +13520,29 @@ impl FloatSuiteApp {
                                 .is_some_and(|ws| p.starts_with(ws.plugins_dir()))
                             || p.starts_with(self.backend.plugin_manager().global_dir())
                     });
+                    let is_mcp_json = saved_path.as_deref().is_some_and(|p| {
+                        p == self.global_dir.agents_mcp_path()
+                            || self
+                                .workspace
+                                .as_ref()
+                                .is_some_and(|ws| p == ws.floatsuite_dir().join("mcp.json"))
+                    });
+                    let in_skills = saved_path.as_deref().is_some_and(|p| {
+                        p.starts_with(self.global_dir.agents_skills_dir())
+                            || self.workspace.as_ref().is_some_and(|ws| {
+                                p.starts_with(ws.floatsuite_dir().join("skills"))
+                                    || p.starts_with(ws.root.join(".agents").join("skills"))
+                            })
+                    });
                     if in_plugins {
                         self.reload_plugins();
                         self.status_message = Some(format!("已保存并热重载插件 {label}"));
+                    } else if is_mcp_json {
+                        self.refresh_mcp_servers();
+                        self.status_message = Some(format!("已保存并重载 MCP 配置 {label}"));
+                    } else if in_skills {
+                        self.refresh_loaded_skills();
+                        self.status_message = Some(format!("已保存并刷新技能 {label}"));
                     } else {
                         self.status_message = Some(format!("已保存 {label}"));
                     }
@@ -18473,6 +18638,9 @@ impl FloatSuiteApp {
                             }
                         }
                     }
+                }
+                BackendEvent::McpStatusUpdated { servers } => {
+                    self.ai.mcp_servers = servers;
                 }
                 BackendEvent::WorkspaceFilesChanged {
                     workspace_gen,

@@ -53,6 +53,9 @@ pub enum AiSidebarAction {
     DismissCompactNotice,
     OpenSettings(SettingsSection),
     OpenAgentsMd,
+    OpenMcpJson,
+    OpenSkillsDir,
+    RefreshMcp,
     PromoteToMainTab,
     DemoteToSidebar(u64),
     Close,
@@ -276,6 +279,8 @@ fn show_ai_surface(
     let pending_images = &ai.pending_images;
     let queued_prompts = &ai.queued_prompts;
     let sessions = &ai.sessions;
+    let loaded_skills = &ai.loaded_skills;
+    let mcp_servers = &ai.mcp_servers;
     let last_error = ai.last_error.as_deref();
     let models = &ai.models;
     let models_error = ai.models_error.as_deref();
@@ -396,17 +401,40 @@ fn show_ai_surface(
                                     });
                                 });
                         }
-                        if ui
-                            .button("编辑 AGENTS.md")
-                            .icon(IconName::FileText)
-                            .icon_only()
-                            .small()
-                            .ghost()
-                            .aria_label("编辑全局 AGENTS.md 规则")
-                            .tooltip("编辑全局规则 ~/.floatsuite/AGENTS.md")
-                            .clicked()
                         {
-                            action = Some(AiSidebarAction::OpenAgentsMd);
+                            let connected_mcp_tools: usize = mcp_servers
+                                .iter()
+                                .filter(|s| s.enabled && s.connected)
+                                .map(|s| s.tool_count)
+                                .sum();
+                            let agent_cfg_tip = format!(
+                                "Agent 配置（AGENTS.md · {} 技能 · {} 个 MCP 工具）",
+                                loaded_skills.len(),
+                                connected_mcp_tools
+                            );
+                            let agent_cfg_trig = ui
+                                .button("Agent 配置")
+                                .icon(IconName::FileText)
+                                .icon_only()
+                                .small()
+                                .ghost()
+                                .aria_label("Agent 配置（AGENTS.md、Skills 与 MCP）")
+                                .tooltip(agent_cfg_tip)
+                                .response();
+                            ui.popover(&agent_cfg_trig)
+                                .side(Side::Bottom)
+                                .align(Align::End)
+                                .children(|ui| {
+                                    ui.with_theme(t, |ui| {
+                                        show_agent_resources_popover(
+                                            ui,
+                                            loaded_skills,
+                                            mcp_servers,
+                                            is_dark,
+                                            &mut action,
+                                        );
+                                    });
+                                });
                         }
                         if ui
                             .button("清空 AI 对话")
@@ -3346,6 +3374,208 @@ fn show_trace_tool_row(ui: &mut Ui<'_>, msg_id: u64, tc: &AiToolCallStep, is_dar
     }
 }
 
+fn show_agent_resources_popover(
+    ui: &mut Ui<'_>,
+    loaded_skills: &[floatsuite_core::agent_resources::AgentSkill],
+    mcp_servers: &[crate::mcp_client::McpServerStatus],
+    is_dark: bool,
+    action: &mut Option<AiSidebarAction>,
+) {
+    let t = ui.theme();
+    let sep_color = t.border;
+    let ok_dot = Color::hex(0x22c55e);
+    let err_dot = Color::hex(0xef4444);
+    let muted_dot = if is_dark {
+        Color::hex(0x64748b)
+    } else {
+        Color::hex(0x94a3b8)
+    };
+
+    ui.column().w(292).p(10).gap(8).children(|ui| {
+        ui.row().w_fill().gap(6).items_center().children(|ui| {
+            ui.text("Agent 配置").text_size(12.0);
+            ui.spacer();
+            ui.text("~/.floatsuite/agents/")
+                .text_size(10.5)
+                .muted()
+                .mono();
+        });
+
+        // 1) AGENTS.md
+        ui.row()
+            .w_fill()
+            .px(6)
+            .py(5)
+            .gap(8)
+            .rounded(6)
+            .items_center()
+            .hover(|s| s.bg(t.muted))
+            .children(|ui| {
+                ui.icon(IconName::FileText).size(14).text_color(t.accent);
+                ui.column().w_fill().min_w(0).gap(1).children(|ui| {
+                    ui.text("AGENTS.md").text_size(12.0);
+                    ui.text("全局规则（自动叠加当前项目的 AGENTS.md）")
+                        .text_size(10.5)
+                        .muted()
+                        .truncate();
+                });
+                if ui
+                    .button("编辑")
+                    .small()
+                    .ghost()
+                    .aria_label("编辑全局 AGENTS.md")
+                    .clicked()
+                {
+                    *action = Some(AiSidebarAction::OpenAgentsMd);
+                    ui.close_popover();
+                }
+            });
+
+        ui.row().w_fill().h(1).bg(sep_color);
+
+        // 2) Skills
+        ui.column().w_fill().gap(4).children(|ui| {
+            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                ui.text(format_args!("Skills ({})", loaded_skills.len()))
+                    .text_size(11.5);
+                ui.spacer();
+                if ui
+                    .button("打开目录")
+                    .icon(IconName::FolderOpen)
+                    .small()
+                    .ghost()
+                    .aria_label("打开全局 Skills 目录")
+                    .clicked()
+                {
+                    *action = Some(AiSidebarAction::OpenSkillsDir);
+                    ui.close_popover();
+                }
+            });
+            if loaded_skills.is_empty() {
+                ui.text("将技能放到 ~/.floatsuite/agents/skills/<name>/SKILL.md，对话可用 /skill:<name> 调用")
+                    .text_size(10.5)
+                    .muted();
+            } else {
+                ui.column().w_fill().gap(2).children(|ui| {
+                    for skill in loaded_skills.iter().take(6) {
+                        ui.row()
+                            .w_fill()
+                            .px(6)
+                            .py(3)
+                            .gap(6)
+                            .rounded(5)
+                            .items_center()
+                            .children(|ui| {
+                                ui.text(format_args!("/skill:{}", skill.name))
+                                    .text_size(11.0)
+                                    .mono()
+                                    .text_color(t.accent);
+                                ui.row().w_fill().min_w(0).overflow_hidden().children(|ui| {
+                                    ui.text(&skill.description)
+                                        .text_size(10.5)
+                                        .muted()
+                                        .truncate();
+                                });
+                            });
+                    }
+                    if loaded_skills.len() > 6 {
+                        ui.text(format_args!("… 及其他 {} 个技能", loaded_skills.len() - 6))
+                            .text_size(10.5)
+                            .muted()
+                            .mx(6);
+                    }
+                });
+            }
+        });
+
+        ui.row().w_fill().h(1).bg(sep_color);
+
+        // 3) MCP Servers
+        ui.column().w_fill().gap(4).children(|ui| {
+            ui.row().w_fill().gap(4).items_center().children(|ui| {
+                let connected_cnt = mcp_servers
+                    .iter()
+                    .filter(|s| s.enabled && s.connected)
+                    .count();
+                ui.text(format_args!("MCP ({connected_cnt}/{})", mcp_servers.len()))
+                    .text_size(11.5);
+                ui.spacer();
+                if ui
+                    .button("刷新 MCP")
+                    .icon(IconName::Refresh)
+                    .icon_only()
+                    .small()
+                    .ghost()
+                    .aria_label("重新连接所有 MCP 服务")
+                    .tooltip("重新加载 mcp.json 并刷新 MCP 工具列表")
+                    .clicked()
+                {
+                    *action = Some(AiSidebarAction::RefreshMcp);
+                }
+                if ui
+                    .button("mcp.json")
+                    .icon(IconName::Settings)
+                    .small()
+                    .ghost()
+                    .aria_label("编辑全局 mcp.json")
+                    .clicked()
+                {
+                    *action = Some(AiSidebarAction::OpenMcpJson);
+                    ui.close_popover();
+                }
+            });
+            if mcp_servers.is_empty() {
+                ui.text("在 ~/.floatsuite/agents/mcp.json 配置 stdio 或 HTTP MCP 服务")
+                    .text_size(10.5)
+                    .muted();
+            } else {
+                ui.column().w_fill().gap(3).children(|ui| {
+                    for srv in mcp_servers.iter().take(8) {
+                        let dot = if !srv.enabled {
+                            muted_dot
+                        } else if srv.connected {
+                            ok_dot
+                        } else {
+                            err_dot
+                        };
+                        let status_text = if !srv.enabled {
+                            "已禁用".to_owned()
+                        } else if srv.connected {
+                            format!("{} 工具", srv.tool_count)
+                        } else {
+                            srv.error
+                                .as_deref()
+                                .unwrap_or("未连接")
+                                .to_owned()
+                        };
+                        ui.row()
+                            .w_fill()
+                            .px(6)
+                            .py(3)
+                            .gap(6)
+                            .rounded(5)
+                            .items_center()
+                            .children(|ui| {
+                                ui.row().w(7).h(7).rounded(99).bg(dot);
+                                ui.text(&srv.name).text_size(11.0).mono();
+                                ui.spacer();
+                                ui.row()
+                                    .max_w(165)
+                                    .overflow_hidden()
+                                    .children(|ui| {
+                                        ui.text(&status_text)
+                                            .text_size(10.5)
+                                            .muted()
+                                            .truncate();
+                                    });
+                            });
+                    }
+                });
+            }
+        });
+    });
+}
+
 fn show_sessions_popover(
     ui: &mut Ui<'_>,
     sessions: &[floatsuite_core::chat_store::AiSessionSummary],
@@ -3623,8 +3853,9 @@ fn is_binary_mention_path(path: &FsPath) -> bool {
 }
 
 /// Collects and fuzzy-ranks workspace files & folders (`.floatsuite/` + project tree) and allowed
-/// global files & folders (`~/.floatsuite/plugins/*`, `~/.floatsuite/docs/*`, `~/.floatsuite/AGENTS.md`)
-/// from in-memory cached trees with zero disk IO.
+/// global files & folders (`~/.floatsuite/plugins/*`, `~/.floatsuite/docs/*`,
+/// `~/.floatsuite/agents/AGENTS.md`, `~/.floatsuite/agents/skills/*`) from in-memory cached trees
+/// with zero disk IO.
 fn collect_mention_candidates(
     app: &FloatSuiteApp,
     query: &str,
@@ -3691,7 +3922,9 @@ fn collect_mention_candidates(
                     let allowed_dir = rel == "docs"
                         || rel.starts_with("docs/")
                         || rel == "plugins"
-                        || rel.starts_with("plugins/");
+                        || rel.starts_with("plugins/")
+                        || rel == "agents/skills"
+                        || rel.starts_with("agents/skills/");
                     if allowed_dir {
                         out.push((node.path.clone(), format!("~/.floatsuite/{rel}/"), true, true));
                     }
@@ -3699,7 +3932,8 @@ fn collect_mention_candidates(
                 walk_global_allowed(&node.children, global_root, out);
             } else if let Ok(rel_path) = node.path.strip_prefix(global_root) {
                 let rel = rel_path.to_string_lossy().replace('\\', "/");
-                let allowed = rel == "AGENTS.md"
+                let allowed = rel == "agents/AGENTS.md"
+                    || rel.starts_with("agents/skills/")
                     || rel.starts_with("docs/")
                     || rel.starts_with("plugins/");
                 if allowed {
