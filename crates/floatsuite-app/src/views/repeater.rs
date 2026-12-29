@@ -244,7 +244,7 @@ pub fn show_repeater_view(
     };
 
     ui.column().fill().min_w(0).bg(t.background).children(|ui| {
-        // Balanced 3-zone Winc request bar: [重放|Fuzz] | [Target Capsule] <spacer> [Stepper/Plugins] [发送]
+        // Scheme A (Burp muscle memory): [发送] [◀ 1/3 ▶] | [Target Capsule] <spacer> [插件] | [重放|Fuzz]
         let bar_w = ui.available_width();
         ui.flow()
             .w_fill()
@@ -256,41 +256,26 @@ pub fn show_repeater_view(
             .items_center()
             .bg(t.background)
             .children(|ui| {
-                ui.segmented(&mut rep.mode)
+                if sending {
+                    if ui
+                        .button("取消")
+                        .icon(IconName::Close)
+                        .small()
+                        .outline()
+                        .clicked()
+                    {
+                        action = Some(RepeaterAction::Cancel);
+                    }
+                } else if ui
+                    .button("发送")
+                    .icon(IconName::Send)
                     .small()
-                    .aria_label("请求工作模式")
-                    .children(|g| {
-                        g.item(RepeaterMode::Repeater, "重放");
-                        g.item(RepeaterMode::Fuzzer, fuzz_badge_label.as_str());
-                    });
-
-                show_bar_divider(ui);
-
-                let host_w = if bar_w < 680.0 {
-                    120.0
-                } else if bar_w < 920.0 {
-                    172.0
-                } else {
-                    220.0
-                };
-                let target_out = show_target_address_group(
-                    &mut rep.scheme,
-                    &mut rep.host,
-                    &mut rep.port,
-                    parse_failed,
-                    host_w,
-                    ui,
-                );
-                if target_out.edited {
-                    edited = true;
-                    target_edited = true;
-                }
-                if target_out.submitted && !sending {
+                    .primary()
+                    .disabled(parse_failed)
+                    .tooltip(format_args!("发送请求 ({send_key})"))
+                    .clicked()
+                {
                     action = Some(RepeaterAction::Send);
-                }
-
-                if bar_w >= 620.0 {
-                    ui.spacer();
                 }
 
                 // Session history stepper — shown only once responses exist to keep idle view quiet
@@ -335,6 +320,35 @@ pub fn show_repeater_view(
                     });
                 }
 
+                show_bar_divider(ui);
+
+                let host_w = if bar_w < 680.0 {
+                    120.0
+                } else if bar_w < 920.0 {
+                    172.0
+                } else {
+                    220.0
+                };
+                let target_out = show_target_address_group(
+                    &mut rep.scheme,
+                    &mut rep.host,
+                    &mut rep.port,
+                    parse_failed,
+                    host_w,
+                    ui,
+                );
+                if target_out.edited {
+                    edited = true;
+                    target_edited = true;
+                }
+                if target_out.submitted && !sending {
+                    action = Some(RepeaterAction::Send);
+                }
+
+                if bar_w >= 620.0 {
+                    ui.spacer();
+                }
+
                 if !repeater_plugin_actions.is_empty() {
                     let plugin_btn = ui
                         .button("插件")
@@ -361,33 +375,16 @@ pub fn show_repeater_view(
                             });
                         }
                     });
-                }
-
-                if hist_len > 0 || !repeater_plugin_actions.is_empty() {
                     show_bar_divider(ui);
                 }
 
-                if sending {
-                    if ui
-                        .button("取消")
-                        .icon(IconName::Close)
-                        .small()
-                        .outline()
-                        .clicked()
-                    {
-                        action = Some(RepeaterAction::Cancel);
-                    }
-                } else if ui
-                    .button("发送")
-                    .icon(IconName::Send)
+                ui.segmented(&mut rep.mode)
                     .small()
-                    .primary()
-                    .disabled(parse_failed)
-                    .tooltip(format_args!("发送请求 ({send_key})"))
-                    .clicked()
-                {
-                    action = Some(RepeaterAction::Send);
-                }
+                    .aria_label("请求工作模式")
+                    .children(|g| {
+                        g.item(RepeaterMode::Repeater, "重放");
+                        g.item(RepeaterMode::Fuzzer, fuzz_badge_label.as_str());
+                    });
             });
 
         ui.separator();

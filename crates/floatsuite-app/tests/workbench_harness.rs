@@ -11508,6 +11508,38 @@ fn rich_file_previewer_renders_png_zip_csv_table_and_binary_hex_without_utf8_err
     assert!(h.find(Role::MultilineTextInput, "文件内容 fofa_export.csv").is_some());
 }
 
+#[test]
+fn request_and_fuzz_top_bars_place_primary_action_on_left_and_mode_switch_on_right() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.app.new_repeater_tab();
+    h.frame();
+
+    // Repeater mode: `[发送]` < `[目标 Host]` < `[Fuzz]`
+    let send_x = h.get(Role::Button, "发送").center().0;
+    let host_x = h.get(Role::TextInput, "目标 Host").center().0;
+    let fuzz_mode_x = h.get(Role::RadioButton, "Fuzz").center().0;
+    assert!(
+        send_x < host_x && host_x < fuzz_mode_x,
+        "Scheme A order must be Send ({send_x}) < Host ({host_x}) < Mode ({fuzz_mode_x})"
+    );
+
+    // Switch to Fuzzer mode: `[开始 Fuzz]` < `[目标 Host]` < `[重放]`
+    h.click(Role::RadioButton, "Fuzz");
+    h.frame();
+    let start_x = h.get(Role::Button, "开始 Fuzz").center().0;
+    let fuzz_host_x = h.get(Role::TextInput, "目标 Host").center().0;
+    let rep_mode_x = h.get(Role::RadioButton, "重放").center().0;
+    assert!(
+        start_x < fuzz_host_x && fuzz_host_x < rep_mode_x,
+        "Fuzzer bar must mirror Scheme A: Start ({start_x}) < Host ({fuzz_host_x}) < Mode ({rep_mode_x})"
+    );
+}
+
+
 
 
 

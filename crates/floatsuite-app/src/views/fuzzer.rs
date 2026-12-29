@@ -268,8 +268,8 @@ pub fn show_repeater_fuzzer_view(
     };
 
     ui.column().fill().min_w(0).bg(t.background).children(|ui| {
-        // Balanced 3-zone Winc bar:
-        // Left: [重放|Fuzz] | [Target Capsule]   <spacer>   Right: [Progress] [配置 / 结果] | [开始 Fuzz]
+        // Scheme A aligned with Repeater bar:
+        // Left: [开始 Fuzz / 暂停 / 停止] | [Target Capsule]   <spacer>   Right: [Progress] [配置 / 结果] | [重放|Fuzz]
         let bar_w = ui.available_width();
         ui.flow()
             .w_fill()
@@ -281,13 +281,65 @@ pub fn show_repeater_fuzzer_view(
             .items_center()
             .bg(t.background)
             .children(|ui| {
-                ui.segmented(&mut rep.mode)
-                    .small()
-                    .aria_label("请求工作模式")
-                    .children(|g| {
-                        g.item(RepeaterMode::Repeater, "重放");
-                        g.item(RepeaterMode::Fuzzer, "Fuzz");
-                    });
+                match fuzz_status {
+                    FuzzRunStatus::Running => {
+                        if ui
+                            .button("暂停")
+                            .icon(IconName::Pause)
+                            .small()
+                            .outline()
+                            .aria_label("暂停 Fuzz")
+                            .clicked()
+                        {
+                            action = Some(FuzzViewAction::Pause);
+                        }
+                        if ui
+                            .button("停止")
+                            .icon(IconName::Close)
+                            .small()
+                            .danger()
+                            .aria_label("停止 Fuzz")
+                            .clicked()
+                        {
+                            action = Some(FuzzViewAction::Stop);
+                        }
+                    }
+                    FuzzRunStatus::Paused => {
+                        if ui
+                            .button("继续")
+                            .icon(IconName::Play)
+                            .small()
+                            .primary()
+                            .aria_label("继续 Fuzz")
+                            .clicked()
+                        {
+                            action = Some(FuzzViewAction::Resume);
+                        }
+                        if ui
+                            .button("停止")
+                            .icon(IconName::Close)
+                            .small()
+                            .outline()
+                            .aria_label("停止 Fuzz")
+                            .clicked()
+                        {
+                            action = Some(FuzzViewAction::Stop);
+                        }
+                    }
+                    FuzzRunStatus::Idle | FuzzRunStatus::Completed | FuzzRunStatus::Stopped => {
+                        if ui
+                            .button("开始 Fuzz")
+                            .icon(IconName::Play)
+                            .small()
+                            .primary()
+                            .disabled(parse_failed)
+                            .aria_label("开始 Fuzz")
+                            .clicked()
+                        {
+                            action = Some(FuzzViewAction::Start);
+                        }
+                    }
+                }
 
                 show_bar_divider(ui);
 
@@ -369,65 +421,13 @@ pub fn show_repeater_fuzzer_view(
 
                 show_bar_divider(ui);
 
-                match fuzz_status {
-                    FuzzRunStatus::Running => {
-                        if ui
-                            .button("暂停")
-                            .icon(IconName::Pause)
-                            .small()
-                            .outline()
-                            .aria_label("暂停 Fuzz")
-                            .clicked()
-                        {
-                            action = Some(FuzzViewAction::Pause);
-                        }
-                        if ui
-                            .button("停止")
-                            .icon(IconName::Close)
-                            .small()
-                            .danger()
-                            .aria_label("停止 Fuzz")
-                            .clicked()
-                        {
-                            action = Some(FuzzViewAction::Stop);
-                        }
-                    }
-                    FuzzRunStatus::Paused => {
-                        if ui
-                            .button("继续")
-                            .icon(IconName::Play)
-                            .small()
-                            .primary()
-                            .aria_label("继续 Fuzz")
-                            .clicked()
-                        {
-                            action = Some(FuzzViewAction::Resume);
-                        }
-                        if ui
-                            .button("停止")
-                            .icon(IconName::Close)
-                            .small()
-                            .outline()
-                            .aria_label("停止 Fuzz")
-                            .clicked()
-                        {
-                            action = Some(FuzzViewAction::Stop);
-                        }
-                    }
-                    FuzzRunStatus::Idle | FuzzRunStatus::Completed | FuzzRunStatus::Stopped => {
-                        if ui
-                            .button("开始 Fuzz")
-                            .icon(IconName::Play)
-                            .small()
-                            .primary()
-                            .disabled(parse_failed)
-                            .aria_label("开始 Fuzz")
-                            .clicked()
-                        {
-                            action = Some(FuzzViewAction::Start);
-                        }
-                    }
-                }
+                ui.segmented(&mut rep.mode)
+                    .small()
+                    .aria_label("请求工作模式")
+                    .children(|g| {
+                        g.item(RepeaterMode::Repeater, "重放");
+                        g.item(RepeaterMode::Fuzzer, "Fuzz");
+                    });
             });
 
         ui.separator();
