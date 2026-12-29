@@ -1375,6 +1375,63 @@ fn show_ai_surface(
             let mut mention_consumed_key = false;
             let mut mention_insert_now: Option<(usize, String)> = None;
 
+            // Track `/` slash-command & skill picker state (`/` or `/skill:...` completion).
+            let slash_state_key = ("ai_slash_popup_state", is_main_tab);
+            let slash_active_info = if has_workspace && !mention_popup_open {
+                active_slash_query(ai_input).map(|(idx, q)| (idx, q.to_owned()))
+            } else {
+                None
+            };
+            let mut slash_force_open = ui.local(slash_state_key, SlashPopupState::default).force_open;
+            if mention_popup_open || !has_workspace || compacting {
+                slash_force_open = false;
+            }
+            let slash_query_str = slash_active_info
+                .as_ref()
+                .map(|(_, q)| q.as_str())
+                .unwrap_or("");
+            let slash_candidates = if slash_active_info.is_some() || slash_force_open {
+                collect_slash_candidates(loaded_skills, slash_query_str, 10)
+            } else {
+                Vec::new()
+            };
+            let mut slash_selected: usize = 0;
+            let mut slash_dismissed = false;
+            ui.local_mut(slash_state_key, SlashPopupState::default, |st| {
+                if mention_popup_open || !has_workspace || compacting {
+                    st.force_open = false;
+                }
+                if slash_active_info.is_some() || st.force_open {
+                    if !st.force_open
+                        && st.dismissed_input.as_deref() == Some(ai_input.as_str())
+                    {
+                        slash_dismissed = true;
+                    } else {
+                        st.dismissed_input = None;
+                        if st.last_query != slash_query_str {
+                            st.last_query = slash_query_str.to_owned();
+                            st.selected = 0;
+                        }
+                        if !slash_candidates.is_empty() {
+                            st.selected = st.selected.min(slash_candidates.len() - 1);
+                        } else {
+                            st.selected = 0;
+                        }
+                    }
+                } else {
+                    st.dismissed_input = None;
+                    st.last_query.clear();
+                    st.selected = 0;
+                }
+                slash_selected = st.selected;
+            });
+            let mut slash_popup_open = (slash_active_info.is_some() || slash_force_open)
+                && !slash_dismissed
+                && !mention_popup_open
+                && has_workspace
+                && !compacting;
+            let mut slash_insert_now: Option<(Option<usize>, String, bool)> = None;
+
             if mention_popup_open && was_focused && ui.input().preedit.is_empty() {
                 if !mention_candidates.is_empty() && ui.take_key(cpui::Key::Down) {
                     let next = (mention_selected + 1) % mention_candidates.len();
@@ -1409,6 +1466,43 @@ fn show_ai_surface(
                         st.dismissed_input = Some(snap);
                     });
                     mention_popup_open = false;
+                    mention_consumed_key = true;
+                }
+            } else if slash_popup_open && was_focused && ui.input().preedit.is_empty() {
+                if !slash_candidates.is_empty() && ui.take_key(cpui::Key::Down) {
+                    let next = (slash_selected + 1) % slash_candidates.len();
+                    slash_selected = next;
+                    ui.local_mut(slash_state_key, SlashPopupState::default, |st| {
+                        st.selected = next;
+                    });
+                    mention_consumed_key = true;
+                } else if !slash_candidates.is_empty() && ui.take_key(cpui::Key::Up) {
+                    let prev = (slash_selected + slash_candidates.len() - 1)
+                        % slash_candidates.len();
+                    slash_selected = prev;
+                    ui.local_mut(slash_state_key, SlashPopupState::default, |st| {
+                        st.selected = prev;
+                    });
+                    mention_consumed_key = true;
+                } else if !slash_candidates.is_empty()
+                    && (ui.take_key(cpui::Key::Tab)
+                        || (!ui.input().shift
+                            && !ui.input().command
+                            && ui.take_key(cpui::Key::Enter)))
+                {
+                    if let Some(cand) = slash_candidates.get(slash_selected) {
+                        let replace_idx = slash_active_info.as_ref().map(|(idx, _)| *idx);
+                        slash_insert_now =
+                            Some((replace_idx, cand.insert_text.clone(), cand.is_skill));
+                    }
+                    mention_consumed_key = true;
+                } else if ui.take_key(cpui::Key::Escape) {
+                    let snap = ai_input.clone();
+                    ui.local_mut(slash_state_key, SlashPopupState::default, |st| {
+                        st.dismissed_input = Some(snap);
+                        st.force_open = false;
+                    });
+                    slash_popup_open = false;
                     mention_consumed_key = true;
                 }
             }
@@ -1563,6 +1657,136 @@ fn show_ai_surface(
                     });
                 }
 
+                if slash_popup_open {
+                    ui.key("ai_slash_popup", |ui| {
+                        ui.column()
+                            .w_fill()
+                            .min_w(0)
+                            .when(is_main_tab, |c| c.max_w(main_col_max_w))
+                            .p(5)
+                            .gap(1)
+                            .rounded(10)
+                            .bg(t.background)
+                            .border(1, border)
+                            .shadow(4.0, 1.5, shadow)
+                            .children(|ui| {
+                                ui.row()
+                                    .w_fill()
+                                    .px(6)
+                                    .py(3)
+                                    .gap(6)
+                                    .items_center()
+                                    .children(|ui| {
+                                        ui.text("调用技能与斜杠命令").text_size(10.5).muted();
+                                        if !slash_query_str.is_empty() {
+                                            ui.text(format_args!("/{slash_query_str}"))
+                                                .text_size(10.5)
+                                                .mono()
+                                                .text_color(t.accent);
+                                        }
+                                        ui.spacer();
+                                        ui.text("↑↓ · Tab/Enter · Esc")
+                                            .text_size(10.0)
+                                            .muted();
+                                    });
+                                if slash_candidates.is_empty() {
+                                    ui.row().w_fill().px(8).py(6).children(|ui| {
+                                        ui.text("未找到匹配的技能或命令")
+                                            .text_size(11.5)
+                                            .muted();
+                                    });
+                                } else {
+                                    let sel_bg = t.accent.alpha(if is_dark { 0.22 } else { 0.12 });
+                                    for (idx, cand) in slash_candidates.iter().enumerate() {
+                                        let is_sel = idx == slash_selected;
+                                        let icon = if cand.is_skill {
+                                            IconName::Sparkle
+                                        } else {
+                                            IconName::Refresh
+                                        };
+                                        ui.key(("ai_slash_row", &cand.insert_text), |ui| {
+                                            let mut hit_clicked = false;
+                                            ui.stack()
+                                                .w_fill()
+                                                .min_w(0)
+                                                .h(28)
+                                                .rounded(6)
+                                                .when(is_sel, |r| r.bg(sel_bg))
+                                                .when(!is_sel, |r| r.hover(|s| s.bg(t.muted)))
+                                                .children(|ui| {
+                                                    ui.row()
+                                                        .w_fill()
+                                                        .h_fill()
+                                                        .min_w(0)
+                                                        .px(7)
+                                                        .gap(6)
+                                                        .items_center()
+                                                        .children(|ui| {
+                                                            ui.icon(icon)
+                                                                .size(13)
+                                                                .text_color(if is_sel {
+                                                                    t.accent
+                                                                } else {
+                                                                    t.muted_foreground
+                                                                });
+                                                            ui.text(cand.display_cmd.as_str())
+                                                                .text_size(12.0)
+                                                                .mono()
+                                                                .when(is_sel, |txt| {
+                                                                    txt.text_color(t.accent)
+                                                                });
+                                                            if !cand.description.is_empty() {
+                                                                ui.text(cand.description.as_str())
+                                                                    .text_size(10.5)
+                                                                    .muted()
+                                                                    .w_fill()
+                                                                    .truncate();
+                                                            } else {
+                                                                ui.spacer();
+                                                            }
+                                                            ui.row()
+                                                                .px(5)
+                                                                .py(1)
+                                                                .rounded(4)
+                                                                .bg(t.muted)
+                                                                .children(|ui| {
+                                                                    ui.text(cand.badge)
+                                                                        .text_size(9.5)
+                                                                        .muted();
+                                                                });
+                                                        });
+                                                    let hit = ui
+                                                        .canvas(
+                                                            cpui::Sizing::FILL,
+                                                            cpui::Sizing::FILL,
+                                                        )
+                                                        .aria_role(cpui::accesskit::Role::Button)
+                                                        .aria_label(format_args!(
+                                                            "插入{} {}",
+                                                            if cand.is_skill { "技能" } else { "命令" },
+                                                            cand.insert_text
+                                                        ))
+                                                        .paint(|_| {});
+                                                    if hit.clicked() {
+                                                        hit_clicked = true;
+                                                    }
+                                                });
+                                            if hit_clicked {
+                                                let replace_idx =
+                                                    slash_active_info.as_ref().map(|(i, _)| *i);
+                                                slash_insert_now = Some((
+                                                    replace_idx,
+                                                    cand.insert_text.clone(),
+                                                    cand.is_skill,
+                                                ));
+                                            }
+                                        });
+                                    }
+                                }
+                            });
+                    });
+                }
+
                 // Stable `ui.key` keeps the composer and its `text_input` widget ID invariant
                 // when the `@` mention popup or attachment chips appear/disappear (preventing
                 // immediate-mode positional ID shifts from dropping keyboard focus!).
@@ -1613,6 +1837,115 @@ fn show_ai_surface(
                                     }
                                 });
                             });
+                        }
+
+                        // Live recognition chip for leading `/skill:<name>` invocation
+                        let mut remove_leading_skill = false;
+                        if let Some((_, _, raw_skill_name, has_trailing)) =
+                            detect_leading_skill_token(ai_input)
+                        {
+                            let matched_skill = loaded_skills
+                                .iter()
+                                .find(|s| s.name.eq_ignore_ascii_case(raw_skill_name));
+                            if let Some(skill) = matched_skill {
+                                let scope_lbl = match skill.source {
+                                    floatsuite_core::agent_resources::SkillSource::User => "全局技能",
+                                    floatsuite_core::agent_resources::SkillSource::Project => {
+                                        "工作区技能"
+                                    }
+                                };
+                                ui.key("ai_active_skill_chip", |ui| {
+                                    ui.row()
+                                        .w_fill()
+                                        .px(7)
+                                        .py(3)
+                                        .gap(5)
+                                        .rounded(6)
+                                        .bg(t.accent.alpha(if is_dark { 0.18 } else { 0.09 }))
+                                        .items_center()
+                                        .children(|ui| {
+                                            ui.icon(IconName::Sparkle)
+                                                .size(12)
+                                                .text_color(t.accent);
+                                            ui.text(format_args!("技能 · {}", skill.name))
+                                                .text_size(11.0)
+                                                .mono()
+                                                .text_color(t.accent);
+                                            if !skill.description.is_empty() {
+                                                ui.text(skill.description.as_str())
+                                                    .text_size(10.5)
+                                                    .muted()
+                                                    .w_fill()
+                                                    .truncate();
+                                            } else {
+                                                ui.spacer();
+                                            }
+                                            ui.text(scope_lbl).text_size(10.0).muted();
+                                            if ui
+                                                .button("移除技能")
+                                                .icon(IconName::Close)
+                                                .icon_only()
+                                                .small()
+                                                .ghost()
+                                                .aria_label(format_args!(
+                                                    "移除技能 {}",
+                                                    skill.name
+                                                ))
+                                                .tooltip(format_args!(
+                                                    "移除 /skill:{}（{}）",
+                                                    skill.name,
+                                                    skill.file_path.display()
+                                                ))
+                                                .clicked()
+                                            {
+                                                remove_leading_skill = true;
+                                            }
+                                        });
+                                });
+                            } else if has_trailing {
+                                ui.key("ai_unknown_skill_chip", |ui| {
+                                    ui.row()
+                                        .w_fill()
+                                        .px(7)
+                                        .py(3)
+                                        .gap(5)
+                                        .rounded(6)
+                                        .bg(t.warning.alpha(if is_dark { 0.20 } else { 0.12 }))
+                                        .items_center()
+                                        .children(|ui| {
+                                            ui.icon(IconName::Info)
+                                                .size(12)
+                                                .text_color(t.warning);
+                                            ui.text(format_args!(
+                                                "未找到技能 · {raw_skill_name}（输入 / 查看可用技能）"
+                                            ))
+                                            .text_size(11.0)
+                                            .text_color(t.warning)
+                                            .w_fill()
+                                            .truncate();
+                                            if ui
+                                                .button("移除无效技能")
+                                                .icon(IconName::Close)
+                                                .icon_only()
+                                                .small()
+                                                .ghost()
+                                                .aria_label(format_args!(
+                                                    "移除技能 {raw_skill_name}"
+                                                ))
+                                                .tooltip(format_args!(
+                                                    "移除无效技能 /skill:{raw_skill_name}"
+                                                ))
+                                                .clicked()
+                                            {
+                                                remove_leading_skill = true;
+                                            }
+                                        });
+                                });
+                            }
+                        }
+                        if remove_leading_skill {
+                            strip_leading_skill_token(ai_input);
+                            *ai_focus_input = true;
                         }
 
                         // Attached `@file` / `@folder` chips (stored cleanly in `ai.attached_mentions`
@@ -1802,13 +2135,46 @@ fn show_ai_surface(
                             });
                         }
 
+                        if let Some((replace_idx, insert_text, is_skill)) = slash_insert_now.take()
+                        {
+                            if let Some(slash_idx) = replace_idx
+                                && slash_idx <= ai_input.len()
+                                && ai_input.is_char_boundary(slash_idx)
+                            {
+                                ai_input.truncate(slash_idx);
+                                ai_input.push_str(&insert_text);
+                                if is_skill {
+                                    ai_input.push(' ');
+                                }
+                            } else if is_skill {
+                                strip_leading_skill_token(ai_input);
+                                let rest = ai_input.trim_start().to_owned();
+                                if rest.is_empty() {
+                                    *ai_input = format!("{insert_text} ");
+                                } else {
+                                    *ai_input = format!("{insert_text}\n{rest}");
+                                }
+                            } else {
+                                *ai_input = insert_text;
+                            }
+                            *ai_focus_input = true;
+                            move_caret_to_end = true;
+                            let dismiss_after = (!is_skill).then(|| ai_input.clone());
+                            ui.local_mut(slash_state_key, SlashPopupState::default, |st| {
+                                st.force_open = false;
+                                st.dismissed_input = dismiss_after;
+                                st.last_query.clear();
+                                st.selected = 0;
+                            });
+                        }
+
                         let placeholder = if sending {
                             format!(
-                                "继续输入…（@ 引用文件或目录，Enter 排队，{mod_key}Enter 立即打断，{mod_key}V 贴图）"
+                                "继续输入…（@ 引用文件，/ 调用技能，Enter 排队，{mod_key}Enter 立即打断，{mod_key}V 贴图）"
                             )
                         } else {
                             format!(
-                                "问点什么…（@ 引用文件或目录，Enter 发送，Shift+Enter 换行，{mod_key}V 贴图）"
+                                "问点什么…（@ 引用文件，/ 调用技能，Enter 发送，Shift+Enter 换行，{mod_key}V 贴图）"
                             )
                         };
 
@@ -2149,11 +2515,13 @@ fn show_ai_surface(
                         };
 
                         let mut trigger_at_mention = false;
+                        let mut trigger_slash_picker = false;
                         let render_right_controls =
                             |ui: &mut Ui<'_>,
                              action: &mut Option<AiSidebarAction>,
                              confirm_clear: &mut bool,
-                             trigger_at_mention: &mut bool| {
+                             trigger_at_mention: &mut bool,
+                             trigger_slash_picker: &mut bool| {
                                 if has_workspace {
                                     // Modern circular context usage ring + optional compact token badge
                                     let denom = ctx_usage.limit_tokens.unwrap_or(128_000).max(1);
@@ -2255,6 +2623,18 @@ fn show_ai_surface(
                                                 });
                                             });
                                     });
+
+                                    // Quick `/` trigger button to invoke skills or slash commands
+                                    if ui
+                                        .button("/")
+                                        .small()
+                                        .ghost()
+                                        .aria_label("调用技能或命令")
+                                        .tooltip("调用技能或斜杠命令（也可直接输入 /）")
+                                        .clicked()
+                                    {
+                                        *trigger_slash_picker = true;
+                                    }
 
                                     // Quick `@` trigger button to reference any workspace file
                                     if ui
@@ -2431,6 +2811,7 @@ fn show_ai_surface(
                                             &mut action,
                                             &mut confirm_clear,
                                             &mut trigger_at_mention,
+                                            &mut trigger_slash_picker,
                                         );
                                     });
                             });
@@ -2455,8 +2836,32 @@ fn show_ai_surface(
                                     &mut action,
                                     &mut confirm_clear,
                                     &mut trigger_at_mention,
+                                    &mut trigger_slash_picker,
                                 );
                             });
+                        }
+                        if trigger_slash_picker {
+                            if ai_input.trim().is_empty() {
+                                *ai_input = "/".to_owned();
+                                let end = ai_input.len();
+                                ui.focus(&input_resp);
+                                ui.select_text(&input_resp, end..end);
+                                *ai_focus_input = false;
+                                ui.local_mut(slash_state_key, SlashPopupState::default, |st| {
+                                    st.force_open = false;
+                                    st.dismissed_input = None;
+                                    st.last_query.clear();
+                                    st.selected = 0;
+                                });
+                            } else {
+                                ui.focus(&input_resp);
+                                *ai_focus_input = false;
+                                ui.local_mut(slash_state_key, SlashPopupState::default, |st| {
+                                    st.force_open = !st.force_open;
+                                    st.dismissed_input = None;
+                                    st.selected = 0;
+                                });
+                            }
                         }
                         if trigger_at_mention {
                             if !ai_input.is_empty()
@@ -3896,6 +4301,156 @@ struct MentionPopupState {
     selected: usize,
     last_query: String,
     dismissed_input: Option<String>,
+}
+
+#[derive(Default, Clone)]
+struct SlashPopupState {
+    selected: usize,
+    last_query: String,
+    dismissed_input: Option<String>,
+    force_open: bool,
+}
+
+struct SlashCandidate {
+    insert_text: String,
+    display_cmd: String,
+    description: String,
+    badge: &'static str,
+    is_skill: bool,
+}
+
+/// Detects an active leading `/<query>` token while the user is typing a slash command / skill
+/// (before any whitespace or newline completes the token).
+fn active_slash_query(input: &str) -> Option<(usize, &str)> {
+    let trimmed_start = input.trim_start();
+    let after_slash = trimmed_start.strip_prefix('/')?;
+    if after_slash.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let slash_idx = input.len() - trimmed_start.len();
+    Some((slash_idx, after_slash))
+}
+
+/// Detects a leading `/skill:<name>` token at the start of the composer (whether single-line or
+/// multi-line). Returns `(start_byte, token_end_byte, skill_name, has_trailing_whitespace)`.
+fn detect_leading_skill_token(input: &str) -> Option<(usize, usize, &str, bool)> {
+    let trimmed_start = input.trim_start();
+    let start_byte = input.len() - trimmed_start.len();
+    let after_prefix = trimmed_start.strip_prefix("/skill:")?;
+    let (raw_name, has_trailing) = match after_prefix.find(char::is_whitespace) {
+        Some(ws_idx) => (&after_prefix[..ws_idx], true),
+        None => (after_prefix, false),
+    };
+    if raw_name.is_empty() {
+        return None;
+    }
+    let token_end = start_byte + "/skill:".len() + raw_name.len();
+    Some((start_byte, token_end, raw_name, has_trailing))
+}
+
+/// Removes a leading `/skill:<name>` line or prefix token cleanly while preserving the remaining
+/// prompt text.
+fn strip_leading_skill_token(input: &mut String) {
+    let Some((start, mut end, _, _)) = detect_leading_skill_token(input) else {
+        return;
+    };
+    if input[end..].starts_with("\r\n") {
+        end += 2;
+    } else if input[end..].starts_with('\n') || input[end..].starts_with(' ') {
+        end += 1;
+    }
+    input.replace_range(start..end, "");
+}
+
+/// Collects and fuzzy-ranks available Agent Skills (`/skill:<name>`) and built-in slash commands
+/// (`/compact`) for the AI composer `/` popup.
+fn collect_slash_candidates(
+    skills: &[floatsuite_core::agent_resources::AgentSkill],
+    query: &str,
+    max_items: usize,
+) -> Vec<SlashCandidate> {
+    let q_low = query.trim().to_ascii_lowercase();
+    let skill_only_sub = q_low.strip_prefix("skill:");
+    let mut scored: Vec<(i32, SlashCandidate)> = Vec::new();
+
+    for skill in skills {
+        let badge = match skill.source {
+            floatsuite_core::agent_resources::SkillSource::Project => "工作区",
+            floatsuite_core::agent_resources::SkillSource::User => "全局",
+        };
+        let insert_text = format!("/skill:{}", skill.name);
+        let cmd_no_slash = format!("skill:{}", skill.name);
+        let score = if q_low.is_empty() {
+            if matches!(
+                skill.source,
+                floatsuite_core::agent_resources::SkillSource::Project
+            ) {
+                20
+            } else {
+                10
+            }
+        } else if let Some(sub) = skill_only_sub {
+            if sub.is_empty() {
+                40
+            } else if let Some((s, _)) = fuzzy_match_path(sub, &skill.name) {
+                s + 40
+            } else if skill.description.to_ascii_lowercase().contains(sub) {
+                15
+            } else {
+                continue;
+            }
+        } else if let Some((s, _)) = fuzzy_match_path(&q_low, &skill.name) {
+            s + 35
+        } else if let Some((s, _)) = fuzzy_match_path(&q_low, &cmd_no_slash) {
+            s + 20
+        } else if skill.description.to_ascii_lowercase().contains(&q_low) {
+            10
+        } else {
+            continue;
+        };
+        scored.push((
+            score,
+            SlashCandidate {
+                display_cmd: insert_text.clone(),
+                insert_text,
+                description: skill.description.clone(),
+                badge,
+                is_skill: true,
+            },
+        ));
+    }
+
+    // Built-in `/compact` slash command (excluded once user specifically typed `/skill:...`)
+    if skill_only_sub.is_none() {
+        let compact_score = if q_low.is_empty() {
+            Some(5)
+        } else if let Some((s, _)) = fuzzy_match_path(&q_low, "compact") {
+            Some(s + 25)
+        } else if "压缩当前对话上下文".contains(q_low.as_str()) {
+            Some(10)
+        } else {
+            None
+        };
+        if let Some(score) = compact_score {
+            scored.push((
+                score,
+                SlashCandidate {
+                    insert_text: "/compact".to_owned(),
+                    display_cmd: "/compact".to_owned(),
+                    description: "压缩当前对话上下文，释放 Token 空间".to_owned(),
+                    badge: "命令",
+                    is_skill: false,
+                },
+            ));
+        }
+    }
+
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.display_cmd.cmp(&b.1.display_cmd))
+    });
+    scored.truncate(max_items);
+    scored.into_iter().map(|(_, c)| c).collect()
 }
 
 struct MentionCandidate {

@@ -11486,11 +11486,13 @@ fn rich_file_previewer_renders_png_zip_csv_table_and_binary_hex_without_utf8_err
     h.frame();
     assert!(h.find(Role::Label, "00000000").is_some());
 
-    // Open ZIP -> renders archive entry table listing `plugin/index.js`!
+    // Open ZIP -> renders hierarchical archive tree (auto-expanding single root folder `plugin/` -> `index.js`)!
     h.click(Role::TreeItem, "plugins.zip");
     h.frame();
     assert!(h.all(Role::Alert).is_empty(), "ZIP must not show error alert");
-    assert!(h.find(Role::Label, "plugin/index.js").is_some());
+    assert!(h.find(Role::Button, "归档目录 plugin/").is_some());
+    assert!(h.find(Role::Button, "归档文件 plugin/index.js").is_some());
+    assert!(h.find(Role::Label, "index.js").is_some());
 
     // Open CSV -> defaults to Winc Table view and toggles cleanly to Source editor!
     h.click(Role::TreeItem, "fofa_export.csv");
@@ -11508,6 +11510,136 @@ fn rich_file_previewer_renders_png_zip_csv_table_and_binary_hex_without_utf8_err
     h.frame();
     assert_eq!(h.app.files[&csv_fid].csv_mode, CsvViewMode::Source);
     assert!(h.find(Role::MultilineTextInput, "文件内容 fofa_export.csv").is_some());
+}
+
+#[test]
+fn archive_previewer_renders_collapsible_compacted_tree_and_search_mode() {
+    fn build_stored_zip(items: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut zip = Vec::new();
+        let mut offsets = Vec::with_capacity(items.len());
+        for (name, data) in items {
+            let nb = name.as_bytes();
+            offsets.push(zip.len() as u32);
+            zip.extend_from_slice(b"PK\x03\x04");
+            zip.extend_from_slice(&20u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u32.to_le_bytes());
+            zip.extend_from_slice(&0u32.to_le_bytes());
+            zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            zip.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(nb);
+            zip.extend_from_slice(data);
+        }
+        let cd_offset = zip.len() as u32;
+        for ((name, data), local_off) in items.iter().zip(offsets) {
+            let nb = name.as_bytes();
+            zip.extend_from_slice(b"PK\x01\x02");
+            zip.extend_from_slice(&20u16.to_le_bytes());
+            zip.extend_from_slice(&20u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u32.to_le_bytes());
+            zip.extend_from_slice(&0u32.to_le_bytes());
+            zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            zip.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u32.to_le_bytes());
+            zip.extend_from_slice(&local_off.to_le_bytes());
+            zip.extend_from_slice(nb);
+        }
+        let cd_size = (zip.len() as u32) - cd_offset;
+        zip.extend_from_slice(b"PK\x05\x06");
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&(items.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&(items.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&cd_offset.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let jar_path = dir.path().join("demo.jar");
+    let jar_bytes = build_stored_zip(&[
+        ("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\n"),
+        ("META-INF/", b""),
+        ("org/", b""),
+        ("org/yaml/", b""),
+        ("org/yaml/snakeyaml/", b""),
+        ("org/yaml/snakeyaml/Yaml.class", b"CAFEBABE1234"),
+        ("org/yaml/snakeyaml/Dumper.class", b"CAFEBABE5678"),
+    ]);
+    fs::write(&jar_path, jar_bytes).expect("write demo.jar");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.frame();
+
+    h.click(Role::TreeItem, "demo.jar");
+    h.frame();
+
+    // Multi-root archive starts collapsed with compacted `org/yaml/snakeyaml` (no flat `org/` ladder!).
+    assert!(h.find(Role::Button, "归档目录 META-INF/").is_some());
+    assert!(
+        h.find(Role::Button, "归档目录 org/yaml/snakeyaml/")
+            .is_some(),
+        "single-child directory chain should be compacted into org/yaml/snakeyaml/"
+    );
+    assert!(h.find(Role::Button, "归档目录 org/").is_none());
+    assert!(
+        h.find(Role::Button, "归档文件 org/yaml/snakeyaml/Yaml.class")
+            .is_none(),
+        "nested files should stay collapsed initially"
+    );
+
+    // Click compacted folder -> expands and reveals Yaml.class & Dumper.class
+    h.click(Role::Button, "归档目录 org/yaml/snakeyaml/");
+    h.frame();
+    assert!(
+        h.find(Role::Button, "归档文件 org/yaml/snakeyaml/Yaml.class")
+            .is_some()
+    );
+    assert!(
+        h.find(Role::Button, "归档文件 org/yaml/snakeyaml/Dumper.class")
+            .is_some()
+    );
+
+    // Collapse all -> hides nested files again
+    h.click(Role::Button, "全部折叠归档目录");
+    h.frame();
+    assert!(
+        h.find(Role::Button, "归档文件 org/yaml/snakeyaml/Yaml.class")
+            .is_none()
+    );
+
+    // Expand all -> reveals both META-INF/MANIFEST.MF and org/yaml/snakeyaml/Yaml.class
+    h.click(Role::Button, "全部展开归档目录");
+    h.frame();
+    assert!(
+        h.find(Role::Button, "归档文件 META-INF/MANIFEST.MF")
+            .is_some()
+    );
+    assert!(
+        h.find(Role::Button, "归档文件 org/yaml/snakeyaml/Yaml.class")
+            .is_some()
+    );
+
+    // Filter search switches cleanly to matched file list
+    h.click(Role::TextInput, "过滤归档内文件路径");
+    h.type_text("MANIFEST");
+    h.frame();
+    assert!(h.find(Role::Button, "归档条目 META-INF/MANIFEST.MF").is_some());
+    assert!(h.find(Role::Button, "归档条目 org/yaml/snakeyaml/Yaml.class").is_none());
 }
 
 #[test]

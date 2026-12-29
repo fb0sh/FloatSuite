@@ -1487,3 +1487,118 @@ fn ai_composer_at_mention_picks_workspace_file_and_injects_context() {
         folder_msg.wire_content
     );
 }
+
+#[test]
+fn ai_composer_slash_skill_autocomplete_and_live_skill_chip() {
+    use cpui::Key;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.app.ai_panel_visible = true;
+    h.app.ai_panel_width = 460.0;
+    h.frame();
+    h.frame();
+
+    // 1) Click `/` trigger button -> inserts `/`, keeps focus on AI 输入框, and opens slash picker
+    //    listing the out-of-the-box `plugin-ui-design` skill and `/compact`.
+    h.click(Role::Button, "调用技能或命令");
+    h.frame();
+    assert_eq!(h.app.ai.input, "/");
+    assert!(
+        h.app.ai.input_focused,
+        "opening / slash popup must keep focus on AI 输入框"
+    );
+    assert!(
+        h.find(Role::Button, "插入技能 /skill:plugin-ui-design")
+            .is_some(),
+        "slash popup must list built-in skill /skill:plugin-ui-design"
+    );
+    assert!(
+        h.find(Role::Button, "插入命令 /compact").is_some(),
+        "slash popup must list /compact command"
+    );
+
+    // 2) Filter with `skill:ui` + Enter -> completes `/skill:plugin-ui-design `, does NOT send yet,
+    //    and immediately lights up the live recognition chip above the composer!
+    h.type_text("skill:ui");
+    h.frame();
+    assert!(
+        h.find(Role::Button, "插入技能 /skill:plugin-ui-design")
+            .is_some()
+    );
+    assert!(h.find(Role::Button, "插入命令 /compact").is_none());
+
+    h.key(Key::Enter);
+    h.frame();
+    assert_eq!(h.app.ai.input, "/skill:plugin-ui-design ");
+    assert!(
+        h.app.ai.messages.is_empty(),
+        "accepting a skill completion with Enter must NOT prematurely send"
+    );
+    assert!(
+        h.app.ai.input_focused,
+        "composer must keep focus after accepting skill completion"
+    );
+    assert!(
+        h.find(Role::Button, "移除技能 plugin-ui-design").is_some(),
+        "active /skill:plugin-ui-design must display a live confirmation chip"
+    );
+
+    // 3) Type prompt body + Enter -> sends with `技能: plugin-ui-design` context label & expanded XML!
+    h.type_text("优化这个插件");
+    h.frame();
+    h.key(Key::Enter);
+    h.frame();
+    let user_msg = h
+        .app
+        .ai
+        .messages
+        .iter()
+        .find(|m| m.role == AiRole::User)
+        .expect("pressing Enter after skill completion must send");
+    assert!(
+        user_msg
+            .context_label
+            .as_deref()
+            .is_some_and(|l| l.contains("技能: plugin-ui-design")),
+        "sent user message must show invoked skill badge, got: {:?}",
+        user_msg.context_label
+    );
+    assert!(
+        user_msg
+            .wire_content
+            .contains("<skill name=\"plugin-ui-design\"")
+            && user_msg.wire_content.contains("优化这个插件"),
+        "wire_content must expand skill instructions, got: {}",
+        user_msg.wire_content
+    );
+
+    // 4) Pasting multi-line `/skill:plugin-ui-design\n请审查布局` shows live chip without popup,
+    //    and clicking the remove button strips only the leading skill line cleanly!
+    h.app.stop_ai_chat();
+    h.app.ai.input = "/skill:plugin-ui-design\n请审查布局".to_owned();
+    h.frame();
+    assert!(
+        h.find(Role::Button, "插入技能 /skill:plugin-ui-design")
+            .is_none(),
+        "multi-line prompt with completed skill token must NOT keep autocomplete popup open"
+    );
+    assert!(
+        h.find(Role::Button, "移除技能 plugin-ui-design").is_some(),
+        "multi-line /skill:plugin-ui-design prompt must show live skill chip"
+    );
+    h.click(Role::Button, "移除技能 plugin-ui-design");
+    h.frame();
+    assert_eq!(h.app.ai.input, "请审查布局");
+
+    // 5) Unknown skill name followed by newline shows warning chip so typos are caught immediately.
+    h.app.ai.input = "/skill:no-such-skill\n检查一下".to_owned();
+    h.frame();
+    assert!(
+        h.find(Role::Button, "移除技能 no-such-skill").is_some(),
+        "unknown /skill: token followed by newline must show warning chip"
+    );
+}

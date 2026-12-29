@@ -5,6 +5,7 @@
 //! - RFC 4180 CSV / TSV table parser
 //! - 16-byte-per-row Hex dump, printable strings extractor, and SHA-256 fingerprint
 
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 
@@ -27,6 +28,258 @@ pub struct ArchiveEntry {
     pub compressed_size: u64,
     pub is_dir: bool,
     pub method: String,
+}
+
+/// One hierarchical node inside an [`ArchiveTree`] (folders first, single-child folder chains
+/// compacted like VS Code / IntelliJ JAR browsers).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveTreeNode {
+    pub name: String,
+    pub full_path: String,
+    pub is_dir: bool,
+    pub uncompressed_size: u64,
+    pub compressed_size: u64,
+    pub file_count: usize,
+    pub dir_count: usize,
+    pub method: String,
+    pub children: Vec<ArchiveTreeNode>,
+}
+
+/// One flattened visible row produced by [`ArchiveTree::visible_rows`] for virtualized rendering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveTreeRow {
+    pub depth: usize,
+    pub name: String,
+    pub full_path: String,
+    pub is_dir: bool,
+    pub is_expanded: bool,
+    pub has_children: bool,
+    pub file_count: usize,
+    pub uncompressed_size: u64,
+    pub compressed_size: u64,
+    pub method: String,
+}
+
+/// Pre-built hierarchical directory tree for `.zip` / `.jar` / `.tar` archives.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ArchiveTree {
+    pub roots: Vec<ArchiveTreeNode>,
+    pub total_files: usize,
+    pub total_dirs: usize,
+    pub total_uncompressed: u64,
+    pub total_compressed: u64,
+}
+
+#[derive(Default)]
+struct DirBuilder {
+    dirs: HashMap<String, DirBuilder>,
+    files: HashMap<String, ArchiveEntry>,
+}
+
+impl DirBuilder {
+    fn insert(&mut self, entry: &ArchiveEntry) {
+        let normalized = entry.path.replace('\\', "/");
+        let parts: Vec<&str> = normalized
+            .split('/')
+            .filter(|seg| !seg.is_empty() && *seg != ".")
+            .collect();
+        if parts.is_empty() {
+            return;
+        }
+        let mut cur = self;
+        if entry.is_dir {
+            for seg in parts {
+                cur = cur.dirs.entry(seg.to_owned()).or_default();
+            }
+        } else {
+            let (parents, leaf) = (&parts[..parts.len() - 1], parts[parts.len() - 1]);
+            for seg in parents {
+                cur = cur.dirs.entry((*seg).to_owned()).or_default();
+            }
+            cur.files.insert(
+                leaf.to_owned(),
+                ArchiveEntry {
+                    path: parts.join("/"),
+                    uncompressed_size: entry.uncompressed_size,
+                    compressed_size: entry.compressed_size,
+                    is_dir: false,
+                    method: entry.method.clone(),
+                },
+            );
+        }
+    }
+
+    fn into_nodes(self, parent_prefix: &str) -> Vec<ArchiveTreeNode> {
+        let mut dir_nodes: Vec<ArchiveTreeNode> = self
+            .dirs
+            .into_iter()
+            .map(|(seg, sub)| {
+                let full_path = if parent_prefix.is_empty() {
+                    format!("{seg}/")
+                } else {
+                    format!("{parent_prefix}{seg}/")
+                };
+                let children = sub.into_nodes(&full_path);
+                let mut node = ArchiveTreeNode {
+                    name: seg,
+                    full_path,
+                    is_dir: true,
+                    uncompressed_size: 0,
+                    compressed_size: 0,
+                    file_count: 0,
+                    dir_count: 0,
+                    method: String::new(),
+                    children,
+                };
+                // Compact single-child directory chains (e.g. `org` -> `yaml` -> `snakeyaml`
+                // becomes `org/yaml/snakeyaml`), matching IDE / JAR viewer conventions.
+                while node.children.len() == 1 && node.children[0].is_dir {
+                    let only = node.children.remove(0);
+                    node.name = format!("{}/{}", node.name, only.name);
+                    node.full_path = only.full_path;
+                    node.children = only.children;
+                }
+                for child in &node.children {
+                    node.uncompressed_size = node
+                        .uncompressed_size
+                        .saturating_add(child.uncompressed_size);
+                    node.compressed_size = node
+                        .compressed_size
+                        .saturating_add(child.compressed_size);
+                    if child.is_dir {
+                        node.file_count = node.file_count.saturating_add(child.file_count);
+                        node.dir_count = node.dir_count.saturating_add(1 + child.dir_count);
+                    } else {
+                        node.file_count = node.file_count.saturating_add(1);
+                    }
+                }
+                node
+            })
+            .collect();
+
+        dir_nodes.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| a.name.cmp(&b.name))
+        });
+
+        let mut file_nodes: Vec<ArchiveTreeNode> = self
+            .files
+            .into_iter()
+            .map(|(name, e)| ArchiveTreeNode {
+                name,
+                full_path: e.path,
+                is_dir: false,
+                uncompressed_size: e.uncompressed_size,
+                compressed_size: e.compressed_size,
+                file_count: 1,
+                dir_count: 0,
+                method: e.method,
+                children: Vec::new(),
+            })
+            .collect();
+
+        file_nodes.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| a.name.cmp(&b.name))
+        });
+
+        dir_nodes.extend(file_nodes);
+        dir_nodes
+    }
+}
+
+impl ArchiveTree {
+    /// Builds a sorted, directory-compacted archive tree from raw [`ArchiveEntry`] records.
+    pub fn from_entries(entries: &[ArchiveEntry]) -> Self {
+        let mut root_builder = DirBuilder::default();
+        for entry in entries {
+            root_builder.insert(entry);
+        }
+        let roots = root_builder.into_nodes("");
+        let mut total_files = 0usize;
+        let mut total_dirs = 0usize;
+        let mut total_uncompressed = 0u64;
+        let mut total_compressed = 0u64;
+        for node in &roots {
+            total_uncompressed = total_uncompressed.saturating_add(node.uncompressed_size);
+            total_compressed = total_compressed.saturating_add(node.compressed_size);
+            if node.is_dir {
+                total_files = total_files.saturating_add(node.file_count);
+                total_dirs = total_dirs.saturating_add(1 + node.dir_count);
+            } else {
+                total_files = total_files.saturating_add(1);
+            }
+        }
+        Self {
+            roots,
+            total_files,
+            total_dirs,
+            total_uncompressed,
+            total_compressed,
+        }
+    }
+
+    /// Smart initial expansion: if the archive has a single top-level directory wrapper
+    /// (common in `.zip` / `.tar.gz` bundles), auto-expand it; otherwise start at the clean root.
+    pub fn default_expanded(&self) -> HashSet<String> {
+        let mut out = HashSet::new();
+        if self.roots.len() == 1 && self.roots[0].is_dir && !self.roots[0].children.is_empty() {
+            out.insert(self.roots[0].full_path.clone());
+        }
+        out
+    }
+
+    /// Collects all non-empty directory paths for one-click "Expand All".
+    pub fn all_dir_paths(&self) -> HashSet<String> {
+        fn walk(nodes: &[ArchiveTreeNode], out: &mut HashSet<String>) {
+            for n in nodes {
+                if n.is_dir && !n.children.is_empty() {
+                    out.insert(n.full_path.clone());
+                    walk(&n.children, out);
+                }
+            }
+        }
+        let mut out = HashSet::new();
+        walk(&self.roots, &mut out);
+        out
+    }
+
+    /// Flattens currently visible rows respecting `expanded` directory paths.
+    pub fn visible_rows(&self, expanded: &HashSet<String>) -> Vec<ArchiveTreeRow> {
+        fn walk(
+            nodes: &[ArchiveTreeNode],
+            depth: usize,
+            expanded: &HashSet<String>,
+            out: &mut Vec<ArchiveTreeRow>,
+        ) {
+            for n in nodes {
+                let is_expanded = n.is_dir && expanded.contains(&n.full_path);
+                let has_children = n.is_dir && !n.children.is_empty();
+                out.push(ArchiveTreeRow {
+                    depth,
+                    name: n.name.clone(),
+                    full_path: n.full_path.clone(),
+                    is_dir: n.is_dir,
+                    is_expanded,
+                    has_children,
+                    file_count: n.file_count,
+                    uncompressed_size: n.uncompressed_size,
+                    compressed_size: n.compressed_size,
+                    method: n.method.clone(),
+                });
+                if is_expanded {
+                    walk(&n.children, depth + 1, expanded, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.roots, 0, expanded, &mut out);
+        out
+    }
 }
 
 /// One 16-byte row in a classic Hex + ASCII dump.
@@ -681,5 +934,110 @@ mod tests {
         assert_eq!(tar_entries.len(), 1);
         assert_eq!(tar_entries[0].path, "demo/a.txt");
         assert_eq!(tar_entries[0].uncompressed_size, 4);
+    }
+
+    #[test]
+    fn archive_tree_builds_hierarchy_compacts_single_child_dirs_and_aggregates_sizes() {
+        let entries = vec![
+            ArchiveEntry {
+                path: "META-INF/MANIFEST.MF".to_owned(),
+                uncompressed_size: 110,
+                compressed_size: 107,
+                is_dir: false,
+                method: "Deflate".to_owned(),
+            },
+            ArchiveEntry {
+                path: "META-INF/".to_owned(),
+                uncompressed_size: 0,
+                compressed_size: 0,
+                is_dir: true,
+                method: "Stored".to_owned(),
+            },
+            ArchiveEntry {
+                path: "org/".to_owned(),
+                uncompressed_size: 0,
+                compressed_size: 0,
+                is_dir: true,
+                method: "Stored".to_owned(),
+            },
+            ArchiveEntry {
+                path: "org/yaml/".to_owned(),
+                uncompressed_size: 0,
+                compressed_size: 0,
+                is_dir: true,
+                method: "Stored".to_owned(),
+            },
+            ArchiveEntry {
+                path: "org/yaml/snakeyaml/Yaml.class".to_owned(),
+                uncompressed_size: 4000,
+                compressed_size: 1500,
+                is_dir: false,
+                method: "Deflate".to_owned(),
+            },
+            ArchiveEntry {
+                path: "org/yaml/snakeyaml/Dumper.class".to_owned(),
+                uncompressed_size: 2000,
+                compressed_size: 800,
+                is_dir: false,
+                method: "Deflate".to_owned(),
+            },
+            ArchiveEntry {
+                path: "README.md".to_owned(),
+                uncompressed_size: 50,
+                compressed_size: 40,
+                is_dir: false,
+                method: "Deflate".to_owned(),
+            },
+        ];
+
+        let tree = ArchiveTree::from_entries(&entries);
+        assert_eq!(tree.total_files, 4);
+        assert_eq!(tree.total_uncompressed, 6160);
+        // Folders sort before files: META-INF, org/yaml/snakeyaml, README.md
+        assert_eq!(tree.roots.len(), 3);
+        assert_eq!(tree.roots[0].name, "META-INF");
+        assert!(tree.roots[0].is_dir);
+        assert_eq!(tree.roots[0].file_count, 1);
+        assert_eq!(tree.roots[0].uncompressed_size, 110);
+
+        // Single-child chain org -> yaml -> snakeyaml is compacted into one clean node!
+        assert_eq!(tree.roots[1].name, "org/yaml/snakeyaml");
+        assert_eq!(tree.roots[1].full_path, "org/yaml/snakeyaml/");
+        assert_eq!(tree.roots[1].file_count, 2);
+        assert_eq!(tree.roots[1].uncompressed_size, 6000);
+        assert_eq!(tree.roots[1].compressed_size, 2300);
+
+        assert_eq!(tree.roots[2].name, "README.md");
+        assert!(!tree.roots[2].is_dir);
+
+        // Multiple root items -> starts collapsed for a clean overview
+        let mut expanded = tree.default_expanded();
+        assert!(expanded.is_empty());
+        assert_eq!(tree.visible_rows(&expanded).len(), 3);
+
+        // Expanding `org/yaml/snakeyaml/` reveals its 2 sorted children at depth 1
+        expanded.insert("org/yaml/snakeyaml/".to_owned());
+        let rows = tree.visible_rows(&expanded);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[2].name, "Dumper.class");
+        assert_eq!(rows[2].depth, 1);
+        assert_eq!(rows[3].name, "Yaml.class");
+        assert_eq!(rows[3].depth, 1);
+
+        // Single-root archive auto-expands top folder
+        let single_root = ArchiveTree::from_entries(&[ArchiveEntry {
+            path: "plugin/index.js".to_owned(),
+            uncompressed_size: 18,
+            compressed_size: 18,
+            is_dir: false,
+            method: "Stored".to_owned(),
+        }]);
+        let def_exp = single_root.default_expanded();
+        assert!(def_exp.contains("plugin/"));
+        let rows = single_root.visible_rows(&def_exp);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "plugin");
+        assert_eq!(rows[1].name, "index.js");
+        assert_eq!(rows[1].depth, 1);
     }
 }

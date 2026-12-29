@@ -10289,19 +10289,20 @@ impl FloatSuiteApp {
             return;
         }
         let cfg = self.build_ai_chat_config();
-        let prompt_after_skill = if prompt.trim_start().starts_with("/skill:") {
+        let (invoked_skill, prompt_after_skill) = if prompt.trim_start().starts_with("/skill:") {
             self.refresh_loaded_skills();
             let ws_root = self.workspace.as_ref().map(|w| w.root.as_path());
-            floatsuite_core::agent_resources::expand_skill_command(
+            match floatsuite_core::agent_resources::expand_skill_command(
                 &prompt,
                 &self.ai.loaded_skills,
                 &self.global_dir.root,
                 ws_root,
-            )
-            .map(|(_skill_name, expanded)| expanded)
-            .unwrap_or_else(|| prompt.clone())
+            ) {
+                Some((skill_name, expanded)) => (Some(skill_name), expanded),
+                None => (None, prompt.clone()),
+            }
         } else {
-            prompt.clone()
+            (None, prompt.clone())
         };
         let prompt_for_wire = match self.workspace.as_ref() {
             Some(ws) if !attached_mentions.is_empty() || prompt_after_skill.contains('@') => {
@@ -10330,6 +10331,7 @@ impl FloatSuiteApp {
                 .collect::<Vec<_>>()
                 .join("  ")
         });
+        let skill_label = invoked_skill.map(|name| format!("技能: {name}"));
         let (context_label, wire_content) = match attached {
             Some(ctx) => {
                 let wire = if prompt_for_wire.is_empty() {
@@ -10337,13 +10339,26 @@ impl FloatSuiteApp {
                 } else {
                     format!("{}\n\n{}", ctx.payload, prompt_for_wire)
                 };
-                let label = match mention_label {
-                    Some(ml) => format!("{}  ·  {ml}", ctx.label),
-                    None => ctx.label,
-                };
-                (Some(label), wire)
+                let mut parts = vec![ctx.label];
+                if let Some(sl) = skill_label {
+                    parts.push(sl);
+                }
+                if let Some(ml) = mention_label {
+                    parts.push(ml);
+                }
+                (Some(parts.join("  ·  ")), wire)
             }
-            None => (mention_label, prompt_for_wire),
+            None => {
+                let mut parts = Vec::new();
+                if let Some(sl) = skill_label {
+                    parts.push(sl);
+                }
+                if let Some(ml) = mention_label {
+                    parts.push(ml);
+                }
+                let label = (!parts.is_empty()).then(|| parts.join("  ·  "));
+                (label, prompt_for_wire)
+            }
         };
         self.ai.next_msg_id = self.ai.next_msg_id.saturating_add(1);
         let user_id = self.ai.next_msg_id;

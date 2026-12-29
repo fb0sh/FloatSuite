@@ -4,6 +4,7 @@
 //! - **CSV / TSV Tables** with instant Winc table preview & `表格 | 源码` toggle
 //! - **Binary / Security Inspector** (magic-byte file type, SHA-256 fingerprint, virtualized 16-byte Hex+ASCII dump, and searchable printable `strings`)
 
+use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
@@ -11,9 +12,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cpui::{Bitmap, IconName, Scrollbar, Ui};
+use cpui::{Bitmap, IconName, Scrollbar, Sizing, Ui, accesskit};
 use floatsuite_core::file_preview::{
-    ArchiveEntry, CsvTableData, FilePreviewCategory, HexDumpRow, compute_sha256_hex,
+    ArchiveEntry, ArchiveTree, CsvTableData, FilePreviewCategory, HexDumpRow, compute_sha256_hex,
     csv_delimiter_for_path, detect_file_type, extract_printable_strings, format_byte_size,
     format_hex_dump, list_tar_entries, list_zip_entries, parse_csv_table,
 };
@@ -55,6 +56,9 @@ pub enum RichPreviewPayload {
     Archive {
         format_label: String,
         entries: Vec<ArchiveEntry>,
+        tree: ArchiveTree,
+        expanded_dirs: HashSet<String>,
+        selected_path: Option<String>,
         total_uncompressed: u64,
     },
     Binary {
@@ -205,10 +209,15 @@ pub fn load_rich_file_preview(path: &Path) -> Result<RichFilePreview, String> {
             };
             match parsed {
                 Some(entries) => {
-                    let total_uncompressed = entries.iter().map(|e| e.uncompressed_size).sum();
+                    let tree = ArchiveTree::from_entries(&entries);
+                    let expanded_dirs = tree.default_expanded();
+                    let total_uncompressed = tree.total_uncompressed;
                     RichPreviewPayload::Archive {
                         format_label: type_label.to_owned(),
                         entries,
+                        tree,
+                        expanded_dirs,
+                        selected_path: None,
                         total_uncompressed,
                     }
                 }
@@ -286,13 +295,25 @@ pub fn show_rich_file_preview(
         } => format!("{format_label} · {width}×{height} · {size_text}"),
         RichPreviewPayload::Archive {
             format_label,
-            entries,
+            tree,
             total_uncompressed,
-        } => format!(
-            "{format_label} · {} 项 · 解压后 {}（原文件 {size_text}）",
-            entries.len(),
-            format_byte_size(*total_uncompressed)
-        ),
+            ..
+        } => {
+            if tree.total_dirs > 0 {
+                format!(
+                    "{format_label} · {} 文件 · {} 目录 · 解压后 {}（原文件 {size_text}）",
+                    tree.total_files,
+                    tree.total_dirs,
+                    format_byte_size(*total_uncompressed)
+                )
+            } else {
+                format!(
+                    "{format_label} · {} 文件 · 解压后 {}（原文件 {size_text}）",
+                    tree.total_files,
+                    format_byte_size(*total_uncompressed)
+                )
+            }
+        }
         RichPreviewPayload::Binary { type_label } => {
             format!("{type_label} · {size_text}")
         }
@@ -432,7 +453,7 @@ pub fn show_rich_file_preview(
 
         // 2) Body surface
         match preview.view_tab {
-            RichPreviewSubView::Primary => match &preview.payload {
+            RichPreviewSubView::Primary => match &mut preview.payload {
                 RichPreviewPayload::Image {
                     width,
                     height,
@@ -483,138 +504,22 @@ pub fn show_rich_file_preview(
                                 });
                         });
                 }
-                RichPreviewPayload::Archive { entries, .. } => {
-                    let query = preview.filter.trim().to_ascii_lowercase();
-                    let filtered: Vec<&ArchiveEntry> = if query.is_empty() {
-                        entries.iter().collect()
-                    } else {
-                        entries
-                            .iter()
-                            .filter(|e| e.path.to_ascii_lowercase().contains(&query))
-                            .collect()
-                    };
-                    ui.column().fill().children(|ui| {
-                        ui.row()
-                            .w_fill()
-                            .px(16)
-                            .py(8)
-                            .gap(10)
-                            .items_center()
-                            .children(|ui| {
-                                ui.text_input(&mut preview.filter)
-                                    .w(280)
-                                    .placeholder("过滤归档内文件路径…")
-                                    .aria_label("过滤归档内文件路径");
-                                ui.text(format_args!(
-                                    "显示 {} / {} 项",
-                                    filtered.len(),
-                                    entries.len()
-                                ))
-                                .text_size(11.5)
-                                .muted();
-                                ui.spacer();
-                                if let Some(hash) = preview.sha256.as_deref() {
-                                    let short = &hash[..16.min(hash.len())];
-                                    ui.text(format_args!("SHA-256 {short}…"))
-                                        .text_size(11.0)
-                                        .mono()
-                                        .muted();
-                                }
-                            });
-                        ui.row().w_fill().h(1).bg(t.border);
-                        // Table header
-                        ui.row()
-                            .w_fill()
-                            .h(28)
-                            .px(16)
-                            .gap(8)
-                            .items_center()
-                            .children(|ui| {
-                                ui.row().w_fill().min_w(0).children(|ui| {
-                                    ui.text("路径").text_size(11.0).muted();
-                                });
-                                ui.row().w(90).justify_end().children(|ui| {
-                                    ui.text("原始大小").text_size(11.0).muted();
-                                });
-                                ui.row().w(90).justify_end().children(|ui| {
-                                    ui.text("压缩后").text_size(11.0).muted();
-                                });
-                                ui.row().w(72).justify_end().children(|ui| {
-                                    ui.text("方式").text_size(11.0).muted();
-                                });
-                            });
-                        ui.row().w_fill().h(1).bg(t.border);
-
-                        let count = filtered.len();
-                        if count == 0 {
-                            ui.column().fill().center().children(|ui| {
-                                ui.text("没有匹配的归档条目").text_sm().muted();
-                            });
-                        } else {
-                            ui.list(count)
-                                .fill()
-                                .row_height(26.0)
-                                .scrollbar(Scrollbar::Auto)
-                                .show(|ui, idx| {
-                                    let entry = filtered[idx];
-                                    ui.row()
-                                        .w_fill()
-                                        .h(26)
-                                        .px(16)
-                                        .gap(8)
-                                        .items_center()
-                                        .hover(|s| s.bg(t.muted))
-                                        .children(|ui| {
-                                            ui.icon(if entry.is_dir {
-                                                IconName::Folder
-                                            } else {
-                                                IconName::FileText
-                                            })
-                                            .size(13)
-                                            .text_color(if entry.is_dir {
-                                                t.accent
-                                            } else {
-                                                t.muted_foreground
-                                            });
-                                            ui.row()
-                                                .w_fill()
-                                                .min_w(0)
-                                                .overflow_hidden()
-                                                .children(|ui| {
-                                                    ui.text(&entry.path)
-                                                        .text_size(12.0)
-                                                        .mono()
-                                                        .truncate();
-                                                });
-                                            ui.row().w(90).justify_end().children(|ui| {
-                                                ui.text(if entry.is_dir {
-                                                    "-".to_owned()
-                                                } else {
-                                                    format_byte_size(entry.uncompressed_size)
-                                                })
-                                                .text_size(11.5)
-                                                .mono()
-                                                .muted();
-                                            });
-                                            ui.row().w(90).justify_end().children(|ui| {
-                                                ui.text(if entry.is_dir {
-                                                    "-".to_owned()
-                                                } else {
-                                                    format_byte_size(entry.compressed_size)
-                                                })
-                                                .text_size(11.5)
-                                                .mono()
-                                                .muted();
-                                            });
-                                            ui.row().w(72).justify_end().children(|ui| {
-                                                ui.text(&entry.method)
-                                                    .text_size(11.0)
-                                                    .muted();
-                                            });
-                                        });
-                                });
-                        }
-                    });
+                RichPreviewPayload::Archive {
+                    entries,
+                    tree,
+                    expanded_dirs,
+                    selected_path,
+                    ..
+                } => {
+                    show_archive_tree_body(
+                        entries,
+                        tree,
+                        expanded_dirs,
+                        selected_path,
+                        &mut preview.filter,
+                        &mut action,
+                        ui,
+                    );
                 }
                 RichPreviewPayload::Binary { .. } => {
                     show_hex_dump_body(preview, ui);
@@ -630,6 +535,471 @@ pub fn show_rich_file_preview(
     });
 
     action
+}
+
+fn archive_file_icon(name: &str) -> IconName {
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match ext.as_str() {
+        "rs" | "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "py" | "java" | "class" | "kt"
+        | "kts" | "go" | "c" | "h" | "cpp" | "cc" | "hpp" | "cs" | "php" | "rb" | "sh" | "bash"
+        | "zsh" | "html" | "htm" | "css" | "scss" | "sql" | "swift" | "dart" | "vue" | "svelte" => {
+            IconName::FileCode
+        }
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg" => IconName::FileImage,
+        "json" | "toml" | "yaml" | "yml" | "xml" | "ini" | "conf" | "cfg" | "properties"
+        | "mf" | "plist" | "env" => IconName::FileConfig,
+        _ => IconName::FileText,
+    }
+}
+
+fn show_archive_tree_body(
+    entries: &[ArchiveEntry],
+    tree: &ArchiveTree,
+    expanded_dirs: &mut HashSet<String>,
+    selected_path: &mut Option<String>,
+    filter: &mut String,
+    action: &mut Option<RichPreviewAction>,
+    ui: &mut Ui<'_>,
+) {
+    let t = ui.theme();
+    let is_dark = t.is_dark();
+    let query = filter.trim().to_ascii_lowercase();
+    let is_searching = !query.is_empty();
+
+    let visible_tree_rows = if is_searching {
+        Vec::new()
+    } else {
+        tree.visible_rows(expanded_dirs)
+    };
+    let filtered_files: Vec<&ArchiveEntry> = if is_searching {
+        let mut hits: Vec<&ArchiveEntry> = entries
+            .iter()
+            .filter(|e| !e.is_dir && e.path.to_ascii_lowercase().contains(&query))
+            .collect();
+        if hits.is_empty() {
+            hits = entries
+                .iter()
+                .filter(|e| e.path.to_ascii_lowercase().contains(&query))
+                .collect();
+        }
+        hits.sort_by(|a, b| {
+            a.path
+                .to_ascii_lowercase()
+                .cmp(&b.path.to_ascii_lowercase())
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        hits
+    } else {
+        Vec::new()
+    };
+
+    let mut toggle_dir: Option<String> = None;
+    let mut click_select: Option<String> = None;
+    let mut expand_all = false;
+    let mut collapse_all = false;
+
+    ui.column().fill().children(|ui| {
+        // Sub-toolbar directly on `t.background` (Winc zero grey bar rule)
+        ui.row()
+            .w_fill()
+            .px(16)
+            .py(8)
+            .gap(10)
+            .items_center()
+            .children(|ui| {
+                ui.text_input(filter)
+                    .w(280)
+                    .placeholder("过滤归档内文件路径…")
+                    .aria_label("过滤归档内文件路径");
+                if is_searching {
+                    ui.text(format_args!(
+                        "匹配 {} / {} 个文件",
+                        filtered_files.len(),
+                        tree.total_files
+                    ))
+                    .text_size(11.5)
+                    .muted();
+                } else if tree.total_dirs > 0 {
+                    ui.text(format_args!(
+                        "{} 目录 · {} 文件",
+                        tree.total_dirs, tree.total_files
+                    ))
+                    .text_size(11.5)
+                    .muted();
+                } else {
+                    ui.text(format_args!("共 {} 文件", tree.total_files))
+                        .text_size(11.5)
+                        .muted();
+                }
+
+                ui.spacer();
+
+                if let Some(sel) = selected_path.as_deref()
+                    && ui
+                        .button("复制路径")
+                        .icon(IconName::Copy)
+                        .small()
+                        .ghost()
+                        .aria_label("复制选中归档路径")
+                        .tooltip(format_args!("复制路径: {sel}"))
+                        .clicked()
+                {
+                    *action = Some(RichPreviewAction::CopyText {
+                        text: sel.to_owned(),
+                        notice: format!("已复制归档路径 {sel}"),
+                    });
+                }
+
+                if !is_searching && tree.total_dirs > 0 {
+                    let all_collapsed = expanded_dirs.is_empty();
+                    if ui
+                        .button("展开全部")
+                        .small()
+                        .ghost()
+                        .aria_label("全部展开归档目录")
+                        .clicked()
+                    {
+                        expand_all = true;
+                    }
+                    if ui
+                        .button("折叠全部")
+                        .small()
+                        .ghost()
+                        .disabled(all_collapsed)
+                        .aria_label("全部折叠归档目录")
+                        .clicked()
+                    {
+                        collapse_all = true;
+                    }
+                }
+            });
+        ui.row().w_fill().h(1).bg(t.border);
+
+        // Column header directly on `t.background`
+        ui.row()
+            .w_fill()
+            .h(28)
+            .px(16)
+            .gap(8)
+            .items_center()
+            .children(|ui| {
+                ui.row().w_fill().min_w(0).children(|ui| {
+                    ui.text(if is_searching { "文件路径" } else { "名称" })
+                        .text_size(11.0)
+                        .muted();
+                });
+                ui.row().w(92).justify_end().children(|ui| {
+                    ui.text("原始大小").text_size(11.0).muted();
+                });
+                ui.row().w(92).justify_end().children(|ui| {
+                    ui.text("压缩后").text_size(11.0).muted();
+                });
+                ui.row().w(76).justify_end().children(|ui| {
+                    ui.text("方式").text_size(11.0).muted();
+                });
+            });
+        ui.row().w_fill().h(1).bg(t.border);
+
+        let sel_bg = t.accent.alpha(if is_dark { 0.18 } else { 0.09 });
+        let guide_color = t.border.alpha(if is_dark { 0.45 } else { 0.65 });
+
+        if is_searching {
+            if filtered_files.is_empty() {
+                ui.column().fill().center().children(|ui| {
+                    ui.text("没有匹配的归档条目").text_sm().muted();
+                });
+            } else {
+                ui.list(filtered_files.len())
+                    .fill()
+                    .row_height(28.0)
+                    .scrollbar(Scrollbar::Auto)
+                    .show(|ui, idx| {
+                        let entry = filtered_files[idx];
+                        let normalized = entry.path.replace('\\', "/");
+                        let trimmed = normalized.trim_end_matches('/');
+                        let (dir_part, base_name) = match trimmed.rsplit_once('/') {
+                            Some((d, b)) => (Some(d), b),
+                            None => (None, trimmed),
+                        };
+                        let is_sel = selected_path.as_deref() == Some(entry.path.as_str());
+                        let mut row_clicked = false;
+
+                        ui.stack()
+                            .w_fill()
+                            .h(28)
+                            .when(is_sel, |r| r.bg(sel_bg))
+                            .when(!is_sel, |r| r.hover(|s| s.bg(t.muted)))
+                            .children(|ui| {
+                                ui.row()
+                                    .w_fill()
+                                    .h(28)
+                                    .px(16)
+                                    .gap(8)
+                                    .items_center()
+                                    .children(|ui| {
+                                        ui.icon(if entry.is_dir {
+                                            IconName::Folder
+                                        } else {
+                                            archive_file_icon(base_name)
+                                        })
+                                        .size(13.5)
+                                        .text_color(if entry.is_dir {
+                                            t.accent
+                                        } else {
+                                            t.muted_foreground
+                                        });
+                                        ui.row()
+                                            .w_fill()
+                                            .min_w(0)
+                                            .gap(8)
+                                            .items_center()
+                                            .overflow_hidden()
+                                            .children(|ui| {
+                                                ui.text(base_name)
+                                                    .text_size(12.0)
+                                                    .mono()
+                                                    .when(is_sel, |txt| txt.text_color(t.accent));
+                                                if let Some(dir) = dir_part {
+                                                    ui.text(format_args!("{dir}/"))
+                                                        .text_size(11.0)
+                                                        .mono()
+                                                        .muted()
+                                                        .w_fill()
+                                                        .truncate();
+                                                }
+                                            });
+                                        ui.row().w(92).justify_end().children(|ui| {
+                                            ui.text(if entry.is_dir {
+                                                "-".to_owned()
+                                            } else {
+                                                format_byte_size(entry.uncompressed_size)
+                                            })
+                                            .text_size(11.5)
+                                            .mono()
+                                            .muted();
+                                        });
+                                        ui.row().w(92).justify_end().children(|ui| {
+                                            ui.text(if entry.is_dir {
+                                                "-".to_owned()
+                                            } else {
+                                                format_byte_size(entry.compressed_size)
+                                            })
+                                            .text_size(11.5)
+                                            .mono()
+                                            .muted();
+                                        });
+                                        ui.row().w(76).justify_end().children(|ui| {
+                                            ui.text(if entry.is_dir {
+                                                "目录"
+                                            } else {
+                                                entry.method.as_str()
+                                            })
+                                            .text_size(11.0)
+                                            .muted();
+                                        });
+                                    });
+                                let hit = ui
+                                    .canvas(Sizing::FILL, Sizing::FILL)
+                                    .aria_role(accesskit::Role::Button)
+                                    .aria_label(format_args!("归档条目 {}", entry.path))
+                                    .paint(|_| {});
+                                if hit.clicked() {
+                                    row_clicked = true;
+                                }
+                            });
+
+                        if row_clicked {
+                            click_select = Some(entry.path.clone());
+                        }
+                    });
+            }
+        } else if visible_tree_rows.is_empty() {
+            ui.column().fill().center().children(|ui| {
+                ui.text("归档为空").text_sm().muted();
+            });
+        } else {
+            ui.list(visible_tree_rows.len())
+                .fill()
+                .row_height(28.0)
+                .scrollbar(Scrollbar::Auto)
+                .show(|ui, idx| {
+                    let row = &visible_tree_rows[idx];
+                    let is_sel = selected_path.as_deref() == Some(row.full_path.as_str());
+                    let mut row_clicked = false;
+
+                    ui.stack()
+                        .w_fill()
+                        .h(28)
+                        .when(is_sel, |r| r.bg(sel_bg))
+                        .when(!is_sel, |r| r.hover(|s| s.bg(t.muted)))
+                        .children(|ui| {
+                            ui.row()
+                                .w_fill()
+                                .h(28)
+                                .px(16)
+                                .gap(8)
+                                .items_center()
+                                .children(|ui| {
+                                    // Tree name column with ancestor vertical indent guides
+                                    ui.row()
+                                        .w_fill()
+                                        .h(28)
+                                        .min_w(0)
+                                        .items_center()
+                                        .overflow_hidden()
+                                        .children(|ui| {
+                                            for _ in 0..row.depth {
+                                                ui.row()
+                                                    .w(18)
+                                                    .h(28)
+                                                    .pl(7)
+                                                    .items_center()
+                                                    .children(|ui| {
+                                                        ui.row().w(1).h(28).bg(guide_color);
+                                                    });
+                                            }
+                                            ui.row()
+                                                .w(16)
+                                                .h(28)
+                                                .center()
+                                                .children(|ui| {
+                                                    if row.is_dir && row.has_children {
+                                                        ui.icon(if row.is_expanded {
+                                                            IconName::ChevronDown
+                                                        } else {
+                                                            IconName::ChevronRight
+                                                        })
+                                                        .size(12)
+                                                        .text_color(t.muted_foreground);
+                                                    }
+                                                });
+                                            ui.row().w(4);
+                                            ui.icon(if row.is_dir {
+                                                if row.is_expanded {
+                                                    IconName::FolderOpen
+                                                } else {
+                                                    IconName::Folder
+                                                }
+                                            } else {
+                                                archive_file_icon(&row.name)
+                                            })
+                                            .size(14)
+                                            .text_color(if row.is_dir {
+                                                t.accent
+                                            } else {
+                                                t.muted_foreground
+                                            });
+                                            ui.row().w(6);
+                                            ui.row()
+                                                .w_fill()
+                                                .min_w(0)
+                                                .gap(7)
+                                                .items_center()
+                                                .overflow_hidden()
+                                                .children(|ui| {
+                                                    if row.is_dir {
+                                                        ui.text(row.name.as_str())
+                                                            .text_size(12.5)
+                                                            .when(is_sel, |txt| {
+                                                                txt.text_color(t.accent)
+                                                            })
+                                                            .truncate();
+                                                        if row.file_count > 0 {
+                                                            ui.text(format_args!(
+                                                                "{} 文件",
+                                                                row.file_count
+                                                            ))
+                                                            .text_size(10.5)
+                                                            .muted();
+                                                        }
+                                                    } else {
+                                                        ui.text(row.name.as_str())
+                                                            .text_size(12.0)
+                                                            .mono()
+                                                            .when(is_sel, |txt| {
+                                                                txt.text_color(t.accent)
+                                                            })
+                                                            .truncate();
+                                                    }
+                                                });
+                                        });
+
+                                    ui.row().w(92).justify_end().children(|ui| {
+                                        ui.text(if row.is_dir && row.file_count == 0 {
+                                            "-".to_owned()
+                                        } else {
+                                            format_byte_size(row.uncompressed_size)
+                                        })
+                                        .text_size(11.5)
+                                        .mono()
+                                        .muted();
+                                    });
+                                    ui.row().w(92).justify_end().children(|ui| {
+                                        ui.text(if row.is_dir && row.file_count == 0 {
+                                            "-".to_owned()
+                                        } else {
+                                            format_byte_size(row.compressed_size)
+                                        })
+                                        .text_size(11.5)
+                                        .mono()
+                                        .muted();
+                                    });
+                                    ui.row().w(76).justify_end().children(|ui| {
+                                        ui.text(if row.is_dir {
+                                            "目录"
+                                        } else {
+                                            row.method.as_str()
+                                        })
+                                        .text_size(11.0)
+                                        .muted();
+                                    });
+                                });
+
+                            let hit = ui
+                                .canvas(Sizing::FILL, Sizing::FILL)
+                                .aria_role(accesskit::Role::Button)
+                                .aria_label(format_args!(
+                                    "{} {}",
+                                    if row.is_dir {
+                                        "归档目录"
+                                    } else {
+                                        "归档文件"
+                                    },
+                                    row.full_path
+                                ))
+                                .paint(|_| {});
+                            if hit.clicked() {
+                                row_clicked = true;
+                            }
+                        });
+
+                    if row_clicked {
+                        click_select = Some(row.full_path.clone());
+                        if row.is_dir && row.has_children {
+                            toggle_dir = Some(row.full_path.clone());
+                        }
+                    }
+                });
+        }
+    });
+
+    if expand_all {
+        *expanded_dirs = tree.all_dir_paths();
+    } else if collapse_all {
+        expanded_dirs.clear();
+    }
+    if let Some(dir) = toggle_dir
+        && !expanded_dirs.remove(&dir)
+    {
+        expanded_dirs.insert(dir);
+    }
+    if let Some(sel) = click_select {
+        *selected_path = Some(sel);
+    }
 }
 
 fn show_hex_dump_body(preview: &RichFilePreview, ui: &mut Ui<'_>) {
