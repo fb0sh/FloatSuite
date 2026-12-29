@@ -1066,6 +1066,19 @@ fn show_stat_card(
         });
 }
 
+fn is_scoped_drawer(node: &PluginUiNode) -> bool {
+    matches!(
+        node,
+        PluginUiNode::Drawer {
+            mask: false,
+            ..
+        } | PluginUiNode::Drawer {
+            top_offset: Some(_),
+            ..
+        }
+    )
+}
+
 fn show_declarative_page(
     rctx: PageRenderCtx<'_>,
     host_plugin_name: &str,
@@ -1074,76 +1087,352 @@ fn show_declarative_page(
     ui: &mut Ui<'_>,
     out_action: &mut Option<PluginPageAction>,
 ) {
-    match page.layout {
-        PluginUiPageLayout::Centered => {
-            let pad = page.padding.unwrap_or(20.0).clamp(0.0, 48.0);
+    let mut top_scoped_drawers: Vec<(u64, &PluginUiNode)> = Vec::new();
+    let (_, page_resp) = ui
+        .column()
+        .fill()
+        .min_w(0)
+        .min_h(0)
+        .children_with_response(|ui| match page.layout {
+            PluginUiPageLayout::Centered => {
+                let pad = page.padding.unwrap_or(20.0).clamp(0.0, 48.0);
+                ui.scroll()
+                    .fill()
+                    .min_w(0)
+                    .px(pad.max(16.0))
+                    .py(pad)
+                    .scrollbar_gutter()
+                    .children(|ui| {
+                        ui.column()
+                            .w_fill()
+                            .min_w(0)
+                            .max_w(980)
+                            .gap(14)
+                            .children(|ui| {
+                                render_page_header(page, host_plugin_name, ui);
+                                if page.body.is_empty() {
+                                    show_quiet_empty(ui, IconName::Plug, "插件页面暂无内容");
+                                } else {
+                                    for (idx, node) in page.body.iter().enumerate() {
+                                        let root_hash =
+                                            mix_node_hash(NODE_HASH_ROOT_SEED, TAG_ROOT, idx);
+                                        if is_scoped_drawer(node) {
+                                            top_scoped_drawers.push((root_hash, node));
+                                            continue;
+                                        }
+                                        ui.key(("pnode", rctx.plugin_id, idx), |ui| {
+                                            render_node(
+                                                rctx,
+                                                root_hash,
+                                                true,
+                                                node,
+                                                page_state,
+                                                ui,
+                                                out_action,
+                                            );
+                                        });
+                                    }
+                                }
+                            });
+                    });
+            }
+            PluginUiPageLayout::Full => {
+                let pad = page.padding.unwrap_or(12.0).clamp(0.0, 48.0);
+                ui.column()
+                    .fill()
+                    .min_w(0)
+                    .min_h(0)
+                    .p(pad)
+                    .gap(10)
+                    .children(|ui| {
+                        render_page_header(page, host_plugin_name, ui);
+                        if page.body.is_empty() {
+                            ui.column().fill().center().children(|ui| {
+                                show_quiet_empty(ui, IconName::Plug, "插件页面暂无内容");
+                            });
+                        } else {
+                            for (idx, node) in page.body.iter().enumerate() {
+                                let root_hash = mix_node_hash(NODE_HASH_ROOT_SEED, TAG_ROOT, idx);
+                                if is_scoped_drawer(node) {
+                                    top_scoped_drawers.push((root_hash, node));
+                                    continue;
+                                }
+                                ui.key(("pnode_full", rctx.plugin_id, idx), |ui| {
+                                    render_node(
+                                        rctx,
+                                        root_hash,
+                                        false,
+                                        node,
+                                        page_state,
+                                        ui,
+                                        out_action,
+                                    );
+                                });
+                            }
+                        }
+                    });
+            }
+        });
+
+    let page_rect = page_resp.rect();
+    if page_rect.w > 1.0 && page_rect.h > 1.0 {
+        ui.local_mut(("ppage_rect", rctx.plugin_id), cpui::Rect::default, |r| {
+            *r = page_rect;
+        });
+    }
+
+    for (root_hash, drawer_node) in top_scoped_drawers {
+        render_scoped_drawer(
+            rctx,
+            root_hash,
+            drawer_node,
+            Some(&page_resp),
+            page_rect,
+            page_state,
+            ui,
+            out_action,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_scoped_drawer(
+    rctx: PageRenderCtx<'_>,
+    path_hash: u64,
+    node: &PluginUiNode,
+    page_anchor: Option<&cpui::Response>,
+    page_rect: cpui::Rect,
+    page_state: &mut PluginPageState,
+    ui: &mut Ui<'_>,
+    out_action: &mut Option<PluginPageAction>,
+) {
+    let PluginUiNode::Drawer {
+        id,
+        title,
+        subtitle,
+        open,
+        side,
+        size,
+        mask,
+        top_offset,
+        close_on_outside_click,
+        close_event,
+        body,
+        footer,
+    } = node
+    else {
+        return;
+    };
+
+    let plugin_id = rctx.plugin_id;
+    let t = ui.theme();
+    let is_dark = t.is_dark();
+    let track_key = format!("drawer:{id}");
+    let cur_seq = page_state.page_render_seq;
+    let mut just_opened = false;
+    let is_open = {
+        let track = page_state
+            .overlays
+            .entry(track_key.clone())
+            .or_insert_with(|| crate::state::PluginOverlayTrack {
+                is_drawer: true,
+                node_id: id.clone(),
+                ..Default::default()
+            });
+        track.is_drawer = true;
+        track.node_id.clone_from(id);
+        track.close_event.clone_from(close_event);
+        if *open {
+            if !track.host_open && track.dismissed_at_seq != Some(cur_seq) {
+                track.host_open = true;
+                track.dismissed_at_seq = None;
+                just_opened = true;
+            }
+            track.host_open
+        } else {
+            track.host_open = false;
+            track.dismissed_at_seq = None;
+            false
+        }
+    };
+
+    if !is_open || page_rect.w <= 1.0 || page_rect.h <= 1.0 {
+        return;
+    }
+
+    let top_inset = top_offset
+        .unwrap_or(0.0)
+        .max(0.0)
+        .min((page_rect.h - 140.0).max(0.0));
+    let usable_h = (page_rect.h - top_inset).max(120.0);
+    let usable_w = page_rect.w.max(220.0);
+    let (dx, dy, dw, dh) = match side {
+        PluginUiOverlaySide::Right => {
+            let w = size.unwrap_or(420.0).clamp(220.0, (usable_w - 24.0).max(220.0));
+            (page_rect.x + page_rect.w - w, page_rect.y + top_inset, w, usable_h)
+        }
+        PluginUiOverlaySide::Left => {
+            let w = size.unwrap_or(420.0).clamp(220.0, (usable_w - 24.0).max(220.0));
+            (page_rect.x, page_rect.y + top_inset, w, usable_h)
+        }
+        PluginUiOverlaySide::Bottom => {
+            let h = size.unwrap_or(320.0).clamp(160.0, (usable_h - 24.0).max(160.0));
+            (page_rect.x, page_rect.y + page_rect.h - h, usable_w, h)
+        }
+        PluginUiOverlaySide::Top => {
+            let h = size.unwrap_or(280.0).clamp(160.0, (usable_h - 24.0).max(160.0));
+            (page_rect.x, page_rect.y + top_inset, usable_w, h)
+        }
+    };
+
+    let mut scrim_clicked = false;
+    if *mask {
+        let scrim_place = cpui::Place::At(page_rect.x, page_rect.y + top_inset);
+        let scrim_box = if let Some(anchor) = page_anchor {
+            ui.overlay_for(anchor, scrim_place)
+        } else {
+            ui.overlay(scrim_place)
+        };
+        scrim_box
+            .w(page_rect.w)
+            .h(usable_h)
+            .bg(t.scrim)
+            .children(|ui| {
+                let hit = ui
+                    .canvas(cpui::Sizing::FILL, cpui::Sizing::FILL)
+                    .aria_role(cpui::accesskit::Role::Button)
+                    .aria_label(format_args!("关闭抽屉遮罩 {id}"))
+                    .paint(|_| {});
+                if hit.clicked() {
+                    scrim_clicked = true;
+                }
+            });
+    }
+
+    let mut close_clicked = false;
+    let has_header = !title.trim().is_empty()
+        || subtitle.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let panel_place = cpui::Place::At(dx, dy);
+    let panel_box = if let Some(anchor) = page_anchor {
+        ui.overlay_for(anchor, panel_place)
+    } else {
+        ui.overlay(panel_place)
+    };
+    let (_, panel_resp) = panel_box
+        .w(dw)
+        .h(dh)
+        .p(14)
+        .gap(10)
+        .bg(t.background)
+        .border(1.0, crate::views::card_border(is_dark))
+        .when(top_inset > 0.0, |c| c.rounded(8))
+        .shadow(14.0, 3.0, crate::views::card_shadow(is_dark))
+        .children_with_response(|ui| {
+            ui.row()
+                .w_fill()
+                .items_center()
+                .justify_between()
+                .gap(8)
+                .children(|ui| {
+                    ui.column().w_fill().min_w(0).gap(2).children(|ui| {
+                        if !title.trim().is_empty() {
+                            ui.text(title.as_str()).text_size(14.5).font_semibold();
+                        }
+                        if let Some(sub) = subtitle.as_deref().filter(|s| !s.trim().is_empty()) {
+                            ui.text(sub).text_size(11.5).muted();
+                        }
+                    });
+                    with_chrome_icons(ui, |ui| {
+                        let aria = if title.trim().is_empty() {
+                            format!("关闭抽屉 {id}")
+                        } else {
+                            format!("关闭抽屉 {title}")
+                        };
+                        if ui
+                            .button("关闭")
+                            .icon(IconName::Close)
+                            .icon_only()
+                            .small()
+                            .ghost()
+                            .aria_label(aria.as_str())
+                            .tooltip("关闭")
+                            .clicked()
+                        {
+                            close_clicked = true;
+                        }
+                    });
+                });
+            if has_header {
+                ui.separator();
+            }
             ui.scroll()
                 .fill()
                 .min_w(0)
-                .px(pad.max(16.0))
-                .py(pad)
+                .min_h(0)
                 .scrollbar_gutter()
                 .children(|ui| {
-                    ui.column()
-                        .w_fill()
-                        .min_w(0)
-                        .max_w(980)
-                        .gap(14)
-                        .children(|ui| {
-                            render_page_header(page, host_plugin_name, ui);
-                            if page.body.is_empty() {
-                                show_quiet_empty(ui, IconName::Plug, "插件页面暂无内容");
-                            } else {
-                                for (idx, node) in page.body.iter().enumerate() {
-                                    let root_hash =
-                                        mix_node_hash(NODE_HASH_ROOT_SEED, TAG_ROOT, idx);
-                                    ui.key(("pnode", rctx.plugin_id, idx), |ui| {
-                                        render_node(
-                                            rctx,
-                                            root_hash,
-                                            true,
-                                            node,
-                                            page_state,
-                                            ui,
-                                            out_action,
-                                        );
-                                    });
-                                }
-                            }
-                        });
-                });
-        }
-        PluginUiPageLayout::Full => {
-            let pad = page.padding.unwrap_or(12.0).clamp(0.0, 48.0);
-            ui.column()
-                .fill()
-                .min_w(0)
-                .min_h(0)
-                .p(pad)
-                .gap(10)
-                .children(|ui| {
-                    render_page_header(page, host_plugin_name, ui);
-                    if page.body.is_empty() {
-                        ui.column().fill().center().children(|ui| {
-                            show_quiet_empty(ui, IconName::Plug, "插件页面暂无内容");
-                        });
-                    } else {
-                        for (idx, node) in page.body.iter().enumerate() {
-                            let root_hash = mix_node_hash(NODE_HASH_ROOT_SEED, TAG_ROOT, idx);
-                            ui.key(("pnode_full", rctx.plugin_id, idx), |ui| {
-                                render_node(
-                                    rctx,
-                                    root_hash,
-                                    false,
-                                    node,
-                                    page_state,
-                                    ui,
-                                    out_action,
-                                );
+                    ui.column().w_fill().min_w(0).gap(10).children(|ui| {
+                        for (i, child) in body.iter().enumerate() {
+                            let sub = mix_node_hash(path_hash, TAG_DRAWER_BODY, i);
+                            ui.key(("pndrw_b", id.as_str(), sub), |ui| {
+                                render_node(rctx, sub, false, child, page_state, ui, out_action);
                             });
                         }
-                    }
+                    });
                 });
+            if !footer.is_empty() {
+                ui.separator();
+                ui.row()
+                    .w_fill()
+                    .justify_end()
+                    .gap(8)
+                    .items_center()
+                    .children(|ui| {
+                        for (i, child) in footer.iter().enumerate() {
+                            let sub = mix_node_hash(path_hash, TAG_DRAWER_FOOTER, i);
+                            ui.key(("pndrw_f", id.as_str(), sub), |ui| {
+                                render_node(rctx, sub, true, child, page_state, ui, out_action);
+                            });
+                        }
+                    });
+            }
+        });
+
+    let mut close_reason: Option<&'static str> = None;
+    if close_clicked {
+        close_reason = Some("dismiss");
+    } else if scrim_clicked {
+        close_reason = Some("outside");
+    } else if !just_opened && ui.take_key(cpui::Key::Escape) {
+        close_reason = Some("escape");
+    } else if !*mask && *close_on_outside_click && !just_opened && ui.input().pressed {
+        let rect = panel_resp.rect();
+        if rect.w > 0.0
+            && rect.h > 0.0
+            && let Some((mx, my)) = ui.input().pointer
+            && !rect.contains(mx, my)
+        {
+            close_reason = Some("outside");
+        }
+    }
+
+    if let Some(reason) = close_reason {
+        if let Some(track) = page_state.overlays.get_mut(&track_key) {
+            track.host_open = false;
+            track.dismissed_at_seq = Some(cur_seq);
+        }
+        if let Some(ev) = close_event.as_deref().filter(|s| !s.trim().is_empty())
+            && out_action.is_none()
+        {
+            *out_action = Some(PluginPageAction::DispatchEvent {
+                plugin_id: plugin_id.to_owned(),
+                event_id: ev.to_owned(),
+                payload: serde_json::json!({
+                    "id": id,
+                    "open": false,
+                    "reason": reason,
+                }),
+            });
         }
     }
 }
@@ -4065,10 +4354,27 @@ fn render_node_with_state_key(
             open,
             side,
             size,
+            mask,
+            top_offset,
+            close_on_outside_click: _,
             close_event,
             body,
             footer,
         } => {
+            if !*mask || top_offset.is_some() {
+                let fallback_rect = ui.local(("ppage_rect", plugin_id), cpui::Rect::default);
+                render_scoped_drawer(
+                    rctx,
+                    path_hash,
+                    node,
+                    None,
+                    fallback_rect,
+                    page_state,
+                    ui,
+                    out_action,
+                );
+                return;
+            }
             let sheet_key = format!("pdrawer:{plugin_id}:{id}");
             let track_key = format!("drawer:{id}");
             let cur_seq = page_state.page_render_seq;

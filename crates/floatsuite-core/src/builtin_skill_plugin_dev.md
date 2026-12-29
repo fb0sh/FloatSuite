@@ -36,8 +36,8 @@ description: Build, architect, debug, and verify production-grade FloatSuite Qui
 - **无缝衔接工作台流转**：表格行与 `ui.httpView` 附带 `context: ui.requestContext(...)`，自动获得右键「保存为 Request / 发送到下游 / AI 分析 / 复制 cURL / 交给其他插件」。
 
 ## 5. 浮层与页面生命周期规范
-- `ui.drawer` / `ui.dialog` 必须**常驻**、**`id` 固定**、置于 **`ui.page.body` 顶层**，仅通过 `open: Boolean(...)` 控制显隐；**禁止**条件渲染（选中才 push 节点）、**禁止**嵌套在 `ui.tabs` / `ui.scroll` 子层、**禁止**把选中项 key 拼进 `id`。
-- 绑定 `closeEvent` 清理选中态：宿主点 `✕`/遮罩/`Esc`（`reason: "dismiss"`）与切走标签页（`reason: "page_leave"`）都会自动派发该事件并回写 `setValues`。
+- `ui.drawer` / `ui.dialog` 必须**常驻**、**`id` 固定**、置于 **`ui.page.body` 顶层**，仅通过 `open: Boolean(...)` 控制显隐；**禁止**条件渲染（选中才 push 节点）、**禁止**嵌套在 `ui.tabs` / `ui.scroll` 子层、**禁止**把选中项 key 拼进 `id`。宽表格详情推荐使用 `{ mask: false, topOffset: 44 }`（非模态不遮黑、让出顶部 `ui.tabs`，点击其他行直接换选）。
+- 绑定 `closeEvent` 清理选中态：宿主点 `✕`（`reason: "dismiss"`）、按 `Esc`（`reason: "escape"`）、开启 `closeOnOutsideClick: true` 或点遮罩（`reason: "outside"`）以及切走标签页（`reason: "page_leave"`）都会自动派发该事件并回写 `setValues`。
 - 需要感知页面重新挂载首帧时，直接读取 `ctx.page`（`{ id, mountId, isFirstRender }`）。
 
 ## 6. `check_plugin` 全链路闭环验证（交付前必跑）

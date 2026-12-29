@@ -56,7 +56,7 @@
 | 组件 | 精确签名 | 常用选项 |
 | --- | --- | --- |
 | `ui.tabs` | `ui.tabs(id, items, opts?)` | `items: [{ id, label, badge?, children }]`，`{ active?, event?, stateKey? }` |
-| `ui.drawer` / `ui.sheet` | `ui.drawer(id, opts)` | `{ title, subtitle?, open, side?: "right"\|"left"\|"top"\|"bottom", size?: 460, closeEvent?, body, footer }`（内置右上角 `✕`，点 `✕`/遮罩/`Esc`/切页均自动派发 `closeEvent` `{ id, open: false, reason }`，同 `id` 可反复打开） |
+| `ui.drawer` / `ui.sheet` | `ui.drawer(id, opts)` | `{ title, subtitle?, open, side?: "right"\|"left"\|"top"\|"bottom", size?: 460, mask?: true, topOffset?: 44, belowTabs?: false, closeOnOutsideClick?: false, closeEvent?, body, footer }`（`mask: false` 为非模态悬浮抽屉，不遮黑且允许直接点击主表换选或切换顶部 Tab；`topOffset` / `belowTabs: true` / `inset: { top }` 让出顶部标签页；点 `✕`/`Esc`/外部关闭/切页自动派发 `closeEvent` `{ id, open: false, reason: "dismiss"\|"escape"\|"outside"\|"page_leave" }`） |
 | `ui.dialog` | `ui.dialog(id, opts)` | `{ title, subtitle?, open, width?, closeEvent?, body, footer }`（关闭与切页同样自动派发 `closeEvent`） |
 | `ui.dropdown` | `ui.dropdown(id, label, items, opts?)` | `items: [{ id, label, icon?, danger?, separator?, children?, payload? }]`，`{ variant?, icon?, iconOnly?, tooltip? }` |
 | `ui.popover` | `ui.popover(id, label, children, opts?)` | `{ variant?, icon?, iconOnly?, width?, side?, tooltip? }`（筛选面板/快捷配置气泡） |
@@ -152,12 +152,15 @@ export function render(ctx) {
       ),
 
       // 仅点击某行时从右侧滑出，平时表格 100% 占满宽度无浪费！
+      // 推荐加 `mask: false`（不遮黑，点击其他行可直接切换详情）+ `topOffset: 44`（让出顶部 ui.tabs）
       ui.drawer("app_drawer", {
         title: detail ? detail.hostPort : "",
         subtitle: detail ? detail.summary : "",
         open: Boolean(detail),
         side: "right",
-        size: 480,
+        size: 420,
+        mask: false,
+        topOffset: 44,
         closeEvent: "close_drawer",
         body: detail ? [
           ui.kv([{ key: "结论", value: ui.flow(detail.badges.map((b) => ui.badge(b.text, b.tone))) }]),

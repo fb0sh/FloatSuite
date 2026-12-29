@@ -2720,7 +2720,9 @@ export function render() {
       ui.skeleton({ lines: 2, height: 14 }),
       ui.reorderable("ord", [{ id: "r1", label: "规则 A" }, { id: "r2", label: "规则 B" }], { event: "reordered" }),
       ui.pagination("pg", 1, 5, { siblings: 1, stateKey: "pg" }),
-      ui.drawer("drw", { title: "详情抽屉", subtitle: "Shiro", open: true, side: "right", size: 420, closeEvent: "close_drw", body: [ui.text("抽屉内容")], footer: [ui.button("ok", "关闭")] }),
+      ui.drawer("drw", { title: "详情抽屉", subtitle: "Shiro", open: true, side: "right", size: 420, mask: false, topOffset: 44, closeOnOutsideClick: true, closeEvent: "close_drw", body: [ui.text("抽屉内容")], footer: [ui.button("ok", "关闭")] }),
+      ui.drawer("drw_below", { title: "让出标签", open: false, belowTabs: true, mask: false, body: [] }),
+      ui.drawer("drw_inset", { title: "偏移", open: false, inset: { top: 48 }, mask: false, body: [] }),
     ],
   });
 }

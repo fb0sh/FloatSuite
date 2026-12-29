@@ -1352,10 +1352,22 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
 
   ui.drawer = function drawer(id, opts) {
     const o = opts || {};
-    return Object.assign({ type: "drawer", id: String(id), title: String(o.title || "") }, o, {
+    const topOffset =
+      o.topOffset != null
+        ? o.topOffset
+        : o.inset && o.inset.top != null
+          ? o.inset.top
+          : o.belowTabs
+            ? 44
+            : undefined;
+    const node = Object.assign({ type: "drawer", id: String(id), title: String(o.title || "") }, o, {
       body: compactNodes(o.body || []),
       footer: compactNodes(o.footer || []),
     });
+    if (topOffset !== undefined) node.topOffset = topOffset;
+    delete node.inset;
+    delete node.belowTabs;
+    return node;
   };
 
   ui.sheet = ui.drawer;

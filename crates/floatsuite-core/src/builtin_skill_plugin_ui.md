@@ -14,7 +14,7 @@ description: Design clean, modern Winc-style declarative plugin UIs for FloatSui
 
 ## 2. 按数据形态选布局（绝不机械套模板）
 - **尊重用户偏好与现有简洁结构**：如果用户明确希望简单，或原页面布局已经顺手，做最小增量优化，不要为了“显得专业”强行拆出多余分栏或 Tab。
-- **宽表格 / 轻详情（如指纹识别、资产清单）**：优先**全宽单栏表格 + `ui.drawer` 右侧滑出详情**（或 `ui.dialog` 弹窗 / 下方折叠区），**不要**硬做左右 `split` 导致表格挤窄、右半屏留白。`ui.drawer` / `ui.dialog` 必须常驻、固定 `id`、置于 `ui.page.body` 顶层（以 `open` 控制显隐，不要条件渲染或嵌入 `ui.tabs`/`ui.scroll`）。
+- **宽表格 / 轻详情（如指纹识别、资产清单）**：优先**全宽单栏表格 + 非模态 `ui.drawer` 右侧滑出详情**（推荐 `{ mask: false, topOffset: 44, size: 400 }`，不遮黑、不挡顶部 `ui.tabs`，点击其他行可直接切换详情），**不要**硬做左右 `split` 导致表格挤窄、右半屏留白。`ui.drawer` / `ui.dialog` 必须常驻、固定 `id`、置于 `ui.page.body` 顶层（以 `open` 控制显隐，不要条件渲染或嵌入 `ui.tabs`/`ui.scroll`）。
 - **重详情检视（完整 HTTP 报文 + 多段证据）或多模块配置页**：再使用 `ui.split(left, right, { size })`。
 - **仅当决定做双栏时的实现约束**：用 `ui.split`（自带独立滚动），**不要**用 `ui.row([ui.col, ui.col])` 拼双栏；若确需 `ui.row` 并排，必须加 `{ align: "start" }` 并给窄栏用 `ui.box(..., { width: 190 })`。
 

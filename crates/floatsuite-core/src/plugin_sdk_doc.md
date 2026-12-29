@@ -372,7 +372,7 @@ export function onSearch(query, ctx) {
 `render(ctx)` 返回 `{ title?, subtitle?, layout?: "centered"|"full", padding?, body: [Node...] }`（上限 `4000` 节点 / `16` 层深度 / 单表 `500` 行）。
 `ctx` 暴露 `{ plugin, values, logs, tasks, workspace, page }`：
 - **`ctx.page`（v2.8）**：`{ id, mountId, isFirstRender }` — 每次打开或切回插件标签页时 `mountId` 自增，该次挂载的首帧渲染 `isFirstRender` 为 `true`，后续普通重渲染为 `false`。
-- **`ui.drawer` / `ui.dialog` 生命周期约定（v2.8）**：节点需常驻在 `ui.page.body` 顶层且 `id` 固定；内置右上角 `✕` 关闭按钮；无论是点 `✕`、点遮罩、`Esc` 还是切换离开当前插件标签页，宿主都会自动关闭浮层并派发 `closeEvent`（`payload` 为 `{ id, open: false, reason: "dismiss" | "page_leave" }`），同一 `id` 再次以 `open: true` 渲染时可稳定重开，切页回来不会闪烁。
+- **`ui.drawer` / `ui.dialog` 生命周期约定（v2.8）**：节点需常驻在 `ui.page.body` 顶层且 `id` 固定；内置右上角 `✕` 关闭按钮；支持 **`mask?: boolean`**（默认 `true`；设为 `false` 为非模态悬浮抽屉，不遮黑、不拦截背景表格或顶部标签页点击）、**`topOffset?: number`**（别名 `belowTabs: true` 等价 `44`，或 `inset: { top }`，让抽屉顶边从顶部标签栏下方开始定位）与 **`closeOnOutsideClick?: boolean`**（非模态下默认 `false`，避免点另一行时误关）。关闭与切页均自动派发 `closeEvent`（`payload` 为 `{ id, open: false, reason: "dismiss" | "escape" | "outside" | "page_leave" }`），同一 `id` 再次以 `open: true` 渲染时可稳定重开，切页回来不会闪烁。
 
 - **富节点单元格 & KV（v2.7+）**：
   - `table.rows[].cells[col]` 与 `kv.items[].value` 不仅宽容转换标量（`string | number | boolean | null`），更**原生支持任意 UI 节点或节点数组**（`Node | Node[]`）！例如：

@@ -12514,6 +12514,174 @@ export function onEvent(eventId, payload, ctx) {
     );
 }
 
+#[test]
+fn plugin_non_modal_drawer_with_top_offset_keeps_tabs_and_rows_clickable_and_emits_escape_outside_reasons() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bundle = dir.path().join(".floatsuite/plugins/nonmodal-drawer.plugin");
+    fs::create_dir_all(&bundle).expect("mkdir plugin");
+    fs::write(
+        bundle.join("package.json"),
+        r#"{
+  "name": "nonmodal-drawer",
+  "version": "1.0.0",
+  "main": "index.js",
+  "floatsuite": { "id": "nonmodal-drawer", "name": "非模态抽屉验证" }
+}"#,
+    )
+    .expect("write package.json");
+    fs::write(
+        bundle.join("index.js"),
+        r#"
+export function render(ctx) {
+  const ui = floatsuite.ui;
+  const v = ctx.values || {};
+  const sel = v.sel || "";
+  const activeTab = v.tab || "discover";
+  const closeOutside = Boolean(v.closeOutside);
+  const reasons = v.reasons || [];
+  return ui.page({
+    layout: "full",
+    body: [
+      ui.tabs("main_tabs", [
+        {
+          id: "discover",
+          label: "发现",
+          children: [
+            ui.row([
+              ui.button("pick_a", "选中 A", { variant: "outline" }),
+              ui.button("pick_b", "选中 B", { variant: "outline" }),
+              ui.button("enable_outside", "开启外部关闭", { variant: "ghost" }),
+              ui.text("reasons=" + reasons.join(",")),
+            ]),
+          ],
+        },
+        {
+          id: "config",
+          label: "配置",
+          children: [ui.text("配置面板正文")],
+        },
+      ], { active: activeTab, event: "switch_tab" }),
+      ui.drawer("app_drawer", {
+        title: "非模态详情",
+        open: Boolean(sel),
+        side: "right",
+        size: 380,
+        mask: false,
+        topOffset: 44,
+        closeOnOutsideClick: closeOutside,
+        closeEvent: "clear_sel",
+        body: [ui.text(sel ? ("非模态内容: " + sel) : "空")],
+      }),
+    ],
+  });
+}
+
+export function onEvent(eventId, payload, ctx) {
+  const v = (ctx && ctx.values) || {};
+  if (eventId === "pick_a") {
+    return { setValues: { sel: "APP_A" } };
+  }
+  if (eventId === "pick_b") {
+    return { setValues: { sel: "APP_B" } };
+  }
+  if (eventId === "enable_outside") {
+    return { setValues: { closeOutside: true } };
+  }
+  if (eventId === "switch_tab") {
+    return { setValues: { tab: (payload && payload.value) || "discover" } };
+  }
+  if (eventId === "clear_sel") {
+    const reasons = (v.reasons || []).slice();
+    reasons.push((payload && payload.reason) || "unknown");
+    return { setValues: { sel: "", reasons } };
+  }
+  return {};
+}
+"#,
+    )
+    .expect("write index.js");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 820),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugins
+            .list
+            .iter()
+            .any(|p| p.manifest.id == "nonmodal-drawer")
+    });
+
+    h.app.open_plugin_bundle_tab(bundle);
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Button, "选中 A").is_some()
+    });
+
+    // 1) Open non-modal drawer (`mask: false, topOffset: 44`) -> drawer opens while background stays interactive!
+    h.click(Role::Button, "选中 A");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Label, "非模态内容: APP_A").is_some()
+    });
+
+    // Verify `topOffset: 44` positions drawer header strictly below the top `发现` tab bar!
+    let tab_btn = h.get(Role::Button, "发现");
+    let drawer_close_btn = h.get(Role::Button, "关闭抽屉 非模态详情");
+    assert!(
+        drawer_close_btn.center().1 > tab_btn.center().1,
+        "topOffset: 44 drawer must sit below top tabs (drawer y={} vs tab y={})",
+        drawer_close_btn.center().1,
+        tab_btn.center().1
+    );
+
+    // 2) While non-modal drawer is OPEN (closeOnOutsideClick defaults to false):
+    //    clicking another background row ("选中 B") directly switches drawer content without closing!
+    h.click(Role::Button, "选中 B");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Label, "非模态内容: APP_B").is_some()
+    });
+
+    // 3) Top `ui.tabs` ("配置") remains directly clickable even while drawer is open!
+    h.click(Role::Button, "配置");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Label, "配置面板正文").is_some()
+            && h.find(Role::Label, "非模态内容: APP_B").is_some()
+    });
+    h.click(Role::Button, "发现");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Button, "选中 A").is_some()
+    });
+
+    // 4) Escape closes non-modal drawer with `reason: "escape"`!
+    h.key(Key::Escape);
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Label, "reasons=escape").is_some()
+            && h.find(Role::Label, "非模态内容: APP_B").is_none()
+    });
+
+    // 5) With `closeOnOutsideClick: true`, clicking outside the drawer emits `reason: "outside"`!
+    h.click(Role::Button, "开启外部关闭");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugin_pages
+            .get("nonmodal-drawer")
+            .and_then(|s| s.values.get("closeOutside"))
+            .and_then(|v| v.as_bool())
+            == Some(true)
+    });
+    h.click(Role::Button, "选中 A");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Label, "非模态内容: APP_A").is_some()
+    });
+    // Click on the left side of the plugin page (well outside the 380px right-side drawer)
+    let tab_pt = h.get(Role::Button, "发现").center();
+    h.click_at((tab_pt.0, tab_pt.1 + 120.0));
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Label, "reasons=escape,outside").is_some()
+            && h.find(Role::Label, "非模态内容: APP_A").is_none()
+    });
+}
+
 
 
 

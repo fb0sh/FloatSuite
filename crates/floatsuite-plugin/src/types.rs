@@ -2105,6 +2105,12 @@ pub enum PluginUiNode {
         side: PluginUiOverlaySide,
         #[serde(default)]
         size: Option<f32>,
+        #[serde(default = "default_true")]
+        mask: bool,
+        #[serde(default, rename = "topOffset")]
+        top_offset: Option<f32>,
+        #[serde(default, rename = "closeOnOutsideClick")]
+        close_on_outside_click: bool,
         #[serde(default, rename = "closeEvent")]
         close_event: Option<String>,
         #[serde(default)]
@@ -3072,6 +3078,16 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 side: PluginUiOverlaySide,
                 #[serde(default, alias = "width")]
                 size: Option<f32>,
+                #[serde(default = "default_true")]
+                mask: bool,
+                #[serde(default, rename = "topOffset", alias = "top_offset")]
+                top_offset: Option<f32>,
+                #[serde(
+                    default,
+                    rename = "closeOnOutsideClick",
+                    alias = "close_on_outside_click"
+                )]
+                close_on_outside_click: bool,
                 #[serde(default, rename = "closeEvent", alias = "onClose")]
                 close_event: Option<String>,
                 #[serde(default)]
@@ -3941,6 +3957,9 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 open,
                 side,
                 size,
+                mask,
+                top_offset,
+                close_on_outside_click,
                 close_event,
                 body,
                 footer,
@@ -3951,6 +3970,9 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 open,
                 side,
                 size,
+                mask,
+                top_offset,
+                close_on_outside_click,
                 close_event,
                 body,
                 footer,
