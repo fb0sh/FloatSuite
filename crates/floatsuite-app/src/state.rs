@@ -58,7 +58,8 @@ use floatsuite_plugin::{
     ActionResponseData, ActionTarget, GlobalPluginCatalogItem, builtin_templates,
     extract_builtin_plugin,
     MemoryClipboardProvider, NewRepeaterSpec, OpenDatabaseSpec, OpenHistorySpec, OpenPluginSpec,
-    PluginHostEvent, PluginInfo, PluginLogEntry, PluginNoticePatch, PluginNoticeSpec,
+    PluginHostEvent, PluginInfo, PluginLogEntry, PluginNoticeAction, PluginNoticePatch,
+    PluginNoticeSpec, PluginNoticeTarget,
     PluginSearchHit, PluginStatus, PluginUiButtonVariant, PluginUiContext, PluginUiHttpMode,
     PluginUiItemContext, PluginUiPage, PluginUiRequestRef, PluginUiTone, ResolvedPluginMenuAction,
     SendToAiSpec, SendToTerminalSpec, SystemClipboardProvider, apply_header_edit,
@@ -3299,7 +3300,15 @@ impl From<PluginUiTone> for NoticeTone {
     }
 }
 
-/// Action target executed when the user clicks a button inside a notice popup or Notice Center item.
+struct AiNoticeRoute {
+    session_gen: u64,
+    tab_id: Option<u64>,
+    chat_path: Option<PathBuf>,
+    title: String,
+    is_visible: bool,
+}
+
+/// Action target executed when the user clicks a notice card or a button inside a notice.
 #[derive(Debug, Clone, PartialEq)]
 pub enum NoticeActionTarget {
     /// Dispatches `onEvent("notice:<action_id>", { noticeId, key, actionId, payload }, ctx)`.
@@ -3307,9 +3316,46 @@ pub enum NoticeActionTarget {
         plugin_id: String,
         action_id: String,
         payload: serde_json::Value,
+        open_page: bool,
     },
-    OpenPlugins,
+    /// Opens a plugin's `.plugin/` UI page (or Plugins manager when it has no render page) and
+    /// optionally dispatches `onEvent(event_id, payload, ctx)`.
+    OpenPluginPage {
+        plugin_id: String,
+        event_id: Option<String>,
+        payload: serde_json::Value,
+    },
+    /// Opens `history.flow`, optionally filtering rows and/or selecting a specific flow `id`.
+    OpenHistory {
+        flow_id: Option<i64>,
+        search: Option<String>,
+        method: Option<String>,
+        status_class: Option<String>,
+    },
+    /// Opens the Plugins manager tab (optionally focusing `plugin_id`).
+    OpenPlugins {
+        plugin_id: Option<String>,
+    },
     OpenProxy,
+    /// Opens `.floatsuite/site` (or a safe workspace-relative path inside it).
+    OpenSite {
+        rel_path: Option<String>,
+    },
+    /// Opens a safe workspace-relative file inside a workbench tab.
+    OpenFile {
+        rel_path: String,
+    },
+    /// Opens a SQLite database under `.floatsuite/data/` (optionally focusing `table`).
+    OpenDatabase {
+        rel_path: Option<String>,
+        table: Option<String>,
+    },
+    /// Navigates directly to the originating AI Chat tab (or AI right sidebar when no tab owns it).
+    OpenAiChat {
+        tab_id: Option<u64>,
+        chat_path: Option<PathBuf>,
+        session_gen: u64,
+    },
     OpenSettings(SettingsSection),
 }
 
@@ -3338,6 +3384,7 @@ pub struct NoticeItem {
     pub badge: Option<String>,
     pub progress: Option<f64>,
     pub actions: Vec<NoticeAction>,
+    pub on_click: Option<NoticeActionTarget>,
     pub unread: bool,
     pub sticky: bool,
     pub popup_visible: bool,
@@ -9630,6 +9677,7 @@ impl FloatSuiteApp {
             plugin_manager: Some(Arc::clone(self.backend.plugin_manager())),
             plugin_render_errors,
             global_write_approver: None,
+            notice_sink: None,
             allow_workspace_writes: self.workspace_trusted,
             permission_mode: self.ai.permission_mode,
         })
@@ -10063,6 +10111,13 @@ impl FloatSuiteApp {
             "对话文件 {name} 存在 {corrupt_lines} 行损坏记录，已跳过损坏行并阻止自动覆写以防数据丢失"
         );
         self.set_status_message(msg.clone());
+        let click_target = self
+            .workspace
+            .as_ref()
+            .and_then(|ws| path.strip_prefix(&ws.root).ok())
+            .map(|rel| NoticeActionTarget::OpenFile {
+                rel_path: rel.to_string_lossy().replace('\\', "/"),
+            });
         self.push_notice_item(
             Some(format!("corrupt_chat:{}", path.display())),
             None,
@@ -10074,6 +10129,7 @@ impl FloatSuiteApp {
             Some("AI".to_owned()),
             None,
             Vec::new(),
+            click_target,
             false,
             Some(8_000),
             true,
@@ -11702,6 +11758,7 @@ impl FloatSuiteApp {
         badge: Option<String>,
         progress: Option<f64>,
         actions: Vec<NoticeAction>,
+        on_click: Option<NoticeActionTarget>,
         sticky: bool,
         duration_ms: Option<u64>,
         count_unread: bool,
@@ -11733,6 +11790,7 @@ impl FloatSuiteApp {
             existing.badge = badge;
             existing.progress = progress;
             existing.actions = actions;
+            existing.on_click = on_click;
             existing.sticky = sticky;
             existing.duration_ms = duration_ms;
             existing.timestamp_label = timestamp_label;
@@ -11760,6 +11818,7 @@ impl FloatSuiteApp {
             badge,
             progress,
             actions,
+            on_click,
             unread: count_unread,
             sticky,
             popup_visible: should_popup,
@@ -11773,6 +11832,115 @@ impl FloatSuiteApp {
         id
     }
 
+    fn parse_settings_section_name(raw: Option<&str>) -> SettingsSection {
+        match raw
+            .unwrap_or("workbench")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "ai" => SettingsSection::Ai,
+            "proxy" => SettingsSection::Proxy,
+            "plugins" | "plugin" => SettingsSection::Plugins,
+            _ => SettingsSection::Workbench,
+        }
+    }
+
+    fn resolve_plugin_notice_target(
+        owner_plugin_id: &str,
+        target: PluginNoticeTarget,
+    ) -> Option<NoticeActionTarget> {
+        match target {
+            PluginNoticeTarget::None => None,
+            PluginNoticeTarget::Plugin {
+                plugin_id,
+                event,
+                payload,
+            } => Some(NoticeActionTarget::OpenPluginPage {
+                plugin_id: plugin_id
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| owner_plugin_id.to_owned()),
+                event_id: event.filter(|s| !s.trim().is_empty()),
+                payload,
+            }),
+            PluginNoticeTarget::History {
+                id,
+                search,
+                method,
+                status_class,
+            } => Some(NoticeActionTarget::OpenHistory {
+                flow_id: id,
+                search,
+                method,
+                status_class,
+            }),
+            PluginNoticeTarget::Proxy => Some(NoticeActionTarget::OpenProxy),
+            PluginNoticeTarget::Plugins { plugin_id } => Some(NoticeActionTarget::OpenPlugins {
+                plugin_id: plugin_id.filter(|s| !s.trim().is_empty()),
+            }),
+            PluginNoticeTarget::Site { path } => Some(NoticeActionTarget::OpenSite {
+                rel_path: path.filter(|s| !s.trim().is_empty()),
+            }),
+            PluginNoticeTarget::File { path } => {
+                let trimmed = path.trim();
+                (!trimmed.is_empty()).then(|| NoticeActionTarget::OpenFile {
+                    rel_path: trimmed.to_owned(),
+                })
+            }
+            PluginNoticeTarget::Database { path, table } => {
+                Some(NoticeActionTarget::OpenDatabase {
+                    rel_path: path.filter(|s| !s.trim().is_empty()),
+                    table: table.filter(|s| !s.trim().is_empty()),
+                })
+            }
+            PluginNoticeTarget::Settings { section } => Some(NoticeActionTarget::OpenSettings(
+                Self::parse_settings_section_name(section.as_deref()),
+            )),
+            PluginNoticeTarget::Event {
+                action_id,
+                payload,
+                open_page,
+            } => {
+                let trimmed = action_id.trim();
+                (!trimmed.is_empty()).then(|| NoticeActionTarget::PluginEvent {
+                    plugin_id: owner_plugin_id.to_owned(),
+                    action_id: trimmed.to_owned(),
+                    payload,
+                    open_page,
+                })
+            }
+        }
+    }
+
+    fn map_plugin_notice_actions(
+        owner_plugin_id: &str,
+        actions: Vec<PluginNoticeAction>,
+    ) -> Vec<NoticeAction> {
+        actions
+            .into_iter()
+            .take(3)
+            .map(|a| {
+                let target = a
+                    .target
+                    .and_then(|t| Self::resolve_plugin_notice_target(owner_plugin_id, t))
+                    .unwrap_or_else(|| NoticeActionTarget::PluginEvent {
+                        plugin_id: owner_plugin_id.to_owned(),
+                        action_id: a.id.clone(),
+                        payload: a.payload,
+                        open_page: false,
+                    });
+                NoticeAction {
+                    id: a.id,
+                    label: a.label,
+                    variant: a.variant,
+                    dismiss_popup: a.dismiss,
+                    remove_notice: a.remove,
+                    target,
+                }
+            })
+            .collect()
+    }
+
     /// Pushes a rich interactive notice created by a plugin (`fs.notice.push` or `ActionEffects.notice`).
     pub fn push_plugin_notice(&mut self, plugin_id: &str, spec: PluginNoticeSpec) -> u64 {
         let source_label = self.plugin_display_name(plugin_id);
@@ -11784,23 +11952,15 @@ impl FloatSuiteApp {
         let dedup_key = raw_key
             .as_ref()
             .map(|k| format!("plugin:{plugin_id}:{k}"));
-        let actions: Vec<NoticeAction> = spec
-            .actions
-            .into_iter()
-            .take(3)
-            .map(|a| NoticeAction {
-                id: a.id.clone(),
-                label: a.label,
-                variant: a.variant,
-                dismiss_popup: a.dismiss,
-                remove_notice: a.remove,
-                target: NoticeActionTarget::PluginEvent {
-                    plugin_id: plugin_id.to_owned(),
-                    action_id: a.id,
-                    payload: a.payload,
-                },
-            })
-            .collect();
+        let actions = Self::map_plugin_notice_actions(plugin_id, spec.actions);
+        let on_click = match spec.on_click {
+            Some(target) => Self::resolve_plugin_notice_target(plugin_id, target),
+            None => Some(NoticeActionTarget::OpenPluginPage {
+                plugin_id: plugin_id.to_owned(),
+                event_id: None,
+                payload: serde_json::Value::Null,
+            }),
+        };
         self.push_notice_item(
             dedup_key,
             raw_key,
@@ -11812,6 +11972,7 @@ impl FloatSuiteApp {
             spec.badge,
             spec.progress,
             actions,
+            on_click,
             spec.sticky,
             spec.duration_ms,
             spec.count_unread,
@@ -11857,22 +12018,12 @@ impl FloatSuiteApp {
                 item.badge = Some(badge);
             }
             if let Some(actions) = patch.actions {
-                item.actions = actions
-                    .into_iter()
-                    .take(3)
-                    .map(|a| NoticeAction {
-                        id: a.id.clone(),
-                        label: a.label,
-                        variant: a.variant,
-                        dismiss_popup: a.dismiss,
-                        remove_notice: a.remove,
-                        target: NoticeActionTarget::PluginEvent {
-                            plugin_id: plugin_id.to_owned(),
-                            action_id: a.id,
-                            payload: a.payload,
-                        },
-                    })
-                    .collect();
+                item.actions = Self::map_plugin_notice_actions(plugin_id, actions);
+            }
+            if patch.clear_on_click {
+                item.on_click = None;
+            } else if let Some(target) = patch.on_click {
+                item.on_click = Self::resolve_plugin_notice_target(plugin_id, target);
             }
             item.timestamp_label = format_local_hms_now();
             if patch.reopen_popup && !self.notices.do_not_disturb && !self.notices.panel_open {
@@ -11995,6 +12146,28 @@ impl FloatSuiteApp {
         }
     }
 
+    /// Handles clicking a notice card (either floating popup or Notice Center row):
+    /// marks read, dismisses popup / closes Notice Center, and navigates to `on_click`.
+    pub fn click_notice(&mut self, notice_id: u64) {
+        let Some((raw_key, on_click)) = self
+            .notices
+            .items
+            .iter()
+            .find(|n| n.id == notice_id)
+            .map(|n| (n.raw_key.clone(), n.on_click.clone()))
+        else {
+            return;
+        };
+        if on_click.is_some() {
+            self.dismiss_notice_popup(notice_id);
+        } else {
+            self.mark_notice_read(notice_id);
+        }
+        if let Some(target) = on_click {
+            self.execute_notice_target(notice_id, raw_key, target);
+        }
+    }
+
     /// Executes an interactive action button on notice `notice_id`.
     pub fn trigger_notice_action(&mut self, notice_id: u64, action_index: usize) {
         let Some((raw_key, action)) = self
@@ -12020,20 +12193,37 @@ impl FloatSuiteApp {
             self.mark_notice_read(notice_id);
         }
 
-        match action.target {
+        self.execute_notice_target(notice_id, raw_key, action.target);
+    }
+
+    fn execute_notice_target(
+        &mut self,
+        notice_id: u64,
+        raw_key: Option<String>,
+        target: NoticeActionTarget,
+    ) {
+        match target {
             NoticeActionTarget::PluginEvent {
                 plugin_id,
                 action_id,
                 payload,
+                open_page,
             } => {
-                if !self.workspace_trusted
-                    || !self
-                        .plugins
-                        .list
-                        .iter()
-                        .any(|p| p.manifest.id == plugin_id && p.enabled)
-                {
+                let loaded = self.workspace_trusted
+                    && self.plugins.list.iter().any(|p| {
+                        p.manifest.id.eq_ignore_ascii_case(&plugin_id)
+                            && p.enabled
+                            && matches!(p.status, PluginStatus::Loaded)
+                    });
+                if !loaded {
+                    self.status_message = Some(format!(
+                        "插件 {plugin_id} 未加载或当前工作区未信任，无法执行通知操作"
+                    ));
                     return;
+                }
+                if open_page {
+                    self.notices.panel_open = false;
+                    self.open_plugin_notice_page(&plugin_id);
                 }
                 let event_id = format!("notice:{action_id}");
                 let wrapped = serde_json::json!({
@@ -12044,18 +12234,414 @@ impl FloatSuiteApp {
                 });
                 self.dispatch_plugin_page_event(&plugin_id, &event_id, wrapped);
             }
-            NoticeActionTarget::OpenPlugins => {
+            NoticeActionTarget::OpenPluginPage {
+                plugin_id,
+                event_id,
+                payload,
+            } => {
+                self.notices.panel_open = false;
+                let info = self
+                    .plugins
+                    .list
+                    .iter()
+                    .find(|p| p.manifest.id.eq_ignore_ascii_case(&plugin_id))
+                    .cloned();
+                let Some(info) = info else {
+                    self.open_plugins_tab();
+                    self.status_message = Some(format!("插件 {plugin_id} 未找到或尚未加载"));
+                    return;
+                };
+                let target_id = info.manifest.id.clone();
+                if let Some(ev) = event_id.filter(|s| !s.trim().is_empty()) {
+                    let loaded = self.workspace_trusted
+                        && info.enabled
+                        && matches!(info.status, PluginStatus::Loaded);
+                    if !loaded {
+                        self.open_plugins_tab();
+                        self.plugins.selected_id = Some(target_id);
+                        self.refresh_selected_plugin_logs();
+                        self.status_message = Some(format!(
+                            "插件 {plugin_id} 未加载或当前工作区未信任，无法派发通知事件"
+                        ));
+                        return;
+                    }
+                    self.open_plugin_notice_page(&target_id);
+                    self.dispatch_plugin_page_event(&target_id, &ev, payload);
+                } else {
+                    self.open_plugin_notice_page(&target_id);
+                }
+            }
+            NoticeActionTarget::OpenHistory {
+                flow_id,
+                search,
+                method,
+                status_class,
+            } => {
+                self.notices.panel_open = false;
+                if search.is_some() || method.is_some() || status_class.is_some() {
+                    self.apply_open_history_spec(OpenHistorySpec {
+                        search,
+                        method,
+                        status_class,
+                    });
+                } else {
+                    self.open_history_tab();
+                }
+                if let Some(id) = flow_id {
+                    self.select_history_row(id);
+                }
+            }
+            NoticeActionTarget::OpenPlugins { plugin_id } => {
                 self.notices.panel_open = false;
                 self.open_plugins_tab();
+                if let Some(pid) = plugin_id
+                    && let Some(found) = self
+                        .plugins
+                        .list
+                        .iter()
+                        .find(|p| p.manifest.id.eq_ignore_ascii_case(&pid))
+                        .map(|p| p.manifest.id.clone())
+                {
+                    self.plugins.selected_id = Some(found);
+                    self.refresh_selected_plugin_logs();
+                }
             }
             NoticeActionTarget::OpenProxy => {
                 self.notices.panel_open = false;
                 self.open_proxy_tab();
             }
+            NoticeActionTarget::OpenSite { rel_path } => {
+                self.notices.panel_open = false;
+                let Some(ws) = self.workspace.as_ref() else {
+                    self.status_message = Some("请先打开工作区".to_owned());
+                    return;
+                };
+                let site_dir = ws.site_dir();
+                let Some(raw) = rel_path.filter(|s| !s.trim().is_empty()) else {
+                    self.open_site_node_tab(site_dir);
+                    return;
+                };
+                let normalized = raw.trim().replace('\\', "/");
+                let trimmed = normalized
+                    .trim_start_matches('/')
+                    .strip_prefix(".floatsuite/site/")
+                    .or_else(|| normalized.trim_start_matches('/').strip_prefix("site/"))
+                    .unwrap_or(normalized.trim_start_matches('/'));
+                let ws_rel = if trimmed.is_empty() || trimmed == ".floatsuite/site" || trimmed == "site" {
+                    ".floatsuite/site".to_owned()
+                } else {
+                    format!(".floatsuite/site/{trimmed}")
+                };
+                match resolve_safe_workspace_file(&ws.root, &ws_rel) {
+                    Ok(full) => {
+                        if full.is_dir() {
+                            self.open_site_node_tab(full);
+                        } else if full.exists() {
+                            self.open_path(full);
+                        } else {
+                            self.open_site_node_tab(site_dir);
+                            self.status_message = Some(format!("站点路径不存在：{ws_rel}"));
+                        }
+                    }
+                    Err(err) => {
+                        self.status_message = Some(format!("通知打开站点被拒绝: {err}"));
+                    }
+                }
+            }
+            NoticeActionTarget::OpenFile { rel_path } => {
+                self.notices.panel_open = false;
+                let Some(ws) = self.workspace.as_ref() else {
+                    self.status_message = Some("请先打开工作区再打开文件".to_owned());
+                    return;
+                };
+                match resolve_safe_workspace_file(&ws.root, &rel_path) {
+                    Ok(full) => self.open_path(full),
+                    Err(err) => {
+                        self.status_message = Some(format!("通知打开文件被拒绝: {err}"));
+                    }
+                }
+            }
+            NoticeActionTarget::OpenDatabase { rel_path, table } => {
+                self.notices.panel_open = false;
+                if let Some(rp) = rel_path.filter(|s| !s.trim().is_empty()) {
+                    let Some(ws) = self.workspace.as_ref() else {
+                        self.status_message = Some("请先打开工作区".to_owned());
+                        return;
+                    };
+                    match resolve_safe_workspace_file(&ws.root, &rp) {
+                        Ok(full) if Self::is_sqlite_file_path(&full) => {
+                            self.open_database_tab(full.clone());
+                            if let Some(tbl) = table.filter(|t| !t.trim().is_empty())
+                                && let Some((&db_id, _)) =
+                                    self.databases.iter().find(|(_, st)| st.path == full)
+                            {
+                                self.select_database_table(db_id, tbl);
+                            }
+                        }
+                        Ok(_) => {
+                            self.status_message = Some(format!("目标文件不是 SQLite 数据库：{rp}"));
+                        }
+                        Err(err) => {
+                            self.status_message = Some(format!("通知打开数据库被拒绝: {err}"));
+                        }
+                    }
+                } else {
+                    self.apply_open_database_spec(OpenDatabaseSpec { table });
+                }
+            }
+            NoticeActionTarget::OpenAiChat {
+                tab_id,
+                chat_path,
+                session_gen,
+            } => {
+                self.notices.panel_open = false;
+                self.navigate_to_ai_chat_notice(tab_id, chat_path, session_gen);
+            }
             NoticeActionTarget::OpenSettings(sec) => {
                 self.notices.panel_open = false;
                 self.open_settings_tab(sec);
             }
+        }
+    }
+
+    fn navigate_to_ai_chat_notice(
+        &mut self,
+        tab_id: Option<u64>,
+        chat_path: Option<PathBuf>,
+        session_gen: u64,
+    ) {
+        // Resolve the latest known path for `session_gen` in case the chat file was saved/renamed
+        // after the notification was emitted.
+        let latest_path = if self.ai.session_gen == session_gen {
+            self.ai.active_chat_path.clone().or(chat_path)
+        } else if let Some(bg) = self
+            .ai
+            .background_sessions
+            .iter()
+            .find(|b| b.session_gen == session_gen)
+        {
+            bg.active_chat_path.clone().or(chat_path)
+        } else {
+            chat_path
+        };
+
+        // 1) Prefer an existing open `TabKind::AiChat` tab bound to this session/path.
+        let matched_tab_id = tab_id
+            .filter(|tid| {
+                self.ai_chat_tabs.contains_key(tid)
+                    && (self.ai_chat_tab_gens.get(tid).copied() == Some(session_gen)
+                        || latest_path.as_deref().is_some_and(|p| {
+                            self.ai_chat_tabs.get(tid).and_then(|o| o.as_deref()) == Some(p)
+                        }))
+            })
+            .or_else(|| {
+                self.ai_chat_tab_gens
+                    .iter()
+                    .find(|(tid, g)| **g == session_gen && self.ai_chat_tabs.contains_key(tid))
+                    .map(|(&tid, _)| tid)
+            })
+            .or_else(|| {
+                let p = latest_path.as_deref()?;
+                self.ai_chat_tabs
+                    .iter()
+                    .find(|(_, opt)| opt.as_deref() == Some(p))
+                    .map(|(&tid, _)| tid)
+            });
+
+        if let Some(tid) = matched_tab_id {
+            self.activate_tab(tid);
+            self.ai.scroll_to_bottom_requested = true;
+            self.ai.focus_input_requested = true;
+            return;
+        }
+
+        // 2) If this session is parked in `background_sessions` (e.g. its tab was closed while
+        //    still running), restore it and open a main tab for it.
+        if let Some(bg_idx) = self.find_parked_ai_session_by_gen(session_gen) {
+            self.restore_parked_ai_session(bg_idx);
+            self.promote_ai_to_main_tab();
+            return;
+        }
+
+        // 3) If it is the currently active session with no main tab (right sidebar session),
+        //    open and focus the right AI sidebar.
+        if self.ai.session_gen == session_gen && tab_id.is_none() {
+            self.ai_panel_visible = true;
+            self.ai.scroll_to_bottom_requested = true;
+            self.ai.focus_input_requested = true;
+            return;
+        }
+
+        // 4) Otherwise reopen its persisted `.chat` file in a main tab if available.
+        if let Some(p) = latest_path
+            && p.exists()
+        {
+            self.open_ai_chat_tab(Some(p));
+            return;
+        }
+
+        if self.ai.session_gen == session_gen {
+            self.promote_ai_to_main_tab();
+        } else {
+            self.open_ai_chat_tab(None);
+        }
+    }
+
+    fn ai_notice_route_for_request(&self, request_id: u64) -> Option<AiNoticeRoute> {
+        if request_id == self.ai.request_id {
+            let sgen = self.ai.session_gen;
+            let path = self.ai.active_chat_path.clone();
+            let tab_id = self
+                .ai_chat_tab_gens
+                .iter()
+                .find(|(tid, g)| **g == sgen && self.ai_chat_tabs.contains_key(tid))
+                .map(|(&tid, _)| tid)
+                .or_else(|| {
+                    let p = path.as_deref()?;
+                    self.ai_chat_tabs
+                        .iter()
+                        .find(|(_, opt)| opt.as_deref() == Some(p))
+                        .map(|(&tid, _)| tid)
+                });
+            let active_is_this_tab = tab_id.is_some() && self.active_tab_id == tab_id;
+            let active_is_other_ai_tab = self
+                .active_tab_id
+                .and_then(|id| self.tabs.iter().find(|t| t.id == id))
+                .is_some_and(|t| matches!(t.kind, TabKind::AiChat(cid) if Some(cid) != tab_id));
+            let is_visible = active_is_this_tab
+                || (tab_id.is_none() && self.ai_panel_visible && !active_is_other_ai_tab);
+            let title = tab_id
+                .and_then(|tid| self.tabs.iter().find(|t| t.id == tid))
+                .map(|t| t.title.clone())
+                .or_else(|| path.as_deref().map(title_from_chat_path))
+                .or_else(|| (!self.ai.messages.is_empty()).then(|| self.derive_ai_session_title()))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "AI 对话".to_owned());
+            return Some(AiNoticeRoute {
+                session_gen: sgen,
+                tab_id,
+                chat_path: path,
+                title,
+                is_visible,
+            });
+        }
+
+        let bg = self
+            .ai
+            .background_sessions
+            .iter()
+            .find(|b| b.request_id == request_id)?;
+        let sgen = bg.session_gen;
+        let path = bg.active_chat_path.clone();
+        let tab_id = self
+            .ai_chat_tab_gens
+            .iter()
+            .find(|(tid, g)| **g == sgen && self.ai_chat_tabs.contains_key(tid))
+            .map(|(&tid, _)| tid)
+            .or_else(|| {
+                let p = path.as_deref()?;
+                self.ai_chat_tabs
+                    .iter()
+                    .find(|(_, opt)| opt.as_deref() == Some(p))
+                    .map(|(&tid, _)| tid)
+            });
+        let title = tab_id
+            .and_then(|tid| self.tabs.iter().find(|t| t.id == tid))
+            .map(|t| t.title.clone())
+            .or_else(|| path.as_deref().map(title_from_chat_path))
+            .or_else(|| {
+                bg.messages
+                    .iter()
+                    .find(|m| m.role == AiRole::User && !m.content.trim().is_empty())
+                    .map(|m| m.content.lines().next().unwrap_or("").trim().chars().take(24).collect())
+            })
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "AI 对话".to_owned());
+        Some(AiNoticeRoute {
+            session_gen: sgen,
+            tab_id,
+            chat_path: path,
+            title,
+            is_visible: false,
+        })
+    }
+
+    fn summarize_ai_notice_body(raw: &str) -> String {
+        let collapsed: String = raw
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let trimmed = collapsed.trim();
+        let mut chars = trimmed.chars();
+        let snippet: String = chars.by_ref().take(96).collect();
+        if chars.next().is_some() {
+            format!("{snippet}…")
+        } else {
+            snippet
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_ai_chat_notice(
+        &mut self,
+        dedup_key: Option<String>,
+        session_gen: u64,
+        tab_id: Option<u64>,
+        chat_path: Option<PathBuf>,
+        title: String,
+        message: String,
+        tone: NoticeTone,
+        duration_ms: u64,
+        count_unread: bool,
+    ) {
+        self.push_notice_item(
+            dedup_key,
+            None,
+            None,
+            "AI 助手".to_owned(),
+            title,
+            message,
+            tone,
+            Some("AI".to_owned()),
+            None,
+            Vec::new(),
+            Some(NoticeActionTarget::OpenAiChat {
+                tab_id,
+                chat_path,
+                session_gen,
+            }),
+            false,
+            Some(duration_ms),
+            count_unread,
+        );
+    }
+
+    fn open_plugin_notice_page(&mut self, plugin_id: &str) {
+        let Some(info) = self
+            .plugins
+            .list
+            .iter()
+            .find(|p| p.manifest.id.eq_ignore_ascii_case(plugin_id))
+            .cloned()
+        else {
+            self.open_plugins_tab();
+            return;
+        };
+        let target_id = info.manifest.id.clone();
+        if let Some(bundle) = info
+            .bundle_dir
+            .clone()
+            .or_else(|| bundle_dir_for_entry(&info.path))
+            && info.has_render_hook
+        {
+            self.open_plugin_bundle_tab(bundle);
+            self.request_plugin_page_render(&target_id);
+        } else {
+            self.open_plugins_tab();
+            self.plugins.selected_id = Some(target_id);
+            self.refresh_selected_plugin_logs();
         }
     }
 
@@ -12081,6 +12667,7 @@ impl FloatSuiteApp {
                         badge: None,
                         count_unread: true,
                         actions: Vec::new(),
+                        on_click: None,
                     },
                 );
                 self.status_message = Some(message);
@@ -18000,8 +18587,9 @@ impl FloatSuiteApp {
                                 variant: PluginUiButtonVariant::Outline,
                                 dismiss_popup: true,
                                 remove_notice: false,
-                                target: NoticeActionTarget::OpenPlugins,
+                                target: NoticeActionTarget::OpenPlugins { plugin_id: None },
                             }],
+                            Some(NoticeActionTarget::OpenPlugins { plugin_id: None }),
                             false,
                             Some(7_000),
                             true,
@@ -18176,6 +18764,36 @@ impl FloatSuiteApp {
                         self.sync_workspace_files_changed(&paths);
                     }
                 }
+                BackendEvent::AiNoticeRequested {
+                    request_id,
+                    title,
+                    message,
+                    tone,
+                } => {
+                    if let Some(route) = self.ai_notice_route_for_request(request_id) {
+                        let parsed_tone = match tone.trim().to_ascii_lowercase().as_str() {
+                            "success" | "ok" => NoticeTone::Success,
+                            "warning" | "warn" => NoticeTone::Warning,
+                            "danger" | "error" => NoticeTone::Danger,
+                            _ => NoticeTone::Info,
+                        };
+                        let resolved_title = title
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(route.title);
+                        let body = Self::summarize_ai_notice_body(&message);
+                        self.push_ai_chat_notice(
+                            None,
+                            route.session_gen,
+                            route.tab_id,
+                            route.chat_path,
+                            resolved_title,
+                            body,
+                            parsed_tone,
+                            6_000,
+                            !route.is_visible,
+                        );
+                    }
+                }
                 BackendEvent::AiWriteApprovalRequested {
                     request_id,
                     request,
@@ -18207,6 +18825,7 @@ impl FloatSuiteApp {
                         let _ =
                             reply_tx.send(crate::ai_tools::AiWriteApprovalDecision::AllowSession);
                     } else {
+                        let approval_summary = request.action_summary.clone();
                         self.resolve_ai_write_approval(
                             crate::ai_tools::AiWriteApprovalDecision::Deny,
                         );
@@ -18216,6 +18835,21 @@ impl FloatSuiteApp {
                             reply_tx,
                         });
                         self.ai.write_approval_dialog_open_pending = true;
+                        if let Some(route) = self.ai_notice_route_for_request(request_id)
+                            && !route.is_visible
+                        {
+                            self.push_ai_chat_notice(
+                                Some(format!("ai-approval:{}", route.session_gen)),
+                                route.session_gen,
+                                route.tab_id,
+                                route.chat_path,
+                                format!("AI 等待授权 · {}", route.title),
+                                Self::summarize_ai_notice_body(&approval_summary),
+                                NoticeTone::Warning,
+                                8_000,
+                                true,
+                            );
+                        }
                     }
                 }
                 BackendEvent::AiSessionsLoaded {
@@ -18449,6 +19083,7 @@ impl FloatSuiteApp {
                     rounds_used,
                     result,
                 } => {
+                    let finish_route = self.ai_notice_route_for_request(request_id);
                     if request_id == self.ai.request_id {
                         self.ai.sending = false;
                         Self::finalize_incomplete_ai_tool_calls(&mut self.ai.messages);
@@ -18461,9 +19096,12 @@ impl FloatSuiteApp {
                             msg.thinking_secs = Some(started.elapsed().as_secs_f32());
                             msg.reasoning_expanded = false;
                         }
+                        let mut finish_notice: Option<(String, String, NoticeTone, bool)> = None;
                         match result {
                             Ok(()) => {
                                 let mut finished_cleanly = false;
+                                let mut has_tool_calls = false;
+                                let mut reply_excerpt = String::new();
                                 if let Some(msg) = self.ai.messages.last()
                                     && msg.role == AiRole::Assistant
                                 {
@@ -18479,6 +19117,8 @@ impl FloatSuiteApp {
                                     } else {
                                         self.ai.plugin_draft =
                                             extract_ai_plugin_draft(&msg.content);
+                                        has_tool_calls = !msg.tool_calls.is_empty();
+                                        reply_excerpt = Self::summarize_ai_notice_body(&msg.content);
                                         finished_cleanly = !cancelled;
                                     }
                                 }
@@ -18490,6 +19130,39 @@ impl FloatSuiteApp {
                                 };
                                 self.ai.truncated_by_length = !cancelled && truncated_by_length;
                                 self.persist_current_ai_session();
+                                if !cancelled
+                                    && let Some(ref route) = finish_route
+                                    && (!route.is_visible
+                                        || has_tool_calls
+                                        || self.ai.hit_tool_round_limit)
+                                {
+                                    let chat_title = &route.title;
+                                    let (title, body, tone) = if self.ai.hit_tool_round_limit {
+                                        (
+                                            format!("AI 已暂停 · {chat_title}"),
+                                            "已达到单轮工具调用上限，点击继续查看".to_owned(),
+                                            NoticeTone::Warning,
+                                        )
+                                    } else if let Some(err) = self.ai.last_error.as_deref() {
+                                        (
+                                            format!("AI 回复异常 · {chat_title}"),
+                                            Self::summarize_ai_notice_body(err),
+                                            NoticeTone::Danger,
+                                        )
+                                    } else {
+                                        let body = if reply_excerpt.is_empty() {
+                                            "任务已完成，点击查看回复".to_owned()
+                                        } else {
+                                            reply_excerpt
+                                        };
+                                        (
+                                            format!("AI 任务完成 · {chat_title}"),
+                                            body,
+                                            NoticeTone::Success,
+                                        )
+                                    };
+                                    finish_notice = Some((title, body, tone, !route.is_visible));
+                                }
                                 if finished_cleanly
                                     && !self.ai.hit_tool_round_limit
                                     && !self.ai.queued_prompts.is_empty()
@@ -18515,9 +19188,34 @@ impl FloatSuiteApp {
                                 self.ai.hit_tool_round_limit = false;
                                 self.ai.last_rounds_used = 0;
                                 self.ai.truncated_by_length = false;
+                                if !cancelled
+                                    && let Some(ref route) = finish_route
+                                {
+                                    finish_notice = Some((
+                                        format!("AI 回复异常 · {}", route.title),
+                                        Self::summarize_ai_notice_body(&err),
+                                        NoticeTone::Danger,
+                                        !route.is_visible,
+                                    ));
+                                }
                                 self.ai.last_error = Some(err);
                                 self.persist_current_ai_session();
                             }
+                        }
+                        if let Some((title, body, tone, count_unread)) = finish_notice
+                            && let Some(route) = finish_route
+                        {
+                            self.push_ai_chat_notice(
+                                Some(format!("ai-done:{}", route.session_gen)),
+                                route.session_gen,
+                                route.tab_id,
+                                route.chat_path,
+                                title,
+                                body,
+                                tone,
+                                if count_unread { 6_000 } else { 4_500 },
+                                count_unread,
+                            );
                         }
                     } else if let Some(bg_idx) = self
                         .ai
@@ -18525,6 +19223,7 @@ impl FloatSuiteApp {
                         .iter()
                         .position(|b| b.request_id == request_id)
                     {
+                        let mut finish_notice: Option<(String, String, NoticeTone)> = None;
                         if let Some(bg) = self.ai.background_sessions.get_mut(bg_idx) {
                             bg.sending = false;
                             Self::finalize_incomplete_ai_tool_calls(&mut bg.messages);
@@ -18539,6 +19238,7 @@ impl FloatSuiteApp {
                             }
                             match result {
                                 Ok(()) => {
+                                    let mut reply_excerpt = String::new();
                                     if let Some(msg) = bg.messages.last()
                                         && msg.role == AiRole::Assistant
                                     {
@@ -18554,6 +19254,8 @@ impl FloatSuiteApp {
                                         } else {
                                             bg.plugin_draft =
                                                 extract_ai_plugin_draft(&msg.content);
+                                            reply_excerpt =
+                                                Self::summarize_ai_notice_body(&msg.content);
                                         }
                                     }
                                     bg.hit_tool_round_limit =
@@ -18564,6 +19266,36 @@ impl FloatSuiteApp {
                                         0
                                     };
                                     bg.truncated_by_length = !cancelled && truncated_by_length;
+                                    if !cancelled
+                                        && let Some(ref route) = finish_route
+                                    {
+                                        let chat_title = &route.title;
+                                        let (title, body, tone) = if bg.hit_tool_round_limit {
+                                            (
+                                                format!("AI 已暂停 · {chat_title}"),
+                                                "已达到单轮工具调用上限，点击继续查看".to_owned(),
+                                                NoticeTone::Warning,
+                                            )
+                                        } else if let Some(err) = bg.last_error.as_deref() {
+                                            (
+                                                format!("AI 回复异常 · {chat_title}"),
+                                                Self::summarize_ai_notice_body(err),
+                                                NoticeTone::Danger,
+                                            )
+                                        } else {
+                                            let body = if reply_excerpt.is_empty() {
+                                                "后台 AI 任务已完成，点击查看回复".to_owned()
+                                            } else {
+                                                reply_excerpt
+                                            };
+                                            (
+                                                format!("AI 任务完成 · {chat_title}"),
+                                                body,
+                                                NoticeTone::Success,
+                                            )
+                                        };
+                                        finish_notice = Some((title, body, tone));
+                                    }
                                 }
                                 Err(err) => {
                                     if let Some(msg) = bg.messages.last()
@@ -18577,11 +19309,35 @@ impl FloatSuiteApp {
                                     bg.hit_tool_round_limit = false;
                                     bg.last_rounds_used = 0;
                                     bg.truncated_by_length = false;
+                                    if !cancelled
+                                        && let Some(ref route) = finish_route
+                                    {
+                                        finish_notice = Some((
+                                            format!("AI 回复异常 · {}", route.title),
+                                            Self::summarize_ai_notice_body(&err),
+                                            NoticeTone::Danger,
+                                        ));
+                                    }
                                     bg.last_error = Some(err);
                                 }
                             }
                         }
                         self.persist_parked_ai_session(bg_idx);
+                        if let Some((title, body, tone)) = finish_notice
+                            && let Some(route) = finish_route
+                        {
+                            self.push_ai_chat_notice(
+                                Some(format!("ai-done:{}", route.session_gen)),
+                                route.session_gen,
+                                route.tab_id,
+                                route.chat_path,
+                                title,
+                                body,
+                                tone,
+                                6_000,
+                                true,
+                            );
+                        }
                     }
                 }
                 BackendEvent::AiContextCompacted {
@@ -18930,8 +19686,9 @@ impl FloatSuiteApp {
                                     variant: PluginUiButtonVariant::Outline,
                                     dismiss_popup: true,
                                     remove_notice: false,
-                                    target: NoticeActionTarget::OpenPlugins,
+                                    target: NoticeActionTarget::OpenPlugins { plugin_id: None },
                                 }],
+                                Some(NoticeActionTarget::OpenPlugins { plugin_id: None }),
                                 false,
                                 Some(6_000),
                                 true,
@@ -19317,6 +20074,7 @@ impl FloatSuiteApp {
                             target: NoticeActionTarget::OpenSettings(SettingsSection::Proxy),
                         },
                     ],
+                    Some(NoticeActionTarget::OpenProxy),
                     false,
                     Some(8_000),
                     true,
@@ -21856,5 +22614,111 @@ mod tests {
         assert!(disk_doc.messages[1].tools_json.contains("tc-1"));
         assert!(disk_doc.messages[1].tools_json.contains("tc-2"));
         assert!(disk_doc.messages[1].tools_json.contains("已中断"));
+    }
+
+    #[test]
+    fn ai_task_completion_approval_and_notify_user_emit_notices_and_jump_to_exact_tab() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+
+        // Open Chat A, mark an in-flight request, then switch away to Proxy.
+        app.open_ai_chat_tab(None);
+        let chat_a_tid = app.active_tab_id.expect("chat A tab");
+        let chat_a_req = app.next_ai_request_id();
+        app.ai.messages.push(AiChatMessage {
+            id: 1,
+            role: AiRole::User,
+            content: "排查 Shiro 登录接口".to_owned(),
+            reasoning: String::new(),
+            thinking_secs: None,
+            reasoning_expanded: false,
+            context_label: None,
+            wire_content: "排查 Shiro 登录接口".to_owned(),
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            interrupted: false,
+            compacted_count: 0,
+            compact_expanded: false,
+            created_at: None,
+        });
+        app.ai.messages.push(AiChatMessage {
+            id: 2,
+            role: AiRole::Assistant,
+            content: "已确认 rememberMe 存在默认密钥".to_owned(),
+            reasoning: String::new(),
+            thinking_secs: None,
+            reasoning_expanded: false,
+            context_label: None,
+            wire_content: String::new(),
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            interrupted: false,
+            compacted_count: 0,
+            compact_expanded: false,
+            created_at: None,
+        });
+        app.ai.sending = true;
+
+        app.open_proxy_tab();
+        let proxy_tid = app.active_tab_id.expect("proxy tab");
+        assert_ne!(proxy_tid, chat_a_tid);
+
+        // 1) AI proactively emits `notify_user` while user is on Proxy -> clickable notice jumps to Chat A.
+        app.backend
+            .inject_event_for_test(BackendEvent::AiNoticeRequested {
+                request_id: chat_a_req,
+                title: Some("AI 阶段发现".to_owned()),
+                message: "命中疑似 Shiro 端点".to_owned(),
+                tone: "warning".to_owned(),
+            });
+        app.poll_backend();
+        let notice_id = app.notices.items[0].id;
+        assert_eq!(app.notices.items[0].title, "AI 阶段发现");
+        assert!(app.notices.items[0].unread);
+        app.click_notice(notice_id);
+        assert_eq!(
+            app.active_tab_id,
+            Some(chat_a_tid),
+            "clicking notify_user notice must jump straight to Chat A tab"
+        );
+
+        // 2) Open a second independent Chat B so Chat A is parked in `background_sessions`,
+        //    then finish Chat A in the background -> emits completion notice that jumps back to Chat A!
+        app.open_ai_chat_tab(None);
+        let chat_b_tid = app.active_tab_id.expect("chat B tab");
+        assert_ne!(chat_b_tid, chat_a_tid);
+        assert_eq!(app.ai.background_sessions.len(), 1);
+
+        app.backend
+            .inject_event_for_test(BackendEvent::AiChatFinished {
+                request_id: chat_a_req,
+                cancelled: false,
+                hit_tool_round_limit: false,
+                truncated_by_length: false,
+                rounds_used: 2,
+                result: Ok(()),
+            });
+        app.poll_backend();
+        let done_notice = app
+            .notices
+            .items
+            .iter()
+            .find(|n| n.title.starts_with("AI 任务完成"))
+            .expect("background AI completion notice");
+        assert!(done_notice.message.contains("rememberMe"));
+        let done_id = done_notice.id;
+        app.click_notice(done_id);
+        assert_eq!(
+            app.active_tab_id,
+            Some(chat_a_tid),
+            "clicking background AI completion notice must restore and activate Chat A tab"
+        );
+        assert!(!app.ai.sending);
+        assert!(
+            app.ai
+                .messages
+                .iter()
+                .any(|m| m.content.contains("rememberMe"))
+        );
     }
 }

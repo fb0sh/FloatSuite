@@ -35,7 +35,8 @@ use sha2::{Digest, Sha256, Sha512};
 use crate::runtime::LogSink;
 use crate::types::{
     NewRepeaterSpec, PLUGIN_BUNDLE_ENTRY_FILES, PluginBadgeSpec, PluginLogLevel,
-    PluginNoticeAction, PluginNoticePatch, PluginNoticeSpec, PluginUiButtonVariant, PluginUiTone,
+    PluginNoticeAction, PluginNoticePatch, PluginNoticeSpec, PluginNoticeTarget,
+    PluginUiButtonVariant, PluginUiTone,
     SendToTerminalSpec,
 };
 
@@ -1476,28 +1477,159 @@ pub(crate) fn install_host_api<'js>(
             "notify",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, message: String, tone: Opt<String>| -> Result<bool> {
+                move |ctx: Ctx<'js>,
+                      message: String,
+                      tone_or_opts: Opt<Value<'js>>,
+                      extra_opts: Opt<Value<'js>>|
+                      -> Result<bool> {
                     inv.ensure_not_render("floatsuite.notify")
                         .map_err(|e| throw_err(&ctx, e))?;
-                    let parsed_tone = match tone
-                        .0
-                        .as_deref()
-                        .unwrap_or("info")
-                        .trim()
-                        .to_ascii_lowercase()
-                        .as_str()
+                    let mut parsed_tone = PluginUiTone::Accent;
+                    let mut opts_val: Option<Value<'js>> = None;
+
+                    if let Some(second) = tone_or_opts.0
+                        && !second.is_undefined()
+                        && !second.is_null()
                     {
-                        "success" | "ok" => PluginUiTone::Success,
-                        "warning" | "warn" => PluginUiTone::Warning,
-                        "danger" | "error" => PluginUiTone::Danger,
-                        "accent" | "info" => PluginUiTone::Accent,
-                        _ => PluginUiTone::Default,
-                    };
-                    st.emit_host_event(PluginHostEvent::Notify {
-                        plugin_id: inv.get(),
-                        message,
-                        tone: parsed_tone,
-                    });
+                        if let Some(s) = second.as_string() {
+                            parsed_tone = parse_notice_tone_str(&s.to_string()?);
+                        } else if second.is_object() {
+                            opts_val = Some(second);
+                        }
+                    }
+                    if let Some(third) = extra_opts.0
+                        && !third.is_undefined()
+                        && !third.is_null()
+                    {
+                        opts_val = Some(third);
+                    }
+
+                    if let Some(ov) = opts_val {
+                        let mut spec = if let Some(obj) = ov.as_object() {
+                            let is_direct_target = obj
+                                .get::<_, Option<String>>("type")
+                                .ok()
+                                .flatten()
+                                .is_some()
+                                && obj
+                                    .get::<_, Option<String>>("message")
+                                    .ok()
+                                    .flatten()
+                                    .is_none()
+                                && obj
+                                    .get::<_, Option<String>>("title")
+                                    .ok()
+                                    .flatten()
+                                    .is_none();
+                            if is_direct_target {
+                                let on_click = parse_js_notice_target(&ctx, ov)?;
+                                PluginNoticeSpec {
+                                    key: None,
+                                    title: None,
+                                    message: message.clone(),
+                                    tone: parsed_tone,
+                                    sticky: false,
+                                    duration_ms: None,
+                                    progress: None,
+                                    badge: None,
+                                    count_unread: true,
+                                    actions: Vec::new(),
+                                    on_click,
+                                }
+                            } else {
+                                let title = obj
+                                    .get::<_, Option<String>>("title")
+                                    .ok()
+                                    .flatten()
+                                    .map(|s| s.trim().to_owned())
+                                    .filter(|s| !s.is_empty());
+                                let key = obj
+                                    .get::<_, Option<String>>("key")
+                                    .ok()
+                                    .flatten()
+                                    .map(|s| s.trim().to_owned())
+                                    .filter(|s| !s.is_empty());
+                                let tone = obj
+                                    .get::<_, Option<String>>("tone")
+                                    .ok()
+                                    .flatten()
+                                    .as_deref()
+                                    .map(parse_notice_tone_str)
+                                    .unwrap_or(parsed_tone);
+                                let sticky = obj
+                                    .get::<_, Option<bool>>("sticky")
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or(false);
+                                let duration_ms = obj
+                                    .get::<_, Option<f64>>("durationMs")
+                                    .ok()
+                                    .flatten()
+                                    .filter(|v| v.is_finite() && *v > 0.0)
+                                    .map(|v| (v as u64).clamp(1_500, 30_000));
+                                let badge = obj
+                                    .get::<_, Option<String>>("badge")
+                                    .ok()
+                                    .flatten()
+                                    .map(|s| s.trim().to_owned())
+                                    .filter(|s| !s.is_empty());
+                                let count_unread = obj
+                                    .get::<_, Option<bool>>("countUnread")
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or(true);
+                                let actions = match obj.get::<_, Value>("actions") {
+                                    Ok(av) if !av.is_undefined() && !av.is_null() => {
+                                        parse_notice_actions(&ctx, av)?
+                                    }
+                                    _ => Vec::new(),
+                                };
+                                let on_click = parse_js_notice_target_from_obj(&ctx, obj)?;
+                                PluginNoticeSpec {
+                                    key,
+                                    title,
+                                    message: message.clone(),
+                                    tone,
+                                    sticky,
+                                    duration_ms,
+                                    progress: None,
+                                    badge,
+                                    count_unread,
+                                    actions,
+                                    on_click,
+                                }
+                            }
+                        } else {
+                            let on_click = parse_js_notice_target(&ctx, ov)?;
+                            PluginNoticeSpec {
+                                key: None,
+                                title: None,
+                                message: message.clone(),
+                                tone: parsed_tone,
+                                sticky: false,
+                                duration_ms: None,
+                                progress: None,
+                                badge: None,
+                                count_unread: true,
+                                actions: Vec::new(),
+                                on_click,
+                            }
+                        };
+                        if spec.key.is_none() {
+                            let seq = AUTO_NOTICE_KEY_SEQ.fetch_add(1, Ordering::Relaxed);
+                            spec.key = Some(format!("n-{seq}"));
+                        }
+                        st.emit_host_event(PluginHostEvent::NoticePush {
+                            plugin_id: inv.get(),
+                            spec,
+                        });
+                    } else {
+                        st.emit_host_event(PluginHostEvent::Notify {
+                            plugin_id: inv.get(),
+                            message,
+                            tone: parsed_tone,
+                        });
+                    }
                     Ok(true)
                 },
             )?,
@@ -1606,6 +1738,200 @@ fn parse_notice_button_variant(raw: &str) -> PluginUiButtonVariant {
     }
 }
 
+fn parse_json_payload<'js>(ctx: &Ctx<'js>, obj: &Object<'js>, key: &str) -> Result<serde_json::Value> {
+    if let Ok(pv) = obj.get::<_, Value>(key)
+        && !pv.is_undefined()
+        && !pv.is_null()
+        && let Some(json_str) = ctx.json_stringify(pv)?
+        && let Ok(text) = json_str.to_string()
+    {
+        Ok(serde_json::from_str(&text).unwrap_or(serde_json::Value::Null))
+    } else {
+        Ok(serde_json::Value::Null)
+    }
+}
+
+fn parse_js_notice_target<'js>(
+    ctx: &Ctx<'js>,
+    val: Value<'js>,
+) -> Result<Option<PluginNoticeTarget>> {
+    if val.is_undefined() || val.is_null() {
+        return Ok(None);
+    }
+    if let Some(b) = val.as_bool() {
+        return Ok(if b {
+            Some(PluginNoticeTarget::Plugin {
+                plugin_id: None,
+                event: None,
+                payload: serde_json::Value::Null,
+            })
+        } else {
+            Some(PluginNoticeTarget::None)
+        });
+    }
+    if let Some(s) = val.as_string() {
+        let raw = s.to_string()?;
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(sec) = lower.strip_prefix("settings:") {
+            let section = sec.trim().to_owned();
+            return Ok(Some(PluginNoticeTarget::Settings {
+                section: (!section.is_empty()).then_some(section),
+            }));
+        }
+        return Ok(match lower.as_str() {
+            "none" | "off" | "false" => Some(PluginNoticeTarget::None),
+            "plugin" | "self" | "page" => Some(PluginNoticeTarget::Plugin {
+                plugin_id: None,
+                event: None,
+                payload: serde_json::Value::Null,
+            }),
+            "history" => Some(PluginNoticeTarget::History {
+                id: None,
+                search: None,
+                method: None,
+                status_class: None,
+            }),
+            "proxy" => Some(PluginNoticeTarget::Proxy),
+            "plugins" => Some(PluginNoticeTarget::Plugins { plugin_id: None }),
+            "site" => Some(PluginNoticeTarget::Site { path: None }),
+            "database" | "db" => Some(PluginNoticeTarget::Database {
+                path: None,
+                table: None,
+            }),
+            "settings" => Some(PluginNoticeTarget::Settings { section: None }),
+            _ => None,
+        });
+    }
+    let Some(obj) = val.into_object() else {
+        return Ok(None);
+    };
+    let explicit_kind = obj
+        .get::<_, Option<String>>("type")
+        .ok()
+        .flatten()
+        .or_else(|| obj.get::<_, Option<String>>("kind").ok().flatten())
+        .or_else(|| obj.get::<_, Option<String>>("page").ok().flatten())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let str_field = |names: &[&str]| -> Option<String> {
+        for &k in names {
+            if let Ok(Some(v)) = obj.get::<_, Option<String>>(k) {
+                let t = v.trim();
+                if !t.is_empty() {
+                    return Some(t.to_owned());
+                }
+            }
+        }
+        None
+    };
+    let i64_field = |names: &[&str]| -> Option<i64> {
+        for &k in names {
+            if let Ok(Some(v)) = obj.get::<_, Option<f64>>(k)
+                && v.is_finite()
+                && v >= 1.0
+            {
+                return Some(v as i64);
+            }
+        }
+        None
+    };
+
+    let inferred_kind = explicit_kind.or_else(|| {
+        if i64_field(&["historyId", "flowId"]).is_some() {
+            Some("history".to_owned())
+        } else if str_field(&["pluginId"]).is_some()
+            || str_field(&["event", "eventId"]).is_some()
+        {
+            Some("plugin".to_owned())
+        } else if str_field(&["actionId"]).is_some() {
+            Some("event".to_owned())
+        } else if str_field(&["path", "relativePath"]).is_some() {
+            Some("file".to_owned())
+        } else if str_field(&["table"]).is_some() {
+            Some("database".to_owned())
+        } else if str_field(&["section"]).is_some() {
+            Some("settings".to_owned())
+        } else {
+            None
+        }
+    });
+
+    let Some(kind) = inferred_kind else {
+        return Ok(None);
+    };
+
+    let payload = parse_json_payload(ctx, &obj, "payload")?;
+
+    let target = match kind.as_str() {
+        "none" | "off" => PluginNoticeTarget::None,
+        "plugin" | "self" | "page" => PluginNoticeTarget::Plugin {
+            plugin_id: str_field(&["pluginId", "plugin"]),
+            event: str_field(&["event", "eventId"]),
+            payload,
+        },
+        "history" => PluginNoticeTarget::History {
+            id: i64_field(&["id", "flowId", "historyId"]),
+            search: str_field(&["search", "query"]),
+            method: str_field(&["method"]),
+            status_class: str_field(&["statusClass", "status"]),
+        },
+        "proxy" => PluginNoticeTarget::Proxy,
+        "plugins" => PluginNoticeTarget::Plugins {
+            plugin_id: str_field(&["pluginId", "id"]),
+        },
+        "site" => PluginNoticeTarget::Site {
+            path: str_field(&["path", "relativePath"]),
+        },
+        "file" => {
+            let Some(path) = str_field(&["path", "relativePath"]) else {
+                return Ok(None);
+            };
+            PluginNoticeTarget::File { path }
+        }
+        "database" | "db" => PluginNoticeTarget::Database {
+            path: str_field(&["path", "relativePath"]),
+            table: str_field(&["table"]),
+        },
+        "settings" => PluginNoticeTarget::Settings {
+            section: str_field(&["section"]),
+        },
+        "event" => {
+            let Some(action_id) = str_field(&["actionId", "id", "event"]) else {
+                return Ok(None);
+            };
+            let open_page = obj
+                .get::<_, Option<bool>>("openPage")
+                .ok()
+                .flatten()
+                .unwrap_or(false);
+            PluginNoticeTarget::Event {
+                action_id,
+                payload,
+                open_page,
+            }
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(target))
+}
+
+fn parse_js_notice_target_from_obj<'js>(
+    ctx: &Ctx<'js>,
+    obj: &Object<'js>,
+) -> Result<Option<PluginNoticeTarget>> {
+    for key in ["onClick", "target", "navigate"] {
+        if let Ok(v) = obj.get::<_, Value>(key)
+            && !v.is_undefined()
+            && !v.is_null()
+        {
+            return parse_js_notice_target(ctx, v);
+        }
+    }
+    Ok(None)
+}
+
 fn parse_notice_actions<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> Result<Vec<PluginNoticeAction>> {
     let Some(arr) = val.into_array() else {
         return Ok(Vec::new());
@@ -1617,13 +1943,6 @@ fn parse_notice_actions<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> Result<Vec<Plug
         }
         let Ok(v) = item else { continue };
         let Some(obj) = v.into_object() else { continue };
-        let id = obj
-            .get::<_, Option<String>>("id")
-            .ok()
-            .flatten()
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
         let label = obj
             .get::<_, Option<String>>("label")
             .ok()
@@ -1631,9 +1950,22 @@ fn parse_notice_actions<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> Result<Vec<Plug
             .unwrap_or_default()
             .trim()
             .to_owned();
-        if id.is_empty() || label.is_empty() {
+        let target = parse_js_notice_target_from_obj(ctx, &obj)?;
+        let raw_id = obj
+            .get::<_, Option<String>>("id")
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if label.is_empty() || (raw_id.is_empty() && target.is_none()) {
             continue;
         }
+        let id = if raw_id.is_empty() {
+            format!("act-{}", actions.len())
+        } else {
+            raw_id
+        };
         let variant = obj
             .get::<_, Option<String>>("variant")
             .ok()
@@ -1651,16 +1983,7 @@ fn parse_notice_actions<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> Result<Vec<Plug
             .ok()
             .flatten()
             .unwrap_or(false);
-        let payload = if let Ok(pv) = obj.get::<_, Value>("payload")
-            && !pv.is_undefined()
-            && !pv.is_null()
-            && let Some(json_str) = ctx.json_stringify(pv)?
-            && let Ok(text) = json_str.to_string()
-        {
-            serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)
-        } else {
-            serde_json::Value::Null
-        };
+        let payload = parse_json_payload(ctx, &obj, "payload")?;
         actions.push(PluginNoticeAction {
             id,
             label,
@@ -1668,6 +1991,7 @@ fn parse_notice_actions<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> Result<Vec<Plug
             payload,
             dismiss,
             remove,
+            target,
         });
     }
     Ok(actions)
@@ -1696,6 +2020,7 @@ pub(crate) fn parse_js_notice_spec<'js>(
             badge: None,
             count_unread: true,
             actions: Vec::new(),
+            on_click: None,
         }));
     }
     let Some(obj) = val.into_object() else {
@@ -1763,6 +2088,7 @@ pub(crate) fn parse_js_notice_spec<'js>(
         Ok(av) if !av.is_undefined() && !av.is_null() => parse_notice_actions(ctx, av)?,
         _ => Vec::new(),
     };
+    let on_click = parse_js_notice_target_from_obj(ctx, &obj)?;
     Ok(Some(PluginNoticeSpec {
         key,
         title,
@@ -1774,6 +2100,7 @@ pub(crate) fn parse_js_notice_spec<'js>(
         badge,
         count_unread,
         actions,
+        on_click,
     }))
 }
 
@@ -1856,6 +2183,24 @@ fn parse_js_notice_patch<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> Result<PluginN
         }
         _ => None,
     };
+    let mut clear_on_click = obj
+        .get::<_, Option<bool>>("clearOnClick")
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+    let mut on_click = None;
+    for key in ["onClick", "target", "navigate"] {
+        if let Ok(v) = obj.get::<_, Value>(key)
+            && !v.is_undefined()
+        {
+            if v.is_null() {
+                clear_on_click = true;
+            } else {
+                on_click = parse_js_notice_target(ctx, v)?;
+            }
+            break;
+        }
+    }
     let reopen_popup = obj
         .get::<_, Option<bool>>("reopenPopup")
         .ok()
@@ -1872,6 +2217,8 @@ fn parse_js_notice_patch<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> Result<PluginN
         badge,
         clear_badge,
         actions,
+        on_click,
+        clear_on_click,
         reopen_popup,
     })
 }
@@ -4808,6 +5155,107 @@ mod tests {
             e,
             PluginHostEvent::SetBadge { plugin_id, badge: None }
                 if plugin_id == "shiro-detect"
+        )));
+    }
+
+    #[test]
+    fn fs_notice_and_notify_parse_onclick_navigation_targets() {
+        let rt = rquickjs::Runtime::new().expect("rt");
+        let ctx = rquickjs::Context::full(&rt).expect("ctx");
+        let inv = ActiveInvocationContext::default();
+        inv.set("vuln-scan");
+        inv.set_hook_phase(HookKind::Event, 1_000);
+
+        let state = PluginStateStore::default();
+        let events: Arc<Mutex<Vec<PluginHostEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_sink = Arc::clone(&events);
+        state.set_host_event_sink(Some(Arc::new(move |ev| {
+            events_sink.lock().expect("lock").push(ev);
+        })));
+
+        let sink: LogSink = Arc::new(|_, _, _| {});
+        ctx.with(|c| {
+            install_host_api(&c, inv.clone(), sink.clone(), state.clone()).expect("install");
+            c.eval::<(), _>(
+                r#"(function() {
+                    fs.notice.push({
+                        key: "k-plugin",
+                        title: "漏洞发现",
+                        message: "Shiro rememberMe",
+                        onClick: { type: "plugin", event: "focus-finding", payload: { id: "f-1" } },
+                        actions: [
+                            { label: "看流量", target: { type: "history", id: 42, search: "login" } }
+                        ]
+                    });
+                    fs.notice.update("k-plugin", {
+                        onClick: { type: "file", path: ".floatsuite/requests/001.http" }
+                    });
+                    fs.notice.update("k-plugin", { onClick: null });
+                    fs.notice.push({
+                        key: "k-none",
+                        message: "不可点击",
+                        onClick: false
+                    });
+                    fs.notify("直达代理", "warning", { onClick: "proxy" });
+                    fs.notify("直达设置", "info", { type: "settings", section: "ai" });
+                })()"#,
+            )
+            .expect("eval notice targets");
+        });
+
+        let emitted = events.lock().expect("lock");
+        assert!(emitted.iter().any(|e| matches!(
+            e,
+            PluginHostEvent::NoticePush { plugin_id, spec }
+                if plugin_id == "vuln-scan"
+                    && spec.key.as_deref() == Some("k-plugin")
+                    && matches!(
+                        &spec.on_click,
+                        Some(PluginNoticeTarget::Plugin { plugin_id: None, event: Some(ev), payload })
+                            if ev == "focus-finding" && payload["id"] == "f-1"
+                    )
+                    && spec.actions.len() == 1
+                    && matches!(
+                        &spec.actions[0].target,
+                        Some(PluginNoticeTarget::History { id: Some(42), search: Some(s), .. })
+                            if s == "login"
+                    )
+        )));
+        assert!(emitted.iter().any(|e| matches!(
+            e,
+            PluginHostEvent::NoticeUpdate { key, patch, .. }
+                if key == "k-plugin"
+                    && matches!(
+                        &patch.on_click,
+                        Some(PluginNoticeTarget::File { path }) if path == ".floatsuite/requests/001.http"
+                    )
+        )));
+        assert!(emitted.iter().any(|e| matches!(
+            e,
+            PluginHostEvent::NoticeUpdate { key, patch, .. }
+                if key == "k-plugin" && patch.clear_on_click
+        )));
+        assert!(emitted.iter().any(|e| matches!(
+            e,
+            PluginHostEvent::NoticePush { spec, .. }
+                if spec.key.as_deref() == Some("k-none")
+                    && matches!(spec.on_click, Some(PluginNoticeTarget::None))
+        )));
+        assert!(emitted.iter().any(|e| matches!(
+            e,
+            PluginHostEvent::NoticePush { spec, .. }
+                if spec.message == "直达代理"
+                    && spec.tone == PluginUiTone::Warning
+                    && matches!(spec.on_click, Some(PluginNoticeTarget::Proxy))
+        )));
+        assert!(emitted.iter().any(|e| matches!(
+            e,
+            PluginHostEvent::NoticePush { spec, .. }
+                if spec.message == "直达设置"
+                    && matches!(
+                        &spec.on_click,
+                        Some(PluginNoticeTarget::Settings { section: Some(sec) }) if sec == "ai"
+                    )
         )));
     }
 

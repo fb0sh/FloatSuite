@@ -2,7 +2,7 @@
 
 # FloatSuite AI 助手工具与插件开发闭环指南
 
-## 1. 工作区内置工具（8 个）
+## 1. 工作区内置工具（9 个）
 
 所有工具均受工作区沙箱保护，严禁逃逸工作区或覆写 `history.flow` / `stream.proxy` / `chat/` / `config/`：
 
@@ -14,6 +14,7 @@
 6. **`write_file(path, content, overwrite?)`**：新建或覆写文件（自动创建父目录并触发插件热重载）。
 7. **`check_plugin(path, test_request?, test_response?, test_event?, test_task?)`**：在独立隔离的 QuickJS + 临时 `.floatsuite/data/` 沙箱中编译并 dry-run `.plugin/` 目录包（支持传目录、入口或包内任意子模块路径），校验语法、`package.json` / `manifest`、`render(ctx)` 页面 Schema（报错附出错列附近 JSON 片段），以及模拟流量/事件/`test_task`（自动同步试跑被 `spawn` 的 `onTask`）写入后的 `render(ctx)` 复测；报告显式列出 `unreached_hooks` 与捕获的 `logs`（零副作用，不污染磁盘）。
 8. **`get_plugin_diagnostics(plugin?)`**：读取工作台已加载插件的实时状态、命中次数、编译/渲染错误及最近 `floatsuite.log` 日志。
+9. **`notify_user(message, title?, tone?)`**：向工作台右下角通知中心发送一条提示/进展/告警消息（所有权限模式下均可用）；用户点击该通知卡片后会直接跳回发起此通知的 AI 对话标签页。
 
 ---
 

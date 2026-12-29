@@ -978,59 +978,93 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                             let show_floatsuite_below =
                                 !app.floatsuite_tree.is_empty() && !floatsuite_is_pinned;
 
-                            if show_floatsuite_below {
-                                let fs_nodes = &app.floatsuite_tree;
-                                ui.key("floatsuite_meta_tree", |ui| {
-                                    ui.tree(&mut app.tree_selected)
-                                        .selection(&mut app.tree_selection)
-                                        .expanded(&mut app.tree_expanded)
-                                        .children(|tree| {
-                                            render_tree_nodes(
-                                                tree,
-                                                fs_nodes,
-                                                &ctx,
-                                                0,
-                                                &mut action,
-                                                &mut pending_badges,
-                                                &mut menu_open,
-                                                &mut inline_slot,
-                                            );
-                                        });
-                                });
-                            }
-
                             let new_in_ws_root = inline_slot.as_ref().is_some_and(|slot| {
                                 !slot.rendered
                                     && ws_root.is_some_and(|r| slot.matches_new_in(r, false))
                             });
-                            if (!app.file_tree.is_empty() || new_in_ws_root)
-                                && show_floatsuite_below
-                            {
-                                ui.separator();
-                            }
-                            if new_in_ws_root
-                                && let Some(slot) = inline_slot.as_mut()
-                            {
-                                render_inline_tree_row(ui, 0, slot, ws_history_db);
-                                slot.rendered = true;
-                            }
-                            if !app.file_tree.is_empty() {
+                            if new_in_ws_root {
+                                // Keep `.floatsuite` strictly at absolute #1 even while an
+                                // inline new-file input is open in workspace root.
+                                ui.column().w_fill().children(|ui| {
+                                    if show_floatsuite_below {
+                                        let fs_nodes = &app.floatsuite_tree;
+                                        ui.key("floatsuite_meta_tree", |ui| {
+                                            ui.tree(&mut app.tree_selected)
+                                                .selection(&mut app.tree_selection)
+                                                .expanded(&mut app.tree_expanded)
+                                                .children(|tree| {
+                                                    render_tree_nodes(
+                                                        tree,
+                                                        fs_nodes,
+                                                        &ctx,
+                                                        0,
+                                                        &mut action,
+                                                        &mut pending_badges,
+                                                        &mut menu_open,
+                                                        &mut inline_slot,
+                                                    );
+                                                });
+                                        });
+                                    }
+                                    if let Some(slot) = inline_slot.as_mut() {
+                                        render_inline_tree_row(ui, 0, slot, ws_history_db);
+                                        slot.rendered = true;
+                                    }
+                                    if !app.file_tree.is_empty() {
+                                        let nodes = &app.file_tree;
+                                        ui.key("project_files_tree", |ui| {
+                                            ui.tree(&mut app.tree_selected)
+                                                .selection(&mut app.tree_selection)
+                                                .expanded(&mut app.tree_expanded)
+                                                .children(|tree| {
+                                                    render_tree_nodes(
+                                                        tree,
+                                                        nodes,
+                                                        &ctx,
+                                                        0,
+                                                        &mut action,
+                                                        &mut pending_badges,
+                                                        &mut menu_open,
+                                                        &mut inline_slot,
+                                                    );
+                                                });
+                                        });
+                                    }
+                                });
+                            } else if show_floatsuite_below || !app.file_tree.is_empty() {
+                                let fs_nodes = &app.floatsuite_tree;
                                 let nodes = &app.file_tree;
                                 ui.key("project_files_tree", |ui| {
                                     ui.tree(&mut app.tree_selected)
                                         .selection(&mut app.tree_selection)
                                         .expanded(&mut app.tree_expanded)
                                         .children(|tree| {
-                                            render_tree_nodes(
-                                                tree,
-                                                nodes,
-                                                &ctx,
-                                                0,
-                                                &mut action,
-                                                &mut pending_badges,
-                                                &mut menu_open,
-                                                &mut inline_slot,
-                                            );
+                                            // `.floatsuite` lives inside the unified workspace
+                                            // file tree at absolute position #1 (no divider).
+                                            if show_floatsuite_below {
+                                                render_tree_nodes(
+                                                    tree,
+                                                    fs_nodes,
+                                                    &ctx,
+                                                    0,
+                                                    &mut action,
+                                                    &mut pending_badges,
+                                                    &mut menu_open,
+                                                    &mut inline_slot,
+                                                );
+                                            }
+                                            if !nodes.is_empty() {
+                                                render_tree_nodes(
+                                                    tree,
+                                                    nodes,
+                                                    &ctx,
+                                                    0,
+                                                    &mut action,
+                                                    &mut pending_badges,
+                                                    &mut menu_open,
+                                                    &mut inline_slot,
+                                                );
+                                            }
                                         });
                                 });
                             }

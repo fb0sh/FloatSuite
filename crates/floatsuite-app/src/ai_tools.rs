@@ -94,6 +94,18 @@ impl AiPermissionMode {
     }
 }
 
+/// Structured notification emitted by the AI agent via the `notify_user` tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiToolNotice {
+    pub title: Option<String>,
+    pub message: String,
+    pub tone: String,
+}
+
+/// Callback invoked by `notify_user` to emit a clickable workbench notification linked to the
+/// originating AI chat session/tab.
+pub type AiNoticeSink = Arc<dyn Fn(AiToolNotice) + Send + Sync>;
+
 /// Workspace context snapshot passed into an AI agent turn.
 #[derive(Clone, Default)]
 pub struct AiWorkspaceContext {
@@ -107,6 +119,8 @@ pub struct AiWorkspaceContext {
     pub plugin_render_errors: HashMap<String, String>,
     /// Confirmation gate for writes targeting `~/.floatsuite/plugins/` (default `None` = deny).
     pub global_write_approver: Option<AiWriteApprover>,
+    /// Optional sink for `notify_user` tool calls emitted by the AI agent.
+    pub notice_sink: Option<AiNoticeSink>,
     /// Whether the active workspace is trusted for AI file write/edit operations (fail-closed `false`).
     pub allow_workspace_writes: bool,
     /// Active AI tool permission mode (`ReadOnly`, `WorkspaceWrite` [default], or `FullAccess`).
@@ -122,6 +136,7 @@ impl fmt::Debug for AiWorkspaceContext {
             .field("has_plugin_manager", &self.plugin_manager.is_some())
             .field("plugin_render_errors", &self.plugin_render_errors)
             .field("has_global_write_approver", &self.global_write_approver.is_some())
+            .field("has_notice_sink", &self.notice_sink.is_some())
             .field("allow_workspace_writes", &self.allow_workspace_writes)
             .field("permission_mode", &self.permission_mode)
             .finish()
@@ -415,6 +430,33 @@ pub fn tool_definitions_json() -> serde_json::Value {
                     "additionalProperties": false
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "notify_user",
+                "description": "向工作台右下角通知中心发送一条提示/进展/告警消息。用户点击该通知卡片后会直接跳转回当前 AI 对话标签页。适用于长任务阶段汇报、重要发现提醒或需要用户关注的结论。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "message": {
+                            "type": "string",
+                            "description": "通知正文内容（简洁明了，建议 1–2 句）"
+                        },
+                        "title": {
+                            "type": "string",
+                            "description": "可选短标题（省略时默认使用当前 AI 对话标题）"
+                        },
+                        "tone": {
+                            "type": "string",
+                            "enum": ["info", "success", "warning", "danger"],
+                            "description": "通知语义色调，默认 info"
+                        }
+                    },
+                    "required": ["message"],
+                    "additionalProperties": false
+                }
+            }
         }
     ])
 }
@@ -463,6 +505,28 @@ pub fn summarize_tool_call(name: &str, args_json: &str) -> String {
             match target {
                 Some(t) => format!("读取插件诊断 {t}"),
                 None => "读取全部插件运行诊断".to_owned(),
+            }
+        }
+        "notify_user" => {
+            let title = args
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let msg = args
+                .get("message")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let label = title.unwrap_or(msg);
+            if label.is_empty() {
+                "发送工作台通知".to_owned()
+            } else {
+                let mut end = label.len().min(36);
+                while end > 0 && !label.is_char_boundary(end) {
+                    end -= 1;
+                }
+                format!("发送通知 · {}", &label[..end])
             }
         }
         other => {
@@ -590,6 +654,7 @@ pub fn execute_tool(
         ),
         "check_plugin" => tool_check_plugin(ctx, &args, summary),
         "get_plugin_diagnostics" => tool_get_plugin_diagnostics(ctx, &args, summary),
+        "notify_user" => tool_notify_user(ctx, &args, summary),
         other => AiToolOutcome {
             ok: false,
             summary,
@@ -599,6 +664,60 @@ pub fn execute_tool(
         },
     };
     cap_tool_result(outcome)
+}
+
+fn tool_notify_user(
+    ctx: &AiWorkspaceContext,
+    args: &serde_json::Value,
+    summary: String,
+) -> AiToolOutcome {
+    let message = args
+        .get("message")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    if message.is_empty() {
+        return AiToolOutcome {
+            ok: false,
+            summary,
+            output_preview: "缺少 message".to_owned(),
+            tool_result: "Error: notify_user requires a non-empty 'message' string.".to_owned(),
+            mutated_path: None,
+        };
+    }
+    let title = args
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let tone = args
+        .get("tone")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "info" | "success" | "warning" | "danger"))
+        .unwrap_or_else(|| "info".to_owned());
+    if let Some(sink) = ctx.notice_sink.as_ref() {
+        sink(AiToolNotice {
+            title: title.clone(),
+            message: message.clone(),
+            tone: tone.clone(),
+        });
+    }
+    AiToolOutcome {
+        ok: true,
+        summary,
+        output_preview: "已发送工作台通知".to_owned(),
+        tool_result: serde_json::json!({
+            "sent": true,
+            "title": title,
+            "message": message,
+            "tone": tone,
+        })
+        .to_string(),
+        mutated_path: None,
+    }
 }
 
 fn should_skip_dir(name: &str) -> bool {
@@ -3021,6 +3140,7 @@ mod tests {
             global_write_approver: None,
             allow_workspace_writes: true,
             permission_mode: AiPermissionMode::WorkspaceWrite,
+            notice_sink: None,
         };
 
         // 1) list_files & read_file & search_files & get_active_context
@@ -3134,6 +3254,7 @@ export function render() {
             global_write_approver: None,
             allow_workspace_writes: true,
             permission_mode: AiPermissionMode::WorkspaceWrite,
+            notice_sink: None,
         };
 
         // 0) Legacy single-file .plugin is explicitly rejected
@@ -3197,6 +3318,7 @@ export function render() {
             global_write_approver: None,
             allow_workspace_writes: true,
             permission_mode: AiPermissionMode::WorkspaceWrite,
+            notice_sink: None,
         };
 
         let doc = execute_tool(
@@ -3243,6 +3365,7 @@ export function render() {
             global_write_approver: None,
             allow_workspace_writes: true,
             permission_mode: AiPermissionMode::WorkspaceWrite,
+            notice_sink: None,
         };
 
         // 0) Default (no approver) MUST deny writes to `~/.floatsuite/plugins/`!
@@ -3465,6 +3588,7 @@ export function render() {
             global_write_approver: Some(Arc::new(|_| AiWriteApprovalDecision::Deny)),
             allow_workspace_writes: true,
             permission_mode: AiPermissionMode::WorkspaceWrite,
+            notice_sink: None,
         };
         let denied_mkdir = execute_tool(
             &ctx_home_denied,
@@ -3501,6 +3625,7 @@ export function render() {
             global_write_approver: Some(Arc::new(|_| AiWriteApprovalDecision::Deny)),
             allow_workspace_writes: true,
             permission_mode: AiPermissionMode::WorkspaceWrite,
+            notice_sink: None,
         };
         assert!(
             !execute_tool(
@@ -3562,6 +3687,7 @@ export function render() {
             })),
             allow_workspace_writes: true,
             permission_mode: AiPermissionMode::WorkspaceWrite,
+            notice_sink: None,
         };
         let raced = execute_tool(
             &ctx_race,
@@ -3589,6 +3715,7 @@ export function render() {
             global_write_approver: None,
             allow_workspace_writes: false,
             permission_mode: AiPermissionMode::WorkspaceWrite,
+            notice_sink: None,
         };
         assert!(execute_tool(&ctx_untrusted, "read_file", r#"{"path": "note.txt"}"#).ok);
         assert!(
@@ -3641,6 +3768,7 @@ export function render(ctx) {
             global_write_approver: None,
             allow_workspace_writes: true,
             permission_mode: AiPermissionMode::WorkspaceWrite,
+            notice_sink: None,
         };
 
         // 1) Without test_task: unreached_hooks includes onTask & onEvent and preview warns!
@@ -3708,6 +3836,7 @@ export function render(ctx) {
             global_write_approver: Some(Arc::new(|_| AiWriteApprovalDecision::AllowOnce)),
             allow_workspace_writes: true,
             permission_mode: AiPermissionMode::WorkspaceWrite,
+            notice_sink: None,
         };
 
         let listed = execute_tool(&ctx, "list_files", r#"{"path": "~/.floatsuite/docs"}"#);
@@ -3910,6 +4039,7 @@ export function render(ctx) {
             })),
             allow_workspace_writes: true,
             permission_mode: AiPermissionMode::WorkspaceWrite,
+            notice_sink: None,
         };
 
         let ext_arg = serde_json::json!({ "path": ext_file.to_string_lossy() }).to_string();
@@ -4024,5 +4154,45 @@ export function render(ctx) {
             r#"{"path": "~/.floatsuite/config/ai.toml"}"#,
         );
         assert!(read_cfg.ok && read_cfg.tool_result.contains("secret = true"));
+    }
+
+    #[test]
+    fn notify_user_tool_works_even_in_read_only_mode_and_forwards_to_sink() {
+        let defs = tool_definitions_json();
+        assert!(
+            defs.as_array()
+                .expect("tools array")
+                .iter()
+                .any(|t| t["function"]["name"] == "notify_user"),
+            "notify_user must be advertised in tool_definitions_json()"
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let received = Arc::new(std::sync::Mutex::new(Vec::<AiToolNotice>::new()));
+        let sink_ref = Arc::clone(&received);
+        let ctx = AiWorkspaceContext {
+            workspace_root: dir.path().to_path_buf(),
+            permission_mode: AiPermissionMode::ReadOnly,
+            notice_sink: Some(Arc::new(move |n| {
+                sink_ref.lock().unwrap().push(n);
+            })),
+            ..Default::default()
+        };
+
+        let bad = execute_tool(&ctx, "notify_user", r#"{"message": "   "}"#);
+        assert!(!bad.ok);
+        assert!(received.lock().unwrap().is_empty());
+
+        let ok = execute_tool(
+            &ctx,
+            "notify_user",
+            r#"{"title": "扫描进展", "message": "发现 2 个高危端点", "tone": "warning"}"#,
+        );
+        assert!(ok.ok, "notify_user must succeed in ReadOnly mode: {:?}", ok);
+        let items = received.lock().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title.as_deref(), Some("扫描进展"));
+        assert_eq!(items[0].message, "发现 2 个高危端点");
+        assert_eq!(items[0].tone, "warning");
     }
 }

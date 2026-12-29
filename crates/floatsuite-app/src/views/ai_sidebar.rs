@@ -659,12 +659,12 @@ fn show_ai_surface(
                                     });
                                 ui.text("HTTP 调试与插件助手")
                                     .text_size(if is_main_tab { 16.0 } else { 14.0 });
-                                ui.text("分析抓包流量，或生成即时热重载的 QuickJS 插件")
+                                ui.text("分析抓包流量、编写热重载 QuickJS 插件，或管理 Skill 与 MCP")
                                     .text_size(if is_main_tab { 12.5 } else { 11.5 })
                                     .muted();
                             });
 
-                            let starters: [(&str, &str, bool); 3] = [
+                            let starters: [(&str, &str, bool); 5] = [
                                 if has_active_ctx {
                                     (
                                         "分析当前选中的请求与响应",
@@ -686,6 +686,16 @@ fn show_ai_surface(
                                 (
                                     "写一个标记慢响应并打标签的插件",
                                     "请帮我写一个 FloatSuite 插件，在 onResponse 中检查响应状态码和体大小，为异常响应打标签并写备注。",
+                                    false,
+                                ),
+                                (
+                                    "添加一个 Skill",
+                                    "请帮我在 ~/.floatsuite/agents/skills/ 中添加一个新 Skill（创建目录与 SKILL.md），请先询问我这个 Skill 的名称、触发条件与具体工作流。",
+                                    false,
+                                ),
+                                (
+                                    "添加一个 MCP",
+                                    "请帮我在 ~/.floatsuite/agents/mcp.json 中添加一个新的 MCP Server 配置（支持 stdio 命令或 HTTP URL），请先询问我服务名称、连接方式与所需参数/环境变量。",
                                     false,
                                 ),
                             ];

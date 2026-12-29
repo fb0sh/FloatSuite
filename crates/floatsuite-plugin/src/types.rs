@@ -703,10 +703,77 @@ fn default_true_notice() -> bool {
     true
 }
 
+/// Navigation or callback target triggered when clicking a notification card or action button.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum PluginNoticeTarget {
+    /// Explicitly disables click navigation on the notice card (`onClick: false` / `"none"`).
+    None,
+    /// Opens a plugin's UI page (defaults to the owning plugin when `plugin_id` is omitted)
+    /// and optionally dispatches `onEvent(event, payload, ctx)` so the plugin can focus an item.
+    Plugin {
+        #[serde(default, rename = "pluginId")]
+        plugin_id: Option<String>,
+        #[serde(default)]
+        event: Option<String>,
+        #[serde(default)]
+        payload: serde_json::Value,
+    },
+    /// Opens `history.flow`, optionally filtering rows and/or selecting a specific flow `id`.
+    History {
+        #[serde(default)]
+        id: Option<i64>,
+        #[serde(default)]
+        search: Option<String>,
+        #[serde(default)]
+        method: Option<String>,
+        #[serde(default, rename = "statusClass")]
+        status_class: Option<String>,
+    },
+    /// Opens `stream.proxy`.
+    Proxy,
+    /// Opens the Plugins manager tab (optionally focusing `plugin_id`).
+    Plugins {
+        #[serde(default, rename = "pluginId")]
+        plugin_id: Option<String>,
+    },
+    /// Opens `.floatsuite/site` (or a safe workspace-relative subdirectory/file inside it).
+    Site {
+        #[serde(default)]
+        path: Option<String>,
+    },
+    /// Opens a workspace-relative file inside a workbench tab.
+    File {
+        path: String,
+    },
+    /// Opens a SQLite database under `.floatsuite/data/` (optionally focusing `table`).
+    Database {
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        table: Option<String>,
+    },
+    /// Opens the Settings tab (optionally focusing `section`: `ai` / `proxy` / `workbench` / `plugins`).
+    Settings {
+        #[serde(default)]
+        section: Option<String>,
+    },
+    /// Dispatches `onEvent("notice:<action_id>", { noticeId, key, actionId, payload }, ctx)` on the
+    /// owning plugin (optionally opening the plugin page first when `open_page` is `true`).
+    Event {
+        #[serde(rename = "actionId")]
+        action_id: String,
+        #[serde(default)]
+        payload: serde_json::Value,
+        #[serde(default, rename = "openPage")]
+        open_page: bool,
+    },
+}
+
 /// Interactive button attached to a plugin notice popup / Notice Center item.
 ///
-/// Clicking the button dispatches `onEvent("notice:" + action.id, { noticeId, key, actionId, payload }, ctx)`
-/// to the owning plugin.
+/// Clicking the button either navigates directly to `target` (when set) or dispatches
+/// `onEvent("notice:" + action.id, { noticeId, key, actionId, payload }, ctx)` to the owning plugin.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PluginNoticeAction {
     pub id: String,
@@ -722,6 +789,10 @@ pub struct PluginNoticeAction {
     /// When `true`, clicking this button removes the notice from the Notice Center completely.
     #[serde(default)]
     pub remove: bool,
+    /// Optional direct navigation target (`target` / `onClick` / `navigate`) executed instead of
+    /// only firing `onEvent("notice:<id>")`.
+    #[serde(default)]
+    pub target: Option<PluginNoticeTarget>,
 }
 
 /// Rich interactive notification pushed by a plugin via `fs.notice.push(...)` or returned via
@@ -756,6 +827,11 @@ pub struct PluginNoticeSpec {
     /// Up to 3 interactive action buttons rendered on the notice card.
     #[serde(default)]
     pub actions: Vec<PluginNoticeAction>,
+    /// Optional navigation / callback target executed when the user clicks the notification card.
+    /// When omitted (`None`), clicking a plugin-sourced notification defaults to opening the
+    /// owning plugin's page; set to `Some(PluginNoticeTarget::None)` (`onClick: false`) to disable.
+    #[serde(default, rename = "onClick")]
+    pub on_click: Option<PluginNoticeTarget>,
 }
 
 /// Partial in-place update emitted by `fs.notice.update(key, patch)`.
@@ -781,6 +857,10 @@ pub struct PluginNoticePatch {
     pub clear_badge: bool,
     #[serde(default)]
     pub actions: Option<Vec<PluginNoticeAction>>,
+    #[serde(default, rename = "onClick")]
+    pub on_click: Option<PluginNoticeTarget>,
+    #[serde(default, rename = "clearOnClick")]
+    pub clear_on_click: bool,
     /// When `true`, re-opens the floating popup card if it was previously auto-hidden/closed.
     #[serde(default, rename = "reopenPopup")]
     pub reopen_popup: bool,
@@ -1447,7 +1527,7 @@ pub enum PluginUiNode {
         #[serde(default)]
         justify: PluginUiJustify,
         #[serde(default)]
-        align: PluginUiAlign,
+        align: Option<PluginUiAlign>,
         #[serde(default)]
         wrap: bool,
         #[serde(default)]
@@ -1538,7 +1618,7 @@ pub enum PluginUiNode {
         #[serde(default)]
         padding: Option<f32>,
         #[serde(default)]
-        align: PluginUiAlign,
+        align: Option<PluginUiAlign>,
         #[serde(default)]
         justify: PluginUiJustify,
         #[serde(default)]
@@ -1982,7 +2062,7 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 #[serde(default)]
                 justify: PluginUiJustify,
                 #[serde(default)]
-                align: PluginUiAlign,
+                align: Option<PluginUiAlign>,
                 #[serde(default)]
                 wrap: bool,
                 #[serde(default)]
@@ -2080,7 +2160,7 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 #[serde(default)]
                 padding: Option<f32>,
                 #[serde(default)]
-                align: PluginUiAlign,
+                align: Option<PluginUiAlign>,
                 #[serde(default)]
                 justify: PluginUiJustify,
                 #[serde(default)]

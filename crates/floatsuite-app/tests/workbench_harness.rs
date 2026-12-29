@@ -68,9 +68,7 @@ fn sidebar_opens_http_and_text_files_toggles_collapse_and_bottom_terminal() {
     let saved_notes = fs::read_to_string(&notes_path).expect("read saved notes.md");
     assert_eq!(saved_notes, "hello world");
 
-    // Expand pinned `requests` folder and click `login.http` -> opens a Repeater tab
-    h.click(Role::TreeItem, "requests");
-    h.frame();
+    // Clicking login.http in tree opens a Repeater tab
     assert!(h.find(Role::TreeItem, "login.http").is_some());
     h.click(Role::TreeItem, "login.http");
     assert!(h.find(Role::Button, "发送").is_some());
@@ -580,8 +578,6 @@ fn repeater_sends_request_to_local_mock_server_and_steps_session_history() {
         Setup::new().size(1280, 800),
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
-    h.click(Role::TreeItem, "requests");
-    h.frame();
     h.click(Role::TreeItem, "test.http");
     assert!(h.find(Role::Button, "发送").is_some());
 
@@ -703,8 +699,6 @@ fn unreadable_file_shows_banner_and_repeater_rejects_invalid_port_in_ui() {
     // 2) Repeater hides manual Save button & "未保存" badge (edits auto-save silently when valid),
     //    while still refusing to send or overwrite disk when port input is invalid ("+443" / "abc").
     let orig_http = fs::read_to_string(&http_path).expect("read original bad-port.http");
-    h.click(Role::TreeItem, "requests");
-    h.frame();
     h.click(Role::TreeItem, "bad-port.http");
     assert!(
         h.find(Role::Button, "保存").is_none(),
@@ -1121,13 +1115,11 @@ fn sidebar_shows_expanded_dot_floatsuite_above_project_files_and_opens_history_f
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
 
-    // `.floatsuite` is pinned at #1 by default (collapsed initially, zero duplicate below);
-    // expanding `.floatsuite` reveals `plugins`, `requests`, `history.flow`, and NO `config/` folder.
+    // Virtual global `~/.floatsuite` is mounted above project `.floatsuite` (which has `plugins`,
+    // `repeater`, `history.flow`, and NO `config/` folder).
     assert!(h.find(Role::TreeItem, "~/.floatsuite").is_some());
     assert!(h.find(Role::TreeItem, ".floatsuite").is_some());
     assert!(h.find(Role::TreeItem, "config").is_none());
-    h.click(Role::TreeItem, ".floatsuite");
-    h.frame();
     assert!(h.find(Role::TreeItem, "plugins").is_some());
     assert!(h.find(Role::TreeItem, "proxy.toml").is_none());
     assert!(!tree_item_centers(&h, "requests").is_empty());
@@ -2129,17 +2121,17 @@ fn sidebar_single_click_expands_folder_shift_multi_select_and_config_hot_reload(
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
 
-    // 1) `.floatsuite` starts pinned & collapsed at #1; clicking its row expands it, clicking again collapses it.
-    assert!(h.find(Role::TreeItem, "plugins").is_none());
+    // 1) Clicking `.floatsuite` folder row body collapses it; clicking again expands it.
+    assert!(h.find(Role::TreeItem, "plugins").is_some());
+    h.click(Role::TreeItem, ".floatsuite");
+    assert!(
+        h.find(Role::TreeItem, "plugins").is_none(),
+        "single-clicking folder row body must collapse it"
+    );
     h.click(Role::TreeItem, ".floatsuite");
     assert!(
         h.find(Role::TreeItem, "plugins").is_some(),
         "single-clicking collapsed folder row body must expand it"
-    );
-    h.click(Role::TreeItem, ".floatsuite");
-    assert!(
-        h.find(Role::TreeItem, "plugins").is_none(),
-        "single-clicking expanded folder row body must collapse it"
     );
 
     // 2) Shift-clicking selects a range of multiple files in the sidebar tree without opening
@@ -3063,8 +3055,6 @@ fn workspace_file_watcher_live_syncs_open_file_stream_proxy_repeater_and_tree() 
 
     // Open the file tab, .http Repeater tab, and stream.proxy tab.
     h.click(Role::TreeItem, "notes.md");
-    h.click(Role::TreeItem, "requests");
-    h.frame();
     h.click(Role::TreeItem, "demo.http");
     click_first_tree_item(&mut h, "stream.proxy");
     h.frame();
@@ -4509,8 +4499,6 @@ export function onEvent(eventId, payload, ctx) {
     );
     assert!(!ws_a.path().join(".floatsuite/data.db").exists());
     assert!(ws_a.path().join(".floatsuite/data").is_dir());
-    h.click(Role::TreeItem, ".floatsuite");
-    h.frame();
     assert!(
         !tree_item_centers(&h, "data").is_empty(),
         "sidebar should list .floatsuite/data directory"
@@ -5212,7 +5200,7 @@ fn ai_sessions_persist_auto_resume_and_agent_tools_read_edit_write_hot_reload() 
     // Verify wire requests included `tools` and the `tool` role outputs from read_file & edit_file
     let cap = captured.lock().expect("lock");
     assert_eq!(cap.len(), 4);
-    assert!(cap[0]["tools"].as_array().is_some_and(|t| t.len() == 8));
+    assert!(cap[0]["tools"].as_array().is_some_and(|t| t.len() == 9));
     assert!(
         cap[1]["messages"]
             .as_array()
@@ -5809,15 +5797,8 @@ export function render() {
         "ordinary folder single-click should still expand as before"
     );
 
-    // 2) Expand pinned `.floatsuite` -> `plugins` and verify designated package directory
-    //    `shiro-pack.plugin` opens Render page on row click WITHOUT expanding!
-    h.app
-        .pinned_tree_expanded
-        .insert(dir.path().join(".floatsuite"));
-    h.app
-        .pinned_tree_expanded
-        .insert(dir.path().join(".floatsuite/plugins"));
-    h.frame();
+    // 2) Designated package directory `shiro-pack.plugin`:
+    //    Clicking the row selects & opens the plugin Render page WITHOUT expanding the directory!
     let pkg_node = h
         .find(Role::TreeItem, "shiro-pack.plugin")
         .expect("shiro-pack.plugin tree item");
@@ -5860,7 +5841,7 @@ export function render() {
     h.frame();
     h.frame();
     assert!(
-        h.app.pinned_tree_expanded.contains(&bundle_dir),
+        h.app.tree_expanded.contains(&bundle_dir),
         "clicking leading chevron arrow must expand .plugin/ bundle"
     );
     assert!(
@@ -6392,11 +6373,8 @@ export function render() {
     assert!(h.find(Role::Button, "设置页导出 CA 证书").is_some());
     assert!(h.find(Role::Button, "TOML 源码模式").is_some());
 
-    // Collapse `~/.floatsuite` and expand pinned `.floatsuite` so `plugins` uniquely resolves.
+    // Collapse `~/.floatsuite` so `plugins` uniquely resolves to `.floatsuite/plugins` below.
     h.app.tree_expanded.remove(&h.app.global_dir.root);
-    h.app
-        .pinned_tree_expanded
-        .insert(dir.path().join(".floatsuite"));
     h.frame();
 
     // 3) Clicking the row body of `.floatsuite/plugins` opens Plugins management WITHOUT expanding `plugins`.
@@ -6417,7 +6395,7 @@ export function render() {
         Some(TabKind::Plugins)
     );
     assert!(
-        !h.app.pinned_tree_expanded.contains(&plugins_dir),
+        !h.app.tree_expanded.contains(&plugins_dir),
         "clicking .floatsuite/plugins row must open Plugins tab without expanding"
     );
     assert!(h.find(Role::TreeItem, "demo-tool.plugin").is_none());
@@ -6435,7 +6413,7 @@ export function render() {
     h.frame();
     h.frame();
     assert!(
-        h.app.pinned_tree_expanded.contains(&plugins_dir),
+        h.app.tree_expanded.contains(&plugins_dir),
         "clicking leading chevron arrow must expand .floatsuite/plugins"
     );
     let demo_rect = h
@@ -6927,10 +6905,7 @@ fn sidebar_drag_and_drop_moves_directories_and_plugins_between_workspace_and_glo
     // 2) Drag a `.plugin/` bundle from `.floatsuite/plugins/` onto `~/.floatsuite/plugins/` in
     //    the expanded bottom global dock and verify plugins hot-reload with the new global path.
     h.app
-        .pinned_tree_expanded
-        .insert(dir.path().join(".floatsuite"));
-    h.app
-        .pinned_tree_expanded
+        .tree_expanded
         .insert(dir.path().join(".floatsuite/plugins"));
     h.app.tree_expanded.insert(h.app.global_dir.root.clone());
     h.frame();
@@ -7118,6 +7093,7 @@ export function onEvent(eventId, payload) {
         None,
         None,
         Vec::new(),
+        None,
         false,
         None,
         true,
@@ -7159,6 +7135,7 @@ export function onEvent(eventId, payload) {
         None,
         None,
         Vec::new(),
+        None,
         true,
         None,
         true,
@@ -7658,8 +7635,6 @@ fn repeater_render_mode_displays_html_and_opens_system_browser_preview() {
         Setup::new().size(1280, 800),
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
-    h.click(Role::TreeItem, "requests");
-    h.frame();
     h.click(Role::TreeItem, "portal.http");
     h.click(Role::Button, "发送");
     pump_until(&mut h, Duration::from_secs(5), |h| {
@@ -7716,32 +7691,27 @@ fn sidebar_pins_default_items_toggles_custom_pin_and_responsive_split_with_ai_pa
     );
     h.frame();
 
-    // 1) Default sidebar pins (`.floatsuite` first, then `chat`, `stream.proxy`, `requests`,
-    //    `site`, `history.flow`) render via `ui.tree` in that exact order, and `.floatsuite` is
-    //    NOT duplicated below the divider while pinned!
-    let fs_pts = tree_item_centers(&h, ".floatsuite");
-    assert_eq!(fs_pts.len(), 1, ".floatsuite must appear once (pinned at #1, hidden below)");
-    let fs_y = fs_pts[0].1;
-    let notes_below_y = h.get(Role::TreeItem, "notes.md").center().1;
+    // 1) Default sidebar pins (`chat`, `stream.proxy`, `repeater`, `site`, `history.flow`)
+    //    render via `ui.tree` above `.floatsuite` in that exact order.
+    let fs_y = h.get(Role::TreeItem, ".floatsuite").center().1;
     let chat_pts = tree_item_centers(&h, "chat");
     let stream_pts = tree_item_centers(&h, "stream.proxy");
     let repeater_pts = tree_item_centers(&h, "requests");
     let site_pts = tree_item_centers(&h, "site");
     let hist_pts = tree_item_centers(&h, "history.flow");
-    assert_eq!(chat_pts.len(), 1, "chat appears once in pinned while .floatsuite is collapsed/pinned");
-    assert_eq!(stream_pts.len(), 1);
-    assert_eq!(repeater_pts.len(), 1);
-    assert_eq!(site_pts.len(), 1);
-    assert_eq!(hist_pts.len(), 1);
+    assert_eq!(chat_pts.len(), 2, "chat should appear in both pinned and .floatsuite trees");
+    assert_eq!(stream_pts.len(), 2, "stream.proxy should appear in both pinned and .floatsuite trees");
+    assert_eq!(repeater_pts.len(), 2, "repeater should appear in both pinned and .floatsuite trees");
+    assert_eq!(site_pts.len(), 2, "site should appear in both pinned and .floatsuite trees");
+    assert_eq!(hist_pts.len(), 2, "history.flow should appear in both pinned and .floatsuite trees");
     assert!(tree_item_centers(&h, "data.db").is_empty(), "data.db must no longer exist");
     assert!(
-        fs_y < chat_pts[0].1
-            && chat_pts[0].1 < stream_pts[0].1
+        chat_pts[0].1 < stream_pts[0].1
             && stream_pts[0].1 < repeater_pts[0].1
             && repeater_pts[0].1 < site_pts[0].1
             && site_pts[0].1 < hist_pts[0].1
-            && hist_pts[0].1 < notes_below_y,
-        "default pinned order must be .floatsuite -> chat -> stream.proxy -> requests -> site -> history.flow above project files"
+            && hist_pts[0].1 < fs_y,
+        "default pinned order must be chat -> stream.proxy -> repeater -> site -> history.flow above .floatsuite"
     );
 
     // Clicking pinned stream.proxy opens the Proxy tab directly.
@@ -7754,7 +7724,7 @@ fn sidebar_pins_default_items_toggles_custom_pin_and_responsive_split_with_ai_pa
             .is_some_and(|t| t.kind == TabKind::Proxy)
     );
 
-    // 2) Right-click project file `notes.md` -> "置顶" pins it above project files; right-click
+    // 2) Right-click project file `notes.md` -> "置顶" pins it above `.floatsuite`; right-click
     //    pinned row -> "取消置顶" removes it.
     h.secondary_click(Role::TreeItem, "notes.md");
     h.frame();
@@ -7762,7 +7732,7 @@ fn sidebar_pins_default_items_toggles_custom_pin_and_responsive_split_with_ai_pa
     h.frame();
     let notes_pts = tree_item_centers(&h, "notes.md");
     assert_eq!(notes_pts.len(), 2);
-    assert!(notes_pts[0].1 < notes_pts[1].1);
+    assert!(notes_pts[0].1 < fs_y);
 
     h.secondary_click_at(notes_pts[0]);
     h.frame();
@@ -7778,14 +7748,14 @@ fn sidebar_pins_default_items_toggles_custom_pin_and_responsive_split_with_ai_pa
     h.frame();
     let api_pts = tree_item_centers(&h, "api-specs");
     assert_eq!(api_pts.len(), 2);
-    assert!(api_pts[0].1 < api_pts[1].1);
+    assert!(api_pts[0].1 < fs_y);
     assert!(tree_item_centers(&h, "auth.json").is_empty());
 
     h.click_at(api_pts[0]);
     h.frame();
     let auth_pts = tree_item_centers(&h, "auth.json");
     assert_eq!(auth_pts.len(), 1);
-    assert!(auth_pts[0].1 < api_pts[1].1);
+    assert!(auth_pts[0].1 < h.get(Role::TreeItem, ".floatsuite").center().1);
     h.click_at(auth_pts[0]);
     h.frame();
     assert!(
@@ -7973,18 +7943,11 @@ fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
             .rect()
     };
 
-    // Default order: [.floatsuite, chat, stream.proxy, requests, site, history.flow]; pin `notes.md`
-    // to test drag & context-menu reordering.
+    // Default order: [chat, stream.proxy, repeater, site, history.flow]; pin `notes.md` to test
+    // drag & context-menu reordering.
     assert_eq!(
         pinned_names(&h.app),
-        vec![
-            ".floatsuite",
-            "chat",
-            "stream.proxy",
-            "requests",
-            "site",
-            "history.flow"
-        ]
+        vec!["chat", "stream.proxy", "requests", "site", "history.flow"]
     );
     fs::write(dir.path().join("notes.md"), "# notes").expect("write notes.md");
     h.app.refresh_file_tree();
@@ -7996,7 +7959,6 @@ fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
     assert_eq!(
         pinned_names(&h.app),
         vec![
-            ".floatsuite",
             "chat",
             "stream.proxy",
             "requests",
@@ -8006,22 +7968,21 @@ fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
         ]
     );
 
-    // 1) Drag `notes.md` onto the upper half of `.floatsuite` -> moves `notes.md` to index 0.
+    // 1) Drag `notes.md` onto the upper half of `chat` -> moves `notes.md` to index 0.
     let notes_rect = top_pinned_rect(&h, "notes.md");
-    let fs_rect = top_pinned_rect(&h, ".floatsuite");
+    let chat_rect = top_pinned_rect(&h, "chat");
     h.drag_at(
         (
             notes_rect.x + notes_rect.w * 0.5,
             notes_rect.y + notes_rect.h * 0.5,
         ),
-        (fs_rect.x + fs_rect.w * 0.5, fs_rect.y + fs_rect.h * 0.2),
+        (chat_rect.x + chat_rect.w * 0.5, chat_rect.y + chat_rect.h * 0.2),
     );
     h.frame();
     assert_eq!(
         pinned_names(&h.app),
         vec![
             "notes.md",
-            ".floatsuite",
             "chat",
             "stream.proxy",
             "requests",
@@ -8047,7 +8008,6 @@ fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
     assert_eq!(
         pinned_names(&h.app),
         vec![
-            ".floatsuite",
             "chat",
             "stream.proxy",
             "requests",
@@ -8069,7 +8029,6 @@ fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
     assert_eq!(
         pinned_names(&h.app),
         vec![
-            ".floatsuite",
             "stream.proxy",
             "chat",
             "requests",
@@ -8099,7 +8058,6 @@ fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
     assert_eq!(
         pinned_names(&h.app),
         vec![
-            ".floatsuite",
             "stream.proxy",
             "chat",
             "requests",
@@ -8331,9 +8289,6 @@ export function render() {
         status_code: None,
         body_decompressed: false,
     });
-    // Unpin `.floatsuite` so `置顶` holds the upper badges and the lower `.floatsuite` tree holds
-    // the lower badges covered by the context menu.
-    h.app.toggle_sidebar_pin(dir.path().join(".floatsuite"));
     h.frame();
     h.frame();
 
@@ -8635,8 +8590,6 @@ fn sidebar_trailing_badge_stays_left_of_scrollbar_gutter() {
         Setup::new().size(1280, 620),
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
-    // Unpin `.floatsuite` so the main `.floatsuite` tree renders in the lower scrollable pane!
-    h.app.toggle_sidebar_pin(dir.path().join(".floatsuite"));
     h.app.history.total_count = 7;
     h.frame();
     h.frame();
@@ -8704,10 +8657,7 @@ fn sidebar_pinned_and_global_sections_push_dividers_past_legacy_fixed_caps() {
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
     // 1) Pin & expand `big-pinned` (14 children -> ~450pt total). The pinned section must grow
-    //    well past the old 260pt ceiling so `p-13.js` is rendered directly without cramped clipping,
-    //    pushing the lower project file tree cleanly beneath it.
-    fs::write(dir.path().join("README.md"), "# demo").expect("write readme");
-    h.app.refresh_file_tree();
+    //    well past the old 260pt ceiling so `p-13.js` is rendered directly without cramped clipping.
     h.app.toggle_sidebar_pin(pinned_folder.clone());
     h.app.pinned_tree_expanded.insert(pinned_folder.clone());
     h.frame();
@@ -8730,15 +8680,15 @@ fn sidebar_pinned_and_global_sections_push_dividers_past_legacy_fixed_caps() {
         pinned_span > 300.0,
         "expanded pinned folder should push divider past legacy 260pt cap (span={pinned_span})"
     );
-    let main_readme_row = h
+    let main_floatsuite_row = h
         .all(Role::TreeItem)
         .into_iter()
-        .find(|el| el.name() == Some("README.md"))
-        .expect("README.md visible in lower project tree")
+        .find(|el| el.name() == Some(".floatsuite"))
+        .expect(".floatsuite visible")
         .rect();
     assert!(
-        main_readme_row.y >= last_pinned.y + last_pinned.h - 2.0,
-        "divider and lower project tree ({main_readme_row:?}) must be pushed cleanly below expanded pinned items ({last_pinned:?})"
+        main_floatsuite_row.y >= last_pinned.y + last_pinned.h - 2.0,
+        "divider and .floatsuite ({main_floatsuite_row:?}) must be pushed cleanly below expanded pinned items ({last_pinned:?})"
     );
 
     // 2) Collapse pinned folder, populate global `~/.floatsuite/plugins` with 12 entries, and
@@ -8995,8 +8945,8 @@ fn sidebar_inline_new_and_rename_render_in_place_at_target_row() {
         h.frame();
     }
     assert!(
-        h.app.pinned_tree_expanded.contains(&repeater_dir),
-        "creating inside collapsed pinned repeater dir must auto-expand repeater"
+        h.app.tree_expanded.contains(&repeater_dir),
+        "creating inside collapsed repeater dir must auto-expand repeater"
     );
     let fs_rect = h.get(Role::TreeItem, ".floatsuite").rect();
     let rep_rect = h
@@ -9026,19 +8976,8 @@ fn sidebar_inline_new_and_rename_render_in_place_at_target_row() {
     }
     assert!(repeater_dir.join("auth.http").is_file());
 
-    // 2) Collapse `.floatsuite` so `auth.http` is unique under pinned `requests/`, then
-    //    double-click `auth.http` -> inline Rename input must render directly over `auth.http`'s
-    //    own row, NEVER jumping to the top above `.floatsuite`.
-    h.app
-        .pinned_tree_expanded
-        .remove(&dir.path().join(".floatsuite"));
-    h.frame();
-    let rep_rect = h
-        .all(Role::TreeItem)
-        .into_iter()
-        .find(|el| el.name() == Some("requests"))
-        .expect("pinned requests row")
-        .rect();
+    // 2) Double-click `auth.http` inside `repeater/` -> inline Rename input must render directly
+    //    over `auth.http`'s own row, NEVER jumping to the top above `.floatsuite`.
     let auth_rect = h.get(Role::TreeItem, "auth.http").rect();
     h.double_click(Role::TreeItem, "auth.http");
     h.frame();
@@ -11658,6 +11597,508 @@ fn plugins_detail_pane_wraps_many_action_badges_without_pushing_header_buttons_o
         "wrapped action badges must stay inside viewport: last={last_badge:?}"
     );
 }
+
+#[test]
+fn notice_click_navigates_to_plugin_page_event_history_file_and_blocks_traversal() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bundle_dir = dir.path().join(".floatsuite/plugins/vuln-nav.plugin");
+    fs::create_dir_all(&bundle_dir).expect("create bundle dir");
+    fs::write(dir.path().join("notes.md"), "# target notes\n").expect("write notes");
+    fs::write(
+        bundle_dir.join("index.js"),
+        r#"
+export const manifest = {
+  id: "vuln-nav",
+  name: "漏洞导航测试",
+  version: "1.0.0",
+  scopes: ["*"],
+  actions: []
+};
+
+let focused = "none";
+
+export function render() {
+  return {
+    title: "漏洞导航测试",
+    body: [
+      { type: "text", text: "Focused: " + focused },
+      { type: "button", id: "push-default", label: "默认通知", variant: "outline" },
+      { type: "button", id: "push-event", label: "定位事件通知", variant: "primary" },
+      { type: "button", id: "push-history", label: "历史通知", variant: "outline" },
+      { type: "button", id: "push-file", label: "文件通知", variant: "outline" },
+      { type: "button", id: "push-escape", label: "越权文件通知", variant: "outline" },
+      { type: "button", id: "push-none", label: "禁跳通知", variant: "outline" }
+    ]
+  };
+}
+
+export function onEvent(eventId, payload) {
+  if (eventId === "focus-finding") {
+    focused = (payload && payload.id) || "missing";
+    return {};
+  }
+  if (eventId === "push-default") {
+    fs.notify("普通插件通知", "info");
+    return {};
+  }
+  if (eventId === "push-event") {
+    fs.notice.push({
+      key: "finding-1",
+      title: "Shiro 反序列化",
+      message: "点击跳转到对应条目",
+      tone: "warning",
+      sticky: true,
+      onClick: { type: "plugin", event: "focus-finding", payload: { id: "shiro-42" } },
+      actions: [
+        { label: "切到代理", target: "proxy" }
+      ]
+    });
+    return {};
+  }
+  if (eventId === "push-history") {
+    fs.notice.push({
+      key: "hist-1",
+      title: "查看登录流量",
+      message: "命中 /login",
+      sticky: true,
+      onClick: { type: "history", search: "/login" }
+    });
+    return {};
+  }
+  if (eventId === "push-file") {
+    fs.notice.push({
+      key: "file-1",
+      title: "查看笔记",
+      message: "打开 notes.md",
+      sticky: true,
+      onClick: { type: "file", path: "notes.md" }
+    });
+    return {};
+  }
+  if (eventId === "push-escape") {
+    fs.notice.push({
+      key: "esc-1",
+      title: "越权测试",
+      message: "尝试逃逸",
+      sticky: true,
+      onClick: { type: "file", path: "../etc/passwd" }
+    });
+    return {};
+  }
+  if (eventId === "push-none") {
+    fs.notice.push({
+      key: "none-1",
+      title: "纯提示",
+      message: "点击不跳转",
+      sticky: true,
+      onClick: false
+    });
+    return {};
+  }
+}
+"#,
+    )
+    .expect("write vuln-nav plugin");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 820),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugins
+            .list
+            .iter()
+            .any(|p| p.manifest.id == "vuln-nav")
+    });
+
+    let active_kind = |app: &FloatSuiteApp| {
+        app.active_tab_id
+            .and_then(|id| app.tabs.iter().find(|t| t.id == id))
+            .map(|t| t.kind)
+    };
+
+    // 1) Plain `fs.notify(...)` without explicit `onClick` defaults to opening the owning plugin's page.
+    h.app.open_proxy_tab();
+    h.frame();
+    h.app.dispatch_plugin_page_event("vuln-nav", "push-default", serde_json::Value::Null);
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.all(Role::Label)
+            .into_iter()
+            .any(|el| el.name() == Some("普通插件通知") && el.rect().y < 780.0)
+    });
+    let popup_label = h
+        .all(Role::Label)
+        .into_iter()
+        .find(|el| el.name() == Some("普通插件通知") && el.rect().y < 780.0)
+        .expect("popup notice label above status bar");
+    h.click_at(popup_label.center());
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        matches!(active_kind(&h.app), Some(TabKind::Plugin(_)))
+            && h.find(Role::Label, "Focused: none").is_some()
+    });
+
+    // 2) `onClick: { type: "plugin", event: "focus-finding", payload: { id: "shiro-42" } }`
+    //    clicked from the Notice Center panel opens the plugin page AND triggers `onEvent`!
+    h.app.open_proxy_tab();
+    h.frame();
+    h.app.dispatch_plugin_page_event("vuln-nav", "push-event", serde_json::Value::Null);
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .notices
+            .items
+            .iter()
+            .any(|n| n.title == "Shiro 反序列化")
+    });
+    // First click the direct-target action button "切到代理" on the popup -> switches to Proxy.
+    h.app.open_history_tab();
+    h.frame();
+    h.click(Role::Button, "切到代理");
+    h.frame();
+    assert_eq!(active_kind(&h.app), Some(TabKind::Proxy));
+
+    // Now open Notice Center panel and click the notice card row itself -> navigates to plugin & focuses shiro-42!
+    h.app.toggle_notice_panel();
+    h.frame();
+    h.click(Role::Label, "Shiro 反序列化");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        !h.app.notices.panel_open
+            && matches!(active_kind(&h.app), Some(TabKind::Plugin(_)))
+            && h.find(Role::Label, "Focused: shiro-42").is_some()
+    });
+
+    // 3) `onClick: { type: "history", search: "/login" }` navigates to History with search filter.
+    h.app.dispatch_plugin_page_event("vuln-nav", "push-history", serde_json::Value::Null);
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Label, "查看登录流量").is_some()
+    });
+    h.click(Role::Label, "查看登录流量");
+    h.frame();
+    assert_eq!(active_kind(&h.app), Some(TabKind::History));
+    assert_eq!(h.app.history.filter.search, "/login");
+
+    // 4) `onClick: { type: "file", path: "notes.md" }` opens the workspace file tab.
+    h.app.dispatch_plugin_page_event("vuln-nav", "push-file", serde_json::Value::Null);
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Label, "查看笔记").is_some()
+    });
+    h.click(Role::Label, "查看笔记");
+    h.frame();
+    assert!(
+        matches!(active_kind(&h.app), Some(TabKind::File(_))),
+        "clicking file notice must open File tab"
+    );
+
+    // 5) Path traversal `../etc/passwd` is safely rejected and does not switch tabs.
+    let active_before_escape = active_kind(&h.app);
+    h.app.dispatch_plugin_page_event("vuln-nav", "push-escape", serde_json::Value::Null);
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Label, "越权测试").is_some()
+    });
+    h.click(Role::Label, "越权测试");
+    h.frame();
+    assert_eq!(active_kind(&h.app), active_before_escape);
+    assert!(
+        h.app
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("被拒绝")),
+        "path traversal notice must report rejection"
+    );
+
+    // 6) `onClick: false` disables click navigation (does not switch tabs).
+    h.app.open_proxy_tab();
+    h.frame();
+    h.app.dispatch_plugin_page_event("vuln-nav", "push-none", serde_json::Value::Null);
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Label, "纯提示").is_some()
+    });
+    h.app.toggle_notice_panel();
+    h.frame();
+    h.click(Role::Label, "纯提示");
+    h.frame();
+    assert_eq!(active_kind(&h.app), Some(TabKind::Proxy));
+    assert!(h.app.notices.panel_open, "non-navigable notice keeps panel open");
+}
+
+#[test]
+fn sidebar_places_dot_floatsuite_first_in_unified_tree_and_ai_welcome_has_skill_mcp_starters() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Create entries that sort alphabetically BEFORE `.floatsuite` (`!` and `$`).
+    fs::create_dir_all(dir.path().join("$RECYCLE.BIN")).expect("mkdir $RECYCLE.BIN");
+    fs::create_dir_all(dir.path().join("!aaa")).expect("mkdir !aaa");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 820),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.frame();
+
+    // `.floatsuite` is NOT pulled into default `置顶` — it lives at absolute position #1 inside
+    // the unified workspace file tree, directly above `!aaa` and `$RECYCLE.BIN`!
+    assert!(
+        !h.app
+            .tree_pinned
+            .iter()
+            .any(|p| p.path == dir.path().join(".floatsuite")),
+        ".floatsuite must not be separated into default pins"
+    );
+    let fs_y = h.get(Role::TreeItem, ".floatsuite").rect().y;
+    let bang_y = h.get(Role::TreeItem, "!aaa").rect().y;
+    let dollar_y = h.get(Role::TreeItem, "$RECYCLE.BIN").rect().y;
+    assert!(
+        fs_y < bang_y && fs_y < dollar_y,
+        ".floatsuite (y={fs_y}) must sit at absolute #1 above !aaa (y={bang_y}) and $RECYCLE.BIN (y={dollar_y})"
+    );
+
+    // AI empty-state welcome view displays both "添加一个 Skill" and "添加一个 MCP" starters.
+    h.app.open_ai_chat_tab(None);
+    h.frame();
+    assert!(
+        h.find(Role::Label, "添加一个 Skill").is_some(),
+        "AI welcome view must display '添加一个 Skill' starter"
+    );
+    assert!(
+        h.find(Role::Label, "添加一个 MCP").is_some(),
+        "AI welcome view must display '添加一个 MCP' starter"
+    );
+}
+
+#[test]
+fn ai_notice_popup_click_in_ui_jumps_back_to_origin_ai_chat_tab() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock ai server");
+    let addr = listener.local_addr().expect("addr");
+    let srv = std::thread::spawn(move || {
+        // Round 1: model invokes `notify_user` tool; Round 2: model returns final reply.
+        let mut post_round = 0usize;
+        for _ in 0..8 {
+            if post_round >= 2 {
+                break;
+            }
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&raw[..pos]);
+                            let cl = head
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            if raw.len() >= pos + 4 + cl {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let head_str = String::from_utf8_lossy(&raw);
+            if !head_str.starts_with("POST ") {
+                let body = r#"{"data":[{"id":"mock-model"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                continue;
+            }
+            post_round += 1;
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+            );
+            if post_round == 1 {
+                let sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_n1\",\"type\":\"function\",\"function\":{\"name\":\"notify_user\",\"arguments\":\"{\\\"title\\\":\\\"AI 发现异常\\\",\\\"message\\\":\\\"检测到疑似越权接口\\\",\\\"tone\\\":\\\"warning\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
+                let _ = stream.write_all(sse.as_bytes());
+            } else {
+                let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"分析完成：已整理 2 个可疑接口。\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                let _ = stream.write_all(sse.as_bytes());
+            }
+            let _ = stream.flush();
+        }
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+    app.global_dir.config.ai_base_url = format!("http://{addr}/v1");
+    app.global_dir.config.ai_api_key = "test-key".to_owned();
+    app.global_dir.config.ai_model = "mock-model".to_owned();
+    app.global_dir.config.ai_max_tokens = 2048;
+    app.global_dir.save_ai_config().expect("save ai.toml");
+    app.reload_global_config().expect("reload global");
+    let mut h = Harness::with(Setup::new().size(1280, 820), app);
+
+    // Open Chat A, send prompt, and immediately switch away to Proxy tab!
+    h.app.open_ai_chat_tab(None);
+    let chat_a_tid = h.app.active_tab_id.expect("chat A tab");
+    h.app.send_ai_prompt("帮我分析接口".to_owned(), None);
+    h.app.open_proxy_tab();
+    assert_ne!(h.app.active_tab_id, Some(chat_a_tid));
+    h.frame();
+
+    // Wait for both the `notify_user` notice and the completion notice to appear while on Proxy.
+    pump_until(&mut h, Duration::from_secs(5), |h| {
+        !h.app.ai.sending
+            && h.app
+                .notices
+                .items
+                .iter()
+                .any(|n| n.title == "AI 发现异常")
+            && h.app
+                .notices
+                .items
+                .iter()
+                .any(|n| n.title.starts_with("AI 任务完成"))
+    });
+    let _ = srv.join();
+
+    // Click the floating bottom-right notice popup directly in the UI -> jumps straight to Chat A!
+    let popup = h
+        .all(Role::Label)
+        .into_iter()
+        .find(|el| el.name() == Some("AI 发现异常") && el.rect().y < 780.0)
+        .expect("floating AI notice popup");
+    h.click_at(popup.center());
+    h.frame();
+    assert_eq!(
+        h.app.active_tab_id,
+        Some(chat_a_tid),
+        "clicking AI notification popup must jump directly back to Chat A tab"
+    );
+}
+
+#[test]
+fn plugin_page_row_align_start_tabs_split_scroll_and_dedup_header_work_cleanly() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bundle = dir.path().join(".floatsuite/plugins/layout-audit.plugin");
+    fs::create_dir_all(&bundle).expect("mkdir plugin");
+    fs::write(
+        bundle.join("index.js"),
+        r#"
+export const manifest = {
+  id: "layout-audit",
+  name: "漏洞检测（定向扫描）",
+  version: "1.0.0",
+  scopes: [],
+  actions: []
+};
+
+export function render() {
+  const ui = floatsuite.ui;
+  const tallItems = [];
+  for (let i = 1; i <= 14; i++) {
+    tallItems.push(ui.input("f_" + i, { label: "配置项 " + i, value: "v" + i }));
+  }
+  return ui.page({
+    title: "漏洞检测（定向扫描）",
+    subtitle: "测试对齐、防重复标题与分栏滚动",
+    layout: "full",
+    body: [
+      ui.tabs("t", [
+        {
+          id: "row-start",
+          label: "横向顶对齐",
+          children: [
+            ui.row([
+              ui.box([ui.text("左侧导航项")], { width: 180, padding: 8, bordered: true }),
+              ui.col(tallItems, { gap: 8 })
+            ], { align: "start", gap: 16 })
+          ]
+        },
+        {
+          id: "split-tab",
+          label: "分栏配置",
+          children: [
+            ui.split(
+              [ui.text("Shiro 导航")],
+              tallItems,
+              { id: "cfg_split", size: 190, min: 150, max: 260 }
+            )
+          ]
+        }
+      ], { active: "row-start" })
+    ]
+  });
+}
+
+export function onEvent() { return {}; }
+"#,
+    )
+    .expect("write plugin");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 820),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugins
+            .list
+            .iter()
+            .any(|p| p.manifest.id == "layout-audit")
+    });
+    h.app.open_plugin_bundle_tab(bundle);
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Label, "左侧导航项").is_some()
+    });
+
+    // 1) Duplicate page.title matching manifest.name must NOT render a second copy below the header.
+    let title_hits = h
+        .all(Role::Label)
+        .into_iter()
+        .filter(|el| el.name() == Some("漏洞检测（定向扫描）"))
+        .count();
+    assert_eq!(
+        title_hits, 1,
+        "plugin name must only render once in the host header bar, never duplicated below"
+    );
+
+    // 2) Top-right `源码` button must remain cleanly inside the 1280px viewport (never clipped).
+    let src_rect = h.get(Role::Button, "编辑插件源码").rect();
+    assert!(
+        src_rect.x + src_rect.w <= 1280.0,
+        "源码 button must stay cleanly inside viewport: {src_rect:?}"
+    );
+
+    // 3) `ui.row(..., { align: "start" })` MUST top-align the short left nav with the tall right column!
+    let nav_y = h.get(Role::Label, "左侧导航项").rect().y;
+    let first_field_y = h.get(Role::Label, "配置项 1").rect().y;
+    assert!(
+        (nav_y - first_field_y).abs() < 24.0,
+        "left nav (y={nav_y}) must align at top with first right field (y={first_field_y}), never vertically centered"
+    );
+
+    // 4) Switching to `分栏配置` renders the Split pane with full available height and clean layout.
+    h.click(Role::Button, "分栏配置");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Label, "Shiro 导航").is_some()
+    });
+    let shiro_rect = h.get(Role::Label, "Shiro 导航").rect();
+    let cfg1_rect = h.get(Role::Label, "配置项 1").rect();
+    assert!(
+        (shiro_rect.y - cfg1_rect.y).abs() < 24.0 && shiro_rect.x < cfg1_rect.x,
+        "split nav ({shiro_rect:?}) and detail ({cfg1_rect:?}) must align side-by-side at top"
+    );
+}
+
+
+
 
 
 

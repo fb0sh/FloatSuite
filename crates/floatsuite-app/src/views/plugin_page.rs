@@ -364,72 +364,74 @@ pub fn show_plugin_bundle_tab(
 
                 if let Some(p) = plugin_info.as_ref() {
                     let is_linked_global = p.origin == PluginOrigin::Global && p.is_symlink;
-                    let mut enabled_val = p.enabled;
-                    if ui
-                        .switch(&mut enabled_val, "")
-                        .aria_label(format_args!("插件页启停开关 {}", p.manifest.id))
-                        .changed()
-                    {
-                        page_action =
-                            Some(PluginPageAction::ToggleEnabled(p.manifest.id.clone()));
-                    }
-                    if is_linked_global
-                        && let Some(bname) = p
-                            .bundle_dir
-                            .as_deref()
-                            .and_then(|d| d.file_name())
-                            .map(|n| n.to_string_lossy().into_owned())
-                        && ui
-                            .button("取消启用")
-                            .small()
-                            .ghost()
-                            .tooltip("仅移除工作区软链接，保留全局源插件")
-                            .clicked()
-                    {
-                        page_action = Some(PluginPageAction::DisableGlobalBundle(bname));
-                    }
-                    if p.has_render_hook {
+                    ui.row().gap(4).items_center().children(|ui| {
+                        let mut enabled_val = p.enabled;
+                        if ui
+                            .switch(&mut enabled_val, "")
+                            .aria_label(format_args!("插件页启停开关 {}", p.manifest.id))
+                            .changed()
+                        {
+                            page_action =
+                                Some(PluginPageAction::ToggleEnabled(p.manifest.id.clone()));
+                        }
+                        if is_linked_global
+                            && let Some(bname) = p
+                                .bundle_dir
+                                .as_deref()
+                                .and_then(|d| d.file_name())
+                                .map(|n| n.to_string_lossy().into_owned())
+                            && ui
+                                .button("取消启用")
+                                .small()
+                                .ghost()
+                                .tooltip("仅移除工作区软链接，保留全局源插件")
+                                .clicked()
+                        {
+                            page_action = Some(PluginPageAction::DisableGlobalBundle(bname));
+                        }
+                        if p.has_render_hook {
+                            with_chrome_icons(ui, |ui| {
+                                if ui
+                                    .button("刷新")
+                                    .icon(IconName::Refresh)
+                                    .icon_only()
+                                    .small()
+                                    .ghost()
+                                    .aria_label("刷新插件页面")
+                                    .tooltip("重新执行 render(ctx)")
+                                    .clicked()
+                                {
+                                    page_action =
+                                        Some(PluginPageAction::Refresh(p.manifest.id.clone()));
+                                }
+                                if ui
+                                    .button("清空状态")
+                                    .icon(IconName::Trash)
+                                    .icon_only()
+                                    .small()
+                                    .ghost()
+                                    .aria_label("清空插件状态")
+                                    .tooltip("清空该插件在 .floatsuite/data/ 中的数据与页面状态")
+                                    .clicked()
+                                {
+                                    page_action =
+                                        Some(PluginPageAction::ClearState(p.manifest.id.clone()));
+                                }
+                            });
+                        }
                         with_chrome_icons(ui, |ui| {
                             if ui
-                                .button("刷新")
-                                .icon(IconName::Refresh)
-                                .icon_only()
+                                .button("源码")
+                                .icon(IconName::FileCode)
                                 .small()
                                 .ghost()
-                                .aria_label("刷新插件页面")
-                                .tooltip("重新执行 render(ctx)")
+                                .aria_label("编辑插件源码")
+                                .tooltip("打开插件源码进行查看或编辑")
                                 .clicked()
                             {
-                                page_action =
-                                    Some(PluginPageAction::Refresh(p.manifest.id.clone()));
-                            }
-                            if ui
-                                .button("清空状态")
-                                .icon(IconName::Trash)
-                                .icon_only()
-                                .small()
-                                .ghost()
-                                .aria_label("清空插件状态")
-                                .tooltip("清空该插件在 .floatsuite/data/ 中的数据与页面状态")
-                                .clicked()
-                            {
-                                page_action =
-                                    Some(PluginPageAction::ClearState(p.manifest.id.clone()));
+                                page_action = Some(PluginPageAction::OpenSource);
                             }
                         });
-                    }
-                    with_chrome_icons(ui, |ui| {
-                        if ui
-                            .button("源码")
-                            .icon(IconName::FileCode)
-                            .small()
-                            .ghost()
-                            .aria_label("编辑插件源码")
-                            .tooltip("打开插件源码进行查看或编辑")
-                            .clicked()
-                        {
-                            page_action = Some(PluginPageAction::OpenSource);
-                        }
                     });
                 }
             });
@@ -632,6 +634,7 @@ pub fn show_plugin_bundle_tab(
                                 };
                                 show_declarative_page(
                                     rctx,
+                                    &info.manifest.name,
                                     &page,
                                     page_state,
                                     ui,
@@ -966,6 +969,7 @@ fn show_stat_card(
 
 fn show_declarative_page(
     rctx: PageRenderCtx<'_>,
+    host_plugin_name: &str,
     page: &PluginUiPage,
     page_state: &mut PluginPageState,
     ui: &mut Ui<'_>,
@@ -987,7 +991,7 @@ fn show_declarative_page(
                         .max_w(980)
                         .gap(14)
                         .children(|ui| {
-                            render_page_header(page, ui);
+                            render_page_header(page, host_plugin_name, ui);
                             if page.body.is_empty() {
                                 show_quiet_empty(ui, IconName::Plug, "插件页面暂无内容");
                             } else {
@@ -1019,7 +1023,7 @@ fn show_declarative_page(
                 .p(pad)
                 .gap(10)
                 .children(|ui| {
-                    render_page_header(page, ui);
+                    render_page_header(page, host_plugin_name, ui);
                     if page.body.is_empty() {
                         ui.column().fill().center().children(|ui| {
                             show_quiet_empty(ui, IconName::Plug, "插件页面暂无内容");
@@ -1045,17 +1049,33 @@ fn show_declarative_page(
     }
 }
 
-fn render_page_header(page: &PluginUiPage, ui: &mut Ui<'_>) {
-    if page.title.is_some() || page.subtitle.is_some() {
-        ui.column().w_fill().gap(3).children(|ui| {
-            if let Some(title) = page.title.as_deref() {
-                ui.text(title).text_size(16.0);
+fn render_page_header(page: &PluginUiPage, host_plugin_name: &str, ui: &mut Ui<'_>) {
+    let host_trimmed = host_plugin_name.trim();
+    let title = page
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        // Avoid duplicating the plugin name that the host chrome bar already displays above.
+        .filter(|s| host_trimmed.is_empty() || !s.eq_ignore_ascii_case(host_trimmed));
+    let subtitle = page
+        .subtitle
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if title.is_some() || subtitle.is_some() {
+        ui.column().w_fill().gap(2).children(|ui| {
+            if let Some(t) = title {
+                ui.text(t).text_size(15.0);
             }
-            if let Some(sub) = page.subtitle.as_deref() {
+            if let Some(sub) = subtitle {
                 ui.text(sub).text_size(12.0).muted();
             }
         });
-        ui.separator();
+        if title.is_some() {
+            ui.separator();
+        }
     }
 }
 
@@ -1377,10 +1397,10 @@ fn render_node_with_state_key(
                     row = row.fill().min_h(0);
                 }
                 row = match align {
-                    PluginUiAlign::Start => row.items_center(),
-                    PluginUiAlign::Center => row.items_center(),
-                    PluginUiAlign::End => row.items_end(),
-                    PluginUiAlign::Stretch => row.items_stretch(),
+                    None | Some(PluginUiAlign::Center) => row.items_center(),
+                    Some(PluginUiAlign::Start) => row.items_start(),
+                    Some(PluginUiAlign::End) => row.items_end(),
+                    Some(PluginUiAlign::Stretch) => row.items_stretch(),
                 };
                 row = match justify {
                     PluginUiJustify::Start => row,
@@ -1483,7 +1503,7 @@ fn render_node_with_state_key(
             } else if *tone != PluginUiTone::Default {
                 tone_color(*tone, ui).alpha(if is_dark { 0.10 } else { 0.06 })
             } else {
-                t.surface
+                t.background
             };
             let border = if *selected {
                 t.accent
@@ -1579,60 +1599,119 @@ fn render_node_with_state_key(
                 .entry(split_key.clone())
                 .or_insert_with(|| default_size.clamp(min_v, max_v))
                 .clamp(min_v, max_v);
-            let res = ui.resizable(&mut cur);
-            let res = match direction {
-                PluginUiSplitDirection::Vertical => res.vertical(),
-                PluginUiSplitDirection::Horizontal => res,
-            };
-            res.min(min_v)
-                .max(max_v)
-                .min_rest(100.0)
-                .first(|ui| {
-                    ui.column()
-                        .fill()
-                        .min_w(0)
-                        .min_h(0)
-                        .gap(8)
-                        .children(|ui| {
-                            for (i, child) in first.iter().enumerate() {
-                                let sub = mix_node_hash(path_hash, TAG_SPLIT_FIRST, i);
-                                ui.key(("psplit1", sub), |ui| {
-                                    render_node(
-                                        rctx,
-                                        sub,
-                                        in_centered_scroll,
-                                        child,
-                                        page_state,
-                                        ui,
-                                        out_action,
-                                    );
-                                });
-                            }
-                        });
+            let has_own_scroll = |nodes: &[PluginUiNode]| {
+                nodes.iter().any(|n| {
+                    matches!(
+                        n,
+                        PluginUiNode::Scroll { .. }
+                            | PluginUiNode::Split { .. }
+                            | PluginUiNode::Table { .. }
+                            | PluginUiNode::HttpView { .. }
+                            | PluginUiNode::Code { .. }
+                    )
                 })
-                .second(|ui| {
-                    ui.column()
-                        .fill()
-                        .min_w(0)
-                        .min_h(0)
-                        .gap(8)
-                        .children(|ui| {
-                            for (i, child) in second.iter().enumerate() {
-                                let sub = mix_node_hash(path_hash, TAG_SPLIT_SECOND, i);
-                                ui.key(("psplit2", sub), |ui| {
-                                    render_node(
-                                        rctx,
-                                        sub,
-                                        in_centered_scroll,
-                                        child,
-                                        page_state,
-                                        ui,
-                                        out_action,
-                                    );
+            };
+            let first_scrolls = !in_centered_scroll && !has_own_scroll(first);
+            let second_scrolls = !in_centered_scroll && !has_own_scroll(second);
+            let render_split_children =
+                |nodes: &[PluginUiNode],
+                 tag: u64,
+                 key_prefix: &'static str,
+                 use_scroll: bool,
+                 page_state: &mut PluginPageState,
+                 ui: &mut Ui<'_>,
+                 out_action: &mut Option<PluginPageAction>| {
+                    if use_scroll {
+                        ui.scroll()
+                            .fill()
+                            .min_w(0)
+                            .min_h(0)
+                            .pr(4)
+                            .scrollbar_gutter()
+                            .children(|ui| {
+                                ui.column().w_fill().min_w(0).gap(8).children(|ui| {
+                                    for (i, child) in nodes.iter().enumerate() {
+                                        let sub = mix_node_hash(path_hash, tag, i);
+                                        ui.key((key_prefix, sub), |ui| {
+                                            render_node(
+                                                rctx,
+                                                sub,
+                                                false,
+                                                child,
+                                                page_state,
+                                                ui,
+                                                out_action,
+                                            );
+                                        });
+                                    }
                                 });
-                            }
-                        });
+                            });
+                    } else {
+                        ui.column()
+                            .fill()
+                            .min_w(0)
+                            .min_h(0)
+                            .gap(8)
+                            .children(|ui| {
+                                for (i, child) in nodes.iter().enumerate() {
+                                    let sub = mix_node_hash(path_hash, tag, i);
+                                    ui.key((key_prefix, sub), |ui| {
+                                        render_node(
+                                            rctx,
+                                            sub,
+                                            in_centered_scroll,
+                                            child,
+                                            page_state,
+                                            ui,
+                                            out_action,
+                                        );
+                                    });
+                                }
+                            });
+                    }
+                };
+            let render_resizable = |ui: &mut Ui<'_>,
+                                    cur: &mut f32,
+                                    page_state: &mut PluginPageState,
+                                    out_action: &mut Option<PluginPageAction>| {
+                let res = ui.resizable(cur);
+                let res = match direction {
+                    PluginUiSplitDirection::Vertical => res.vertical(),
+                    PluginUiSplitDirection::Horizontal => res,
+                };
+                res.min(min_v)
+                    .max(max_v)
+                    .min_rest(100.0)
+                    .first(|ui| {
+                        render_split_children(
+                            first,
+                            TAG_SPLIT_FIRST,
+                            "psplit1",
+                            first_scrolls,
+                            page_state,
+                            ui,
+                            out_action,
+                        );
+                    })
+                    .second(|ui| {
+                        render_split_children(
+                            second,
+                            TAG_SPLIT_SECOND,
+                            "psplit2",
+                            second_scrolls,
+                            page_state,
+                            ui,
+                            out_action,
+                        );
+                    });
+            };
+            if in_centered_scroll {
+                ui.column().w_fill().min_w(0).h(520.0).children(|ui| {
+                    render_resizable(ui, &mut cur, page_state, out_action);
                 });
+            } else {
+                render_resizable(ui, &mut cur, page_state, out_action);
+            }
             page_state.split_sizes.insert(split_key, cur);
         }
         PluginUiNode::Tabs {
@@ -1663,11 +1742,20 @@ fn render_node_with_state_key(
                 .unwrap_or(0);
             let mut next_active: Option<String> = None;
 
-            ui.column().w_fill().min_w(0).gap(8).children(|ui| {
+            let active_tab_bg = t.accent.alpha(if is_dark { 0.18 } else { 0.11 });
+            let mut active_tab_theme = t;
+            active_tab_theme.foreground = t.accent;
+            let mut inactive_tab_theme = t;
+            inactive_tab_theme.foreground = t.muted_foreground;
+            let mut outer = ui.column().w_fill().min_w(0).gap(8);
+            if !in_centered_scroll {
+                outer = outer.fill().min_h(0);
+            }
+            outer.children(|ui| {
                 ui.scroll()
                     .w_fill()
                     .min_w(0)
-                    .h(32)
+                    .h(30)
                     .flex_row()
                     .scrollbar(Scrollbar::Never)
                     .children(|ui| {
@@ -1675,40 +1763,50 @@ fn render_node_with_state_key(
                             .h_fill()
                             .gap(4)
                             .items_center()
-                            .pb(4)
                             .children(|ui| {
                                 for (t_idx, tab) in items.iter().enumerate() {
                                     let is_sel = t_idx == active_tab_idx;
                                     ui.key(("ptab_btn", id.as_str(), tab.id.as_str()), |ui| {
-                                        let clicked = match tab.badge.as_deref().filter(|b| !b.is_empty()) {
-                                            Some(b) => {
-                                                let btn =
-                                                    ui.button(format_args!("{} ({b})", tab.label)).small();
-                                                if is_sel {
-                                                    btn.primary().clicked()
-                                                } else {
-                                                    btn.ghost().clicked()
-                                                }
-                                            }
-                                            None => {
-                                                let btn = ui.button(tab.label.as_str()).small();
-                                                if is_sel {
-                                                    btn.primary().clicked()
-                                                } else {
-                                                    btn.ghost().clicked()
-                                                }
-                                            }
+                                        let label_text = match tab
+                                            .badge
+                                            .as_deref()
+                                            .filter(|b| !b.is_empty())
+                                        {
+                                            Some(b) => format!("{} ({b})", tab.label),
+                                            None => tab.label.clone(),
                                         };
-                                        if clicked && !is_sel {
-                                            next_active = Some(tab.id.clone());
-                                        }
+                                        ui.row()
+                                            .rounded(6)
+                                            .when(is_sel, |r| r.bg(active_tab_bg))
+                                            .children(|ui| {
+                                                let tab_theme = if is_sel {
+                                                    active_tab_theme
+                                                } else {
+                                                    inactive_tab_theme
+                                                };
+                                                ui.with_theme(tab_theme, |ui| {
+                                                    if ui
+                                                        .button(label_text.as_str())
+                                                        .small()
+                                                        .ghost()
+                                                        .clicked()
+                                                        && !is_sel
+                                                    {
+                                                        next_active = Some(tab.id.clone());
+                                                    }
+                                                });
+                                            });
                                     });
                                 }
                             });
                     });
                 ui.separator();
                 if let Some(active_tab) = items.get(active_tab_idx) {
-                    ui.column().w_fill().min_w(0).gap(8).children(|ui| {
+                    let mut body_col = ui.column().w_fill().min_w(0).gap(8);
+                    if !in_centered_scroll {
+                        body_col = body_col.fill().min_h(0);
+                    }
+                    body_col.children(|ui| {
                         for (i, child) in active_tab.children.iter().enumerate() {
                             let sub = mix_node_hash(path_hash, TAG_TABS, i);
                             ui.key(("ptab_body", active_tab.id.as_str(), sub), |ui| {
@@ -1890,10 +1988,10 @@ fn render_node_with_state_key(
                             el = el.max_h(mh.max(24.0));
                         }
                         el = match align {
-                            PluginUiAlign::Start => el.items_start(),
-                            PluginUiAlign::Center => el.items_center(),
-                            PluginUiAlign::End => el.items_end(),
-                            PluginUiAlign::Stretch => el.items_stretch(),
+                            None | Some(PluginUiAlign::Start) => el.items_start(),
+                            Some(PluginUiAlign::Center) => el.items_center(),
+                            Some(PluginUiAlign::End) => el.items_end(),
+                            Some(PluginUiAlign::Stretch) => el.items_stretch(),
                         };
                         if let Some(p) = *padding {
                             el = el.p(p.clamp(0.0, 48.0));
@@ -1946,10 +2044,10 @@ fn render_node_with_state_key(
                             el = el.max_h(mh.max(24.0));
                         }
                         el = match align {
-                            PluginUiAlign::Start => el.items_center(),
-                            PluginUiAlign::Center => el.items_center(),
-                            PluginUiAlign::End => el.items_end(),
-                            PluginUiAlign::Stretch => el.items_stretch(),
+                            None | Some(PluginUiAlign::Center) => el.items_center(),
+                            Some(PluginUiAlign::Start) => el.items_start(),
+                            Some(PluginUiAlign::End) => el.items_end(),
+                            Some(PluginUiAlign::Stretch) => el.items_stretch(),
                         };
                         el = match justify {
                             PluginUiJustify::Start => el,

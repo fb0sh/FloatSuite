@@ -7,11 +7,11 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use cpui::{Color, IconName, Key, Rect, Ui};
-use floatsuite_plugin::{PluginStatus, PluginUiButtonVariant};
+use cpui::{Color, CursorIcon, IconName, Key, Rect, Ui};
+use floatsuite_plugin::PluginUiButtonVariant;
 
 use crate::state::{
-    FloatSuiteApp, MAX_VISIBLE_NOTICE_POPUPS, NoticeActionTarget, NoticeItem, NoticeTone,
+    FloatSuiteApp, MAX_VISIBLE_NOTICE_POPUPS, NoticeItem, NoticeTone,
 };
 use crate::views::{card_border, card_shadow, with_chrome_icons};
 
@@ -25,6 +25,7 @@ enum NoticeUiAction {
     MarkAllRead,
     ClearAll,
     MarkRead(u64),
+    ClickNotice(u64),
     DismissPopup(u64),
     RemoveItem(u64),
     HoverPopup(u64),
@@ -208,6 +209,7 @@ pub fn show_notice_overlay(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             NoticeUiAction::MarkAllRead => app.mark_all_notices_read(),
             NoticeUiAction::ClearAll => app.clear_all_notices(),
             NoticeUiAction::MarkRead(id) => app.mark_notice_read(id),
+            NoticeUiAction::ClickNotice(id) => app.click_notice(id),
             NoticeUiAction::DismissPopup(id) => app.dismiss_notice_popup(id),
             NoticeUiAction::RemoveItem(id) => app.remove_notice(id),
             NoticeUiAction::HoverPopup(id) => app.extend_notice_popup_hover(id),
@@ -215,36 +217,7 @@ pub fn show_notice_overlay(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 notice_id,
                 action_index,
             } => {
-                // Guard plugin notice actions against unloaded plugins or untrusted workspaces.
-                let blocked_plugin = app
-                    .notices
-                    .items
-                    .iter()
-                    .find(|n| n.id == notice_id)
-                    .and_then(|n| n.actions.get(action_index))
-                    .and_then(|a| match &a.target {
-                        NoticeActionTarget::PluginEvent { plugin_id, .. } => {
-                            let loaded = app.workspace_trusted
-                                && app.plugins.list.iter().any(|p| {
-                                    p.manifest.id == *plugin_id
-                                        && matches!(p.status, PluginStatus::Loaded)
-                                });
-                            (!loaded).then(|| (plugin_id.clone(), a.remove_notice, a.dismiss_popup))
-                        }
-                        _ => None,
-                    });
-                if let Some((plugin_id, remove_notice, dismiss_popup)) = blocked_plugin {
-                    if remove_notice {
-                        app.remove_notice(notice_id);
-                    } else if dismiss_popup {
-                        app.dismiss_notice_popup(notice_id);
-                    } else {
-                        app.mark_notice_read(notice_id);
-                    }
-                    app.status_message = Some(format!("插件 {plugin_id} 未加载或当前工作区未信任，无法执行通知操作"));
-                } else {
-                    app.trigger_notice_action(notice_id, action_index);
-                }
+                app.trigger_notice_action(notice_id, action_index);
             }
         }
     }
@@ -270,14 +243,21 @@ fn render_floating_popup_stack(
         .gap(8)
         .children(|ui| {
             // Render oldest of the visible slice on top, newest closest to the status bar bell.
+            let popup_hover_bg = if is_dark {
+                t.muted.alpha(0.55)
+            } else {
+                t.muted.alpha(0.65)
+            };
             for &item in popups.iter().rev() {
                 let accent = tone_color(item.tone, ui);
                 let id = item.id;
+                let clickable = item.on_click.is_some();
                 ui.key(("notice_popup", id), |ui| {
                     let (_, resp) = ui
                         .row()
                         .w_fill()
                         .bg(t.background)
+                        .when(clickable, |r| r.hover(|s| s.bg(popup_hover_bg)))
                         .rounded(10)
                         .border(1.0, border)
                         .shadow(12.0, 3.0, shadow)
@@ -294,11 +274,19 @@ fn render_floating_popup_stack(
                                 render_notice_card_content(item, true, is_dark, ui, action);
                             });
                         });
-                    let needs_hover_extend = item
-                        .popup_expires_at
-                        .is_none_or(|cur| cur < now + NOTICE_HOVER_REFRESH_THRESHOLD);
-                    if resp.hovered() && !item.sticky && needs_hover_extend && action.is_none() {
-                        *action = Some(NoticeUiAction::HoverPopup(id));
+                    if clickable && resp.hovered() {
+                        ui.set_cursor(CursorIcon::Pointer);
+                    }
+                    if resp.clicked() && clickable && action.is_none() {
+                        *action = Some(NoticeUiAction::ClickNotice(id));
+                    } else {
+                        let needs_hover_extend = item
+                            .popup_expires_at
+                            .is_none_or(|cur| cur < now + NOTICE_HOVER_REFRESH_THRESHOLD);
+                        if resp.hovered() && !item.sticky && needs_hover_extend && action.is_none()
+                        {
+                            *action = Some(NoticeUiAction::HoverPopup(id));
+                        }
                     }
                 });
             }
@@ -448,6 +436,11 @@ fn render_notice_panel(
                             .muted();
                     });
             } else {
+                let row_hover_bg = if is_dark {
+                    t.muted.alpha(0.55)
+                } else {
+                    t.muted.alpha(0.70)
+                };
                 ui.scroll().w_fill().max_h(410).children(|ui| {
                     ui.column().w_fill().children(|ui| {
                         for (idx, item) in items.iter().enumerate() {
@@ -456,6 +449,7 @@ fn render_notice_panel(
                             }
                             let id = item.id;
                             let is_unread = item.unread;
+                            let clickable = item.on_click.is_some();
                             ui.key(("notice_row", id), |ui| {
                                 let (_, row_resp) = ui
                                     .column()
@@ -464,13 +458,21 @@ fn render_notice_panel(
                                     .py(10)
                                     .gap(6)
                                     .when(is_unread, |c| c.bg(unread_row_bg))
+                                    .when(clickable, |c| c.hover(|s| s.bg(row_hover_bg)))
                                     .children_with_response(|ui| {
                                         render_notice_card_content(
                                             item, false, is_dark, ui, action,
                                         );
                                     });
-                                if row_resp.clicked() && is_unread && action.is_none() {
-                                    *action = Some(NoticeUiAction::MarkRead(id));
+                                if clickable && row_resp.hovered() {
+                                    ui.set_cursor(CursorIcon::Pointer);
+                                }
+                                if row_resp.clicked() && action.is_none() {
+                                    if clickable {
+                                        *action = Some(NoticeUiAction::ClickNotice(id));
+                                    } else if is_unread {
+                                        *action = Some(NoticeUiAction::MarkRead(id));
+                                    }
                                 }
                             });
                         }
@@ -533,6 +535,13 @@ fn render_notice_card_content(
                     .text_size(10.5)
                     .tabular_nums(true)
                     .muted();
+            }
+
+            if item.on_click.is_some() {
+                let chevron_color = ui.theme().muted_foreground.alpha(0.75);
+                ui.icon(IconName::ChevronRight)
+                    .size(11)
+                    .text_color(chevron_color);
             }
 
             with_chrome_icons(ui, |ui| {

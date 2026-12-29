@@ -23,8 +23,10 @@ const AGENTS_DIR: &str = "agents";
 const SKILLS_DIR: &str = "skills";
 const MCP_CONFIG_FILENAME: &str = "mcp.json";
 const PLUGIN_SDK_DOC_FILENAME: &str = "PLUGIN_SDK.md";
+const PLUGIN_UI_DESIGN_DOC_FILENAME: &str = "PLUGIN_UI_DESIGN.md";
 const TOML_UI_DOC_FILENAME: &str = "TOML_UI.md";
 const AGENT_TOOLS_DOC_FILENAME: &str = "AGENT_TOOLS.md";
+const BUILTIN_PLUGIN_UI_SKILL_DIR: &str = "plugin-ui-design";
 const AGENTS_MD_FILENAME: &str = "AGENTS.md";
 const PROXY_CONFIG_FILENAME: &str = "proxy.toml";
 const PLUGINS_CONFIG_FILENAME: &str = "plugins.toml";
@@ -33,6 +35,12 @@ const AI_CONFIG_FILENAME: &str = "ai.toml";
 
 /// Built-in human- and AI-readable plugin SDK reference synced to `~/.floatsuite/docs/PLUGIN_SDK.md`.
 pub const DEFAULT_PLUGIN_SDK_DOC_MD: &str = include_str!("plugin_sdk_doc.md");
+
+/// Built-in Winc plugin UI design guide & DSL cheatsheet synced to `~/.floatsuite/docs/PLUGIN_UI_DESIGN.md`.
+pub const DEFAULT_PLUGIN_UI_DESIGN_DOC_MD: &str = include_str!("plugin_ui_design_doc.md");
+
+/// Built-in out-of-the-box Agent skill seeded to `~/.floatsuite/agents/skills/plugin-ui-design/SKILL.md`.
+pub const BUILTIN_SKILL_PLUGIN_UI_MD: &str = include_str!("builtin_skill_plugin_ui.md");
 
 /// Built-in visual `.toml` UI metadata reference synced to `~/.floatsuite/docs/TOML_UI.md`.
 pub const DEFAULT_TOML_UI_DOC_MD: &str = include_str!("toml_ui_doc.md");
@@ -1216,6 +1224,7 @@ impl GlobalConfigDir {
 
         for (filename, content) in [
             (PLUGIN_SDK_DOC_FILENAME, DEFAULT_PLUGIN_SDK_DOC_MD),
+            (PLUGIN_UI_DESIGN_DOC_FILENAME, DEFAULT_PLUGIN_UI_DESIGN_DOC_MD),
             (TOML_UI_DOC_FILENAME, DEFAULT_TOML_UI_DOC_MD),
             (AGENT_TOOLS_DOC_FILENAME, DEFAULT_AGENT_TOOLS_DOC_MD),
         ] {
@@ -1234,6 +1243,13 @@ impl GlobalConfigDir {
         let agents_dir = root.join(AGENTS_DIR);
         let skills_dir = agents_dir.join(SKILLS_DIR);
         fs::create_dir_all(&skills_dir)?;
+        // Seed built-in Winc plugin UI design skill on first launch without overwriting user edits.
+        let builtin_ui_skill_dir = skills_dir.join(BUILTIN_PLUGIN_UI_SKILL_DIR);
+        let builtin_ui_skill_path = builtin_ui_skill_dir.join("SKILL.md");
+        if !builtin_ui_skill_path.exists() {
+            let _ = fs::create_dir_all(&builtin_ui_skill_dir);
+            let _ = atomic_write(&builtin_ui_skill_path, BUILTIN_SKILL_PLUGIN_UI_MD.as_bytes());
+        }
         let agents_md_path = agents_dir.join(AGENTS_MD_FILENAME);
         let legacy_agents_md_path = root.join(AGENTS_MD_FILENAME);
         if !agents_md_path.exists() {
@@ -3420,10 +3436,9 @@ impl TrustedWorkspaces {
 
 impl SidebarPins {
     /// Returns the default pinned entries for a workspace in order:
-    /// `.floatsuite` (first!), `chat`, `stream.proxy`, `requests`, `site`, `history.flow`.
+    /// `chat`, `stream.proxy`, `requests`, `site`, `history.flow`.
     pub fn default_paths_for(ws: &Workspace) -> Vec<PathBuf> {
         vec![
-            ws.floatsuite_dir(),
             ws.chat_dir(),
             ws.stream_proxy_path(),
             ws.repeater_dir(),
@@ -3459,12 +3474,13 @@ impl SidebarPins {
         }
 
         let local_path = ws.sidebar_pins_path();
-        let mut needs_v2_migration = false;
+        let mut loaded_version: Option<u32> = None;
         let stored: Option<Vec<PathBuf>> = if let Ok(content) = fs::read_to_string(&local_path) {
-            if let Ok(v2) = serde_json::from_str::<VersionedPins>(&content) {
-                Some(v2.pins)
+            if let Ok(v) = serde_json::from_str::<VersionedPins>(&content) {
+                loaded_version = Some(v.version);
+                Some(v.pins)
             } else if let Ok(legacy_arr) = serde_json::from_str::<Vec<PathBuf>>(&content) {
-                needs_v2_migration = true;
+                loaded_version = Some(1);
                 Some(legacy_arr)
             } else {
                 None
@@ -3475,7 +3491,7 @@ impl SidebarPins {
             let mut global_pins = Self::load(config_dir);
             let key = Self::workspace_key(&ws.root);
             if let Some(legacy_list) = global_pins.workspaces.remove(&key) {
-                needs_v2_migration = true;
+                loaded_version = Some(1);
                 let encoded: Vec<PathBuf> = legacy_list
                     .iter()
                     .map(|p| {
@@ -3500,7 +3516,7 @@ impl SidebarPins {
             return Self::default_paths_for(ws);
         };
         let builtins = Self::default_paths_for(ws);
-        let mut resolved = Vec::with_capacity(stored.len() + 1);
+        let mut resolved = Vec::with_capacity(stored.len());
         let legacy_rep_dir = ws.floatsuite_dir().join(LEGACY_REPEATER_DIR);
         for entry in stored {
             let mut full = if entry.is_absolute() {
@@ -3518,12 +3534,18 @@ impl SidebarPins {
                 resolved.push(full);
             }
         }
-        // One-time migration from v1 array format: prepend `.floatsuite` at index 0 and persist v2
-        // so future explicit user unpins or reorders are always respected.
-        if needs_v2_migration {
-            let fs_dir = ws.floatsuite_dir();
-            if !resolved.contains(&fs_dir) {
-                resolved.insert(0, fs_dir);
+        // One-time migration to v3:
+        // - v2 previously auto-prepended `.floatsuite` at index 0; remove that auto-pin so
+        //   `.floatsuite` stays inside the normal file tree at absolute position #1 instead.
+        // - v1 legacy arrays are persisted as v3 without adding `.floatsuite`.
+        if let Some(ver) = loaded_version
+            && ver < 3
+        {
+            if ver == 2 {
+                let fs_dir = ws.floatsuite_dir();
+                if resolved.first() == Some(&fs_dir) {
+                    resolved.remove(0);
+                }
             }
             let _ = Self::save_for_workspace(config_dir, ws, &resolved);
         }
@@ -3553,7 +3575,7 @@ impl SidebarPins {
             })
             .collect();
         let payload = VersionedPins {
-            version: 2,
+            version: 3,
             pins: &encoded,
         };
         let serialized = serde_json::to_string_pretty(&payload)?;
@@ -4770,7 +4792,6 @@ default = 40
         assert_eq!(
             defaults,
             vec![
-                ws.floatsuite_dir(),
                 ws.chat_dir(),
                 ws.stream_proxy_path(),
                 ws.repeater_dir(),
@@ -4784,14 +4805,23 @@ default = 40
         let reloaded = SidebarPins::load_for_workspace(cfg.path(), &ws);
         assert_eq!(reloaded, updated);
 
-        // Legacy v1 array without `.floatsuite` auto-migrates once by prepending `.floatsuite`.
-        let legacy_v1 = serde_json::to_string(&vec![".floatsuite/chat", ".floatsuite/history.flow"])
-            .expect("serialize v1");
-        fs::write(ws.sidebar_pins_path(), legacy_v1).expect("write v1");
+        // Legacy v2 payload that auto-prepended `.floatsuite` at index 0 migrates cleanly to v3
+        // without `.floatsuite` (so `.floatsuite` stays at absolute #1 inside the file tree).
+        let legacy_v2 = serde_json::json!({
+            "version": 2,
+            "pins": [".floatsuite", ".floatsuite/chat", ".floatsuite/history.flow"]
+        })
+        .to_string();
+        fs::write(ws.sidebar_pins_path(), legacy_v2).expect("write v2");
         let migrated = SidebarPins::load_for_workspace(cfg.path(), &ws);
+        assert_eq!(migrated, vec![ws.chat_dir(), ws.history_db_path()]);
+
+        // Explicitly pinning `.floatsuite` in v3 is still respected across reloads.
+        let explicit_v3 = vec![ws.floatsuite_dir(), ws.chat_dir()];
+        SidebarPins::save_for_workspace(cfg.path(), &ws, &explicit_v3).expect("save v3");
         assert_eq!(
-            migrated,
-            vec![ws.floatsuite_dir(), ws.chat_dir(), ws.history_db_path()]
+            SidebarPins::load_for_workspace(cfg.path(), &ws),
+            explicit_v3
         );
     }
 

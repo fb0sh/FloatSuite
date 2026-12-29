@@ -229,6 +229,13 @@ pub enum BackendEvent {
         workspace_gen: u64,
         paths: Vec<PathBuf>,
     },
+    /// Emitted when the AI agent proactively sends a notification via the `notify_user` tool.
+    AiNoticeRequested {
+        request_id: u64,
+        title: Option<String>,
+        message: String,
+        tone: String,
+    },
     /// Emitted when an AI tool attempts to write to global `~/.floatsuite/plugins/` and needs
     /// explicit user confirmation via modal dialog before touching disk.
     AiWriteApprovalRequested {
@@ -3872,6 +3879,19 @@ impl BackendBridge {
                     }
                 }
             }));
+            let notice_tx = event_tx.clone();
+            let notice_wake = Arc::clone(&wake);
+            ctx.notice_sink = Some(Arc::new(move |notice| {
+                let _ = notice_tx.send(RawBackendEvent::Other(
+                    BackendEvent::AiNoticeRequested {
+                        request_id,
+                        title: notice.title,
+                        message: notice.message,
+                        tone: notice.tone,
+                    },
+                ));
+                notice_wake();
+            }));
             ctx
         });
         self.runtime.spawn(async move {
@@ -6811,6 +6831,7 @@ mod tests {
             global_write_approver: None,
             allow_workspace_writes: true,
             permission_mode: crate::ai_tools::AiPermissionMode::WorkspaceWrite,
+            notice_sink: None,
         };
         let messages = vec![AiWireMessage {
             role: "user".to_owned(),
@@ -7008,6 +7029,7 @@ mod tests {
             global_write_approver: None,
             allow_workspace_writes: true,
             permission_mode: crate::ai_tools::AiPermissionMode::WorkspaceWrite,
+            notice_sink: None,
         };
         let messages = vec![
             AiWireMessage {

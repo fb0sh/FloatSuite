@@ -473,7 +473,20 @@ export function onSearch(query, ctx) {
 - **工作台联动**：
   - `floatsuite.repeater.open(spec)`：支持传 URL 字符串、`{ url, params?, cookies?, json?, form?, headers?, method? }`、`{ raw, scheme?, host?, port? }`、或 `req` / `history.get(id)` 对象（完整支持多值数组 Header）。
   - `floatsuite.history.{query, get, count, addTag, setTags, setNote, appendNote}`（`query`/`get` 均返回 `.note`；`setNote(id, note)` 与 `appendNote(id, text, sep = "; ")` 原子写入 SQLite + FTS5 全文索引并即时刷新 History 表格 `Note` 列与详情备注框）
-  - `floatsuite.notice.push({ key?, title?, message, tone?, sticky?, durationMs?, progress?, badge?, countUnread?, actions? })`、`floatsuite.notice.update(key, patch)`、`floatsuite.notice.dismiss(key)`、`floatsuite.notice.clear()`、`floatsuite.notify(msg, tone?)`
+  - `floatsuite.notice.push({ key?, title?, message, tone?, sticky?, durationMs?, progress?, badge?, countUnread?, onClick?, actions? })`、`floatsuite.notice.update(key, patch)`、`floatsuite.notice.dismiss(key)`、`floatsuite.notice.clear()`、`floatsuite.notify(msg, tone?, opts?)`
+    - **通知点击跳转（`onClick` / `target` / `navigate`）**：点击右下角弹窗或通知中心任意卡片时自动标记已读、收起面板并跳转：
+      - **默认行为**：插件发出的通知未显式指定 `onClick` 时，点击卡片**默认跳转到该插件的独立 UI 页**（无 `render` 钩子时跳转到插件管理并选中该插件）；传 `onClick: false` 或 `"none"` 可禁用跳转。
+      - **支持的跳转目标**（可用于通知卡片 `onClick`、`notice.update(..., { onClick | clearOnClick: true })`、`notify(msg, tone, { onClick })` 以及按钮 `actions[].target`）：
+        - `"plugin"` 或 `{ type: "plugin", pluginId?, event?, payload? }`：打开插件 UI 页（省略 `pluginId` 为当前插件），若指定 `event` 则自动派发 `onEvent(event, payload, ctx)` 以聚焦具体漏洞/条目；
+        - `"history"` 或 `{ type: "history", id?, search?, method?, statusClass? }`：打开 `history.flow`（可选筛选并直接选中指定 `id` 流量）；
+        - `"proxy"`：打开 `stream.proxy`；
+        - `"plugins"` 或 `{ type: "plugins", pluginId? }`：打开插件管理页；
+        - `"site"` 或 `{ type: "site", path? }`：打开 `.floatsuite/site` 或其下指定节点；
+        - `{ type: "file", path }`：打开工作区相对路径文件（如 `.floatsuite/requests/001.http`）；
+        - `"database"` 或 `{ type: "database", path?, table? }`：打开 SQLite 预览器并可选定位表；
+        - `"settings"` 或 `{ type: "settings", section?: "ai" | "proxy" | "workbench" | "plugins" }`：打开设置页；
+        - `{ type: "event", actionId, payload?, openPage?: true }`：派发 `onEvent("notice:" + actionId, { noticeId, key, actionId, payload }, ctx)`（`openPage: true` 时先打开插件页）。
+      - `actions` 按钮除默认触发 `onEvent("notice:" + id)` 外，也可直接传 `target` / `onClick` 一步跳转（如 `{ label: "查看流量", target: { type: "history", id: 42 } }`）。
   - `floatsuite.badge.set(count | text | { count?, text?, tone? }, tone?)`、`floatsuite.badge.clear()`、`floatsuite.clipboard.{read, write}`、`floatsuite.terminal.run(cmd, opts?)`
 - **本机命令、自由文件、环境与目录包资源**：
   - `floatsuite.exec(program, args?, { cwd?, env?, stdin?, timeoutMs?, maxOutputBytes? })`、`floatsuite.shell(command, opts?)`

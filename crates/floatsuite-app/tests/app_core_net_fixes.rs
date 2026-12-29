@@ -128,6 +128,7 @@ fn ai_tools_blocks_dangling_and_internal_symlink_escapes() {
         plugin_manager: None,
         plugin_render_errors: HashMap::new(),
         global_write_approver: None,
+        notice_sink: None,
         allow_workspace_writes: true,
         permission_mode: floatsuite_app::ai_tools::AiPermissionMode::WorkspaceWrite,
     };

@@ -354,6 +354,11 @@ pub fn check_plugin_source(
                         "render(ctx) 包含交互控件（button/switch/select/input 等），但未导出 export function onEvent(eventId, payload, ctx)".to_owned(),
                     );
                 }
+                for w in analyze_plugin_ui_layout(&page, &compiled.manifest.name) {
+                    if !report.warnings.contains(&w) {
+                        report.warnings.push(w);
+                    }
+                }
                 report.render_check = Some(summary);
             }
             Err(err) => {
@@ -1060,6 +1065,267 @@ fn walk_page_node(
         }
         _ => {}
     }
+}
+
+/// Static layout & Winc design audit executed automatically by `check_plugin` so AI agents catch
+/// common visual/ergonomic bugs (crowded non-wrapping rows, split-in-centered, nested cards,
+/// mis-aligned multi-column rows, excessive table widths) before shipping to the user.
+fn analyze_plugin_ui_layout(page: &PluginUiPage, manifest_name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let is_centered = matches!(page.layout, crate::types::PluginUiPageLayout::Centered);
+    if let Some(title) = page.title.as_deref().map(str::trim)
+        && !title.is_empty()
+        && !manifest_name.trim().is_empty()
+        && title.eq_ignore_ascii_case(manifest_name.trim())
+    {
+        out.push(
+            "UI 提示: page.title 与插件名称重复（宿主顶部栏已展示插件名），建议省略 title 或仅保留简短 subtitle，避免重复占高度".to_owned(),
+        );
+    }
+
+    let mut stat_count = 0usize;
+    let mut warned_split_centered = false;
+    let mut warned_nested_card = false;
+    let mut warned_row_wrap = false;
+    let mut warned_row_align = false;
+    let mut warned_row_equal_cols = false;
+    let mut warned_table_width = false;
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        node: &PluginUiNode,
+        is_centered: bool,
+        inside_card: bool,
+        stat_count: &mut usize,
+        warned_split_centered: &mut bool,
+        warned_nested_card: &mut bool,
+        warned_row_wrap: &mut bool,
+        warned_row_align: &mut bool,
+        warned_row_equal_cols: &mut bool,
+        warned_table_width: &mut bool,
+        out: &mut Vec<String>,
+    ) {
+        match node {
+            PluginUiNode::StateBound { node, .. } => walk(
+                node,
+                is_centered,
+                inside_card,
+                stat_count,
+                warned_split_centered,
+                warned_nested_card,
+                warned_row_wrap,
+                warned_row_align,
+                warned_row_equal_cols,
+                warned_table_width,
+                out,
+            ),
+            PluginUiNode::Split { first, second, .. } => {
+                if is_centered && !*warned_split_centered {
+                    *warned_split_centered = true;
+                    out.push(
+                        "UI 布局警告: 在 layout='centered' 中使用 split 易产生双层滚动或高度受限，建议改为 ui.page({ layout: 'full', ... })".to_owned(),
+                    );
+                }
+                for c in first.iter().chain(second.iter()) {
+                    walk(
+                        c,
+                        is_centered,
+                        inside_card,
+                        stat_count,
+                        warned_split_centered,
+                        warned_nested_card,
+                        warned_row_wrap,
+                        warned_row_align,
+                        warned_row_equal_cols,
+                        warned_table_width,
+                        out,
+                    );
+                }
+            }
+            PluginUiNode::Card { children, .. } => {
+                if inside_card && !*warned_nested_card {
+                    *warned_nested_card = true;
+                    out.push(
+                        "UI 设计警告: 检测到 card 嵌套 card，易显得厚重老土；内层请改用 ui.col + ui.divider() 或无边框 ui.box".to_owned(),
+                    );
+                }
+                for c in children {
+                    walk(
+                        c,
+                        is_centered,
+                        true,
+                        stat_count,
+                        warned_split_centered,
+                        warned_nested_card,
+                        warned_row_wrap,
+                        warned_row_align,
+                        warned_row_equal_cols,
+                        warned_table_width,
+                        out,
+                    );
+                }
+            }
+            PluginUiNode::Row {
+                align,
+                wrap,
+                children,
+                ..
+            } => {
+                if !*wrap && children.len() >= 6 && !*warned_row_wrap {
+                    *warned_row_wrap = true;
+                    out.push(format!(
+                        "UI 布局警告: 水平 row 包含 {} 个子元素且未开启 wrap，窄屏或打开 AI 面板时极易挤压溢界，建议加 {{ wrap: true }} 或改用 ui.flow(...)",
+                        children.len()
+                    ));
+                }
+                let tall_child_count = children
+                    .iter()
+                    .filter(|c| {
+                        matches!(
+                            c,
+                            PluginUiNode::Column { .. }
+                                | PluginUiNode::Card { .. }
+                                | PluginUiNode::Table { .. }
+                                | PluginUiNode::Scroll { .. }
+                                | PluginUiNode::Container {
+                                    direction: crate::types::PluginUiBoxDirection::Column,
+                                    ..
+                                }
+                        )
+                    })
+                    .count();
+                if tall_child_count >= 2 {
+                    if align.is_none() && !*warned_row_align {
+                        *warned_row_align = true;
+                        out.push(
+                            "UI 布局警告: 水平 row 内放置了多个纵向栏位但未指定 align，默认垂直居中会导致短侧栏悬空在中间；请传 { align: 'start' } 或改用 ui.split(left, right, { size: 220 })".to_owned(),
+                        );
+                    }
+                    let unsized_cols = children
+                        .iter()
+                        .filter(|c| {
+                            matches!(c, PluginUiNode::Column { .. } | PluginUiNode::Card { .. })
+                        })
+                        .count();
+                    if unsized_cols >= 2 && !*warned_row_equal_cols {
+                        *warned_row_equal_cols = true;
+                        out.push(
+                            "UI 布局建议: 水平 row 内并排多个 ui.col/ui.card 会按 50/50 均分宽度（侧栏会过宽）；左右主从或导航+表单请改用 ui.split(left, right, { size: 200 }) 或给侧栏使用 ui.box(..., { width: 200 })".to_owned(),
+                        );
+                    }
+                }
+                for c in children {
+                    walk(
+                        c,
+                        is_centered,
+                        inside_card,
+                        stat_count,
+                        warned_split_centered,
+                        warned_nested_card,
+                        warned_row_wrap,
+                        warned_row_align,
+                        warned_row_equal_cols,
+                        warned_table_width,
+                        out,
+                    );
+                }
+            }
+            PluginUiNode::Table { columns, .. } => {
+                let total_w: f32 = columns.iter().filter_map(|c| c.width).sum();
+                if total_w > 1100.0 && !*warned_table_width {
+                    *warned_table_width = true;
+                    out.push(format!(
+                        "UI 布局警告: 表格固定列宽总和达 {:.0}px（>1100px），窄窗口下易被挤压，建议精简列宽并留出 1 列不设 width 自适应",
+                        total_w
+                    ));
+                }
+            }
+            PluginUiNode::Stat { .. } => {
+                *stat_count += 1;
+            }
+            PluginUiNode::Column { children, .. }
+            | PluginUiNode::Flow { children, .. }
+            | PluginUiNode::Grid { children, .. }
+            | PluginUiNode::Scroll { children, .. }
+            | PluginUiNode::Container { children, .. }
+            | PluginUiNode::Collapse { children, .. } => {
+                for c in children {
+                    walk(
+                        c,
+                        is_centered,
+                        inside_card,
+                        stat_count,
+                        warned_split_centered,
+                        warned_nested_card,
+                        warned_row_wrap,
+                        warned_row_align,
+                        warned_row_equal_cols,
+                        warned_table_width,
+                        out,
+                    );
+                }
+            }
+            PluginUiNode::Tabs { items, .. } => {
+                for it in items {
+                    for c in &it.children {
+                        walk(
+                            c,
+                            is_centered,
+                            inside_card,
+                            stat_count,
+                            warned_split_centered,
+                            warned_nested_card,
+                            warned_row_wrap,
+                            warned_row_align,
+                            warned_row_equal_cols,
+                            warned_table_width,
+                            out,
+                        );
+                    }
+                }
+            }
+            PluginUiNode::Dialog { body, footer, .. } => {
+                for c in body.iter().chain(footer.iter()) {
+                    walk(
+                        c,
+                        is_centered,
+                        inside_card,
+                        stat_count,
+                        warned_split_centered,
+                        warned_nested_card,
+                        warned_row_wrap,
+                        warned_row_align,
+                        warned_row_equal_cols,
+                        warned_table_width,
+                        out,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for node in &page.body {
+        walk(
+            node,
+            is_centered,
+            false,
+            &mut stat_count,
+            &mut warned_split_centered,
+            &mut warned_nested_card,
+            &mut warned_row_wrap,
+            &mut warned_row_align,
+            &mut warned_row_equal_cols,
+            &mut warned_table_width,
+            &mut out,
+        );
+    }
+    if stat_count > 5 {
+        out.push(format!(
+            "UI 设计建议: 单页使用了 {stat_count} 个 stat 指标卡，建议精简为 2–4 个核心指标或改为顶部紧凑徽标摘要行"
+        ));
+    }
+    out
 }
 
 fn has_interactive_controls(page: &PluginUiPage) -> bool {
@@ -1833,6 +2099,63 @@ export function render() {
                 .any(|e| e.contains("verdict") || e.contains("definitely-not-a-node")),
             "expected clear cell error message, got: {:?}",
             bad_rep.errors
+        );
+    }
+
+    #[test]
+    fn check_plugin_emits_actionable_ui_layout_and_design_warnings() {
+        let messy_src = r#"
+export const manifest = { id: "messy-ui", name: "Messy UI", version: "1.0.0", scopes: [] };
+export function render() {
+  const ui = floatsuite.ui;
+  return ui.page({
+    title: "Messy UI",
+    layout: "centered",
+    body: [
+      ui.row([
+        ui.button("b1", "1"), ui.button("b2", "2"), ui.button("b3", "3"),
+        ui.button("b4", "4"), ui.button("b5", "5"), ui.button("b6", "6")
+      ]),
+      ui.row([
+        ui.col([ui.text("nav")]),
+        ui.card([ui.card([ui.text("nested")])])
+      ]),
+      ui.split([ui.text("left")], [ui.text("right")])
+    ]
+  });
+}
+export function onEvent() { return {}; }
+"#;
+        let rep = check_plugin_source(
+            PathBuf::from("messy-ui.plugin/index.js"),
+            messy_src.to_owned(),
+            PluginCheckOptions::default(),
+        );
+        assert!(rep.ok, "layout lint emits warnings, not hard errors: {rep:?}");
+        assert!(
+            rep.warnings.iter().any(|w| w.contains("page.title")),
+            "expected duplicate title warning: {:?}",
+            rep.warnings
+        );
+        assert!(
+            rep.warnings.iter().any(|w| w.contains("wrap")),
+            "expected crowded non-wrapping row warning: {:?}",
+            rep.warnings
+        );
+        assert!(
+            rep.warnings.iter().any(|w| w.contains("card 嵌套 card")),
+            "expected nested card warning: {:?}",
+            rep.warnings
+        );
+        assert!(
+            rep.warnings.iter().any(|w| w.contains("layout='centered'")),
+            "expected split-in-centered warning: {:?}",
+            rep.warnings
+        );
+        assert!(
+            rep.warnings.iter().any(|w| w.contains("align: 'start'")),
+            "expected multi-column row align warning: {:?}",
+            rep.warnings
         );
     }
 }

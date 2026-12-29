@@ -311,6 +311,7 @@ fn status_bar_intercept_ca_history_and_right_buttons_context_menus_work() {
         None,
         None,
         Vec::new(),
+        None,
         false,
         None,
         true,
@@ -379,8 +380,6 @@ fn mod_enter_in_focused_ai_input_never_triggers_send_repeater() {
     );
 
     // Open the Repeater tab and make it active.
-    h.click(Role::TreeItem, "requests");
-    h.frame();
     h.click(Role::TreeItem, "danger.http");
     let rep_id = h
         .app
