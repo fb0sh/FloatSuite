@@ -4,7 +4,8 @@
 use cpui::{Color, FileDialog, IconName, Tone, Ui};
 use floatsuite_core::http_wire::{MAX_INLINE_EDIT_BYTES, RequestBody};
 use floatsuite_core::proxy_rules::{
-    MatchReplaceRule, MatchReplaceScope, UpstreamProxyKind, extract_path_extension,
+    DownstreamProxyKind, MatchReplaceRule, MatchReplaceScope, ProxyRuntimeRules,
+    UpstreamProxyKind, extract_path_extension,
 };
 use floatsuite_plugin::{ActionTarget, ResolvedPluginMenuAction};
 use floatsuite_proxy::{InterceptDirection, InterceptedRequest};
@@ -35,6 +36,7 @@ enum QueueRowAction {
     DontInterceptExt(u64),
     ToggleMethod(u64),
     SendToRepeater(u64),
+    ForwardToDownstream(u64, Option<String>),
     SendToAi(u64),
     AiAction {
         req_id: u64,
@@ -69,6 +71,11 @@ pub(crate) enum ProxySettingsAction {
     ToggleUpstream(usize),
     MoveUpstreamUp(usize),
     RemoveUpstream(usize),
+    AddDownstream,
+    ToggleDownstream(usize),
+    SetDefaultDownstream(Option<String>),
+    MoveDownstreamUp(usize),
+    RemoveDownstream(usize),
     AddMatchReplace,
     AddMatchReplacePreset(MatchReplaceRule),
     ToggleMatchReplace(usize),
@@ -100,6 +107,7 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let proxy_row_plugin_actions = app.plugin_actions_for_target(ActionTarget::Proxy);
     let proxy_req_plugin_actions = app.plugin_actions_for_target(ActionTarget::ProxyRequest);
     let proxy_resp_plugin_actions = app.plugin_actions_for_target(ActionTarget::ProxyResponse);
+    let downstream_menu = DownstreamMenuSnapshot::from_rules(&app.proxy.rules);
     let running = app.proxy.running;
     let queue_len = app.proxy.queue.len();
     let queue_empty = queue_len == 0;
@@ -753,6 +761,7 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                         is_response,
                                         ext: row_ext.as_deref(),
                                         can_toggle_method: row_can_toggle_method,
+                                        downstreams: &downstream_menu,
                                     };
                                     ui.context_menu(&resp).children(|ui| {
                                         queue_menu_open = true;
@@ -805,6 +814,7 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         selected_can_toggle_method,
                         &proxy_req_plugin_actions,
                         &proxy_resp_plugin_actions,
+                        &downstream_menu,
                         &mut row_action,
                     );
                 });
@@ -830,6 +840,9 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             QueueRowAction::DontInterceptExt(id) => app.dont_intercept_extension(id),
             QueueRowAction::ToggleMethod(id) => app.toggle_intercept_request_method(id),
             QueueRowAction::SendToRepeater(id) => app.send_intercept_id_to_repeater(id),
+            QueueRowAction::ForwardToDownstream(id, ds) => {
+                app.forward_proxy_item_to_downstream(id, ds.as_deref());
+            }
             QueueRowAction::SendToAi(id) => app.send_intercept_to_ai(id),
             QueueRowAction::AiAction { req_id, ai } => app.trigger_proxy_ai_action(req_id, ai),
             QueueRowAction::CopyUrl(id) => {
@@ -1006,6 +1019,37 @@ pub(crate) fn apply_proxy_settings_action(app: &mut FloatSuiteApp, act: ProxySet
         ProxySettingsAction::RemoveUpstream(idx) => {
             if idx < app.proxy.rules.upstream_proxies.len() {
                 app.proxy.rules.upstream_proxies.remove(idx);
+                app.sync_and_persist_proxy_rules();
+            }
+        }
+        ProxySettingsAction::AddDownstream => app.add_downstream_proxy_from_draft(),
+        ProxySettingsAction::ToggleDownstream(idx) => {
+            if let Some(r) = app.proxy.rules.downstreams.get_mut(idx) {
+                r.enabled = !r.enabled;
+                app.sync_and_persist_proxy_rules();
+            }
+        }
+        ProxySettingsAction::SetDefaultDownstream(name) => {
+            app.set_default_downstream(name);
+        }
+        ProxySettingsAction::MoveDownstreamUp(idx) => {
+            if idx > 0 && idx < app.proxy.rules.downstreams.len() {
+                app.proxy.rules.downstreams.swap(idx - 1, idx);
+                app.sync_and_persist_proxy_rules();
+            }
+        }
+        ProxySettingsAction::RemoveDownstream(idx) => {
+            if idx < app.proxy.rules.downstreams.len() {
+                let removed = app.proxy.rules.downstreams.remove(idx);
+                if app
+                    .proxy
+                    .rules
+                    .default_downstream
+                    .as_deref()
+                    .is_some_and(|d| d.eq_ignore_ascii_case(&removed.name))
+                {
+                    app.proxy.rules.default_downstream = None;
+                }
                 app.sync_and_persist_proxy_rules();
             }
         }
@@ -1507,6 +1551,391 @@ pub(crate) fn show_proxy_upstream_slot(
     });
 }
 
+/// Lightweight snapshot of enabled downstream proxies for packet context menus.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DownstreamMenuSnapshot {
+    pub default_name: Option<String>,
+    pub enabled: Vec<(String, String)>,
+}
+
+impl DownstreamMenuSnapshot {
+    pub(crate) fn from_rules(rules: &ProxyRuntimeRules) -> Self {
+        let default_name = rules.resolve_default_downstream().map(|r| r.name.clone());
+        let enabled = rules
+            .enabled_downstreams()
+            .into_iter()
+            .map(|r| (r.name.clone(), r.display_addr()))
+            .collect();
+        Self {
+            default_name,
+            enabled,
+        }
+    }
+}
+
+/// Renders on-demand "发送到下游" item(s) in any packet context menu.
+///
+/// Returns:
+/// - `Some(None)` when the user clicks the default downstream shortcut (`发送到下游 · <name>`).
+/// - `Some(Some(name))` when the user chooses a specific named downstream.
+/// - `None` when nothing was clicked (or when no enabled downstreams are configured).
+pub(crate) fn show_downstream_forward_menu(
+    ui: &mut Ui<'_>,
+    snap: &DownstreamMenuSnapshot,
+) -> Option<Option<String>> {
+    if snap.enabled.is_empty() {
+        return None;
+    }
+    let mut picked: Option<Option<String>> = None;
+    if let Some(def) = snap.default_name.as_deref() {
+        if ui
+            .menu_item(format!("发送到下游 · {def}"))
+            .icon(IconName::ExternalLink)
+            .clicked()
+        {
+            picked = Some(None);
+        }
+        if snap.enabled.len() > 1 {
+            ui.submenu("发送到指定下游")
+                .icon(IconName::ExternalLink)
+                .children(|ui| {
+                    for (name, addr) in &snap.enabled {
+                        let label = if name.eq_ignore_ascii_case(def) {
+                            format!("{name}（默认） · {addr}")
+                        } else {
+                            format!("{name} · {addr}")
+                        };
+                        if ui.menu_item(label).clicked() {
+                            picked = Some(Some(name.clone()));
+                        }
+                    }
+                });
+        }
+    } else {
+        ui.submenu("发送到下游")
+            .icon(IconName::ExternalLink)
+            .children(|ui| {
+                for (name, addr) in &snap.enabled {
+                    if ui.menu_item(format!("{name} · {addr}")).clicked() {
+                        picked = Some(Some(name.clone()));
+                    }
+                }
+            });
+    }
+    picked
+}
+
+/// Renders `@slot:proxy.downstreams` inside `~/.floatsuite/config/proxy.toml`.
+pub(crate) fn show_proxy_downstreams_slot(
+    proxy: &mut ProxyState,
+    ui: &mut Ui<'_>,
+    action: &mut Option<ProxySettingsAction>,
+) {
+    let t = ui.theme();
+    let downstreams = proxy.rules.downstreams.clone();
+    let current_default = proxy
+        .rules
+        .default_downstream
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    ui.column().w_fill().gap(10).children(|ui| {
+        ui.text("按需流转：不会自动镜像主代理流量，仅在报文右键「发送到下游」或插件调用 floatsuite.downstream.* 时转发到 Xray / Burp / Yak 等外部工具。")
+            .text_size(11.5)
+            .muted();
+
+        // Optional default downstream selector (explicitly allows "无（不默认流转）")
+        if !downstreams.is_empty() {
+            const NONE_KEY: &str = "__none__";
+            let mut option_pairs: Vec<(String, String)> =
+                vec![(NONE_KEY.to_owned(), "无（不默认流转）".to_owned())];
+            for rule in &downstreams {
+                if rule.is_valid() {
+                    let label = if rule.enabled {
+                        format!("{} · {}", rule.name, rule.display_addr())
+                    } else {
+                        format!("{}（已停用） · {}", rule.name, rule.display_addr())
+                    };
+                    option_pairs.push((rule.name.clone(), label));
+                }
+            }
+            let active_key = current_default
+                .as_deref()
+                .and_then(|d| {
+                    option_pairs
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(d))
+                        .map(|(k, _)| k.as_str())
+                })
+                .unwrap_or(NONE_KEY);
+            let options_ref: Vec<(&str, &str)> = option_pairs
+                .iter()
+                .map(|(k, l)| (k.as_str(), l.as_str()))
+                .collect();
+            let mut selected = active_key;
+            ui.row()
+                .w_fill()
+                .items_center()
+                .justify_between()
+                .gap(10)
+                .children(|ui| {
+                    ui.column().gap(2).children(|ui| {
+                        ui.text("默认下游代理").text_size(12.5);
+                        ui.text("可选：设为默认后报文右键显示一键快捷项；选「无」则不默认流转")
+                            .text_size(11.0)
+                            .muted();
+                    });
+                    if ui
+                        .select(&mut selected, &options_ref)
+                        .small()
+                        .w(240)
+                        .aria_label("默认下游代理")
+                        .changed()
+                    {
+                        let next = if selected == NONE_KEY {
+                            None
+                        } else {
+                            Some(selected.to_owned())
+                        };
+                        *action = Some(ProxySettingsAction::SetDefaultDownstream(next));
+                    }
+                });
+        }
+
+        if downstreams.is_empty() {
+            ui.text("暂未配置下游代理（添加后可在报文右键和插件 SDK 中按需流转）")
+                .text_size(11.5)
+                .muted();
+        } else {
+            for (idx, rule) in downstreams.iter().enumerate() {
+                let mut en = rule.enabled;
+                let is_default = current_default
+                    .as_deref()
+                    .is_some_and(|d| d.eq_ignore_ascii_case(&rule.name));
+                let addr = rule.display_addr();
+                ui.key(("downstream_rule", rule.name.as_str(), idx), |ui| {
+                    ui.row()
+                        .w_fill()
+                        .min_w(0)
+                        .overflow_hidden()
+                        .px(8)
+                        .py(6)
+                        .gap(8)
+                        .rounded(6)
+                        .bg(t.surface)
+                        .border(1.0, t.border)
+                        .items_center()
+                        .children(|ui| {
+                            if ui
+                                .switch(&mut en, "")
+                                .aria_label(format_args!("启停下游代理 {}", rule.name))
+                                .changed()
+                            {
+                                *action = Some(ProxySettingsAction::ToggleDownstream(idx));
+                            }
+                            ui.badge(rule.kind.label()).tone(match rule.kind {
+                                DownstreamProxyKind::Http => Tone::Accent,
+                                DownstreamProxyKind::Socks5 => Tone::Success,
+                            });
+                            ui.row()
+                                .w_fill()
+                                .min_w(0)
+                                .gap(6)
+                                .items_center()
+                                .overflow_hidden()
+                                .children(|ui| {
+                                    ui.text(rule.name.as_str())
+                                        .text_size(12.0)
+                                        .mono()
+                                        .truncate();
+                                    if is_default {
+                                        ui.badge("默认").tone(if rule.enabled {
+                                            Tone::Accent
+                                        } else {
+                                            Tone::Neutral
+                                        });
+                                    }
+                                    ui.text("→").text_size(11.5).muted();
+                                    ui.text(addr.as_str())
+                                        .text_size(12.0)
+                                        .mono()
+                                        .muted()
+                                        .truncate();
+                                    if !rule.note.is_empty() {
+                                        ui.text(format_args!("· {}", rule.note))
+                                            .text_size(11.0)
+                                            .muted()
+                                            .truncate();
+                                    }
+                                });
+                            with_chrome_icons(ui, |ui| {
+                                let pin_icon = if is_default {
+                                    IconName::PinOff
+                                } else {
+                                    IconName::Pin
+                                };
+                                let pin_tip = if is_default {
+                                    "取消默认下游"
+                                } else {
+                                    "设为默认下游"
+                                };
+                                if ui
+                                    .button(pin_tip)
+                                    .icon(pin_icon)
+                                    .icon_only()
+                                    .small()
+                                    .ghost()
+                                    .aria_label(format_args!("{} {}", pin_tip, rule.name))
+                                    .tooltip(pin_tip)
+                                    .clicked()
+                                {
+                                    *action = Some(ProxySettingsAction::SetDefaultDownstream(
+                                        if is_default {
+                                            None
+                                        } else {
+                                            Some(rule.name.clone())
+                                        },
+                                    ));
+                                }
+                                if idx > 0
+                                    && ui
+                                        .button("上移")
+                                        .icon(IconName::ArrowUp)
+                                        .icon_only()
+                                        .small()
+                                        .ghost()
+                                        .aria_label(format_args!("上移下游代理 {}", rule.name))
+                                        .tooltip("上移")
+                                        .clicked()
+                                {
+                                    *action = Some(ProxySettingsAction::MoveDownstreamUp(idx));
+                                }
+                                if ui
+                                    .button("删除")
+                                    .icon(IconName::Trash)
+                                    .icon_only()
+                                    .small()
+                                    .ghost()
+                                    .aria_label(format_args!("删除下游代理 {}", rule.name))
+                                    .tooltip("删除下游代理")
+                                    .clicked()
+                                {
+                                    *action = Some(ProxySettingsAction::RemoveDownstream(idx));
+                                }
+                            });
+                        });
+                });
+            }
+        }
+
+        ui.flow().w_fill().gap(6).items_center().children(|ui| {
+            let mut submit_downstream = false;
+            if ui
+                .text_input(&mut proxy.new_downstream_name)
+                .placeholder("名称 (如 xray)")
+                .mono()
+                .small()
+                .w(118)
+                .aria_label("下游代理名称")
+                .submitted()
+            {
+                submit_downstream = true;
+            }
+            ui.row().gap(2).items_center().children(|ui| {
+                for kind in [DownstreamProxyKind::Http, DownstreamProxyKind::Socks5] {
+                    let active = proxy.new_downstream_kind == kind;
+                    let btn = if active {
+                        ui.button(kind.label()).small().outline()
+                    } else {
+                        ui.button(kind.label()).small().ghost()
+                    };
+                    if btn
+                        .aria_label(format_args!("下游协议 {}", kind.label()))
+                        .clicked()
+                    {
+                        proxy.new_downstream_kind = kind;
+                        if kind == DownstreamProxyKind::Socks5
+                            && proxy.new_downstream_port == "7777"
+                        {
+                            proxy.new_downstream_port = "1080".to_owned();
+                        } else if kind == DownstreamProxyKind::Http
+                            && proxy.new_downstream_port == "1080"
+                        {
+                            proxy.new_downstream_port = "7777".to_owned();
+                        }
+                    }
+                }
+            });
+            if ui
+                .text_input(&mut proxy.new_downstream_host)
+                .placeholder("127.0.0.1")
+                .mono()
+                .small()
+                .w(110)
+                .aria_label("下游代理主机")
+                .submitted()
+            {
+                submit_downstream = true;
+            }
+            if ui
+                .text_input(&mut proxy.new_downstream_port)
+                .placeholder("7777")
+                .mono()
+                .small()
+                .w(66)
+                .aria_label("下游代理端口")
+                .submitted()
+            {
+                submit_downstream = true;
+            }
+            if ui
+                .text_input(&mut proxy.new_downstream_user)
+                .placeholder("用户名(可选)")
+                .small()
+                .w(96)
+                .aria_label("下游代理用户名")
+                .submitted()
+            {
+                submit_downstream = true;
+            }
+            if ui
+                .text_input(&mut proxy.new_downstream_pass)
+                .placeholder("密码(可选)")
+                .password()
+                .small()
+                .w(96)
+                .aria_label("下游代理密码")
+                .submitted()
+            {
+                submit_downstream = true;
+            }
+            if ui
+                .text_input(&mut proxy.new_downstream_note)
+                .placeholder("备注(可选)")
+                .small()
+                .w(120)
+                .aria_label("下游代理备注")
+                .submitted()
+            {
+                submit_downstream = true;
+            }
+            if submit_downstream
+                || ui
+                    .button("添加下游")
+                    .icon(IconName::Plus)
+                    .small()
+                    .primary()
+                    .aria_label("添加下游代理")
+                    .clicked()
+            {
+                *action = Some(ProxySettingsAction::AddDownstream);
+            }
+        });
+    });
+}
+
 /// Renders `@slot:proxy.match_replace` inside `~/.floatsuite/config/proxy.toml`.
 pub(crate) fn show_proxy_match_replace_slot(
     proxy: &mut ProxyState,
@@ -1921,6 +2350,7 @@ struct ProxyMenuMeta<'a> {
     is_response: bool,
     ext: Option<&'a str>,
     can_toggle_method: bool,
+    downstreams: &'a DownstreamMenuSnapshot,
 }
 
 /// Shared Burp-style Proxy context menu items rendered identically on queue rows AND every
@@ -1975,6 +2405,9 @@ fn render_proxy_item_menu_items(
     if ui.menu_item("保存为 Request").icon(IconName::Send).clicked() {
         *row_action = Some(QueueRowAction::SendToRepeater(req_id));
     }
+    if let Some(ds) = show_downstream_forward_menu(ui, meta.downstreams) {
+        *row_action = Some(QueueRowAction::ForwardToDownstream(req_id, ds));
+    }
     if ui.menu_item("复制 URL").icon(IconName::Link).clicked() {
         *row_action = Some(QueueRowAction::CopyUrl(req_id));
     }
@@ -1998,6 +2431,7 @@ fn show_intercept_request_pane(
     selected_can_toggle_method: bool,
     plugin_actions: &[ResolvedPluginMenuAction],
     resp_plugin_actions: &[ResolvedPluginMenuAction],
+    downstreams: &DownstreamMenuSnapshot,
     row_action: &mut Option<QueueRowAction>,
 ) {
     let t = ui.theme();
@@ -2027,6 +2461,7 @@ fn show_intercept_request_pane(
         is_response,
         ext: selected_ext,
         can_toggle_method: selected_can_toggle_method,
+        downstreams,
     };
 
     let inline_editable = app.proxy.is_inline_editable();

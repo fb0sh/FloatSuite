@@ -876,9 +876,18 @@ fn build_history_where(filter: &HistoryFilter) -> (String, Vec<Value>) {
             let fts_query =
                 build_fts5_trigram_query(search, filter.search_payload, can_match_status);
             let idx = push_param(Value::Text(fts_query));
-            clauses.push(format!(
-                "id IN (SELECT rowid FROM history_fts WHERE history_fts MATCH ?{idx})"
-            ));
+            if can_match_status || search.contains(':') {
+                let port_pattern = escape_like_pattern(&search.to_lowercase());
+                let port_idx = push_param(Value::Text(port_pattern));
+                clauses.push(format!(
+                    "(id IN (SELECT rowid FROM history_fts WHERE history_fts MATCH ?{idx}) \
+                      OR (host || ':' || port) LIKE ?{port_idx} ESCAPE '\\')"
+                ));
+            } else {
+                clauses.push(format!(
+                    "id IN (SELECT rowid FROM history_fts WHERE history_fts MATCH ?{idx})"
+                ));
+            }
         } else {
             // Sub-3-character search: fall back to LIKE (trigram requires >= 3 characters).
             let pattern = escape_like_pattern(&search.to_lowercase());
@@ -891,6 +900,7 @@ fn build_history_where(filter: &HistoryFilter) -> (String, Vec<Value>) {
             if filter.search_payload {
                 clauses.push(format!(
                     "(host LIKE ?{idx} ESCAPE '\\' \
+                      OR (host || ':' || port) LIKE ?{idx} ESCAPE '\\' \
                       OR path LIKE ?{idx} ESCAPE '\\' \
                       OR query LIKE ?{idx} ESCAPE '\\' \
                       OR method LIKE ?{idx} ESCAPE '\\' \
@@ -905,6 +915,7 @@ fn build_history_where(filter: &HistoryFilter) -> (String, Vec<Value>) {
             } else {
                 clauses.push(format!(
                     "(host LIKE ?{idx} ESCAPE '\\' \
+                      OR (host || ':' || port) LIKE ?{idx} ESCAPE '\\' \
                       OR path LIKE ?{idx} ESCAPE '\\' \
                       OR query LIKE ?{idx} ESCAPE '\\' \
                       OR method LIKE ?{idx} ESCAPE '\\' \
@@ -938,7 +949,9 @@ fn build_history_where(filter: &HistoryFilter) -> (String, Vec<Value>) {
     {
         let pattern = escape_like_pattern(&host.to_lowercase());
         let idx = push_param(Value::Text(pattern));
-        clauses.push(format!("host LIKE ?{idx} ESCAPE '\\'"));
+        clauses.push(format!(
+            "(host LIKE ?{idx} ESCAPE '\\' OR (host || ':' || port) LIKE ?{idx} ESCAPE '\\')"
+        ));
     }
 
     if let Some(class) = filter.status_class {

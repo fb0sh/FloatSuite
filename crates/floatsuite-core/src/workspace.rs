@@ -47,14 +47,14 @@ const DEFAULT_PROXY_META_TOML: &str = r#"
 [meta]
 title = "代理与 TLS"
 subtitle = "保存后自动热重载"
-description = "配置本地代理监听、拦截过滤规则、上游代理（HTTP/SOCKS5）、Match & Replace、TLS 透传与自定义 Hosts。"
+description = "配置本地代理监听、拦截过滤规则、上游代理与多下游代理（HTTP/SOCKS5）、Match & Replace、TLS 透传与自定义 Hosts。"
 icon = "shield"
 locked = true
 auto_save = true
 
 [layout]
 columns = 1
-group_order = ["proxy", "intercept_rules", "upstream", "match_replace", "network", "ca"]
+group_order = ["proxy", "intercept_rules", "upstream", "downstream", "match_replace", "network", "ca"]
 
 [layout.sections.rules]
 hidden = true
@@ -70,6 +70,10 @@ items = ["@slot:proxy.intercept_rules"]
 [layout.groups.upstream]
 title = "全局上游代理（Upstream Proxy · HTTP / SOCKS5）"
 items = ["@slot:proxy.upstream_proxies"]
+
+[layout.groups.downstream]
+title = "下游代理（Downstream · 多目标 / 可选默认 / 按需流转）"
+items = ["@slot:proxy.downstreams"]
 
 [layout.groups.match_replace]
 title = "Match & Replace（自动匹配替换）"
@@ -2656,7 +2660,7 @@ where
                     .and_then(toml::Value::as_table)
                     .and_then(|l| l.get("groups"))
                     .and_then(toml::Value::as_table)
-                    .is_some_and(|g| g.contains_key("upstream"));
+                    .is_some_and(|g| g.contains_key("upstream") && g.contains_key("downstream"));
             // Also upgrade earlier built-in plugins.toml files that lacked `[runtime]` pool/timeout
             // groups so users immediately get editable worker-pool & timeout controls without losing
             // their existing `disabled` list.
@@ -4422,6 +4426,7 @@ default = 40
         let backfilled = fs::read_to_string(reopened.proxy_config_path()).expect("read backfilled");
         assert!(backfilled.contains("[meta]"));
         assert!(backfilled.contains("[layout]"));
+        assert!(backfilled.contains("@slot:proxy.downstreams"));
         assert!(!backfilled.contains("[_meta]"));
         assert!(backfilled.contains("listen_addr = \"127.0.0.1:9191\""));
 

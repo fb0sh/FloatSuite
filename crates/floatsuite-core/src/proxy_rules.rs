@@ -154,6 +154,150 @@ impl Default for UpstreamProxyRule {
     }
 }
 
+/// Transport protocol for a named downstream proxy target (e.g. Xray, Burp, Yak, mitmproxy).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownstreamProxyKind {
+    /// HTTP/HTTPS proxy (plain HTTP forwarding & HTTPS CONNECT).
+    #[default]
+    Http,
+    /// SOCKS5 proxy (RFC 1928 + optional RFC 1929 username/password auth).
+    Socks5,
+}
+
+impl DownstreamProxyKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Http => "HTTP",
+            Self::Socks5 => "SOCKS5",
+        }
+    }
+
+    pub const fn scheme(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Socks5 => "socks5",
+        }
+    }
+}
+
+/// Named downstream proxy configuration for on-demand UI & plugin traffic hand-off.
+///
+/// Downstream targets NEVER automatically intercept or mirror main proxy traffic; they are only
+/// invoked explicitly via UI context menus or `floatsuite.downstream` plugin APIs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DownstreamProxyRule {
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub kind: DownstreamProxyKind,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    pub note: String,
+}
+
+impl Default for DownstreamProxyRule {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            enabled: true,
+            kind: DownstreamProxyKind::Http,
+            host: "127.0.0.1".to_owned(),
+            port: 7777,
+            username: String::new(),
+            password: String::new(),
+            note: String::new(),
+        }
+    }
+}
+
+impl DownstreamProxyRule {
+    /// Returns `true` when this downstream entry has a non-empty name, host, and non-zero port.
+    pub fn is_valid(&self) -> bool {
+        !self.name.trim().is_empty() && !self.host.trim().is_empty() && self.port > 0
+    }
+
+    /// Formats the host:port authority (wrapping bare IPv6 literals in `[...]`).
+    pub fn authority(&self) -> String {
+        let host = self.host.trim();
+        if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
+            format!("[{host}]:{}", self.port)
+        } else {
+            format!("{host}:{}", self.port)
+        }
+    }
+
+    /// Formats a full proxy URL (`http://...` or `socks5://...`, including credentials when set)
+    /// suitable for `floatsuite.http.*({ proxy: ds.url })` or external CLI tools (`--proxy`).
+    pub fn proxy_url(&self) -> String {
+        let scheme = self.kind.scheme();
+        let authority = self.authority();
+        let user = self.username.trim();
+        if !user.is_empty() {
+            if self.password.is_empty() {
+                format!("{scheme}://{}@{authority}", percent_encode_userinfo(user))
+            } else {
+                format!(
+                    "{scheme}://{}:{}@{authority}",
+                    percent_encode_userinfo(user),
+                    percent_encode_userinfo(&self.password)
+                )
+            }
+        } else {
+            format!("{scheme}://{authority}")
+        }
+    }
+
+    /// Formats a display-safe address with password masked for UI labels.
+    pub fn display_addr(&self) -> String {
+        let base = format!("{}://{}", self.kind.scheme(), self.authority());
+        let user = self.username.trim();
+        if !user.is_empty() {
+            format!("{base} ({user}:***)")
+        } else {
+            base
+        }
+    }
+
+    /// Converts this downstream target into a single-rule [`ProxyRuntimeRules`] that routes `"*"`
+    /// through this downstream proxy, for on-demand forwarding via `send_raw_request`.
+    pub fn to_single_target_rules(&self) -> ProxyRuntimeRules {
+        let kind = match self.kind {
+            DownstreamProxyKind::Http => UpstreamProxyKind::Http,
+            DownstreamProxyKind::Socks5 => UpstreamProxyKind::Socks5,
+        };
+        ProxyRuntimeRules {
+            upstream_proxies: vec![UpstreamProxyRule {
+                enabled: true,
+                destination_host: "*".to_owned(),
+                kind,
+                proxy_host: self.host.trim().to_owned(),
+                proxy_port: self.port,
+                username: self.username.clone(),
+                password: self.password.clone(),
+            }],
+            ..Default::default()
+        }
+    }
+}
+
+fn percent_encode_userinfo(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        let safe = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~');
+        if safe {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 /// Burp-style Hostname Resolution override (`host` -> `ip` without modifying `/etc/hosts`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -244,6 +388,12 @@ impl Default for MatchReplaceRule {
 pub struct ProxyRuntimeRules {
     pub intercept: InterceptPolicy,
     pub upstream_proxies: Vec<UpstreamProxyRule>,
+    /// Optional name of the default downstream proxy (`None` = no default / do not forward by default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_downstream: Option<String>,
+    /// Named downstream proxy targets (e.g. Xray, Burp, Yak) for on-demand UI & plugin hand-off.
+    #[serde(default)]
+    pub downstreams: Vec<DownstreamProxyRule>,
     pub tls_passthrough: Vec<String>,
     pub host_overrides: Vec<HostOverrideRule>,
     pub match_replace: Vec<MatchReplaceRule>,
@@ -274,6 +424,56 @@ impl ProxyRuntimeRules {
             };
         }
         None
+    }
+
+    /// Resolves a named downstream proxy target (case-insensitive trim match on `name`),
+    /// returning it regardless of `enabled` state so callers can inspect status.
+    pub fn find_downstream(&self, name: &str) -> Option<&DownstreamProxyRule> {
+        let needle = name.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        self.downstreams
+            .iter()
+            .find(|d| d.name.trim().eq_ignore_ascii_case(needle))
+    }
+
+    /// Returns `true` if `rule.name` matches the configured `default_downstream`.
+    pub fn is_default_downstream(&self, name: &str) -> bool {
+        let Some(def) = self.default_downstream.as_deref().map(str::trim) else {
+            return false;
+        };
+        !def.is_empty() && def.eq_ignore_ascii_case(name.trim())
+    }
+
+    /// Resolves the active default downstream proxy, or `None` if no default is configured
+    /// or the configured default is disabled / invalid.
+    pub fn resolve_default_downstream(&self) -> Option<&DownstreamProxyRule> {
+        let def = self
+            .default_downstream
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        self.find_downstream(def)
+            .filter(|d| d.enabled && d.is_valid())
+    }
+
+    /// Resolves an enabled, valid downstream target by optional name (`None` = default downstream).
+    pub fn resolve_downstream(&self, name: Option<&str>) -> Option<&DownstreamProxyRule> {
+        match name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(target) => self
+                .find_downstream(target)
+                .filter(|d| d.enabled && d.is_valid()),
+            None => self.resolve_default_downstream(),
+        }
+    }
+
+    /// Lists all enabled and valid downstream proxies in configured order.
+    pub fn enabled_downstreams(&self) -> Vec<&DownstreamProxyRule> {
+        self.downstreams
+            .iter()
+            .filter(|d| d.enabled && d.is_valid())
+            .collect()
     }
 
     /// Resolves a custom IP address override for `target_host` (Burp Hostname Resolution).
@@ -955,5 +1155,74 @@ mod tests {
                 .apply_response_match_replace(b"HTTP/1.1 200 OK\r\nContent-Length: 4", b"test")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn downstream_rules_resolve_default_named_and_none_cleanly() {
+        let mut rules = ProxyRuntimeRules {
+            default_downstream: None,
+            downstreams: vec![
+                DownstreamProxyRule {
+                    name: "xray".to_owned(),
+                    enabled: true,
+                    kind: DownstreamProxyKind::Http,
+                    host: "127.0.0.1".to_owned(),
+                    port: 7777,
+                    username: String::new(),
+                    password: String::new(),
+                    note: "被动扫描".to_owned(),
+                },
+                DownstreamProxyRule {
+                    name: "burp".to_owned(),
+                    enabled: true,
+                    kind: DownstreamProxyKind::Socks5,
+                    host: "::1".to_owned(),
+                    port: 1080,
+                    username: "sec".to_owned(),
+                    password: "p@ss:1".to_owned(),
+                    note: String::new(),
+                },
+                DownstreamProxyRule {
+                    name: "offline".to_owned(),
+                    enabled: false,
+                    kind: DownstreamProxyKind::Http,
+                    host: "127.0.0.1".to_owned(),
+                    port: 9999,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        // No default set -> default resolves to None ("不默认流转").
+        assert!(rules.resolve_default_downstream().is_none());
+        assert!(rules.resolve_downstream(None).is_none());
+        assert_eq!(rules.enabled_downstreams().len(), 2);
+
+        // Named resolution works case-insensitively and ignores disabled entries.
+        let xray = rules.resolve_downstream(Some("XRAY")).expect("resolve xray");
+        assert_eq!(xray.proxy_url(), "http://127.0.0.1:7777");
+        let burp = rules
+            .resolve_downstream(Some("burp"))
+            .cloned()
+            .expect("resolve burp");
+        assert_eq!(burp.proxy_url(), "socks5://sec:p%40ss%3A1@[::1]:1080");
+        assert_eq!(burp.display_addr(), "socks5://[::1]:1080 (sec:***)");
+        assert!(rules.resolve_downstream(Some("offline")).is_none());
+
+        // Setting default_downstream enables default resolution; disabling it yields None.
+        rules.default_downstream = Some("xray".to_owned());
+        assert_eq!(
+            rules.resolve_default_downstream().map(|d| d.name.as_str()),
+            Some("xray")
+        );
+        rules.default_downstream = Some("offline".to_owned());
+        assert!(rules.resolve_default_downstream().is_none());
+
+        // Single-target synthetic rules route any host through that downstream.
+        let single = burp.to_single_target_rules();
+        let resolved = single.resolve_upstream("example.com").expect("routes *");
+        assert_eq!(resolved.kind, UpstreamProxyKind::Socks5);
+        assert_eq!(resolved.proxy_port, 1080);
     }
 }

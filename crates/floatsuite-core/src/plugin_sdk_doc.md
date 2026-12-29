@@ -78,6 +78,7 @@ export async function onTask(name, payload, task) {
 | `"auto"`（SDK v2.5） | **先试上游代理，代理/连接失败自动降级直连**，并将两次尝试记录在 `res.attempts` 与 `res.errorDetail.attempts` 中 |
 | `"direct"` / `false` | **强制直连**，绕过全局 `upstream_proxies`（仍默认保留 `host_overrides`，除非传 `bypassHostOverrides: true`） |
 | `"self"` / `true` | 走 FloatSuite 本机代理（自动归一化 `0.0.0.0`→`127.0.0.1`、`[::]`→`[::1]`，附加内部标头防拦截死锁） |
+| `"downstream"` / `"downstream:<name>"` | 走 `~/.floatsuite/config/proxy.toml` 中配置的默认下游代理或指定名称下游代理（未配置或已禁用时报错） |
 | `"http://[user:pass@]host:port"` | 走指定外部 HTTP 代理（支持 Basic 认证；明文 HTTP 走绝对 URI 转发，HTTPS 走 `CONNECT`） |
 | `"socks5://[user:pass@]host:port"` | 走指定外部 SOCKS5 代理（支持 RFC 1929 用户名/密码认证） |
 
@@ -330,7 +331,7 @@ export function onSearch(query, ctx) {
 ### 5.2 Hook 对象便捷方法（SDK v2 / v2.6）
 - **`req`**（`onRequest` / `onResponse` / `onAction`）：
   - 原有属性：`scheme`, `host`, `port`, `method`, `path`, `query`, **`origin`**（`"proxy" | "repeater" | "history"`）, `target`, `url`, `bodyLen`, **`headerHash`**（SDK v2.6：Rust 原生 64 位 16 字符 hex 摘要，零 JS 循环）, **`bodyHash`**（SDK v2.6：惰性 SHA-256 hex，未访问时不解码 body）, `headers`, `getHeader(name)`, 懒加载 `body` / `bodyBytes`
-  - **v2 便捷方法**：`req.header(name)`（大小写不敏感，返回 `string | null`）、`req.headersAll(name)`、`req.json(fallback?)`、`req.params`（解析后的 query 对象）、`req.cookies`（解析后的 Cookie 对象）、`req.replay(overrides?)`、`req.openInRepeater(overrides?)`、`req.toCurl()`
+  - **v2 便捷方法**：`req.header(name)`（大小写不敏感，返回 `string | null`）、`req.headersAll(name)`、`req.json(fallback?)`、`req.params`（解析后的 query 对象）、`req.cookies`（解析后的 Cookie 对象）、`req.replay(overrides?)`、`req.forwardToDownstream(nameOrOpts?)`、`req.openInRepeater(overrides?)`、`req.toCurl()`
 - **`res`**（`onResponse` / `onAction`）：
   - 原有属性：`status`, `reason`, `bodyLen`, **`headerHash`**（SDK v2.6：Rust 原生 64 位规范化响应头摘要）, **`bodyHash`**（SDK v2.6：惰性 SHA-256 hex，不访问不触发解压）, `headers`, `getHeader(name)`, 自动解压懒加载 `body` / `bodyBytes`
   - **v2 便捷方法**：`res.header(name)`、`res.headersAll(name)`、`res.json(fallback?)`、`res.cookies`、`res.setCookies`
@@ -401,10 +402,15 @@ export function onSearch(query, ctx) {
   - `floatsuite.http.client(defaults?)`：返回带自动 Cookie Jar（`client.jar.{get,set,delete,clear,toHeader}`）的可复用客户端，支持 `baseUrl`、`headers`、`cookies`、`proxy`、`timeoutMs`、`retries`、`followRedirects`（跨 302 自动捕获并传递 `Set-Cookie`），提供 `.get/.post/.put/.delete/.patch/.head/.options/.request/.raw/.batch/.tryGet/.tryPost/.tryRequest/.setHeader/.setCookie/.cookies/.clearCookies/.extend`。
   - `floatsuite.http.parseRaw(raw)` / `buildRaw(req)` / `toCurl(req)` / `replay(reqOrHistoryOrId, overrides?)`
   - `floatsuite.http.batch(reqs, { concurrency?, delayMs?, defaults?, onResult?, onProgress?, task?, stopOnMatch?, recordToHistory? })`
-- **原始非 HTTP 协议、DNS 与 TLS 证书指纹**：
+- **原始非 HTTP 协议、DNS、TLS 与下游代理流转**：
   - `floatsuite.net.{tcpSend, tlsSend, udpSend, probePort}`（仅用于非 HTTP 原始协议探测）
   - `floatsuite.dns.lookup(host)`
   - **`floatsuite.tls.certInfo(host, port?)` / `certInfo({ host, port?, sni?, proxy?, timeoutMs? })`**（SDK v2.6）：抓取目标站点 TLS 叶子证书，返回 `{ host, port, subject, subjectCn, issuer, issuerCn, sans, sha256, sha1, serialHex, notBefore, notAfter, selfSigned, chainLength, derBase64, durationMs }`（自动兼容自签名证书）
+  - **`floatsuite.downstream`（下游代理流转，按需调用，不自动镜像主代理流量）**：
+    - `floatsuite.downstream.list()`：返回 `proxy.toml` 中全部下游代理列表 `Array<{ name, enabled, isDefault, kind, host, port, url, displayAddr, username, password, note }>`（只读，`render()` 可用）
+    - `floatsuite.downstream.default()`：返回当前启用中的默认下游对象，若用户选择了「无（不默认流转）」或已禁用则返回 `null`（只读，`render()` 可用）
+    - `floatsuite.downstream.get(name)`：按名称（大小写不敏感）获取指定下游代理配置对象或 `null`（只读，`render()` 可用）
+    - `floatsuite.downstream.forward(req, nameOrOpts?)`：按需将请求（支持 hook `req`、`history.get(id)`、`{ url, method?, headers?, body? }`、`{ scheme, host, port, raw }` 或 URL 字符串）转发到指定名称或默认下游代理；`nameOrOpts` 支持 `"xray"` 或 `{ name?, timeoutMs?, followRedirects?, insecure?, recordToHistory? }`；不抛异常，返回 `{ ok, forwarded, downstream, proxyUrl, url, status, statusText, durationMs, error }`（亦可直接配合 `floatsuite.http.get(url, { proxy: "downstream" })` / `{ proxy: "downstream:xray" }` 或 `floatsuite.exec("sqlmap", ["--proxy", ds.url, ...])` 使用）
 
 ### 6.2 跨池共享内存缓存：`floatsuite.cache`（SDK v2.6，热路径安全）
 

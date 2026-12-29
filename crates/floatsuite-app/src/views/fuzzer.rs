@@ -19,6 +19,7 @@ use crate::views::file_editor::{
     AiContextAction, show_ai_context_submenu, show_http_pane_canvas,
     show_http_pane_canvas_with_menu,
 };
+use crate::views::proxy::{DownstreamMenuSnapshot, show_downstream_forward_menu};
 use crate::views::plugin_menu::{PluginMenuInvocation, show_plugin_menu_items};
 use crate::views::repeater::{show_bar_divider, show_target_address_group};
 use crate::views::response_render::{
@@ -57,6 +58,7 @@ enum FuzzViewAction {
     AskAiGeneratePayloads,
     PickWordlistFile(usize),
     OpenResultInRepeater(usize),
+    ForwardResultToDownstream(usize, Option<String>),
     ResultAiAction(usize, AiContextAction),
     CopyText(String, &'static str),
     OpenInBrowser,
@@ -181,6 +183,7 @@ pub fn show_repeater_fuzzer_view(
     let allow_external = app.preview_allow_external;
     let rep_plugin_actions = app.plugin_actions_for_target(ActionTarget::Repeater);
     let resp_plugin_actions = app.plugin_actions_for_target(ActionTarget::RepeaterResponse);
+    let downstream_menu = DownstreamMenuSnapshot::from_rules(&app.proxy.rules);
     let mut webview_slot = None;
     let mut dropdown_open = false;
     let clipboard = &app.clipboard;
@@ -1553,6 +1556,16 @@ pub fn show_repeater_fuzzer_view(
                                                             ),
                                                         );
                                                     }
+                                                    if let Some(ds) = show_downstream_forward_menu(
+                                                        ui,
+                                                        &downstream_menu,
+                                                    ) {
+                                                        action = Some(
+                                                            FuzzViewAction::ForwardResultToDownstream(
+                                                                vec_idx, ds,
+                                                            ),
+                                                        );
+                                                    }
                                                     if ui
                                                         .menu_item("复制 Payload")
                                                         .icon(IconName::Copy)
@@ -1777,6 +1790,18 @@ pub fn show_repeater_fuzzer_view(
                                                             action = Some(
                                                                 FuzzViewAction::OpenResultInRepeater(
                                                                     vec_idx,
+                                                                ),
+                                                            );
+                                                        }
+                                                        if let Some(ds) =
+                                                            show_downstream_forward_menu(
+                                                                ui,
+                                                                &downstream_menu,
+                                                            )
+                                                        {
+                                                            action = Some(
+                                                                FuzzViewAction::ForwardResultToDownstream(
+                                                                    vec_idx, ds,
                                                                 ),
                                                             );
                                                         }
@@ -2010,6 +2035,18 @@ pub fn show_repeater_fuzzer_view(
                                                                     ),
                                                                 );
                                                             }
+                                                            if let Some(ds) =
+                                                                show_downstream_forward_menu(
+                                                                    ui,
+                                                                    &downstream_menu,
+                                                                )
+                                                            {
+                                                                action = Some(
+                                                                    FuzzViewAction::ForwardResultToDownstream(
+                                                                        vec_idx, ds,
+                                                                    ),
+                                                                );
+                                                            }
                                                             if !sel_payload_copy.is_empty()
                                                                 && ui
                                                                     .menu_item("复制 Payload")
@@ -2143,6 +2180,9 @@ pub fn show_repeater_fuzzer_view(
             }
             FuzzViewAction::OpenResultInRepeater(vec_idx) => {
                 app.open_fuzz_result_in_new_repeater(rep_id, vec_idx);
+            }
+            FuzzViewAction::ForwardResultToDownstream(vec_idx, ds) => {
+                app.forward_fuzz_result_to_downstream(rep_id, vec_idx, ds.as_deref());
             }
             FuzzViewAction::ResultAiAction(vec_idx, ai) => {
                 app.trigger_fuzz_result_ai_action(rep_id, vec_idx, ai);

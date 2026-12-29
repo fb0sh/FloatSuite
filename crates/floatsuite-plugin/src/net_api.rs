@@ -19,7 +19,9 @@ use floatsuite_core::http_wire::{
     apply_auto_content_length, decompress_body_prefix, parse_response_head_lenient,
     read_raw_response_with_options,
 };
-use floatsuite_core::proxy_rules::{ProxyRuntimeRules, UpstreamProxyKind};
+use floatsuite_core::proxy_rules::{
+    DownstreamProxyKind, DownstreamProxyRule, ProxyRuntimeRules, UpstreamProxyKind,
+};
 use floatsuite_core::repeater::build_tls_client_config;
 use floatsuite_core::storage::NewHistoryEntry;
 use floatsuite_core::upstream::{
@@ -873,6 +875,74 @@ fn resolve_local_proxy_spec<'js>(
     Ok(ProxySpec::LocalInternal(parsed))
 }
 
+fn downstream_rule_to_external_proxy(rule: &DownstreamProxyRule) -> ExternalProxy {
+    ExternalProxy {
+        kind: match rule.kind {
+            DownstreamProxyKind::Http => ProxyKind::Http,
+            DownstreamProxyKind::Socks5 => ProxyKind::Socks5,
+        },
+        host: rule.host.trim().to_owned(),
+        port: rule.port,
+        username: rule.username.clone(),
+        password: rule.password.clone(),
+    }
+}
+
+fn resolve_downstream_proxy_error(rules: &ProxyRuntimeRules, name: Option<&str>) -> String {
+    match name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(n) => {
+            if rules.find_downstream(n).is_some() {
+                format!("downstream proxy '{n}' is disabled")
+            } else {
+                format!("downstream proxy '{n}' not found")
+            }
+        }
+        None => {
+            if let Some(def) = rules
+                .default_downstream
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if rules.find_downstream(def).is_some() {
+                    format!("default downstream proxy '{def}' is disabled")
+                } else {
+                    format!("default downstream proxy '{def}' not found")
+                }
+            } else {
+                "no default downstream proxy configured".to_owned()
+            }
+        }
+    }
+}
+
+fn resolve_downstream_proxy_spec<'js>(
+    ctx: &Ctx<'js>,
+    state: &PluginStateStore,
+    name: Option<&str>,
+) -> Result<ProxySpec> {
+    let rules = state.network_rules();
+    let resolved = match name {
+        Some(n) => rules.resolve_downstream(Some(n)),
+        None => rules.resolve_default_downstream(),
+    };
+    match resolved {
+        Some(rule) => Ok(ProxySpec::External(downstream_rule_to_external_proxy(rule))),
+        None => Err(throw_err(ctx, resolve_downstream_proxy_error(&rules, name))),
+    }
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() < prefix.len() {
+        return None;
+    }
+    if s.is_char_boundary(prefix.len()) && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
 fn parse_proxy_spec<'js>(
     ctx: &Ctx<'js>,
     obj: &Object<'js>,
@@ -906,12 +976,25 @@ fn parse_proxy_spec<'js>(
         if trimmed.eq_ignore_ascii_case("self") || trimmed.eq_ignore_ascii_case("local") {
             return resolve_local_proxy_spec(ctx, state);
         }
+        if trimmed.eq_ignore_ascii_case("downstream") {
+            return resolve_downstream_proxy_spec(ctx, state, None);
+        }
+        if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "downstream:") {
+            let name = rest.trim();
+            if name.is_empty() {
+                return Err(throw_err(
+                    ctx,
+                    "proxy: \"downstream:<name>\" requires a downstream proxy name",
+                ));
+            }
+            return resolve_downstream_proxy_spec(ctx, state, Some(name));
+        }
         let parsed = parse_proxy_url(trimmed).map_err(|e| throw_err(ctx, e))?;
         return Ok(ProxySpec::External(parsed));
     }
     Err(throw_err(
         ctx,
-        "proxy must be \"direct\" | \"upstream\" | \"self\" | boolean | \"http://...\" | \"socks5://...\"",
+        "proxy must be \"direct\" | \"upstream\" | \"self\" | \"downstream\" | \"downstream:<name>\" | boolean | \"http://...\" | \"socks5://...\"",
     ))
 }
 
@@ -4128,7 +4211,492 @@ const FETCH_SHIM_JS: &str = r#"
 })();
 "#;
 
-/// Installs `fs.http`, `fs.net`, `fs.dns`, and `globalThis.fetch` on the QuickJS context.
+fn downstream_rule_to_js<'js>(
+    ctx: &Ctx<'js>,
+    rule: &DownstreamProxyRule,
+    is_default: bool,
+) -> Result<Object<'js>> {
+    let out = Object::new(ctx.clone())?;
+    out.set("name", rule.name.clone())?;
+    out.set("enabled", rule.enabled)?;
+    out.set("isDefault", is_default)?;
+    out.set("kind", rule.kind.scheme())?;
+    out.set("host", rule.host.clone())?;
+    out.set("port", i32::from(rule.port))?;
+    out.set("url", rule.proxy_url())?;
+    out.set("displayAddr", rule.display_addr())?;
+    out.set("username", rule.username.clone())?;
+    out.set("password", rule.password.clone())?;
+    out.set("note", rule.note.clone())?;
+    Ok(out)
+}
+
+struct DownstreamForwardOpts {
+    timeout_ms: u64,
+    follow_redirects: bool,
+    insecure: bool,
+    record_to_history: bool,
+}
+
+fn build_downstream_forward_spec<'js>(
+    ctx: &Ctx<'js>,
+    req_val: Value<'js>,
+    proxy: ExternalProxy,
+    opts: &DownstreamForwardOpts,
+    plugin_id: &str,
+    state: &PluginStateStore,
+) -> Result<HttpRequestSpec> {
+    let DownstreamForwardOpts {
+        timeout_ms,
+        follow_redirects,
+        insecure,
+        record_to_history,
+    } = *opts;
+    // Support: URL string, raw HTTP object `{ raw, scheme?, host?, port? }`,
+    // history entry `{ scheme, host, port, request: { ... } }`,
+    // hook/action `req` `{ scheme, host, port, method, path, query, headers, body / bodyBytes }`,
+    // or standard `{ url, method?, headers?, params?, cookies?, json?, form?, body? }`.
+    if req_val.is_string() {
+        let mut spec = parse_request_spec(
+            ctx,
+            req_val,
+            Some("GET"),
+            timeout_ms,
+            record_to_history,
+            false,
+            plugin_id,
+            state,
+        )?;
+        spec.proxy = ProxySpec::External(proxy);
+        spec.timeout_ms = timeout_ms;
+        spec.follow_redirects = follow_redirects;
+        spec.insecure = insecure;
+        spec.record_to_history = record_to_history;
+        spec.throw_on_error = false;
+        return Ok(spec);
+    }
+
+    let Some(outer) = req_val.as_object() else {
+        return Err(throw_err(
+            ctx,
+            "fs.downstream.forward expects a request object, history entry, or URL string",
+        ));
+    };
+
+    // Unwrap history entry `{ request: { ... } }` if present.
+    let nested_req: Value = outer.get("request")?;
+    let (req_obj, outer_scheme, outer_host, outer_port) = if let Some(inner) = nested_req.as_object()
+    {
+        (
+            inner.clone(),
+            opt_string(outer, "scheme")?,
+            opt_string(outer, "host")?,
+            opt_u64(outer, "port", 0)?,
+        )
+    } else {
+        (outer.clone(), None, None, 0)
+    };
+
+    let raw_val: Value = req_obj.get("raw")?;
+    if !raw_val.is_undefined() && !raw_val.is_null() {
+        let raw_wire = value_to_bytes(ctx, raw_val)?;
+        let scheme = opt_string(&req_obj, "scheme")?
+            .or(outer_scheme)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "http".to_owned())
+            .to_ascii_lowercase();
+        let default_port: u16 = if scheme == "https" { 443 } else { 80 };
+        let host = opt_string(&req_obj, "host")?
+            .or(outer_host)
+            .filter(|h| !h.trim().is_empty())
+            .ok_or_else(|| throw_err(ctx, "fs.downstream.forward raw request requires 'host'"))?;
+        let port = {
+            let pv: Value = req_obj.get("port")?;
+            if !pv.is_undefined() && !pv.is_null() {
+                parse_valid_port(ctx, &req_obj, Some(default_port), "fs.downstream.forward")?
+            } else if outer_port > 0 && outer_port <= 65535 {
+                outer_port as u16
+            } else {
+                default_port
+            }
+        };
+        let (method, path, query) = extract_raw_request_line_meta(&raw_wire);
+        let auto_cl = opt_bool(&req_obj, "autoContentLength", false)?;
+        let history_tags = parse_history_tags(&req_obj, plugin_id)?;
+        return Ok(HttpRequestSpec {
+            kind: HttpRequestKind::Raw {
+                target: TargetEndpoint { scheme, host, port },
+                method,
+                path,
+                query,
+                raw_wire,
+                auto_content_length: auto_cl,
+                auto_connection_close: true,
+            },
+            timeout_ms,
+            read_idle_timeout_ms: Some(DEFAULT_HTTP_READ_IDLE_TIMEOUT_MS),
+            follow_redirects: false,
+            max_redirects: 0,
+            insecure,
+            sni: None,
+            connect_host: None,
+            record_to_history,
+            history_tags,
+            proxy: ProxySpec::External(proxy),
+            fallback_plain_http: false,
+            bypass_host_overrides: false,
+            decompress: true,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            retries: 0,
+            retry_delay_ms: DEFAULT_HTTP_RETRY_DELAY_MS,
+            throw_on_error: false,
+        });
+    }
+
+    // If structured host/scheme/path/query fields are present (e.g. hook `req` or history item),
+    // read them cleanly without double-merging non-enumerable `params`/`cookies` getters.
+    let explicit_host = opt_string(&req_obj, "host")?.or(outer_host);
+    if let Some(host) = explicit_host.filter(|h| !h.trim().is_empty()) {
+        let scheme = opt_string(&req_obj, "scheme")?
+            .or(outer_scheme)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "http".to_owned())
+            .to_ascii_lowercase();
+        let default_port: u16 = if scheme == "https" { 443 } else { 80 };
+        let port = {
+            let pv: Value = req_obj.get("port")?;
+            if !pv.is_undefined() && !pv.is_null() {
+                parse_valid_port(ctx, &req_obj, Some(default_port), "fs.downstream.forward")?
+            } else if outer_port > 0 && outer_port <= 65535 {
+                outer_port as u16
+            } else {
+                default_port
+            }
+        };
+        let path = opt_string(&req_obj, "path")?
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| "/".to_owned());
+        let query = opt_string(&req_obj, "query")?.unwrap_or_default();
+        let method = opt_string(&req_obj, "method")?
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| "GET".to_owned())
+            .to_ascii_uppercase();
+        let headers = parse_headers_from_js(ctx, req_obj.get("headers")?)?;
+        let auto_content_length = opt_bool(&req_obj, "autoContentLength", true)?;
+        let body_bytes_val: Value = req_obj.get("bodyBytes")?;
+        let body_val: Value = req_obj.get("body")?;
+        let body = if !body_bytes_val.is_undefined() && !body_bytes_val.is_null() {
+            value_to_bytes(ctx, body_bytes_val)?
+        } else if !body_val.is_undefined() && !body_val.is_null() {
+            value_to_bytes(ctx, body_val)?
+        } else {
+            Vec::new()
+        };
+        let history_tags = parse_history_tags(&req_obj, plugin_id)?;
+        return Ok(HttpRequestSpec {
+            kind: HttpRequestKind::Structured {
+                url: ParsedUrl {
+                    scheme,
+                    host,
+                    port,
+                    path,
+                    query,
+                },
+                method,
+                headers,
+                body,
+                auto_content_length,
+            },
+            timeout_ms,
+            read_idle_timeout_ms: Some(DEFAULT_HTTP_READ_IDLE_TIMEOUT_MS),
+            follow_redirects,
+            max_redirects: if follow_redirects { 5 } else { 0 },
+            insecure,
+            sni: None,
+            connect_host: None,
+            record_to_history,
+            history_tags,
+            proxy: ProxySpec::External(proxy),
+            fallback_plain_http: false,
+            bypass_host_overrides: false,
+            decompress: true,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            retries: 0,
+            retry_delay_ms: DEFAULT_HTTP_RETRY_DELAY_MS,
+            throw_on_error: false,
+        });
+    }
+
+    // Fallback to standard URL-based request spec (`{ url, method?, headers?, params?, json?, ... }`).
+    let mut spec = parse_request_spec(
+        ctx,
+        req_obj.into_value(),
+        Some("GET"),
+        timeout_ms,
+        record_to_history,
+        false,
+        plugin_id,
+        state,
+    )?;
+    spec.proxy = ProxySpec::External(proxy);
+    spec.timeout_ms = timeout_ms;
+    spec.follow_redirects = follow_redirects;
+    spec.insecure = insecure;
+    spec.record_to_history = record_to_history;
+    spec.throw_on_error = false;
+    Ok(spec)
+}
+
+fn build_downstream_obj<'js>(
+    ctx: &Ctx<'js>,
+    inv: ActiveInvocationContext,
+    state: PluginStateStore,
+) -> Result<Object<'js>> {
+    let ds = Object::new(ctx.clone())?;
+
+    // fs.downstream.list() -> Array<DownstreamInfo> (read-only, allowed in render)
+    {
+        let state = state.clone();
+        ds.set(
+            "list",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Value<'js>> {
+                let rules = state.network_rules();
+                let arr = Array::new(ctx.clone())?;
+                for (idx, rule) in rules.downstreams.iter().enumerate() {
+                    let is_def = rules.is_default_downstream(&rule.name);
+                    arr.set(idx, downstream_rule_to_js(&ctx, rule, is_def)?)?;
+                }
+                Ok(arr.into_value())
+            })?,
+        )?;
+    }
+
+    // fs.downstream.default() -> DownstreamInfo | null (read-only, allowed in render)
+    {
+        let state = state.clone();
+        ds.set(
+            "default",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Value<'js>> {
+                let rules = state.network_rules();
+                match rules.resolve_default_downstream() {
+                    Some(rule) => Ok(downstream_rule_to_js(&ctx, rule, true)?.into_value()),
+                    None => Ok(Value::new_null(ctx)),
+                }
+            })?,
+        )?;
+    }
+
+    // fs.downstream.get(name) -> DownstreamInfo | null (read-only, allowed in render)
+    {
+        let state = state.clone();
+        ds.set(
+            "get",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, name: String| -> Result<Value<'js>> {
+                    let rules = state.network_rules();
+                    match rules.find_downstream(&name) {
+                        Some(rule) => {
+                            let is_def = rules.is_default_downstream(&rule.name);
+                            Ok(downstream_rule_to_js(&ctx, rule, is_def)?.into_value())
+                        }
+                        None => Ok(Value::new_null(ctx)),
+                    }
+                },
+            )?,
+        )?;
+    }
+
+    // fs.downstream.forward(req, nameOrOpts?) -> { ok, forwarded, downstream, proxyUrl, url, status, statusText, durationMs, error }
+    {
+        let inv = inv.clone();
+        let state = state.clone();
+        ds.set(
+            "forward",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      req_val: Value<'js>,
+                      name_or_opts: Opt<Value<'js>>|
+                      -> Result<Value<'js>> {
+                    inv.ensure_not_render("fs.downstream.forward")
+                        .map_err(|e| throw_err(&ctx, e))?;
+
+                    let mut target_name: Option<String> = None;
+                    let mut timeout_ms: u64 = 20_000;
+                    let mut follow_redirects = false;
+                    let mut insecure = true;
+                    let mut record_to_history = false;
+
+                    if let Some(opt_v) = name_or_opts.0
+                        && !opt_v.is_undefined()
+                        && !opt_v.is_null()
+                    {
+                        if let Some(s) = opt_v.as_string() {
+                            let trimmed = s.to_string()?.trim().to_owned();
+                            if !trimmed.is_empty() {
+                                target_name = Some(trimmed);
+                            }
+                        } else if let Some(o) = opt_v.as_object() {
+                            if let Some(n) = opt_string(o, "name")?
+                                .or(opt_string(o, "downstream")?)
+                                .map(|s| s.trim().to_owned())
+                                .filter(|s| !s.is_empty())
+                            {
+                                target_name = Some(n);
+                            }
+                            timeout_ms =
+                                opt_u64(o, "timeoutMs", 20_000)?.clamp(50, MAX_HTTP_TIMEOUT_MS);
+                            follow_redirects = opt_bool(o, "followRedirects", false)?;
+                            insecure = opt_bool(o, "insecure", true)?;
+                            record_to_history = {
+                                let v1: Value = o.get("recordToHistory")?;
+                                if let Some(b) = v1.as_bool() {
+                                    b
+                                } else {
+                                    opt_bool(o, "recordHistory", false)?
+                                }
+                            };
+                        } else {
+                            return Err(throw_err(
+                                &ctx,
+                                "fs.downstream.forward second argument must be a downstream name string or options object",
+                            ));
+                        }
+                    }
+
+                    let rules = state.network_rules();
+                    let resolved = match target_name.as_deref() {
+                        Some(name) => rules.resolve_downstream(Some(name)).cloned(),
+                        None => rules.resolve_default_downstream().cloned(),
+                    };
+                    let Some(rule) = resolved else {
+                        let out = Object::new(ctx.clone())?;
+                        out.set("ok", false)?;
+                        out.set("forwarded", false)?;
+                        match target_name.as_deref() {
+                            Some(n) => out.set("downstream", n)?,
+                            None => out.set("downstream", Value::new_null(ctx.clone()))?,
+                        }
+                        out.set("proxyUrl", Value::new_null(ctx.clone()))?;
+                        out.set("url", Value::new_null(ctx.clone()))?;
+                        out.set("status", 0)?;
+                        out.set("statusText", "")?;
+                        out.set("durationMs", 0)?;
+                        out.set(
+                            "error",
+                            resolve_downstream_proxy_error(&rules, target_name.as_deref()),
+                        )?;
+                        return Ok(out.into_value());
+                    };
+
+                    let pid = inv.get();
+                    let proxy = downstream_rule_to_external_proxy(&rule);
+                    let forward_opts = DownstreamForwardOpts {
+                        timeout_ms,
+                        follow_redirects,
+                        insecure,
+                        record_to_history,
+                    };
+                    let spec = build_downstream_forward_spec(
+                        &ctx,
+                        req_val,
+                        proxy,
+                        &forward_opts,
+                        &pid,
+                        &state,
+                    )?;
+                    let display_url = spec_display_url(&spec);
+                    let requested_ms = spec.timeout_ms;
+                    let started = Instant::now();
+
+                    let (effective_timeout, clamped_by_hook, hook_kind) =
+                        match inv.remaining_timeout_detailed(requested_ms) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                let out = Object::new(ctx.clone())?;
+                                out.set("ok", false)?;
+                                out.set("forwarded", false)?;
+                                out.set("downstream", rule.name.as_str())?;
+                                out.set("proxyUrl", rule.proxy_url())?;
+                                out.set("url", display_url)?;
+                                out.set("status", 0)?;
+                                out.set("statusText", "")?;
+                                out.set("durationMs", 0)?;
+                                out.set("error", e)?;
+                                return Ok(out.into_value());
+                            }
+                        };
+
+                    if state.is_dry_run() {
+                        let out = Object::new(ctx.clone())?;
+                        out.set("ok", true)?;
+                        out.set("forwarded", true)?;
+                        out.set("dryRun", true)?;
+                        out.set("downstream", rule.name.as_str())?;
+                        out.set("proxyUrl", rule.proxy_url())?;
+                        out.set("url", display_url)?;
+                        out.set("status", 200)?;
+                        out.set("statusText", "OK")?;
+                        out.set("durationMs", 0)?;
+                        out.set("error", Value::new_null(ctx.clone()))?;
+                        return Ok(out.into_value());
+                    }
+
+                    let cancel = inv.cancel_flag();
+                    let res = shared_tokio_runtime()
+                        .block_on(execute_http_spec(
+                            spec,
+                            effective_timeout,
+                            cancel,
+                            state.clone(),
+                        ))
+                        .map_err(|mut fail| {
+                            fail.message = format_http_timeout_error(
+                                fail.message,
+                                clamped_by_hook,
+                                hook_kind,
+                                requested_ms,
+                                effective_timeout.as_millis(),
+                            );
+                            fail
+                        });
+
+                    let out = Object::new(ctx.clone())?;
+                    out.set("downstream", rule.name.as_str())?;
+                    out.set("proxyUrl", rule.proxy_url())?;
+                    match res {
+                        Ok(resp) => {
+                            out.set("ok", resp.ok)?;
+                            out.set("forwarded", true)?;
+                            out.set("url", resp.url)?;
+                            out.set("status", i32::from(resp.status))?;
+                            out.set("statusText", resp.status_text)?;
+                            out.set("durationMs", resp.duration_ms as f64)?;
+                            out.set("error", Value::new_null(ctx.clone()))?;
+                        }
+                        Err(fail) => {
+                            let elapsed =
+                                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            out.set("ok", false)?;
+                            out.set("forwarded", false)?;
+                            out.set("url", display_url)?;
+                            out.set("status", 0)?;
+                            out.set("statusText", "")?;
+                            out.set("durationMs", elapsed as f64)?;
+                            out.set("error", fail.message)?;
+                        }
+                    }
+                    Ok(out.into_value())
+                },
+            )?,
+        )?;
+    }
+
+    Ok(ds)
+}
+
+/// Installs `fs.http`, `fs.downstream`, `fs.net`, `fs.dns`, `fs.tls`, and `globalThis.fetch` on the QuickJS context.
 pub(crate) fn install_net_api<'js>(
     ctx: &Ctx<'js>,
     fs_obj: &Object<'js>,
@@ -4136,6 +4704,10 @@ pub(crate) fn install_net_api<'js>(
     state: PluginStateStore,
 ) -> Result<()> {
     fs_obj.set("http", build_http_obj(ctx, inv.clone(), state.clone())?)?;
+    fs_obj.set(
+        "downstream",
+        build_downstream_obj(ctx, inv.clone(), state.clone())?,
+    )?;
     fs_obj.set("net", build_net_obj(ctx, inv.clone(), state.clone())?)?;
     fs_obj.set("dns", build_dns_obj(ctx, inv.clone(), state.clone())?)?;
     fs_obj.set("tls", build_tls_obj(ctx, inv, state)?)?;
@@ -5313,6 +5885,169 @@ mod tests {
         assert_eq!(
             classify_http_error("lookup failed: No such host is known. (os error 11001)"),
             HttpErrorKind::Dns
+        );
+    }
+
+    #[test]
+    fn downstream_api_lists_resolves_and_forwards_live_and_dry_run() {
+        // 1) Read-only APIs work in Render mode, and respect optional default_downstream = None
+        let mut rules = ProxyRuntimeRules::default();
+        rules.downstreams.push(DownstreamProxyRule {
+            name: "xray".to_owned(),
+            enabled: true,
+            kind: DownstreamProxyKind::Http,
+            host: "127.0.0.1".to_owned(),
+            port: 7777,
+            username: String::new(),
+            password: String::new(),
+            note: "passive scanner".to_owned(),
+        });
+        rules.downstreams.push(DownstreamProxyRule {
+            name: "burp".to_owned(),
+            enabled: false,
+            kind: DownstreamProxyKind::Socks5,
+            host: "127.0.0.1".to_owned(),
+            port: 8081,
+            username: "u".to_owned(),
+            password: "p".to_owned(),
+            note: "disabled target".to_owned(),
+        });
+
+        let state = PluginStateStore::new();
+        state.set_mode(crate::host_api::PluginHostMode::DryRun);
+        state.set_network_rules(rules.clone());
+
+        let render_ok: bool = run_js_with_state(
+            state.clone(),
+            HookKind::Render,
+            2_000,
+            r#"(function() {
+                const list = floatsuite.downstream.list();
+                const def = floatsuite.downstream.default();
+                const xray = floatsuite.downstream.get("XRAY");
+                const burp = floatsuite.downstream.get("burp");
+                const missing = floatsuite.downstream.get("nope");
+                return list.length === 2
+                    && def === null
+                    && xray !== null && xray.url === "http://127.0.0.1:7777" && xray.isDefault === false
+                    && burp !== null && burp.enabled === false && burp.url === "socks5://u:p@127.0.0.1:8081"
+                    && missing === null;
+            })()"#,
+        )
+        .expect("render downstream queries");
+        assert!(render_ok);
+
+        // forward() is blocked in Render mode
+        assert!(
+            run_js_with_state::<bool>(
+                state.clone(),
+                HookKind::Render,
+                2_000,
+                r#"Boolean(floatsuite.downstream.forward("http://example.test/a"))"#,
+            )
+            .is_err()
+        );
+
+        // DryRun forward: no default -> graceful { forwarded: false }; named enabled -> dryRun ok; disabled -> error
+        let dry_ok: bool = run_js_with_state(
+            state.clone(),
+            HookKind::Action,
+            2_000,
+            r#"(function() {
+                const noDef = floatsuite.downstream.forward("http://example.test/a");
+                const named = floatsuite.downstream.forward(
+                    { scheme: "http", host: "example.test", port: 80, method: "POST", path: "/api", query: "k=1", headers: { "X-Test": "1" }, body: "hi" },
+                    "xray"
+                );
+                const disabled = floatsuite.downstream.forward("http://example.test/a", "burp");
+                return noDef.ok === false && noDef.forwarded === false && noDef.downstream === null
+                    && named.ok === true && named.forwarded === true && named.dryRun === true && named.downstream === "xray"
+                    && disabled.ok === false && disabled.forwarded === false && String(disabled.error).includes("disabled");
+            })()"#,
+        )
+        .expect("dry run forward");
+        assert!(dry_ok);
+
+        // 2) Live forwarding against a real local mock HTTP downstream proxy
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock downstream");
+        let proxy_port = listener.local_addr().expect("addr").port();
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_bg = Arc::clone(&captured);
+        let server_thread = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                use std::io::{Read as _, Write as _};
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                captured_bg.lock().unwrap().push(text);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\nvia-downstream",
+                );
+                let _ = stream.flush();
+            }
+        });
+
+        let live_rules = ProxyRuntimeRules {
+            default_downstream: Some("xray".to_owned()),
+            downstreams: vec![DownstreamProxyRule {
+                name: "xray".to_owned(),
+                enabled: true,
+                kind: DownstreamProxyKind::Http,
+                host: "127.0.0.1".to_owned(),
+                port: proxy_port,
+                username: String::new(),
+                password: String::new(),
+                note: String::new(),
+            }],
+            ..Default::default()
+        };
+        let live_state = PluginStateStore::new();
+        live_state.set_network_rules(live_rules);
+
+        let live_ok: bool = run_js_with_state(
+            live_state,
+            HookKind::Action,
+            5_000,
+            r#"(function() {
+                const r1 = floatsuite.downstream.forward({
+                    scheme: "http",
+                    host: "target.invalid",
+                    port: 80,
+                    method: "GET",
+                    path: "/from-forward",
+                    query: "a=1",
+                    headers: { "X-Tag": "fwd" }
+                });
+                const r2 = floatsuite.http.get("http://target.invalid/from-proxy-opt", {
+                    proxy: "downstream:xray",
+                    timeoutMs: 3000
+                });
+                return r1.ok === true && r1.forwarded === true && r1.downstream === "xray" && r1.status === 200
+                    && r2.ok === true && r2.status === 200 && r2.body.startsWith("via-downstrea");
+            })()"#,
+        )
+        .expect("live downstream forward");
+        assert!(live_ok);
+        let _ = server_thread.join();
+
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 2, "expected 2 forwarded requests to mock downstream");
+        assert!(
+            reqs[0].starts_with("GET http://target.invalid")
+                && reqs[0].contains("/from-forward?a=1 HTTP/1.1\r\n")
+                && reqs[0].contains("X-Tag: fwd\r\n"),
+            "unexpected first forwarded wire: {}",
+            reqs[0]
+        );
+        assert!(
+            reqs[1].starts_with("GET http://target.invalid")
+                && reqs[1].contains("/from-proxy-opt HTTP/1.1\r\n"),
+            "unexpected second forwarded wire: {}",
+            reqs[1]
         );
     }
 }

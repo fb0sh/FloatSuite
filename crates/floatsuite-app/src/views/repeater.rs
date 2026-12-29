@@ -9,10 +9,11 @@ use floatsuite_plugin::ActionTarget;
 use crate::actions::{Cmd, cmd_shortcut_label};
 use crate::state::{FloatSuiteApp, FuzzRunStatus, PayloadViewMode, RepeaterMode};
 use crate::views::file_editor::{
-    AiContextAction, show_ai_context_submenu, show_http_pane_canvas,
+    AiContextAction, show_ai_context_submenu, show_http_pane_canvas_with_menu,
 };
 use crate::views::fuzzer::show_repeater_fuzzer_view;
 use crate::views::plugin_menu::{PluginMenuInvocation, show_plugin_menu_items};
+use crate::views::proxy::{DownstreamMenuSnapshot, show_downstream_forward_menu};
 use crate::views::response_render::{
     RenderContextMenu, RenderViewAction, RenderViewConfig, show_rendered_response,
 };
@@ -155,6 +156,7 @@ enum RepeaterAction {
         inline_head_only: bool,
         inv: PluginMenuInvocation,
     },
+    ForwardToDownstream(Option<String>),
 }
 
 /// Renders a single `.http` Repeater tab view.
@@ -171,6 +173,7 @@ pub fn show_repeater_view(
     let repeater_plugin_actions = app.plugin_actions_for_target(ActionTarget::Repeater);
     let repeater_resp_plugin_actions =
         app.plugin_actions_for_target(ActionTarget::RepeaterResponse);
+    let downstream_menu = DownstreamMenuSnapshot::from_rules(&app.proxy.rules);
     let native_webview_available = app.preview_webview.is_available(ui);
     let allow_external = app.preview_allow_external;
     let mut webview_slot = None;
@@ -453,7 +456,7 @@ pub fn show_repeater_view(
                     ui.separator();
 
                     if inline_editable {
-                        let out = show_http_pane_canvas(
+                        let out = show_http_pane_canvas_with_menu(
                             &mut rep.req_canvas,
                             &mut rep.raw_editor,
                             "Request 请求报文",
@@ -464,6 +467,14 @@ pub fn show_repeater_view(
                             &repeater_plugin_actions,
                             clipboard,
                             ui,
+                            |ui| {
+                                if !parse_failed
+                                    && let Some(ds) =
+                                        show_downstream_forward_menu(ui, &downstream_menu)
+                                {
+                                    action = Some(RepeaterAction::ForwardToDownstream(ds));
+                                }
+                            },
                         );
                         if out.edited {
                             edited = true;
@@ -499,7 +510,7 @@ pub fn show_repeater_view(
                                 .unwrap_or("不可变原始 Body — 仅允许编辑请求头");
                             ui.alert(format_args!("{notice}")).title(alert_title).warning();
                             ui.text("请求头（可编辑）").text_size(11.5).muted();
-                            let out = show_http_pane_canvas(
+                            let out = show_http_pane_canvas_with_menu(
                                 &mut rep.req_canvas,
                                 &mut rep.head_text,
                                 "Request 请求头",
@@ -510,6 +521,14 @@ pub fn show_repeater_view(
                                 &repeater_plugin_actions,
                                 clipboard,
                                 ui,
+                                |ui| {
+                                    if !parse_failed
+                                        && let Some(ds) =
+                                            show_downstream_forward_menu(ui, &downstream_menu)
+                                    {
+                                        action = Some(RepeaterAction::ForwardToDownstream(ds));
+                                    }
+                                },
                             );
                             if out.edited {
                                 edited = true;
@@ -695,7 +714,7 @@ pub fn show_repeater_view(
                                         .warning();
                                 });
                             }
-                            let out = show_http_pane_canvas(
+                            let out = show_http_pane_canvas_with_menu(
                                 &mut rep.resp_canvas,
                                 &mut rep.resp_view_text,
                                 "Request 响应报文",
@@ -706,6 +725,14 @@ pub fn show_repeater_view(
                                 &repeater_resp_plugin_actions,
                                 clipboard,
                                 ui,
+                                |ui| {
+                                    if !parse_failed
+                                        && let Some(ds) =
+                                            show_downstream_forward_menu(ui, &downstream_menu)
+                                    {
+                                        action = Some(RepeaterAction::ForwardToDownstream(ds));
+                                    }
+                                },
                             );
                             if out.send_to_repeater_clicked {
                                 action = Some(RepeaterAction::SendToNewRepeater);
@@ -767,7 +794,8 @@ pub fn show_repeater_view(
             | RepeaterAction::ToggleExternalResources(_)
             | RepeaterAction::CopyText(..)
             | RepeaterAction::AiAction(_)
-            | RepeaterAction::RunPluginAction { .. } => {}
+            | RepeaterAction::RunPluginAction { .. }
+            | RepeaterAction::ForwardToDownstream(_) => {}
         }
     }
 
@@ -818,6 +846,9 @@ pub fn show_repeater_view(
                 inv.action_id,
                 inv.action_title,
             ),
+            RepeaterAction::ForwardToDownstream(ds) => {
+                app.forward_repeater_to_downstream(rep_id, ds.as_deref());
+            }
             RepeaterAction::StepPrev | RepeaterAction::StepNext => {}
         }
     }

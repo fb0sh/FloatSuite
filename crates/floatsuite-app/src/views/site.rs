@@ -23,6 +23,7 @@ use crate::state::{FloatSuiteApp, PayloadViewMode, SiteViewSection, format_histo
 use crate::views::file_editor::{
     AiContextAction, show_ai_context_submenu, show_http_pane_canvas_with_menu,
 };
+use crate::views::proxy::{DownstreamMenuSnapshot, show_downstream_forward_menu};
 use crate::views::plugin_menu::{PluginMenuInvocation, show_plugin_menu_items};
 use crate::views::response_render::{
     RenderContextMenu, RenderViewAction, RenderViewConfig, show_rendered_response,
@@ -41,6 +42,9 @@ enum SiteAction {
     OpenHttpInRepeater(PathBuf),
     SendSampleToRepeater,
     SendEndpointToRepeater(SiteEndpointSummary),
+    ForwardSampleToDownstream(Option<String>),
+    ForwardEndpointToDownstream(SiteEndpointSummary, Option<String>),
+    ForwardHistoryToDownstream(i64, Option<String>),
     RunSamplePluginAction {
         target: ActionTarget,
         selection: Option<String>,
@@ -96,6 +100,7 @@ pub fn show_site_node_view(app: &mut FloatSuiteApp, tab_id: u64, ui: &mut Ui<'_>
     let site_row_plugin_actions = app.plugin_actions_for_target(ActionTarget::History);
     let site_req_plugin_actions = app.plugin_actions_for_target(ActionTarget::HistoryRequest);
     let site_resp_plugin_actions = app.plugin_actions_for_target(ActionTarget::HistoryResponse);
+    let downstream_menu = DownstreamMenuSnapshot::from_rules(&app.proxy.rules);
     let mut action: Option<SiteAction> = None;
     let mut webview_slot: Option<PreviewWebViewSlot> = None;
 
@@ -386,6 +391,7 @@ pub fn show_site_node_view(app: &mut FloatSuiteApp, tab_id: u64, ui: &mut Ui<'_>
                         &snap,
                         is_dark,
                         &site_row_plugin_actions,
+                        &downstream_menu,
                         &mut action,
                     );
                 }
@@ -400,11 +406,18 @@ pub fn show_site_node_view(app: &mut FloatSuiteApp, tab_id: u64, ui: &mut Ui<'_>
                         is_dark,
                         &site_req_plugin_actions,
                         &site_resp_plugin_actions,
+                        &downstream_menu,
                         &mut action,
                     );
                 }
                 SiteViewSection::History => {
-                    show_history_section(ui, &snap, &site_row_plugin_actions, &mut action);
+                    show_history_section(
+                        ui,
+                        &snap,
+                        &site_row_plugin_actions,
+                        &downstream_menu,
+                        &mut action,
+                    );
                 }
                 SiteViewSection::Notes => {
                     show_notes_section(ui, st, &snap, &mut action);
@@ -441,6 +454,15 @@ pub fn show_site_node_view(app: &mut FloatSuiteApp, tab_id: u64, ui: &mut Ui<'_>
             SiteAction::OpenHttpInRepeater(p) => app.open_repeater_file(p),
             SiteAction::SendSampleToRepeater => app.send_site_sample_to_repeater(tab_id),
             SiteAction::SendEndpointToRepeater(ep) => app.send_site_endpoint_to_repeater(ep),
+            SiteAction::ForwardSampleToDownstream(ds) => {
+                app.forward_site_sample_to_downstream(tab_id, ds.as_deref());
+            }
+            SiteAction::ForwardEndpointToDownstream(ep, ds) => {
+                app.forward_site_endpoint_to_downstream(ep, ds.as_deref());
+            }
+            SiteAction::ForwardHistoryToDownstream(id, ds) => {
+                app.forward_history_item_to_downstream(id, ds.as_deref());
+            }
             SiteAction::RunSamplePluginAction {
                 target,
                 selection,
@@ -570,12 +592,14 @@ fn render_section_tab(
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_children_section(
     ui: &mut Ui<'_>,
     st: &mut crate::state::SiteNodeTabState,
     snap: &SiteNodeSnapshot,
     is_dark: bool,
     row_plugin_actions: &[ResolvedPluginMenuAction],
+    downstreams: &DownstreamMenuSnapshot,
     action: &mut Option<SiteAction>,
 ) {
     let t = ui.theme();
@@ -795,7 +819,15 @@ fn show_children_section(
                         .muted();
                     });
                     for ep in filtered_endpoints.iter().take(200) {
-                        render_endpoint_row(ui, ep, is_root, is_dark, row_plugin_actions, action);
+                        render_endpoint_row(
+                            ui,
+                            ep,
+                            is_root,
+                            is_dark,
+                            row_plugin_actions,
+                            downstreams,
+                            action,
+                        );
                     }
                 });
             }
@@ -887,12 +919,14 @@ fn render_child_folder_row(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_endpoint_row(
     ui: &mut Ui<'_>,
     ep: &SiteEndpointSummary,
     show_host: bool,
     is_dark: bool,
     row_plugin_actions: &[ResolvedPluginMenuAction],
+    downstreams: &DownstreamMenuSnapshot,
     action: &mut Option<SiteAction>,
 ) {
     let t = ui.theme();
@@ -970,6 +1004,10 @@ fn render_endpoint_row(
                         .clicked()
                     {
                         *action = Some(SiteAction::SendEndpointToRepeater(ep.clone()));
+                    }
+                    if let Some(ds) = show_downstream_forward_menu(ui, downstreams) {
+                        *action =
+                            Some(SiteAction::ForwardEndpointToDownstream(ep.clone(), ds));
                     }
                     if ui.menu_item("查看报文").icon(IconName::Eye).clicked() {
                         *action = Some(SiteAction::Navigate(ep.dir_path.clone()));
@@ -1085,6 +1123,7 @@ fn show_endpoint_section(
     is_dark: bool,
     req_plugin_actions: &[ResolvedPluginMenuAction],
     resp_plugin_actions: &[ResolvedPluginMenuAction],
+    downstreams: &DownstreamMenuSnapshot,
     action: &mut Option<SiteAction>,
 ) -> Option<PreviewWebViewSlot> {
     let t = ui.theme();
@@ -1232,6 +1271,9 @@ fn show_endpoint_section(
                                 .clicked()
                             {
                                 *action = Some(SiteAction::SendSampleToRepeater);
+                            }
+                            if let Some(ds) = show_downstream_forward_menu(ui, downstreams) {
+                                *action = Some(SiteAction::ForwardSampleToDownstream(ds));
                             }
                             if let Some(url) = sample_url.as_ref()
                                 && ui.menu_item("复制 URL").icon(IconName::Link).clicked()
@@ -1409,6 +1451,9 @@ fn show_endpoint_section(
                                 {
                                     *action = Some(SiteAction::SendSampleToRepeater);
                                 }
+                                if let Some(ds) = show_downstream_forward_menu(ui, downstreams) {
+                                    *action = Some(SiteAction::ForwardSampleToDownstream(ds));
+                                }
                                 if let Some(url) = sample_url.as_ref()
                                     && ui.menu_item("复制 URL").icon(IconName::Link).clicked()
                                 {
@@ -1444,6 +1489,7 @@ fn show_history_section(
     ui: &mut Ui<'_>,
     snap: &SiteNodeSnapshot,
     row_plugin_actions: &[ResolvedPluginMenuAction],
+    downstreams: &DownstreamMenuSnapshot,
     action: &mut Option<SiteAction>,
 ) {
     let t = ui.theme();
@@ -1509,6 +1555,9 @@ fn show_history_section(
                             .clicked()
                         {
                             *action = Some(SiteAction::SendHistoryToRepeater(row.id));
+                        }
+                        if let Some(ds) = show_downstream_forward_menu(ui, downstreams) {
+                            *action = Some(SiteAction::ForwardHistoryToDownstream(row.id, ds));
                         }
                         if ui.menu_item("复制为 curl").icon(IconName::Copy).clicked() {
                             *action = Some(SiteAction::CopyHistoryCurl(row.id));

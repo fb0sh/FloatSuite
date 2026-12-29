@@ -259,6 +259,9 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
     replay(overrides) {
       return fs.http.replay(this, overrides);
     },
+    forwardToDownstream(nameOrOpts) {
+      return fs.downstream.forward(this, nameOrOpts);
+    },
     openInRepeater(overrides) {
       const base = {
         scheme: this.scheme,

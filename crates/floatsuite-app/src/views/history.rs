@@ -11,6 +11,7 @@ use crate::views::file_editor::{
     AiContextAction, show_ai_context_submenu, show_http_pane_canvas_with_menu,
 };
 use crate::views::plugin_menu::show_plugin_menu_items;
+use crate::views::proxy::{DownstreamMenuSnapshot, show_downstream_forward_menu};
 use crate::views::response_render::{
     RenderContextMenu, RenderViewAction, RenderViewConfig, show_rendered_response,
 };
@@ -46,6 +47,7 @@ enum HistoryAction {
     ResetFilters,
     SelectRow(i64),
     SendToRepeater(i64),
+    ForwardToDownstream(i64, Option<String>),
     CaptureToSite(Vec<i64>),
     CopyCurl(i64),
     CopyUrlById(i64),
@@ -82,6 +84,7 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let history_plugin_actions = app.plugin_actions_for_target(ActionTarget::History);
     let history_req_plugin_actions = app.plugin_actions_for_target(ActionTarget::HistoryRequest);
     let history_resp_plugin_actions = app.plugin_actions_for_target(ActionTarget::HistoryResponse);
+    let downstream_menu = DownstreamMenuSnapshot::from_rules(&app.proxy.rules);
 
     // Fire debounced search query once its virtual deadline elapses (tracked in its own flag so
     // a row/button click on the same frame never drops the pending search).
@@ -107,7 +110,7 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
     let columns = [
         TableColumn::new("#").w(54).align(Align::End).resizable(),
-        TableColumn::new("Host").w(180).resizable(),
+        TableColumn::new("Host:Port").w(200).resizable(),
         TableColumn::new("Method").w(76).resizable(),
         TableColumn::new("Path").w_fill().resizable(),
         TableColumn::new("Status").w(68).align(Align::End).resizable(),
@@ -130,7 +133,7 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             .children(|ui| {
                 let search = ui
                     .text_input(&mut app.history.filter.search)
-                    .placeholder("搜索 Host / Path / 状态码 / 备注...")
+                    .placeholder("搜索 Host:Port / Path / 状态码 / 备注...")
                     .icon(IconName::Search)
                     .small()
                     .w(220)
@@ -282,7 +285,8 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             let row_id = item.id;
                             let resp = row.response();
                             row.text(format_args!("{}", item.id)).tabular_nums(true).muted();
-                            row.text(format_args!("{}", item.host)).truncate();
+                            let host_port = format_host_port(&item.host, item.port);
+                            row.text(host_port.as_str()).mono().truncate();
                             row.text(format_args!("{}", item.method)).mono();
                             row.cell(|ui| {
                                 ui.row().w_fill().gap(4).items_center().children(|ui| {
@@ -297,6 +301,7 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                     row_id,
                                     selected_ids_ref,
                                     &history_plugin_actions,
+                                    &downstream_menu,
                                     &mut action,
                                     &mut row_menu_open,
                                 );
@@ -350,6 +355,7 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     ui,
                     &history_req_plugin_actions,
                     &history_resp_plugin_actions,
+                    &downstream_menu,
                     &mut action,
                     &mut req_view_changed,
                     &mut resp_view_changed,
@@ -392,6 +398,9 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             HistoryAction::ResetFilters => app.reset_history_filters(),
             HistoryAction::SelectRow(id) => app.select_history_row(id),
             HistoryAction::SendToRepeater(id) => app.send_history_to_repeater(id),
+            HistoryAction::ForwardToDownstream(id, ds) => {
+                app.forward_history_item_to_downstream(id, ds.as_deref());
+            }
             HistoryAction::CaptureToSite(ids) => app.capture_history_ids_to_site(ids),
             HistoryAction::CopyCurl(id) => app.copy_history_curl(id, ui),
             HistoryAction::CopyUrlById(id) => {
@@ -454,6 +463,7 @@ fn render_history_packet_actions(
     ui: &mut Ui<'_>,
     row_id: i64,
     capture_targets: &[i64],
+    downstreams: &DownstreamMenuSnapshot,
     action: &mut Option<HistoryAction>,
 ) {
     if ui
@@ -462,6 +472,9 @@ fn render_history_packet_actions(
         .clicked()
     {
         *action = Some(HistoryAction::SendToRepeater(row_id));
+    }
+    if let Some(ds) = show_downstream_forward_menu(ui, downstreams) {
+        *action = Some(HistoryAction::ForwardToDownstream(row_id, ds));
     }
     let site_label = if capture_targets.len() > 1 {
         format!("收录到 Site ({} 条)", capture_targets.len())
@@ -487,12 +500,14 @@ fn render_history_packet_actions(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_row_context_menu(
     ui: &mut Ui<'_>,
     resp: &cpui::Response,
     row_id: i64,
     selected_ids: &BTreeSet<i64>,
     plugin_actions: &[ResolvedPluginMenuAction],
+    downstreams: &DownstreamMenuSnapshot,
     action: &mut Option<HistoryAction>,
     menu_open: &mut bool,
 ) {
@@ -508,7 +523,7 @@ fn render_row_context_menu(
     };
     ui.context_menu(resp).children(|ui| {
         *menu_open = true;
-        render_history_packet_actions(ui, row_id, &delete_targets, action);
+        render_history_packet_actions(ui, row_id, &delete_targets, downstreams, action);
         if let Some(inv) = show_plugin_menu_items(ui, ActionTarget::History, plugin_actions, false, true)
         {
             *action = Some(HistoryAction::RunPluginAction {
@@ -546,11 +561,13 @@ fn format_byte_size(bytes: usize) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_inspector(
     app: &mut FloatSuiteApp,
     ui: &mut Ui<'_>,
     req_plugin_actions: &[ResolvedPluginMenuAction],
     resp_plugin_actions: &[ResolvedPluginMenuAction],
+    downstreams: &DownstreamMenuSnapshot,
     action: &mut Option<HistoryAction>,
     req_view_changed: &mut bool,
     resp_view_changed: &mut bool,
@@ -706,7 +723,13 @@ fn show_inspector(
                         ui,
                         |ui| {
                             ui.menu_separator();
-                            render_history_packet_actions(ui, selected_id, &[selected_id], action);
+                            render_history_packet_actions(
+                                ui,
+                                selected_id,
+                                &[selected_id],
+                                downstreams,
+                                action,
+                            );
                         },
                     );
                     if out.send_to_repeater_clicked {
@@ -869,6 +892,7 @@ fn show_inspector(
                                     ui,
                                     selected_id,
                                     &[selected_id],
+                                    downstreams,
                                     action,
                                 );
                             },
@@ -917,6 +941,14 @@ fn show_inspector(
     }
     if webview_slot.is_some() {
         app.preview_webview_slot = webview_slot;
+    }
+}
+
+fn format_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
     }
 }
 

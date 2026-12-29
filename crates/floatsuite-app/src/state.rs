@@ -25,8 +25,9 @@ use floatsuite_core::http_wire::{
     to_curl_command, toggle_request_method,
 };
 use floatsuite_core::proxy_rules::{
-    HostOverrideRule, MatchReplaceRule, MatchReplaceScope, ProxyRuntimeRules, UpstreamProxyKind,
-    UpstreamProxyRule, extract_path_extension,
+    DownstreamProxyKind, DownstreamProxyRule, HostOverrideRule, MatchReplaceRule,
+    MatchReplaceScope, ProxyRuntimeRules, UpstreamProxyKind, UpstreamProxyRule,
+    extract_path_extension,
 };
 use floatsuite_core::repeater::SendOptions;
 use floatsuite_core::search::{
@@ -2285,6 +2286,13 @@ pub struct ProxyState {
     pub new_upstream_port: String,
     pub new_upstream_user: String,
     pub new_upstream_pass: String,
+    pub new_downstream_name: String,
+    pub new_downstream_kind: DownstreamProxyKind,
+    pub new_downstream_host: String,
+    pub new_downstream_port: String,
+    pub new_downstream_user: String,
+    pub new_downstream_pass: String,
+    pub new_downstream_note: String,
     pub new_mr_scope: MatchReplaceScope,
     pub new_mr_match: String,
     pub new_mr_replace: String,
@@ -2600,6 +2608,13 @@ impl Default for ProxyState {
             new_upstream_port: "7890".to_owned(),
             new_upstream_user: String::new(),
             new_upstream_pass: String::new(),
+            new_downstream_name: String::new(),
+            new_downstream_kind: DownstreamProxyKind::Http,
+            new_downstream_host: "127.0.0.1".to_owned(),
+            new_downstream_port: "7777".to_owned(),
+            new_downstream_user: String::new(),
+            new_downstream_pass: String::new(),
+            new_downstream_note: String::new(),
             new_mr_scope: MatchReplaceScope::RequestHeader,
             new_mr_match: String::new(),
             new_mr_replace: String::new(),
@@ -2658,6 +2673,7 @@ pub struct HistoryState {
     /// User-dragged column widths for the History table (negative = declared default).
     pub table_column_widths: Vec<f32>,
     pub pending_send_repeater_id: Option<i64>,
+    pub pending_forward_downstream: Option<(i64, Option<String>)>,
     pub pending_copy_curl_id: Option<i64>,
     pub pending_curl_clipboard: Option<String>,
     pub pending_ai_history_action: Option<(i64, crate::views::file_editor::AiContextAction)>,
@@ -2750,6 +2766,7 @@ impl Default for HistoryState {
             pending_note_save: None,
             table_column_widths: Vec::new(),
             pending_send_repeater_id: None,
+            pending_forward_downstream: None,
             pending_copy_curl_id: None,
             pending_curl_clipboard: None,
             pending_ai_history_action: None,
@@ -14422,6 +14439,324 @@ impl FloatSuiteApp {
         self.status_message = Some("已添加上游代理规则（即时生效）".to_owned());
     }
 
+    /// Adds a new named downstream proxy target from draft inputs and persists/syncs live.
+    pub fn add_downstream_proxy_from_draft(&mut self) {
+        let name = self.proxy.new_downstream_name.trim().to_owned();
+        if name.is_empty() {
+            self.status_message = Some("下游代理名称不能为空（例如 xray / burp）".to_owned());
+            return;
+        }
+        if self.proxy.rules.find_downstream(&name).is_some() {
+            self.status_message = Some(format!("已存在同名下游代理「{name}」"));
+            return;
+        }
+        let host = self.proxy.new_downstream_host.trim().to_owned();
+        let port = self.proxy.new_downstream_port.trim().parse::<u16>().unwrap_or(0);
+        if host.is_empty() || port == 0 {
+            self.status_message = Some("请填写有效的下游代理主机与端口".to_owned());
+            return;
+        }
+        self.proxy.rules.downstreams.push(DownstreamProxyRule {
+            name: name.clone(),
+            enabled: true,
+            kind: self.proxy.new_downstream_kind,
+            host,
+            port,
+            username: self.proxy.new_downstream_user.trim().to_owned(),
+            password: self.proxy.new_downstream_pass.clone(),
+            note: self.proxy.new_downstream_note.trim().to_owned(),
+        });
+        self.proxy.new_downstream_name.clear();
+        self.proxy.new_downstream_user.clear();
+        self.proxy.new_downstream_pass.clear();
+        self.proxy.new_downstream_note.clear();
+        self.sync_and_persist_proxy_rules();
+        self.status_message = Some(format!("已添加下游代理「{name}」（按需流转，不自动镜像）"));
+    }
+
+    /// Sets or clears (`None`) the optional default downstream proxy target.
+    pub fn set_default_downstream(&mut self, name: Option<String>) {
+        let normalized = name
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        self.proxy.rules.default_downstream = normalized.clone();
+        self.sync_and_persist_proxy_rules();
+        self.status_message = Some(match normalized {
+            Some(n) => format!("已设默认下游代理为「{n}」（按需调用）"),
+            None => "已取消默认下游代理（不默认流转）".to_owned(),
+        });
+    }
+
+    /// Dispatches a single raw HTTP/HTTPS request to an enabled downstream proxy on demand.
+    pub fn forward_request_to_downstream(
+        &mut self,
+        target: TargetEndpoint,
+        raw_wire: Vec<u8>,
+        method: String,
+        downstream_name: Option<&str>,
+    ) {
+        let resolved = match downstream_name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => self.proxy.rules.resolve_downstream(Some(name)).cloned(),
+            None => self.proxy.rules.resolve_default_downstream().cloned(),
+        };
+        let Some(ds) = resolved else {
+            self.status_message = Some(match downstream_name {
+                Some(name) => format!("下游代理「{name}」未启用或不存在"),
+                None => "未设置默认下游代理，请在 proxy.toml 中配置或选择指定下游".to_owned(),
+            });
+            return;
+        };
+        let target_summary = format!("{method} {}:{}", target.host, target.port);
+        self.status_message = Some(format!(
+            "正在发送到下游「{}」({target_summary})…",
+            ds.name
+        ));
+        self.backend
+            .forward_to_downstream(ds, target, raw_wire, method, target_summary);
+    }
+
+    /// Forwards a queued Proxy intercepted request (or associated request) to a downstream proxy.
+    pub fn forward_proxy_item_to_downstream(
+        &mut self,
+        req_id: u64,
+        downstream_name: Option<&str>,
+    ) {
+        let Some((target, head_text, body)) = self.intercept_request_for_repeater(req_id) else {
+            return;
+        };
+        let method = extract_request_method(&head_text);
+        let doc = HttpFileDoc {
+            target: target.clone(),
+            auto_content_length: true,
+            head_text,
+            body,
+        };
+        let raw_wire = doc.to_wire_bytes();
+        self.forward_request_to_downstream(target, raw_wire, method, downstream_name);
+    }
+
+    /// Forwards a History row's request to a downstream proxy, loading its detail on demand if needed.
+    pub fn forward_history_item_to_downstream(
+        &mut self,
+        history_id: i64,
+        downstream_name: Option<&str>,
+    ) {
+        if let Some(detail) = self
+            .history
+            .selected_detail
+            .as_ref()
+            .filter(|d| d.summary.id == history_id)
+            .cloned()
+        {
+            self.forward_history_detail_to_downstream(&detail, downstream_name);
+            return;
+        }
+        self.history.pending_forward_downstream =
+            Some((history_id, downstream_name.map(str::to_owned)));
+        self.backend.load_history_detail(history_id);
+        self.status_message = Some("正在加载报文以发送到下游…".to_owned());
+    }
+
+    fn forward_history_detail_to_downstream(
+        &mut self,
+        detail: &HistoryDetail,
+        downstream_name: Option<&str>,
+    ) {
+        let target = TargetEndpoint {
+            scheme: detail.summary.scheme.clone(),
+            host: detail.summary.host.clone(),
+            port: detail.summary.port,
+        };
+        let method = detail.summary.method.clone();
+        let raw_wire = detail.request_raw.clone();
+        self.forward_request_to_downstream(target, raw_wire, method, downstream_name);
+    }
+
+    /// Forwards a Request (Repeater) tab's current request to a downstream proxy.
+    pub fn forward_repeater_to_downstream(
+        &mut self,
+        rep_id: u64,
+        downstream_name: Option<&str>,
+    ) {
+        let extracted = self.repeaters.get(&rep_id).and_then(|rep| {
+            if rep.parse_failed {
+                return None;
+            }
+            let target = rep.validated_target().ok()?;
+            let mut doc = rep.to_doc();
+            doc.target = target.clone();
+            let method = extract_request_method(&doc.head_text);
+            let raw_wire = doc.to_wire_bytes();
+            Some((target, raw_wire, method))
+        });
+        if let Some((target, raw_wire, method)) = extracted {
+            self.forward_request_to_downstream(target, raw_wire, method, downstream_name);
+        } else {
+            self.status_message = Some("当前 Request 报文或目标无效，无法发送到下游".to_owned());
+        }
+    }
+
+    /// Forwards the active Site endpoint sample (`{METHOD}.http`) to a downstream proxy.
+    pub fn forward_site_sample_to_downstream(
+        &mut self,
+        tab_id: u64,
+        downstream_name: Option<&str>,
+    ) {
+        let Some((request_text, fallback_target)) = self.site_tabs.get(&tab_id).and_then(|st| {
+            let snap = st.snapshot.as_ref()?;
+            let sample = snap
+                .own_methods
+                .iter()
+                .find(|m| m.method == st.selected_method)
+                .or_else(|| snap.own_methods.first())?;
+            let target = snap.meta.as_ref().map(|m| TargetEndpoint {
+                scheme: if m.scheme.is_empty() {
+                    if m.port == 443 {
+                        "https".to_owned()
+                    } else {
+                        "http".to_owned()
+                    }
+                } else {
+                    m.scheme.clone()
+                },
+                host: m.host.clone(),
+                port: if m.port > 0 { m.port } else { 443 },
+            });
+            Some((sample.request_text.clone(), target))
+        }) else {
+            return;
+        };
+        self.forward_raw_http_text_to_downstream(&request_text, fallback_target, downstream_name);
+    }
+
+    /// Forwards a Site descendant endpoint row to a downstream proxy.
+    pub fn forward_site_endpoint_to_downstream(
+        &mut self,
+        ep: floatsuite_core::site::SiteEndpointSummary,
+        downstream_name: Option<&str>,
+    ) {
+        if let Some(fid) = ep.flow_id {
+            self.forward_history_item_to_downstream(fid, downstream_name);
+            return;
+        }
+        let scheme = if ep.scheme.is_empty() {
+            if ep.port == 443 {
+                "https".to_owned()
+            } else {
+                "http".to_owned()
+            }
+        } else {
+            ep.scheme
+        };
+        let port = if ep.port > 0 {
+            ep.port
+        } else if scheme.eq_ignore_ascii_case("https") {
+            443
+        } else {
+            80
+        };
+        let target = TargetEndpoint {
+            scheme,
+            host: ep.host.clone(),
+            port,
+        };
+        let method = if ep.primary_method.trim().is_empty() {
+            "GET".to_owned()
+        } else {
+            ep.primary_method.trim().to_ascii_uppercase()
+        };
+        let path = if ep.url_path.is_empty() {
+            "/".to_owned()
+        } else {
+            ep.url_path
+        };
+        let host_hdr = if (target.scheme.eq_ignore_ascii_case("https") && target.port == 443)
+            || (target.scheme.eq_ignore_ascii_case("http") && target.port == 80)
+        {
+            target.host.clone()
+        } else {
+            format!("{}:{}", target.host, target.port)
+        };
+        let raw_wire = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: FloatSuite\r\n\r\n"
+        )
+        .into_bytes();
+        self.forward_request_to_downstream(target, raw_wire, method, downstream_name);
+    }
+
+    /// Parses raw `.http` or HTTP/1.x wire text and forwards it to a downstream proxy.
+    fn forward_raw_http_text_to_downstream(
+        &mut self,
+        text: &str,
+        fallback_target: Option<TargetEndpoint>,
+        downstream_name: Option<&str>,
+    ) {
+        let mut doc = match parse_http_file(text) {
+            Ok(d) => d,
+            Err(_) => {
+                let (head, body) = match split_head_and_body(text.as_bytes()) {
+                    Some((h, b)) => (
+                        String::from_utf8_lossy(h).replace("\r\n", "\n"),
+                        RequestBody::Utf8(String::from_utf8_lossy(b).into_owned()),
+                    ),
+                    None => (text.replace("\r\n", "\n"), RequestBody::Utf8(String::new())),
+                };
+                HttpFileDoc {
+                    target: fallback_target.clone().unwrap_or_else(|| TargetEndpoint {
+                        scheme: "https".to_owned(),
+                        host: String::new(),
+                        port: 443,
+                    }),
+                    auto_content_length: true,
+                    head_text: head,
+                    body,
+                }
+            }
+        };
+        if doc.target.host.trim().is_empty()
+            && let Some(fb) = fallback_target
+        {
+            doc.target = fb;
+        }
+        if doc.target.host.trim().is_empty() {
+            self.status_message = Some("无法推断请求目标 Host，未能发送到下游".to_owned());
+            return;
+        }
+        let target = doc.target.clone();
+        let method = extract_request_method(&doc.head_text);
+        let raw_wire = doc.to_wire_bytes();
+        self.forward_request_to_downstream(target, raw_wire, method, downstream_name);
+    }
+
+    /// Forwards a Fuzzer result row's sent request to a downstream proxy.
+    pub fn forward_fuzz_result_to_downstream(
+        &mut self,
+        rep_id: u64,
+        result_vec_idx: usize,
+        downstream_name: Option<&str>,
+    ) {
+        let extracted = self.repeaters.get(&rep_id).and_then(|rep| {
+            let item = rep.fuzz.results.get(result_vec_idx)?;
+            let target = rep.validated_target().ok().unwrap_or_else(|| TargetEndpoint {
+                scheme: if rep.scheme.eq_ignore_ascii_case("http") {
+                    "http".to_owned()
+                } else {
+                    "https".to_owned()
+                },
+                host: rep.host.clone(),
+                port: rep.port.parse::<u16>().unwrap_or(443),
+            });
+            let head = split_head_and_body(&item.request_raw)
+                .map(|(h, _)| String::from_utf8_lossy(h).into_owned())
+                .unwrap_or_else(|| String::from_utf8_lossy(&item.request_raw).into_owned());
+            let method = extract_request_method(&head);
+            Some((target, item.request_raw.clone(), method))
+        });
+        if let Some((target, raw_wire, method)) = extracted {
+            self.forward_request_to_downstream(target, raw_wire, method, downstream_name);
+        }
+    }
+
     /// Adds a new Match & Replace rule from the Proxy Settings draft inputs and persists/applies live.
     pub fn add_match_replace_rule_from_draft(&mut self) {
         let match_pattern = self.proxy.new_mr_match.clone();
@@ -17018,6 +17353,20 @@ impl FloatSuiteApp {
                             self.create_repeater_from_history_detail(loaded);
                         }
                     }
+                    if self
+                        .history
+                        .pending_forward_downstream
+                        .as_ref()
+                        .is_some_and(|(hid, _)| *hid == id)
+                        && let Some((_, ds_name)) = self.history.pending_forward_downstream.take()
+                    {
+                        if let Some(loaded) = detail.as_ref() {
+                            self.forward_history_detail_to_downstream(loaded, ds_name.as_deref());
+                        } else {
+                            self.status_message =
+                                Some("未找到该流量报文，无法发送到下游".to_owned());
+                        }
+                    }
                     if self.history.pending_copy_curl_id == Some(id) {
                         self.history.pending_copy_curl_id = None;
                         if let Some(loaded) = detail.as_ref() {
@@ -17113,6 +17462,22 @@ impl FloatSuiteApp {
                         rep.sync_response_view();
                     }
                 }
+                BackendEvent::DownstreamForwardFinished {
+                    downstream_name,
+                    target_summary,
+                    result,
+                } => match result {
+                    Ok((status, duration_ms)) => {
+                        self.status_message = Some(format!(
+                            "已发送到下游「{downstream_name}」· {target_summary} → HTTP {status} ({duration_ms}ms)"
+                        ));
+                    }
+                    Err(err) => {
+                        self.status_message = Some(format!(
+                            "发送到下游「{downstream_name}」失败：{err}"
+                        ));
+                    }
+                },
                 BackendEvent::FuzzBatch {
                     rep_id,
                     run_id,

@@ -21,6 +21,7 @@ use floatsuite_core::fuzzer::{
     run_fuzz_plan,
 };
 use floatsuite_core::http_wire::{TargetEndpoint, decompress_body};
+use floatsuite_core::proxy_rules::DownstreamProxyRule;
 use floatsuite_core::repeater::{
     RepeaterError, RepeaterOutcome, SendOptions, send_raw_request, send_raw_request_streaming,
 };
@@ -140,6 +141,11 @@ pub enum BackendEvent {
         tab_id: u64,
         send_id: u64,
         result: Result<RepeaterOutcome, String>,
+    },
+    DownstreamForwardFinished {
+        downstream_name: String,
+        target_summary: String,
+        result: Result<(u16, u64), String>,
     },
     /// Coalesced batch of completed Fuzzer items (flushed every ~50ms or 32 items) plus terminal state.
     FuzzBatch {
@@ -5072,6 +5078,41 @@ impl BackendBridge {
         if let Some((_, cancel_tx)) = self.repeater_cancels.remove(&tab_id) {
             let _ = cancel_tx.send(true);
         }
+    }
+
+    /// Forwards a single HTTP/HTTPS request on-demand through the specified downstream proxy
+    /// on the background Tokio runtime (never affects or mirrors main proxy traffic).
+    pub fn forward_to_downstream(
+        &self,
+        downstream: DownstreamProxyRule,
+        target: TargetEndpoint,
+        raw_wire: Vec<u8>,
+        method: String,
+        target_summary: String,
+    ) {
+        let downstream_name = downstream.name.clone();
+        let opts = SendOptions {
+            timeout: Duration::from_secs(20),
+            strict_tls: false,
+            upstream_rules: Some(downstream.to_single_target_rules()),
+        };
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn(async move {
+            let (_cancel_tx, cancel_rx) = watch::channel(false);
+            let result = send_raw_request(&target, &raw_wire, &method, opts, cancel_rx)
+                .await
+                .map(|outcome| (outcome.response.status_code, outcome.duration_ms))
+                .map_err(|err| err.to_string());
+            let _ = event_tx.send(RawBackendEvent::Other(
+                BackendEvent::DownstreamForwardFinished {
+                    downstream_name,
+                    target_summary,
+                    result,
+                },
+            ));
+            wake();
+        });
     }
 
     /// Starts an asynchronous concurrent Fuzzer run for Repeater tab `rep_id`.

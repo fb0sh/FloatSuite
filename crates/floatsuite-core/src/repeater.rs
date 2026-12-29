@@ -262,6 +262,35 @@ pub async fn send_raw_request_with_overrides(
     let upstream_rules = opts.upstream_rules.clone();
 
     let send_fut = async move {
+        if !use_tls
+            && !has_explicit_connect_host
+            && let Some(rule) = upstream_rules
+                .as_ref()
+                .and_then(|r| r.resolve_upstream(&tcp_host))
+            && rule.kind == crate::proxy_rules::UpstreamProxyKind::Http
+        {
+            let proxy_host = strip_ipv6_brackets(&rule.proxy_host);
+            let tcp = TcpStream::connect((proxy_host, rule.proxy_port))
+                .await
+                .map_err(|e| {
+                    std::io::Error::new(
+                        e.kind(),
+                        format!(
+                            "HTTP proxy {proxy_host}:{} unreachable: {e}",
+                            rule.proxy_port
+                        ),
+                    )
+                })?;
+            let _ = tcp.set_nodelay(true);
+            let proxy_auth = crate::upstream::format_proxy_authorization_basic(
+                &rule.username,
+                &rule.password,
+            );
+            let proxied_wire =
+                rewrite_raw_http_for_proxy(raw_wire_bytes, target, proxy_auth.as_deref());
+            return exchange_raw(tcp, &proxied_wire, method, max_response_bytes).await;
+        }
+
         let tcp = if !has_explicit_connect_host
             && let Some(rules) = upstream_rules.as_ref()
         {
@@ -596,6 +625,82 @@ where
         )
         .await
     }
+}
+
+/// Rewrites a plain HTTP/1.x wire request for forwarding to an HTTP proxy (RFC 9110 §9.3):
+/// converts an origin-form request-target (`/path`) into absolute-form (`http://host[:port]/path`)
+/// and injects `Proxy-Authorization` when configured, preserving all headers and raw body bytes.
+fn rewrite_raw_http_for_proxy(
+    raw_wire: &[u8],
+    target: &TargetEndpoint,
+    proxy_auth: Option<&str>,
+) -> Vec<u8> {
+    let line_end = raw_wire
+        .windows(2)
+        .position(|w| w == b"\r\n")
+        .or_else(|| raw_wire.iter().position(|&b| b == b'\n'))
+        .unwrap_or(raw_wire.len());
+    let rest_start = if raw_wire.get(line_end..line_end + 2) == Some(b"\r\n") {
+        line_end + 2
+    } else if raw_wire.get(line_end) == Some(&b'\n') {
+        line_end + 1
+    } else {
+        line_end
+    };
+
+    let first_line = String::from_utf8_lossy(&raw_wire[..line_end]);
+    let mut parts = first_line.splitn(3, ' ');
+    let method = parts.next().unwrap_or("GET");
+    let req_target = parts.next().unwrap_or("/");
+    let version = parts.next().unwrap_or("HTTP/1.1");
+
+    let abs_target = if req_target.starts_with("http://")
+        || req_target.starts_with("https://")
+        || req_target.starts_with("HTTP://")
+        || req_target.starts_with("HTTPS://")
+        || method.eq_ignore_ascii_case("CONNECT")
+    {
+        req_target.to_owned()
+    } else {
+        let clean_host = strip_ipv6_brackets(&target.host);
+        let host_fmt = if clean_host.contains(':') {
+            format!("[{clean_host}]")
+        } else {
+            clean_host.to_owned()
+        };
+        let authority = if target.port == 80 {
+            host_fmt
+        } else {
+            format!("{host_fmt}:{}", target.port)
+        };
+        if req_target.starts_with('/') {
+            format!("http://{authority}{req_target}")
+        } else {
+            format!("http://{authority}/{req_target}")
+        }
+    };
+
+    let rest = &raw_wire[rest_start..];
+    let has_proxy_auth = rest
+        .windows(20)
+        .any(|w| w.eq_ignore_ascii_case(b"proxy-authorization:"));
+
+    let mut out = Vec::with_capacity(raw_wire.len() + 64);
+    out.extend_from_slice(method.as_bytes());
+    out.push(b' ');
+    out.extend_from_slice(abs_target.as_bytes());
+    out.push(b' ');
+    out.extend_from_slice(version.as_bytes());
+    out.extend_from_slice(b"\r\n");
+    if let Some(auth) = proxy_auth
+        && !has_proxy_auth
+    {
+        out.extend_from_slice(b"Proxy-Authorization: ");
+        out.extend_from_slice(auth.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(rest);
+    out
 }
 
 #[cfg(test)]

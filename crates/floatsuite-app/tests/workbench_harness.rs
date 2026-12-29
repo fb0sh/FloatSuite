@@ -10743,6 +10743,199 @@ export function onAction(actionId, ctx) {
     );
 }
 
+#[test]
+fn downstream_proxy_settings_ui_context_menu_and_live_forward() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    // Spin up a real local mock HTTP downstream proxy (simulating Xray/Burp passive listener).
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock downstream");
+    let ds_port = listener.local_addr().expect("addr").port();
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let captured_bg = std::sync::Arc::clone(&captured);
+    let srv = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            captured_bg
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            );
+            let _ = stream.flush();
+        }
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut h = Harness::with(
+        Setup::new().size(1280, 1280),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.frame();
+
+    // Seed one History flow with non-default port so we verify both `host:port` rendering/search
+    // and downstream context-menu visibility + live forwarding.
+    let store = h.app.backend.history_store().expect("history store");
+    let row = store
+        .insert(floatsuite_core::storage::NewHistoryEntry {
+            timestamp_ms: 1_700_000_000_000,
+            scheme: "http".to_owned(),
+            host: "10.66.66.2".to_owned(),
+            port: 32778,
+            method: "GET".to_owned(),
+            path: "/admin/check".to_owned(),
+            query: "id=7".to_owned(),
+            status_code: 200,
+            mime_type: "text/plain".to_owned(),
+            duration_ms: 12,
+            tls: false,
+            edited: false,
+            truncated: false,
+            tags: Vec::new(),
+            note: String::new(),
+            request_raw: b"GET /admin/check?id=7 HTTP/1.1\r\nHost: 10.66.66.2:32778\r\nUser-Agent: FloatSuite-Test\r\n\r\n".to_vec(),
+            response_raw: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+            response_content_encoding: None,
+        })
+        .expect("insert history row");
+
+    // 1) History table renders `host:port` ("10.66.66.2:32778"), search matches port, and with no
+    //    downstream configured History right-click hides "发送到下游".
+    h.app.open_history_tab();
+    h.app.refresh_history_query();
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app.history.rows.iter().any(|r| r.id == row.id)
+    });
+    h.frame();
+    assert!(
+        h.all(Role::Label)
+            .into_iter()
+            .any(|el| el.name() == Some("10.66.66.2:32778")),
+        "History Host:Port column must display `10.66.66.2:32778`"
+    );
+    let port_hits = store
+        .query_summaries(
+            &floatsuite_core::storage::HistoryFilter {
+                search: "32778".to_owned(),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("query by port");
+    assert_eq!(port_hits.len(), 1);
+    assert_eq!(port_hits[0].id, row.id);
+    h.app.select_history_row(row.id);
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .history
+            .selected_detail
+            .as_ref()
+            .is_some_and(|d| d.summary.id == row.id)
+    });
+    h.frame();
+    h.secondary_click(Role::MultilineTextInput, "Request 报文");
+    h.frame();
+    assert!(
+        h.find(Role::MenuItem, "保存为 Request").is_some(),
+        "History Request pane context menu must show '保存为 Request'"
+    );
+    assert!(
+        h.find(Role::MenuItem, "发送到下游").is_none(),
+        "when no downstream is configured, '发送到下游' must not be shown"
+    );
+    h.key(Key::Escape);
+    h.frame();
+
+    // 2) Open `proxy.toml` via Settings -> add two named downstreams (`xray` HTTP + `burp` SOCKS5),
+    //    verify default_downstream starts as None ("不默认流转"), toggle default on/off, persist.
+    h.app.open_proxy_tab();
+    h.frame();
+    h.click(Role::Button, "打开代理设置 proxy.toml");
+    h.frame();
+    assert!(
+        h.find(Role::Button, "添加下游代理").is_some(),
+        "proxy.toml visual editor must render @slot:proxy.downstreams"
+    );
+
+    h.app.proxy.new_downstream_name = "xray".to_owned();
+    h.app.proxy.new_downstream_host = "127.0.0.1".to_owned();
+    h.app.proxy.new_downstream_port = ds_port.to_string();
+    h.app.proxy.new_downstream_note = "passive scan".to_owned();
+    h.click(Role::Button, "添加下游代理");
+    h.frame();
+
+    h.app.proxy.new_downstream_name = "burp".to_owned();
+    h.click(Role::Button, "下游协议 SOCKS5");
+    h.frame();
+    h.click(Role::Button, "添加下游代理");
+    h.frame();
+
+    assert_eq!(h.app.proxy.rules.downstreams.len(), 2);
+    assert_eq!(h.app.proxy.rules.downstreams[0].name, "xray");
+    assert_eq!(h.app.proxy.rules.downstreams[1].name, "burp");
+    assert_eq!(
+        h.app.proxy.rules.downstreams[1].kind,
+        floatsuite_core::proxy_rules::DownstreamProxyKind::Socks5
+    );
+    assert_eq!(
+        h.app.proxy.rules.default_downstream, None,
+        "default_downstream must stay None (no auto/default forwarding) unless user explicitly picks one"
+    );
+
+    // Pin `xray` as default, then clear back to None, then pin `xray` again.
+    h.click(Role::Button, "设为默认下游 xray");
+    h.frame();
+    assert_eq!(
+        h.app.proxy.rules.default_downstream.as_deref(),
+        Some("xray")
+    );
+    h.click(Role::Button, "取消默认下游 xray");
+    h.frame();
+    assert_eq!(h.app.proxy.rules.default_downstream, None);
+    h.click(Role::Button, "设为默认下游 xray");
+    h.frame();
+    assert_eq!(
+        h.app.proxy.rules.default_downstream.as_deref(),
+        Some("xray")
+    );
+
+    let saved_toml =
+        fs::read_to_string(h.app.global_dir.proxy_config_path()).expect("read proxy.toml");
+    assert!(saved_toml.contains("default_downstream = \"xray\""));
+    assert!(saved_toml.contains("name = \"xray\""));
+    assert!(saved_toml.contains("name = \"burp\""));
+
+    // 3) Return to History -> right-click Request pane -> click "发送到下游 · xray" ->
+    //    verifies live asynchronous forwarding through our mock downstream proxy!
+    h.app.open_history_tab();
+    h.frame();
+    h.secondary_click(Role::MultilineTextInput, "Request 报文");
+    h.frame();
+    assert!(
+        h.find(Role::MenuItem, "发送到下游 · xray").is_some(),
+        "History Request pane context menu must show '发送到下游 · xray'"
+    );
+    h.click(Role::MenuItem, "发送到下游 · xray");
+    pump_until(&mut h, Duration::from_secs(5), |h| {
+        h.app
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("已发送到下游「xray」") && m.contains("HTTP 200"))
+    });
+    let _ = srv.join();
+    let seen = captured.lock().unwrap();
+    assert_eq!(seen.len(), 1, "mock downstream must receive the forwarded request");
+    assert!(
+        seen[0].starts_with("GET http://10.66.66.2:32778/admin/check?id=7 HTTP/1.1\r\n"),
+        "unexpected forwarded request to downstream: {}",
+        seen[0]
+    );
+}
+
+
 
 
 

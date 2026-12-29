@@ -24,9 +24,9 @@ use crate::state::{
 };
 use crate::views::ai_sidebar::format_token_count;
 use crate::views::proxy::{
-    ProxySettingsAction, apply_proxy_settings_action, show_proxy_host_overrides_slot,
-    show_proxy_intercept_rules_slot, show_proxy_match_replace_slot,
-    show_proxy_tls_passthrough_slot, show_proxy_upstream_slot,
+    ProxySettingsAction, apply_proxy_settings_action, show_proxy_downstreams_slot,
+    show_proxy_host_overrides_slot, show_proxy_intercept_rules_slot,
+    show_proxy_match_replace_slot, show_proxy_tls_passthrough_slot, show_proxy_upstream_slot,
 };
 use crate::views::toml_editor::{
     CachedTomlDoc, TomlEditorOutcome, TomlHostBridge, get_or_parse_toml_cached,
@@ -290,6 +290,9 @@ fn render_host_slot(
         }
         "proxy.upstream_proxies" => {
             show_proxy_upstream_slot(proxy, ui, &mut events.proxy_action);
+        }
+        "proxy.downstreams" => {
+            show_proxy_downstreams_slot(proxy, ui, &mut events.proxy_action);
         }
         "proxy.match_replace" => {
             show_proxy_match_replace_slot(proxy, ui, &mut events.proxy_action);
