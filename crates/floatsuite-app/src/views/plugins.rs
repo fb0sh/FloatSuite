@@ -556,6 +556,7 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 ui.column()
                     .fill()
                     .min_w(0)
+                    .overflow_hidden()
                     .bg(t.background)
                     .p(12)
                     .gap(8)
@@ -638,16 +639,20 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         });
 
                         if !plugin.manifest.description.is_empty() {
-                            ui.text(format_args!("{}", plugin.manifest.description))
-                                .text_sm()
-                                .muted();
+                            ui.row().w_fill().min_w(0).children(|ui| {
+                                ui.text(format_args!("{}", plugin.manifest.description))
+                                    .text_sm()
+                                    .muted();
+                            });
                         }
 
-                        ui.text(format_args!("文件位置: {}", plugin.path.display()))
-                            .text_size(11.5)
-                            .mono()
-                            .muted()
-                            .truncate();
+                        ui.row().w_fill().min_w(0).overflow_hidden().children(|ui| {
+                            ui.text(format_args!("文件位置: {}", plugin.path.display()))
+                                .text_size(11.5)
+                                .mono()
+                                .muted()
+                                .truncate();
+                        });
 
                         if let PluginStatus::Error(err) = &plugin.status {
                             ui.alert(format_args!("{err}"))
@@ -660,11 +665,23 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         }
 
                         if !plugin.manifest.actions.is_empty() {
-                            ui.row().w_fill().gap(6).items_center().children(|ui| {
-                                ui.text("右键动作:").text_size(11.5).muted();
-                                for act in &plugin.manifest.actions {
-                                    ui.badge(format_args!("{}", act.title));
-                                }
+                            ui.column().w_fill().min_w(0).gap(5).children(|ui| {
+                                ui.text(format_args!(
+                                    "右键动作 ({})",
+                                    plugin.manifest.actions.len()
+                                ))
+                                .text_size(11.5)
+                                .muted();
+                                ui.flow()
+                                    .w_fill()
+                                    .min_w(0)
+                                    .gap_x(6)
+                                    .gap_y(5)
+                                    .children(|ui| {
+                                        for act in &plugin.manifest.actions {
+                                            ui.badge(format_args!("{}", act.title));
+                                        }
+                                    });
                             });
                         }
 

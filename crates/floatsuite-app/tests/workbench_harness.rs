@@ -11602,6 +11602,64 @@ fn request_and_fuzz_top_bars_place_primary_action_on_left_and_mode_switch_on_rig
     );
 }
 
+#[test]
+fn plugins_detail_pane_wraps_many_action_badges_without_pushing_header_buttons_offscreen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bundle = dir.path().join(".floatsuite/plugins/many-actions.plugin");
+    fs::create_dir_all(&bundle).expect("mkdir plugin");
+    let actions_json: Vec<String> = (1..=20)
+        .map(|i| format!(r#"{{"id":"act-{i}","title":"编码动作-{i:02}","targets":["editor"]}}"#))
+        .collect();
+    fs::write(
+        bundle.join("package.json"),
+        format!(
+            r#"{{"name":"many-actions","version":"1.0.0","main":"index.js","floatsuite":{{"id":"many-actions","name":"多动作插件","description":"这是一段很长的插件描述文本，验证不会把打开页面按钮挤出窗口右边界","actions":[{}]}}}}"#,
+            actions_json.join(",")
+        ),
+    )
+    .expect("write package.json");
+    fs::write(
+        bundle.join("index.js"),
+        "export function render() { return { title: 'ok', body: [] }; }\n",
+    )
+    .expect("write index.js");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugins
+            .list
+            .iter()
+            .any(|p| p.manifest.id == "many-actions")
+    });
+    h.app.open_plugins_tab();
+    h.app.plugins.selected_id = Some("many-actions".to_owned());
+    h.frame();
+
+    // Header action buttons MUST stay cleanly inside the 1280px viewport (never pushed off-screen)!
+    let open_btn = h.get(Role::Button, "打开页面").rect();
+    let edit_btn = h.get(Role::Button, "编辑源码").rect();
+    assert!(
+        open_btn.x + open_btn.w <= 1280.0 && edit_btn.x + edit_btn.w <= 1280.0,
+        "Plugins detail header buttons must remain inside viewport: open={open_btn:?}, edit={edit_btn:?}"
+    );
+    // Badges must wrap across multiple lines inside `ui.flow` rather than extending past 1280px!
+    let first_badge = h.get(Role::Label, "编码动作-01").rect();
+    let last_badge = h.get(Role::Label, "编码动作-20").rect();
+    assert!(
+        last_badge.y > first_badge.y,
+        "20 action badges must wrap onto multiple rows: first={first_badge:?}, last={last_badge:?}"
+    );
+    assert!(
+        last_badge.x + last_badge.w <= 1280.0,
+        "wrapped action badges must stay inside viewport: last={last_badge:?}"
+    );
+}
+
+
 
 
 

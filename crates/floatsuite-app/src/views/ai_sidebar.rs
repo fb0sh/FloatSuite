@@ -67,6 +67,14 @@ pub enum AiSidebarAction {
     SetPermissionMode(crate::ai_tools::AiPermissionMode),
 }
 
+/// Tightens `cpui::Popover`'s outer panel padding (`theme.spacing * 2.0`) from the default 16px
+/// down to a crisp 5px Winc/macOS menu frame (inner content restores normal theme `t`).
+fn with_compact_popover<R>(ui: &mut Ui<'_>, f: impl FnOnce(&mut Ui<'_>) -> R) -> R {
+    let mut pop_t = ui.theme();
+    pop_t.spacing = 2.5;
+    ui.with_theme(pop_t, f)
+}
+
 /// Formats a token count cleanly (e.g., `128000` → `128K`, `1000000` → `1M`).
 pub(crate) fn format_token_count(n: u64) -> String {
     if n >= 1_000_000 {
@@ -396,22 +404,24 @@ fn show_ai_surface(
                                 .aria_label("AI 历史会话")
                                 .tooltip(format_args!("历史会话 ({})", sessions.len()))
                                 .response();
-                            ui.popover(&hist_trig)
-                                .side(Side::Bottom)
-                                .align(Align::End)
-                                .children(|ui| {
-                                    hist_popover_rendered = true;
-                                    ui.with_theme(t, |ui| {
-                                        show_sessions_popover(
-                                            ui,
-                                            sessions,
-                                            active_session_id,
-                                            is_dark,
-                                            is_main_tab,
-                                            &mut action,
-                                        );
+                            with_compact_popover(ui, |ui| {
+                                ui.popover(&hist_trig)
+                                    .side(Side::Bottom)
+                                    .align(Align::End)
+                                    .children(|ui| {
+                                        hist_popover_rendered = true;
+                                        ui.with_theme(t, |ui| {
+                                            show_sessions_popover(
+                                                ui,
+                                                sessions,
+                                                active_session_id,
+                                                is_dark,
+                                                is_main_tab,
+                                                &mut action,
+                                            );
+                                        });
                                     });
-                                });
+                            });
                         }
                         {
                             let connected_mcp_tools: usize = mcp_servers
@@ -433,20 +443,22 @@ fn show_ai_surface(
                                 .aria_label("Agent 配置（AGENTS.md、Skills 与 MCP）")
                                 .tooltip(agent_cfg_tip)
                                 .response();
-                            ui.popover(&agent_cfg_trig)
-                                .side(Side::Bottom)
-                                .align(Align::End)
-                                .children(|ui| {
-                                    ui.with_theme(t, |ui| {
-                                        show_agent_resources_popover(
-                                            ui,
-                                            loaded_skills,
-                                            mcp_servers,
-                                            is_dark,
-                                            &mut action,
-                                        );
+                            with_compact_popover(ui, |ui| {
+                                ui.popover(&agent_cfg_trig)
+                                    .side(Side::Bottom)
+                                    .align(Align::End)
+                                    .children(|ui| {
+                                        ui.with_theme(t, |ui| {
+                                            show_agent_resources_popover(
+                                                ui,
+                                                loaded_skills,
+                                                mcp_servers,
+                                                is_dark,
+                                                &mut action,
+                                            );
+                                        });
                                     });
-                                });
+                            });
                         }
                         if ui
                             .button("清空 AI 对话")
@@ -1866,28 +1878,30 @@ fn show_ai_surface(
                                     if model.is_empty() { "未设置" } else { model }
                                 ))
                                 .response();
-                            ui.popover(&model_trig)
-                                .side(Side::Top)
-                                .align(Align::Start)
-                                .children(|ui| {
-                                    *model_popover_rendered = true;
-                                    ui.with_theme(t, |ui| {
-                                        show_model_picker_popover(
-                                            ui,
-                                            ai_model_filter,
-                                            model,
-                                            custom_model_profiles,
-                                            models,
-                                            models_loading,
-                                            models_error,
-                                            model_info,
-                                            model_info_loading,
-                                            model_info_error,
-                                            model_info_not_found,
-                                            action,
-                                        );
+                            with_compact_popover(ui, |ui| {
+                                ui.popover(&model_trig)
+                                    .side(Side::Top)
+                                    .align(Align::Start)
+                                    .children(|ui| {
+                                        *model_popover_rendered = true;
+                                        ui.with_theme(t, |ui| {
+                                            show_model_picker_popover(
+                                                ui,
+                                                ai_model_filter,
+                                                model,
+                                                custom_model_profiles,
+                                                models,
+                                                models_loading,
+                                                models_error,
+                                                model_info,
+                                                model_info_loading,
+                                                model_info_error,
+                                                model_info_not_found,
+                                                action,
+                                            );
+                                        });
                                     });
-                                });
+                            });
 
                             let tier_text = reasoning_label(reasoning_effort);
                             let eff_active =
@@ -1923,90 +1937,94 @@ fn show_ai_surface(
                                             .response()
                                     }
                                 });
-                            ui.popover(&eff_trig)
-                                .side(Side::Top)
-                                .align(Align::Start)
-                                .children(|ui| {
-                                    let levels: Vec<(String, String)> = model_info
-                                        .filter(|i| !i.reasoning_options.is_empty())
-                                        .map(|i| {
-                                            let mut opts =
-                                                vec![(String::new(), "默认".to_owned())];
-                                            for lvl in &i.reasoning_options {
-                                                if !lvl.is_empty() {
-                                                    opts.push((
-                                                        lvl.clone(),
-                                                        reasoning_label(lvl).to_owned(),
-                                                    ));
+                            with_compact_popover(ui, |ui| {
+                                ui.popover(&eff_trig)
+                                    .side(Side::Top)
+                                    .align(Align::Start)
+                                    .children(|ui| {
+                                        let levels: Vec<(String, String)> = model_info
+                                            .filter(|i| !i.reasoning_options.is_empty())
+                                            .map(|i| {
+                                                let mut opts =
+                                                    vec![(String::new(), "默认".to_owned())];
+                                                for lvl in &i.reasoning_options {
+                                                    if !lvl.is_empty() {
+                                                        opts.push((
+                                                            lvl.clone(),
+                                                            reasoning_label(lvl).to_owned(),
+                                                        ));
+                                                    }
                                                 }
-                                            }
-                                            opts
-                                        })
-                                        .unwrap_or_else(|| {
-                                            vec![
-                                                (String::new(), "默认".to_owned()),
-                                                ("none".to_owned(), "关闭".to_owned()),
-                                                ("minimal".to_owned(), "极低".to_owned()),
-                                                ("low".to_owned(), "低".to_owned()),
-                                                ("medium".to_owned(), "中".to_owned()),
-                                                ("high".to_owned(), "高".to_owned()),
-                                                ("xhigh".to_owned(), "极高".to_owned()),
-                                                ("max".to_owned(), "最高".to_owned()),
-                                            ]
-                                        });
-                                    ui.with_theme(t, |ui| {
-                                        ui.column().w(96).p(4).gap(1).children(|ui| {
-                                            ui.text("推理档位")
-                                                .text_size(10.5)
-                                                .muted()
-                                                .mx(7)
-                                                .my(3);
-                                            for (val, label) in &levels {
-                                                let active = reasoning_effort == val.as_str();
-                                                let active_bg = t.accent.alpha(if is_dark {
-                                                    0.20
-                                                } else {
-                                                    0.10
-                                                });
-                                                let row_resp = ui
-                                                    .row()
-                                                    .w_fill()
-                                                    .h(26)
-                                                    .px(7)
-                                                    .gap(5)
-                                                    .items_center()
-                                                    .rounded(6)
-                                                    .when(active, |r| r.bg(active_bg))
-                                                    .when(!active, |r| {
-                                                        r.hover(|s| s.bg(t.muted))
-                                                    })
-                                                    .children_with_response(|ui| {
-                                                        ui.row().w(12).items_center().children(
-                                                            |ui| {
-                                                                if active {
-                                                                    ui.text("✓")
-                                                                        .text_size(11.0)
-                                                                        .text_color(t.accent);
-                                                                }
-                                                            },
+                                                opts
+                                            })
+                                            .unwrap_or_else(|| {
+                                                vec![
+                                                    (String::new(), "默认".to_owned()),
+                                                    ("none".to_owned(), "关闭".to_owned()),
+                                                    ("minimal".to_owned(), "极低".to_owned()),
+                                                    ("low".to_owned(), "低".to_owned()),
+                                                    ("medium".to_owned(), "中".to_owned()),
+                                                    ("high".to_owned(), "高".to_owned()),
+                                                    ("xhigh".to_owned(), "极高".to_owned()),
+                                                    ("max".to_owned(), "最高".to_owned()),
+                                                ]
+                                            });
+                                        ui.with_theme(t, |ui| {
+                                            ui.column().w(96).gap(1).children(|ui| {
+                                                ui.text("推理档位")
+                                                    .text_size(10.5)
+                                                    .muted()
+                                                    .mx(7)
+                                                    .my(2);
+                                                for (val, label) in &levels {
+                                                    let active = reasoning_effort == val.as_str();
+                                                    let active_bg = t.accent.alpha(if is_dark {
+                                                        0.20
+                                                    } else {
+                                                        0.10
+                                                    });
+                                                    let row_resp = ui
+                                                        .row()
+                                                        .w_fill()
+                                                        .h(26)
+                                                        .px(7)
+                                                        .gap(5)
+                                                        .items_center()
+                                                        .rounded(6)
+                                                        .when(active, |r| r.bg(active_bg))
+                                                        .when(!active, |r| {
+                                                            r.hover(|s| s.bg(t.muted))
+                                                        })
+                                                        .children_with_response(|ui| {
+                                                            ui.row().w(12).items_center().children(
+                                                                |ui| {
+                                                                    if active {
+                                                                        ui.text("✓")
+                                                                            .text_size(11.0)
+                                                                            .text_color(t.accent);
+                                                                    }
+                                                                },
+                                                            );
+                                                            ui.text(label.as_str())
+                                                                .text_size(12.0)
+                                                                .when(active, |txt| {
+                                                                    txt.text_color(t.accent)
+                                                                });
+                                                        })
+                                                        .1;
+                                                    if row_resp.clicked() {
+                                                        *action = Some(
+                                                            AiSidebarAction::SetReasoning(
+                                                                val.clone(),
+                                                            ),
                                                         );
-                                                        ui.text(label.as_str())
-                                                            .text_size(12.0)
-                                                            .when(active, |txt| {
-                                                                txt.text_color(t.accent)
-                                                            });
-                                                    })
-                                                    .1;
-                                                if row_resp.clicked() {
-                                                    *action = Some(AiSidebarAction::SetReasoning(
-                                                        val.clone(),
-                                                    ));
-                                                    ui.close_popover();
+                                                        ui.close_popover();
+                                                    }
                                                 }
-                                            }
+                                            });
                                         });
                                     });
-                                });
+                            });
 
                             // 3-tier AI permission mode selector (`仅可查看` / `工作区内修改` / `完全权限`)
                             let perm_is_full =
@@ -2049,82 +2067,75 @@ fn show_ai_surface(
                                         show_perm_btn(ui)
                                     }
                                 });
-                            ui.popover(&perm_trig)
-                                .side(Side::Top)
-                                .align(Align::Start)
-                                .children(|ui| {
-                                    ui.with_theme(t, |ui| {
-                                        ui.column().w(214).p(5).gap(2).children(|ui| {
-                                            for mode in crate::ai_tools::AiPermissionMode::ALL {
-                                                let active = permission_mode == mode;
-                                                let is_full_opt = mode
-                                                    == crate::ai_tools::AiPermissionMode::FullAccess;
-                                                let active_bg = if is_full_opt {
-                                                    t.warning.alpha(if is_dark { 0.22 } else { 0.12 })
-                                                } else {
-                                                    t.accent.alpha(if is_dark { 0.20 } else { 0.10 })
-                                                };
-                                                let row_resp = ui
-                                                    .row()
-                                                    .w_fill()
-                                                    .px(8)
-                                                    .py(6)
-                                                    .gap(8)
-                                                    .items_center()
-                                                    .rounded(6)
-                                                    .when(active, |r| r.bg(active_bg))
-                                                    .when(!active, |r| {
-                                                        r.hover(|s| s.bg(t.muted))
-                                                    })
-                                                    .children_with_response(|ui| {
-                                                        ui.icon(IconName::Shield)
-                                                            .size(14)
-                                                            .text_color(if is_full_opt {
-                                                                t.warning
-                                                            } else if active {
-                                                                t.accent
-                                                            } else {
-                                                                t.muted_foreground
-                                                            });
-                                                        ui.column()
-                                                            .w_fill()
-                                                            .min_w(0)
-                                                            .gap(1)
-                                                            .children(|ui| {
-                                                                ui.text(mode.label())
-                                                                    .text_size(12.0)
-                                                                    .when(is_full_opt && active, |txt| {
-                                                                        txt.text_color(t.warning)
-                                                                    })
-                                                                    .when(!is_full_opt && active, |txt| {
-                                                                        txt.text_color(t.accent)
-                                                                    });
-                                                                ui.text(mode.description())
-                                                                    .text_size(10.0)
-                                                                    .muted()
-                                                                    .truncate();
-                                                            });
-                                                        if active {
-                                                            ui.text("✓")
-                                                                .text_size(12.0)
+                            with_compact_popover(ui, |ui| {
+                                ui.popover(&perm_trig)
+                                    .side(Side::Top)
+                                    .align(Align::Start)
+                                    .children(|ui| {
+                                        ui.with_theme(t, |ui| {
+                                            ui.column().w(166).gap(1).children(|ui| {
+                                                for mode in crate::ai_tools::AiPermissionMode::ALL {
+                                                    let active = permission_mode == mode;
+                                                    let is_full_opt = mode
+                                                        == crate::ai_tools::AiPermissionMode::FullAccess;
+                                                    let active_bg = if is_full_opt {
+                                                        t.warning.alpha(if is_dark { 0.22 } else { 0.12 })
+                                                    } else {
+                                                        t.accent.alpha(if is_dark { 0.20 } else { 0.10 })
+                                                    };
+                                                    let row_resp = ui
+                                                        .row()
+                                                        .w_fill()
+                                                        .h(30)
+                                                        .px(8)
+                                                        .gap(7)
+                                                        .items_center()
+                                                        .rounded(6)
+                                                        .when(active, |r| r.bg(active_bg))
+                                                        .when(!active, |r| {
+                                                            r.hover(|s| s.bg(t.muted))
+                                                        })
+                                                        .children_with_response(|ui| {
+                                                            ui.icon(IconName::Shield)
+                                                                .size(14)
                                                                 .text_color(if is_full_opt {
                                                                     t.warning
-                                                                } else {
+                                                                } else if active {
                                                                     t.accent
+                                                                } else {
+                                                                    t.muted_foreground
                                                                 });
-                                                        }
-                                                    })
-                                                    .1;
-                                                if row_resp.clicked() {
-                                                    *action = Some(
-                                                        AiSidebarAction::SetPermissionMode(mode),
-                                                    );
-                                                    ui.close_popover();
+                                                            ui.text(mode.label())
+                                                                .text_size(12.5)
+                                                                .when(is_full_opt && active, |txt| {
+                                                                    txt.text_color(t.warning)
+                                                                })
+                                                                .when(!is_full_opt && active, |txt| {
+                                                                    txt.text_color(t.accent)
+                                                                });
+                                                            ui.spacer();
+                                                            if active {
+                                                                ui.text("✓")
+                                                                    .text_size(12.0)
+                                                                    .text_color(if is_full_opt {
+                                                                        t.warning
+                                                                    } else {
+                                                                        t.accent
+                                                                    });
+                                                            }
+                                                        })
+                                                        .1;
+                                                    if row_resp.clicked() {
+                                                        *action = Some(
+                                                            AiSidebarAction::SetPermissionMode(mode),
+                                                        );
+                                                        ui.close_popover();
+                                                    }
                                                 }
-                                            }
+                                            });
                                         });
                                     });
-                                });
+                            });
                         };
 
                         let mut trigger_at_mention = false;
@@ -2212,26 +2223,28 @@ fn show_ai_surface(
                                             }
                                         })
                                         .1;
-                                    ui.popover(&ctx_trig)
-                                        .side(Side::Top)
-                                        .align(Align::End)
-                                        .children(|ui| {
-                                            ui.with_theme(t, |ui| {
-                                                show_context_usage_popover(
-                                                    ui,
-                                                    ctx_usage,
-                                                    &ctx_tip,
-                                                    visible_msg_count,
-                                                    uncompacted_count,
-                                                    sending,
-                                                    compacting,
-                                                    ratio,
-                                                    ring_color,
-                                                    confirm_clear,
-                                                    action,
-                                                );
+                                    with_compact_popover(ui, |ui| {
+                                        ui.popover(&ctx_trig)
+                                            .side(Side::Top)
+                                            .align(Align::End)
+                                            .children(|ui| {
+                                                ui.with_theme(t, |ui| {
+                                                    show_context_usage_popover(
+                                                        ui,
+                                                        ctx_usage,
+                                                        &ctx_tip,
+                                                        visible_msg_count,
+                                                        uncompacted_count,
+                                                        sending,
+                                                        compacting,
+                                                        ratio,
+                                                        ring_color,
+                                                        confirm_clear,
+                                                        action,
+                                                    );
+                                                });
                                             });
-                                        });
+                                    });
 
                                     // Quick `@` trigger button to reference any workspace file
                                     if ui
@@ -3521,7 +3534,7 @@ fn show_agent_resources_popover(
         Color::hex(0x94a3b8)
     };
 
-    ui.column().w(292).p(10).gap(8).children(|ui| {
+    ui.column().w(284).p(4).gap(7).children(|ui| {
         ui.row().w_fill().gap(6).items_center().children(|ui| {
             ui.text("Agent 配置").text_size(12.0);
             ui.spacer();
@@ -3717,7 +3730,7 @@ fn show_sessions_popover(
     let t = ui.theme();
     let confirm_key = ("ai_confirm_del_sess", 0u8);
     let mut confirm_delete_sid = ui.local(confirm_key, || Option::<i64>::None);
-    ui.column().w(268).p(8).gap(6).children(|ui| {
+    ui.column().w(260).p(2).gap(5).children(|ui| {
         ui.row().w_fill().gap(4).items_center().children(|ui| {
             ui.text(format_args!("历史会话 ({})", sessions.len()))
                 .text_size(12.0);
