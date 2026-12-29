@@ -63,6 +63,7 @@ cpui::actions! {
         ToggleBottomTerminal = "toggle_bottom_terminal",
         ToggleAiPanel = "toggle_ai_panel",
         OpenSettings = "open_settings",
+        OpenReleaseNotes = "open_release_notes",
         SaveActiveTab = "save_active_tab",
         CloseActiveTab = "close_active_tab",
         NextTab = "next_tab",
@@ -87,7 +88,7 @@ cpui::actions! {
 
 impl Cmd {
     /// All commands polled by the workbench dispatcher each frame.
-    pub const DISPATCH_ALL: [Cmd; 33] = [
+    pub const DISPATCH_ALL: [Cmd; 34] = [
         Cmd::ToggleSidebar,
         Cmd::ShowSidebarFiles,
         Cmd::ShowSidebarSearch,
@@ -102,6 +103,7 @@ impl Cmd {
         Cmd::ToggleBottomTerminal,
         Cmd::ToggleAiPanel,
         Cmd::OpenSettings,
+        Cmd::OpenReleaseNotes,
         Cmd::SaveActiveTab,
         Cmd::CloseActiveTab,
         Cmd::NextTab,

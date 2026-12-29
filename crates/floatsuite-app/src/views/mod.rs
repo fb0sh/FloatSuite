@@ -260,6 +260,7 @@ enum TabBarAction {
     OpenHistory,
     OpenProxy,
     OpenPlugins,
+    OpenReleaseNotes,
     ToggleIntercept,
     ToggleSidebar,
     ToggleBottomTerminal,
@@ -706,6 +707,7 @@ fn dispatch_ai_sidebar_action(
         ai_sidebar::AiSidebarAction::SteerQueued(id) => app.steer_queued_ai_message(id),
         ai_sidebar::AiSidebarAction::RemoveQueued(id) => app.remove_queued_ai_message(id),
         ai_sidebar::AiSidebarAction::NewSession => app.new_ai_session(),
+        ai_sidebar::AiSidebarAction::NewSessionTab => app.open_ai_chat_tab(None),
         ai_sidebar::AiSidebarAction::SelectSession(id) => app.select_ai_session(id),
         ai_sidebar::AiSidebarAction::DeleteSession(id) => app.delete_ai_session(id),
         ai_sidebar::AiSidebarAction::SendStarter {
@@ -1405,6 +1407,7 @@ fn show_tab_bar(
                                 TabKind::Proxy => IconName::Zap,
                                 TabKind::Plugins => IconName::Plug,
                                 TabKind::Settings => IconName::Settings,
+                                TabKind::ReleaseNotes => IconName::FileText,
                                 TabKind::Repeater(id) => app
                                     .repeaters
                                     .get(&id)
@@ -1837,6 +1840,7 @@ fn show_tab_bar(
             TabBarAction::OpenHistory => app.open_history_tab(),
             TabBarAction::OpenProxy => app.open_proxy_tab(),
             TabBarAction::OpenPlugins => app.open_plugins_tab(),
+            TabBarAction::OpenReleaseNotes => app.open_release_notes_tab(),
             TabBarAction::ToggleIntercept => app.toggle_intercept(),
             TabBarAction::ToggleSidebar => app.sidebar_visible = !app.sidebar_visible,
             TabBarAction::ToggleBottomTerminal => app.toggle_bottom_terminal(),
@@ -2028,9 +2032,21 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             ui.column().w(360).gap(6).children(|ui| {
                 ui.column().w_fill().pb(10).gap(2).children(|ui| {
                     ui.title("FloatSuite");
-                    ui.text(format_args!("版本 {}", env!("CARGO_PKG_VERSION")))
-                        .text_sm()
-                        .muted();
+                    ui.row().items_center().gap(6).children(|ui| {
+                        ui.text(format_args!("版本 {}", env!("CARGO_PKG_VERSION")))
+                            .text_sm()
+                            .muted();
+                        if ui
+                            .button("更新日志")
+                            .ghost()
+                            .small()
+                            .aria_label("查看更新日志")
+                            .tooltip("查看当前版本更新日志")
+                            .clicked()
+                        {
+                            launch = Some(TabBarAction::OpenReleaseNotes);
+                        }
+                    });
                 });
 
                 ui.row().w_fill().pt(4).pb(2).children(|ui| {
@@ -2207,6 +2223,7 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 TabBarAction::OpenHistory => app.open_history_tab(),
                 TabBarAction::OpenProxy => app.open_proxy_tab(),
                 TabBarAction::OpenPlugins => app.open_plugins_tab(),
+                TabBarAction::OpenReleaseNotes => app.open_release_notes_tab(),
                 TabBarAction::NewTerminal => app.open_terminal_tab(),
                 TabBarAction::ToggleIntercept => app.toggle_intercept(),
                 TabBarAction::ToggleSidebar => app.sidebar_visible = !app.sidebar_visible,
@@ -2236,6 +2253,39 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         }
         TabKind::Settings => {
             settings::show_settings_tab(app, ui);
+        }
+        TabKind::ReleaseNotes => {
+            let t = ui.theme();
+            let mut clicked_href: Option<String> = None;
+            ui.column().fill().bg(t.background).children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .h(38)
+                    .px(20)
+                    .gap(8)
+                    .items_center()
+                    .children(|ui| {
+                        ui.icon(IconName::FileText).size(14).text_color(t.accent);
+                        ui.text(format_args!(
+                            "FloatSuite v{} · 更新日志",
+                            env!("CARGO_PKG_VERSION")
+                        ))
+                        .text_size(12.5);
+                        ui.spacer();
+                        ui.text("只读文档").text_size(11.0).muted();
+                    });
+                ui.row().w_fill().h(1).bg(t.border);
+                let out = markdown_doc::show_readonly_markdown_preview(
+                    &mut app.release_notes_doc,
+                    &app.clipboard,
+                    ui,
+                );
+                clicked_href = out.markdown_link;
+            });
+            if let Some(href) = clicked_href {
+                let base = app.release_notes_doc.path.clone();
+                app.open_markdown_link(&base, &href);
+            }
         }
         TabKind::Repeater(rep_id) => {
             repeater::show_repeater_view(app, tab_id, rep_id, &title, ui);

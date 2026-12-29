@@ -31,6 +31,7 @@ pub enum AiSidebarAction {
     SteerQueued(u64),
     RemoveQueued(u64),
     NewSession,
+    NewSessionTab,
     SelectSession(i64),
     DeleteSession(i64),
     SendStarter { prompt: String, attach_context: bool },
@@ -370,10 +371,18 @@ fn show_ai_surface(
                                 .small()
                                 .ghost()
                                 .aria_label("新建 AI 会话")
-                                .tooltip("开启新会话（自动保存到 .floatsuite/chat/）")
+                                .tooltip(if is_main_tab {
+                                    "在新标签页开启新会话（保留当前对话）"
+                                } else {
+                                    "开启新会话（自动保存到 .floatsuite/chat/）"
+                                })
                                 .clicked()
                         {
-                            action = Some(AiSidebarAction::NewSession);
+                            action = Some(if is_main_tab {
+                                AiSidebarAction::NewSessionTab
+                            } else {
+                                AiSidebarAction::NewSession
+                            });
                         }
                         if has_workspace {
                             let hist_trig = ui
@@ -396,6 +405,7 @@ fn show_ai_surface(
                                             sessions,
                                             active_session_id,
                                             is_dark,
+                                            is_main_tab,
                                             &mut action,
                                         );
                                     });
@@ -3581,6 +3591,7 @@ fn show_sessions_popover(
     sessions: &[floatsuite_core::chat_store::AiSessionSummary],
     active_session_id: Option<i64>,
     is_dark: bool,
+    is_main_tab: bool,
     action: &mut Option<AiSidebarAction>,
 ) {
     let t = ui.theme();
@@ -3599,7 +3610,11 @@ fn show_sessions_popover(
                 .aria_label("从历史弹窗新建会话")
                 .clicked()
             {
-                *action = Some(AiSidebarAction::NewSession);
+                *action = Some(if is_main_tab {
+                    AiSidebarAction::NewSessionTab
+                } else {
+                    AiSidebarAction::NewSession
+                });
                 confirm_delete_sid = None;
                 ui.close_popover();
             }

@@ -1099,6 +1099,7 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
     let mut next_path: Option<(PathBuf, Option<SettingsSection>)> = None;
     let mut open_source_toml: Option<PathBuf> = None;
+    let mut open_release_notes = false;
     let mut open_reset_confirm = false;
     let mut reload_config_meta = false;
     let mut jump_dirty_tab: Option<u64> = None;
@@ -1231,6 +1232,34 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     if src_clicked || src_row.clicked() {
                         open_source_toml = Some(cfg_path);
                     }
+                }
+
+                let mut notes_clicked = false;
+                let notes_row = ui
+                    .row()
+                    .w_fill()
+                    .h(28)
+                    .px(2)
+                    .items_center()
+                    .rounded(7)
+                    .hover(|s| s.bg(t.muted))
+                    .children_with_response(|ui| {
+                        ui.with_theme(rail_btn_theme, |ui| {
+                            if ui
+                                .button(format_args!("更新日志 v{}", env!("CARGO_PKG_VERSION")))
+                                .icon(IconName::FileText)
+                                .small()
+                                .ghost()
+                                .aria_label("查看更新日志")
+                                .clicked()
+                            {
+                                notes_clicked = true;
+                            }
+                        });
+                    })
+                    .1;
+                if notes_clicked || notes_row.clicked() {
+                    open_release_notes = true;
                 }
 
                 ui.text(format_args!("{open_settings_key} · 实时热重载"))
@@ -1472,6 +1501,9 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         {
             file.toml_mode = TomlEditMode::Source;
         }
+    }
+    if open_release_notes {
+        app.open_release_notes_tab();
     }
     if let Some(tid) = jump_dirty_tab {
         app.active_tab_id = Some(tid);

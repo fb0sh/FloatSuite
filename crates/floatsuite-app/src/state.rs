@@ -421,6 +421,7 @@ pub enum TabKind {
     Proxy,
     Plugins,
     Settings,
+    ReleaseNotes,
     Repeater(u64),
     File(u64),
     Plugin(u64),
@@ -3214,6 +3215,10 @@ fn format_compact_tokens_short(tokens: u64) -> String {
     }
 }
 
+/// Embedded `smif`-maintained changelog bundled into the app binary for the read-only
+/// Release Notes ("更新日志") Markdown tab.
+pub const EMBEDDED_APP_CHANGELOG_MD: &str = include_str!("../CHANGELOG.md");
+
 /// Built-in default AI assistant rules (seeded to `~/.floatsuite/agents/AGENTS.md` on first launch;
 /// runtime prompts dynamically read `~/.floatsuite/agents/AGENTS.md` so user customizations take effect).
 pub const AI_SYSTEM_PROMPT: &str = floatsuite_core::workspace::DEFAULT_AGENTS_MD;
@@ -3478,6 +3483,8 @@ pub struct FloatSuiteApp {
     pub backend: BackendBridge,
     pub clipboard: Clipboard,
     pub file_dialogs: FileDialogChannel,
+    /// Read-only Markdown buffer rendered by the singleton `TabKind::ReleaseNotes` tab.
+    pub release_notes_doc: FileTabState,
     pub preview_webview: crate::views::webview_host::NativePreviewWebViewHost,
     pub preview_webview_slot: Option<crate::views::webview_host::PreviewWebViewSlot>,
     pub preview_webview_obscured: bool,
@@ -3510,6 +3517,7 @@ impl FloatSuiteApp {
         } else {
             app.reload_plugins_with_workspace_config();
         }
+        app.maybe_open_release_notes_on_startup();
         app
     }
 
@@ -3752,6 +3760,15 @@ impl FloatSuiteApp {
             backend,
             clipboard,
             file_dialogs: FileDialogChannel::new(),
+            release_notes_doc: FileTabState::new(
+                PathBuf::from("floatsuite://release-notes.md"),
+                floatsuite_core::release_notes::build_release_notes_markdown(
+                    env!("CARGO_PKG_VERSION"),
+                    EMBEDDED_APP_CHANGELOG_MD,
+                ),
+                None,
+                false,
+            ),
             preview_webview: crate::views::webview_host::NativePreviewWebViewHost::default(),
             preview_webview_slot: None,
             preview_webview_obscured: false,
@@ -4151,6 +4168,7 @@ impl FloatSuiteApp {
                     4u8.hash(&mut h);
                     (self.settings_section as u8).hash(&mut h);
                 }
+                TabKind::ReleaseNotes => 12u8.hash(&mut h),
                 TabKind::File(fid) => {
                     5u8.hash(&mut h);
                     if let Some(f) = self.files.get(&fid) {
@@ -4297,6 +4315,7 @@ impl FloatSuiteApp {
                     }
                     .to_owned(),
                 }),
+                TabKind::ReleaseNotes => None,
                 TabKind::File(fid) => self.files.get(&fid).map(|f| {
                     let effective_content = if let Some((s, e)) = f.md_editing_block {
                         replace_source_lines_for_save(&f.content, s, e, &f.md_editing_draft)
@@ -7470,6 +7489,49 @@ impl FloatSuiteApp {
         }
     }
 
+    /// Focuses or opens the singleton read-only Release Notes ("更新日志") Markdown tab and
+    /// persists the current version as seen in `<config_dir>/release-notes-state.json`.
+    pub fn open_release_notes_tab(&mut self) {
+        let ver = env!("CARGO_PKG_VERSION");
+        let _ = floatsuite_core::release_notes::ReleaseNotesState::mark_seen_and_save(
+            self.backend.config_dir(),
+            ver,
+        );
+        if let Some(existing) = self
+            .tabs
+            .iter()
+            .find(|t| t.kind == TabKind::ReleaseNotes)
+            .map(|t| t.id)
+        {
+            self.active_tab_id = Some(existing);
+            return;
+        }
+        let id = self.alloc_tab_id();
+        self.tabs.push(TabEntry::new(
+            id,
+            TabKind::ReleaseNotes,
+            format!("更新日志 v{ver}"),
+            false,
+        ));
+        self.active_tab_id = Some(id);
+    }
+
+    /// Opens the Release Notes tab automatically once on first launch or after upgrading to a
+    /// newer FloatSuite version (`last_seen_version != CARGO_PKG_VERSION`). Returns `true` if
+    /// opened.
+    pub fn maybe_open_release_notes_on_startup(&mut self) -> bool {
+        let ver = env!("CARGO_PKG_VERSION");
+        let state = floatsuite_core::release_notes::ReleaseNotesState::load(
+            self.backend.config_dir(),
+        );
+        if state.should_auto_open(ver) {
+            self.open_release_notes_tab();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Focuses or opens the Plugins management tab.
     pub fn open_plugins_tab(&mut self) {
         if let Some(existing) = self
@@ -9471,6 +9533,7 @@ impl FloatSuiteApp {
                 TabKind::Proxy => lines.push("active_tab: stream.proxy".to_owned()),
                 TabKind::Plugins => lines.push("active_tab: plugins".to_owned()),
                 TabKind::Settings => lines.push("active_tab: settings".to_owned()),
+                TabKind::ReleaseNotes => lines.push("active_tab: release_notes".to_owned()),
                 TabKind::Terminal(_) => lines.push("active_tab: terminal".to_owned()),
                 TabKind::AiChat(cid) => {
                     if let Some(Some(p)) = self.ai_chat_tabs.get(&cid) {
@@ -13615,6 +13678,7 @@ impl FloatSuiteApp {
             | TabKind::Plugins
             | TabKind::Plugin(_)
             | TabKind::Settings
+            | TabKind::ReleaseNotes
             | TabKind::Database(_)
             | TabKind::SiteNode(_)
             | TabKind::Terminal(_)
@@ -13789,7 +13853,11 @@ impl FloatSuiteApp {
                 self.ai_chat_tabs.remove(&id);
                 self.ai_chat_tab_gens.remove(&id);
             }
-            TabKind::History | TabKind::Proxy | TabKind::Plugins | TabKind::Settings => {}
+            TabKind::History
+            | TabKind::Proxy
+            | TabKind::Plugins
+            | TabKind::Settings
+            | TabKind::ReleaseNotes => {}
         }
         if let Some(cfg_path) = closed_config_path {
             // Reload the closed config doc immediately into `self.config_docs` so Settings
@@ -17392,6 +17460,7 @@ impl FloatSuiteApp {
             Cmd::ToggleBottomTerminal => self.toggle_bottom_terminal(),
             Cmd::ToggleAiPanel => self.toggle_ai_panel(),
             Cmd::OpenSettings => self.open_settings_tab(self.settings_section),
+            Cmd::OpenReleaseNotes => self.open_release_notes_tab(),
             Cmd::SaveActiveTab => self.save_active_tab(),
             Cmd::CloseActiveTab => {
                 if let Some(id) = self.active_tab_id {

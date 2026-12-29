@@ -7,6 +7,7 @@ pub mod http_file;
 pub mod http_wire;
 pub mod plugin_storage;
 pub mod proxy_rules;
+pub mod release_notes;
 pub mod repeater;
 pub mod search;
 pub mod session;

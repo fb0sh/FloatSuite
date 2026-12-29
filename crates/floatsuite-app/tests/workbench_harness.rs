@@ -11229,6 +11229,125 @@ fn pi_aligned_agents_md_skills_mcp_and_ai_sidebar_config_popover() {
     assert_eq!(active_mcp_path, h.app.global_dir.agents_mcp_path());
 }
 
+#[test]
+fn release_notes_auto_opens_on_version_change_renders_readonly_markdown_and_reopens_from_welcome_and_settings() {
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(None),
+    );
+    h.frame();
+
+    // 1) Welcome screen has a clickable "查看更新日志" button that opens TabKind::ReleaseNotes.
+    assert!(h.app.tabs.is_empty());
+    h.click(Role::Button, "查看更新日志");
+    h.frame();
+    assert_eq!(h.app.tabs.len(), 1);
+    assert_eq!(h.app.tabs[0].kind, TabKind::ReleaseNotes);
+    assert!(h.app.tabs[0].title.contains(env!("CARGO_PKG_VERSION")));
+    // Read-only Markdown renders current version heading without internal Dependencies noise.
+    assert!(
+        h.app
+            .release_notes_doc
+            .content
+            .contains(&format!("v{}", env!("CARGO_PKG_VERSION")))
+    );
+    assert!(!h.app.release_notes_doc.content.contains("Update floatsuite-core"));
+
+    // 2) Since current version was marked seen, startup check does NOT reopen after closing.
+    let rn_id = h.app.tabs[0].id;
+    h.app.request_close_tab(rn_id);
+    assert!(h.app.tabs.is_empty());
+    assert!(
+        !h.app.maybe_open_release_notes_on_startup(),
+        "same version must not auto-open release notes twice"
+    );
+    assert!(h.app.tabs.is_empty());
+
+    // 3) Simulate upgrading from an older version -> startup check auto-opens ReleaseNotes once!
+    floatsuite_core::release_notes::ReleaseNotesState::mark_seen_and_save(
+        h.app.backend.config_dir(),
+        "0.0.9-old",
+    )
+    .expect("seed old version");
+    assert!(
+        h.app.maybe_open_release_notes_on_startup(),
+        "upgrade from older version must auto-open release notes"
+    );
+    h.frame();
+    assert_eq!(h.app.tabs.len(), 1);
+    assert_eq!(h.app.tabs[0].kind, TabKind::ReleaseNotes);
+    // Subsequent startup check on same version stays quiet.
+    assert!(!h.app.maybe_open_release_notes_on_startup());
+
+    // 4) Settings left rail also provides a manual "查看更新日志" entry point.
+    h.app.open_settings_tab(floatsuite_app::state::SettingsSection::Workbench);
+    h.frame();
+    let active_kind = h
+        .app
+        .active_tab_id
+        .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+        .map(|t| t.kind);
+    assert_eq!(active_kind, Some(TabKind::Settings));
+    h.click(Role::Button, "查看更新日志");
+    h.frame();
+    let active_after = h
+        .app
+        .active_tab_id
+        .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+        .map(|t| t.kind);
+    assert_eq!(active_after, Some(TabKind::ReleaseNotes));
+}
+
+#[test]
+fn ai_chat_main_tab_new_session_button_opens_new_tab_instead_of_overwriting_current_tab() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut h = Harness::with(
+        Setup::new().size(1360, 860),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.frame();
+
+    // Open an AI Chat tab in the main area with a conversation title.
+    h.app.new_chat_file_in_workspace();
+    let first_tab_id = h.app.active_tab_id.expect("first ai chat tab");
+    let first_path = h.app.ai_chat_tabs[&first_tab_id].clone();
+    if let Some(tab) = h.app.tabs.iter_mut().find(|t| t.id == first_tab_id) {
+        tab.title = "框架识别 UI 讨论".to_owned();
+    }
+    h.frame();
+
+    // Click the `+` ("新建 AI 会话") button inside the main AI Chat tab.
+    h.click(Role::Button, "新建 AI 会话");
+    h.frame();
+
+    // Must open a SECOND AiChat tab and preserve the original tab untouched!
+    let ai_tabs: Vec<_> = h
+        .app
+        .tabs
+        .iter()
+        .filter(|t| matches!(t.kind, TabKind::AiChat(_)))
+        .collect();
+    assert_eq!(
+        ai_tabs.len(),
+        2,
+        "clicking '+' in a main AI Chat tab must open a new tab instead of overwriting"
+    );
+    let orig = ai_tabs
+        .iter()
+        .find(|t| t.id == first_tab_id)
+        .expect("original AI chat tab must remain open");
+    assert_eq!(orig.title, "框架识别 UI 讨论");
+    assert_eq!(h.app.ai_chat_tabs[&first_tab_id], first_path);
+
+    let second_tab_id = h.app.active_tab_id.expect("new active tab");
+    assert_ne!(second_tab_id, first_tab_id);
+    assert!(matches!(
+        h.app.tabs.iter().find(|t| t.id == second_tab_id).map(|t| t.kind),
+        Some(TabKind::AiChat(_))
+    ));
+}
+
+
 
 
 

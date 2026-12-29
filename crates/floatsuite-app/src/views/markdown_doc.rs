@@ -882,11 +882,30 @@ fn show_markdown_split(
     outcome
 }
 
+/// Renders a read-only Winc-style Markdown document (no source line-number gutter, no inline
+/// editing, preserving floating TOC bars, heading folding, code copy buttons, and clickable links).
+pub fn show_readonly_markdown_preview(
+    file: &mut FileTabState,
+    clipboard: &Clipboard,
+    ui: &mut Ui<'_>,
+) -> EditorCanvasOutcome {
+    show_markdown_preview_inner(file, clipboard, true, ui)
+}
+
 /// Renders the Winc-style Markdown preview surface with floating TOC bars, source line numbers,
 /// collapsible headings, rich GFM tables, clickable links, and inline double-click block editing.
 fn show_markdown_preview(
     file: &mut FileTabState,
     clipboard: &Clipboard,
+    ui: &mut Ui<'_>,
+) -> EditorCanvasOutcome {
+    show_markdown_preview_inner(file, clipboard, false, ui)
+}
+
+fn show_markdown_preview_inner(
+    file: &mut FileTabState,
+    clipboard: &Clipboard,
+    readonly: bool,
     ui: &mut Ui<'_>,
 ) -> EditorCanvasOutcome {
     let t = ui.theme();
@@ -986,7 +1005,7 @@ fn show_markdown_preview(
     let outer_w = ui.local(("md_preview_w", path_hash), || 680.0_f32);
     let wide = outer_w >= 640.0;
     let h_pad = if wide { 36.0 } else { 14.0 };
-    let show_gutter = outer_w >= 420.0;
+    let show_gutter = !readonly && outer_w >= 420.0;
     let show_toc_bars = show_toc && outer_w >= 560.0;
     let avail_table_w = (outer_w
         - h_pad * 2.0
@@ -1151,6 +1170,13 @@ fn show_markdown_preview(
         ui.local_mut(("md_preview_w", path_hash), || 680.0_f32, |w| {
             *w = outer_resp.rect().w;
         });
+    }
+
+    if readonly {
+        toggle_checkbox = None;
+        start_edit = None;
+        commit_edit = false;
+        cancel_edit = false;
     }
 
     // Apply interactions after UI pass
