@@ -3,6 +3,8 @@ name: plugin-ui-design
 description: Design clean, modern Winc-style declarative plugin UIs for FloatSuite using the full cpui 0.4.3 floatsuite.ui.* component library without layout bugs, unnecessary splits, card nesting, or dated admin-panel aesthetics. Use whenever creating, redesigning, or fixing a FloatSuite plugin's render(ctx) page.
 ---
 
+<!-- FloatSuite 内置维护技能：随版本更新自动覆盖同步；如需自定义请新建自己的技能目录 -->
+
 # FloatSuite 插件 UI 设计技能（Winc 美学与防错指南）
 
 编写或优化任何包含 `render(ctx)` 的 FloatSuite `.plugin/` 插件界面时，按以下 4 步执行：
@@ -12,7 +14,7 @@ description: Design clean, modern Winc-style declarative plugin UIs for FloatSui
 
 ## 2. 按数据形态选布局（绝不机械套模板）
 - **尊重用户偏好与现有简洁结构**：如果用户明确希望简单，或原页面布局已经顺手，做最小增量优化，不要为了“显得专业”强行拆出多余分栏或 Tab。
-- **宽表格 / 轻详情（如指纹识别、资产清单）**：优先**全宽单栏表格 + `ui.drawer` 右侧滑出详情**（或 `ui.dialog` 弹窗 / 下方折叠区），**不要**硬做左右 `split` 导致表格挤窄、右半屏留白。
+- **宽表格 / 轻详情（如指纹识别、资产清单）**：优先**全宽单栏表格 + `ui.drawer` 右侧滑出详情**（或 `ui.dialog` 弹窗 / 下方折叠区），**不要**硬做左右 `split` 导致表格挤窄、右半屏留白。`ui.drawer` / `ui.dialog` 必须常驻、固定 `id`、置于 `ui.page.body` 顶层（以 `open` 控制显隐，不要条件渲染或嵌入 `ui.tabs`/`ui.scroll`）。
 - **重详情检视（完整 HTTP 报文 + 多段证据）或多模块配置页**：再使用 `ui.split(left, right, { size })`。
 - **仅当决定做双栏时的实现约束**：用 `ui.split`（自带独立滚动），**不要**用 `ui.row([ui.col, ui.col])` 拼双栏；若确需 `ui.row` 并排，必须加 `{ align: "start" }` 并给窄栏用 `ui.box(..., { width: 190 })`。
 
@@ -24,4 +26,4 @@ description: Design clean, modern Winc-style declarative plugin UIs for FloatSui
 
 ## 4. 通知联动与 `check_plugin` 闭环
 - 重要发现或后台扫描完成时，可用 `floatsuite.notice.push({ title, message, tone, onClick: { type: "plugin", event: "inspect", payload: { id } } })` 实现点击直达具体条目。
-- 每次修改插件后必须调用 `check_plugin`，不仅要 `ok: true`，还要审视并清理合理的 `UI 布局警告` / `UI 设计警告` 后再回复用户。
+- 每次修改插件后必须调用 `check_plugin`（含抽屉/弹窗时配合 `test_events` 与 `test_page_mount: true` 验证时序与切页），不仅要 `ok: true`，还要审视并清理合理的 `UI 布局警告` / `UI 设计警告` 后再回复用户。

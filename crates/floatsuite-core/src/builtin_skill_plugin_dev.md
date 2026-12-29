@@ -1,0 +1,48 @@
+---
+name: plugin-dev
+description: Build, architect, debug, and verify production-grade FloatSuite QuickJS-NG .plugin/ bundles following best practices for hooks, dual-pool state persistence, background tasks, overlay lifecycles, and check_plugin verification. Use whenever creating, refactoring, or debugging a FloatSuite plugin.
+---
+
+<!-- FloatSuite 内置维护技能：随版本更新自动覆盖同步；如需自定义请新建自己的技能目录 -->
+
+# FloatSuite 插件开发最佳实践（SDK v2.8）
+
+新建、重构或排障任何 FloatSuite `.plugin/` 插件时，按以下 6 条工程规范执行：
+
+## 1. 先读权威文档，禁止凭记忆猜 API
+- 涉及钩子、网络发包、存储、任务或右键动作：先 `read_file` `~/.floatsuite/docs/PLUGIN_SDK.md`。
+- 涉及 `render(ctx)` 界面设计与组件选型：再 `read_file` `~/.floatsuite/docs/PLUGIN_UI_DESIGN.md`（或配合 `/skill:plugin-ui-design`）。
+- 涉及工具参数与 `check_plugin` 报告字段：参考 `~/.floatsuite/docs/AGENT_TOOLS.md`。
+
+## 2. 目录包结构与模块化（严禁单文件）
+- 统一采用 `.plugin/` 目录包结构：
+  - `package.json`：声明 `name`、`version`、`main: "index.js"` 与 `floatsuite: { id, name, description, scopes, methods?, contentTypes?, actions? }`；
+  - `index.js`：薄入口，只做钩子编排与页面拼装；
+  - `lib/*.js`：按职责拆出匹配引擎、存储层、探测逻辑、UI 子模块；
+  - 字典 / 规则等静态资源直接放包内，通过 `floatsuite.bundle.readText` / `readJson` 读取（不要硬编码超大数组在源码里）。
+- **精确声明 `scopes` / `methods` / `contentTypes`**：避免无过滤拦全量静态资源拖慢代理。
+
+## 3. 双池架构与状态持久化铁律（最高频踩坑点）
+- FloatSuite 的 `render(ctx)` / `onSearch` 运行在 **Fast 池**，`onRequest` / `onResponse` / `onEvent` / `onTask` 运行在独立执行池——**严禁用 JS 模块级全局变量跨钩子/跨渲染传状态**。
+- 三层数据各司其职：
+  1. **页面瞬态交互态**（搜索框、Tab、当前选中项 `sel`）：放在 `ctx.values`（通过 `onEvent` 返回 `{ setValues: { ... } }` 写回）或控件 `stateKey` 自动持久化；
+  2. **结构化记录 / 列表 / 检索**：使用工作区隔离的 `floatsuite.db`（SQLite）或 `floatsuite.records`；
+  3. **轻量配置与状态键值**：使用 `floatsuite.state.get` / `set`。
+
+## 4. 钩子职责、后台任务与通知联动
+- **`render(ctx)` / `onSearch` 必须纯只读、快返回**：禁止发起网络请求、调用 `sleep`/`exec` 或执行写盘操作。
+- **耗时扫描 / 主动发包一律走 `onTask`**：在 `onEvent` / `onAction` / 匹配命中时调用 `floatsuite.task.spawn(name, payload, { title, ref })`，在 `onTask` 内轮询 `task.isCancelled()` 并上报 `task.progress(done, total, msg)`；网络请求统一设置合理 `timeoutMs`，避免拖死任务池。
+- **高价值结果主动推送可点击通知**：调用 `floatsuite.notice.push({ title, message, tone, onClick: { type: "plugin", event: "inspect", payload: { id } } })`，让用户点通知即可直达目标条目。
+- **无缝衔接工作台流转**：表格行与 `ui.httpView` 附带 `context: ui.requestContext(...)`，自动获得右键「保存为 Request / 发送到下游 / AI 分析 / 复制 cURL / 交给其他插件」。
+
+## 5. 浮层与页面生命周期规范
+- `ui.drawer` / `ui.dialog` 必须**常驻**、**`id` 固定**、置于 **`ui.page.body` 顶层**，仅通过 `open: Boolean(...)` 控制显隐；**禁止**条件渲染（选中才 push 节点）、**禁止**嵌套在 `ui.tabs` / `ui.scroll` 子层、**禁止**把选中项 key 拼进 `id`。
+- 绑定 `closeEvent` 清理选中态：宿主点 `✕`/遮罩/`Esc`（`reason: "dismiss"`）与切走标签页（`reason: "page_leave"`）都会自动派发该事件并回写 `setValues`。
+- 需要感知页面重新挂载首帧时，直接读取 `ctx.page`（`{ id, mountId, isFirstRender }`）。
+
+## 6. `check_plugin` 全链路闭环验证（交付前必跑）
+每次新建或修改 `.plugin/` 内任意文件后，**必须**调用 `check_plugin` 验证到绿灯：
+1. 有 `onRequest` / `onResponse`：传入贴近真实场景的 `test_request` / `test_response`，检查写入数据后的 `post_hook_render_check`；
+2. 有 `onEvent` / `ui.drawer` / `ui.dialog`：传入多步 `test_events`（例如 打开 → 关闭 → 同 `id` 再打开）并设置 **`test_page_mount: true`**，核对每步 `render_summary`（`node_count` / `table_count` / `open_overlays`）及重挂后 `open_overlays_after_remount` 为空；
+3. 有 `onTask`：传入 `test_task` 覆盖任务路径；
+4. 确认 `ok: true`、`logs` 中无被 `try/catch` 吞掉的 `error`、清理合理的 UI 布局/设计警告后再回复用户。

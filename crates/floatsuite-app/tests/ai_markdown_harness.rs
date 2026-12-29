@@ -1517,6 +1517,11 @@ fn ai_composer_slash_skill_autocomplete_and_live_skill_chip() {
         "slash popup must list built-in skill /skill:plugin-ui-design"
     );
     assert!(
+        h.find(Role::Button, "插入技能 /skill:plugin-dev")
+            .is_some(),
+        "slash popup must list built-in skill /skill:plugin-dev"
+    );
+    assert!(
         h.find(Role::Button, "插入命令 /compact").is_some(),
         "slash popup must list /compact command"
     );

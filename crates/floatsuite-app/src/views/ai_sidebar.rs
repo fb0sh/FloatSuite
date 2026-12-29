@@ -4393,14 +4393,24 @@ fn collect_slash_candidates(
             if sub.is_empty() {
                 40
             } else if let Some((s, _)) = fuzzy_match_path(sub, &skill.name) {
-                s + 40
+                let exact_bonus = if skill.name.to_ascii_lowercase().contains(sub) {
+                    50
+                } else {
+                    0
+                };
+                s + 40 + exact_bonus
             } else if skill.description.to_ascii_lowercase().contains(sub) {
                 15
             } else {
                 continue;
             }
         } else if let Some((s, _)) = fuzzy_match_path(&q_low, &skill.name) {
-            s + 35
+            let exact_bonus = if skill.name.to_ascii_lowercase().contains(&q_low) {
+                50
+            } else {
+                0
+            };
+            s + 35 + exact_bonus
         } else if let Some((s, _)) = fuzzy_match_path(&q_low, &cmd_no_slash) {
             s + 20
         } else if skill.description.to_ascii_lowercase().contains(&q_low) {

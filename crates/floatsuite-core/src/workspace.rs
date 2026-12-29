@@ -27,6 +27,7 @@ const PLUGIN_UI_DESIGN_DOC_FILENAME: &str = "PLUGIN_UI_DESIGN.md";
 const TOML_UI_DOC_FILENAME: &str = "TOML_UI.md";
 const AGENT_TOOLS_DOC_FILENAME: &str = "AGENT_TOOLS.md";
 const BUILTIN_PLUGIN_UI_SKILL_DIR: &str = "plugin-ui-design";
+const BUILTIN_PLUGIN_DEV_SKILL_DIR: &str = "plugin-dev";
 const AGENTS_MD_FILENAME: &str = "AGENTS.md";
 const PROXY_CONFIG_FILENAME: &str = "proxy.toml";
 const PLUGINS_CONFIG_FILENAME: &str = "plugins.toml";
@@ -39,8 +40,11 @@ pub const DEFAULT_PLUGIN_SDK_DOC_MD: &str = include_str!("plugin_sdk_doc.md");
 /// Built-in Winc plugin UI design guide & DSL cheatsheet synced to `~/.floatsuite/docs/PLUGIN_UI_DESIGN.md`.
 pub const DEFAULT_PLUGIN_UI_DESIGN_DOC_MD: &str = include_str!("plugin_ui_design_doc.md");
 
-/// Built-in out-of-the-box Agent skill seeded to `~/.floatsuite/agents/skills/plugin-ui-design/SKILL.md`.
+/// Built-in out-of-the-box Agent skill synced to `~/.floatsuite/agents/skills/plugin-ui-design/SKILL.md`.
 pub const BUILTIN_SKILL_PLUGIN_UI_MD: &str = include_str!("builtin_skill_plugin_ui.md");
+
+/// Built-in out-of-the-box Agent skill synced to `~/.floatsuite/agents/skills/plugin-dev/SKILL.md`.
+pub const BUILTIN_SKILL_PLUGIN_DEV_MD: &str = include_str!("builtin_skill_plugin_dev.md");
 
 /// Built-in visual `.toml` UI metadata reference synced to `~/.floatsuite/docs/TOML_UI.md`.
 pub const DEFAULT_TOML_UI_DOC_MD: &str = include_str!("toml_ui_doc.md");
@@ -1243,17 +1247,22 @@ impl GlobalConfigDir {
         let agents_dir = root.join(AGENTS_DIR);
         let skills_dir = agents_dir.join(SKILLS_DIR);
         fs::create_dir_all(&skills_dir)?;
-        // Seed built-in Winc plugin UI design skill on first launch; also smoothly upgrade
-        // unmodified v1 copies from earlier beta builds without overwriting user customizations.
-        let builtin_ui_skill_dir = skills_dir.join(BUILTIN_PLUGIN_UI_SKILL_DIR);
-        let builtin_ui_skill_path = builtin_ui_skill_dir.join("SKILL.md");
-        let should_seed_ui_skill = match fs::read_to_string(&builtin_ui_skill_path) {
-            Err(_) => true,
-            Ok(existing) => existing.contains("## 2. 强制执行的布局与审美原则"),
-        };
-        if should_seed_ui_skill {
-            let _ = fs::create_dir_all(&builtin_ui_skill_dir);
-            let _ = atomic_write(&builtin_ui_skill_path, BUILTIN_SKILL_PLUGIN_UI_MD.as_bytes());
+        // Sync built-in Agent skills on every launch (overwriting stale built-in copies just like
+        // `docs/*.md`), while never touching user-created skill directories, `AGENTS.md`, or `mcp.json`.
+        for (skill_dir_name, content) in [
+            (BUILTIN_PLUGIN_UI_SKILL_DIR, BUILTIN_SKILL_PLUGIN_UI_MD),
+            (BUILTIN_PLUGIN_DEV_SKILL_DIR, BUILTIN_SKILL_PLUGIN_DEV_MD),
+        ] {
+            let builtin_skill_dir = skills_dir.join(skill_dir_name);
+            let builtin_skill_path = builtin_skill_dir.join("SKILL.md");
+            let needs_sync = match fs::read(&builtin_skill_path) {
+                Ok(existing) => existing != content.as_bytes(),
+                Err(_) => true,
+            };
+            if needs_sync {
+                let _ = fs::create_dir_all(&builtin_skill_dir);
+                let _ = atomic_write(&builtin_skill_path, content.as_bytes());
+            }
         }
         let agents_md_path = agents_dir.join(AGENTS_MD_FILENAME);
         let legacy_agents_md_path = root.join(AGENTS_MD_FILENAME);
@@ -5077,5 +5086,39 @@ columns = 1
         assert!(global.is_protected_path(&global.agents_skills_dir()));
         assert!(global.is_protected_path(&global.agents_mcp_path()));
         assert!(global.is_protected_path(&new_agents));
+
+        // Built-in skills (`plugin-ui-design` & `plugin-dev`) are seeded and overwritten on
+        // upgrade when stale, while user-created skills and `AGENTS.md` are never overwritten.
+        let ui_skill = global.agents_skills_dir().join("plugin-ui-design/SKILL.md");
+        let dev_skill = global.agents_skills_dir().join("plugin-dev/SKILL.md");
+        assert_eq!(
+            fs::read_to_string(&ui_skill).expect("read plugin-ui-design"),
+            BUILTIN_SKILL_PLUGIN_UI_MD
+        );
+        assert_eq!(
+            fs::read_to_string(&dev_skill).expect("read plugin-dev"),
+            BUILTIN_SKILL_PLUGIN_DEV_MD
+        );
+        let custom_skill_dir = global.agents_skills_dir().join("my-custom-skill");
+        fs::create_dir_all(&custom_skill_dir).expect("mkdir custom skill");
+        let custom_skill = custom_skill_dir.join("SKILL.md");
+        fs::write(&custom_skill, "---\nname: my-custom-skill\n---\ncustom").expect("write custom");
+        fs::write(&ui_skill, "STALE_BUILTIN_CONTENT").expect("write stale ui skill");
+        fs::write(&dev_skill, "STALE_DEV_CONTENT").expect("write stale dev skill");
+
+        let reopened = GlobalConfigDir::open(dir.path().to_path_buf()).expect("reopen global");
+        assert_eq!(reopened.read_agents_md(), "USER_LEGACY_CUSTOM_RULE_5566");
+        assert_eq!(
+            fs::read_to_string(&custom_skill).expect("read custom"),
+            "---\nname: my-custom-skill\n---\ncustom"
+        );
+        assert_eq!(
+            fs::read_to_string(&ui_skill).expect("read synced ui skill"),
+            BUILTIN_SKILL_PLUGIN_UI_MD
+        );
+        assert_eq!(
+            fs::read_to_string(&dev_skill).expect("read synced dev skill"),
+            BUILTIN_SKILL_PLUGIN_DEV_MD
+        );
     }
 }
