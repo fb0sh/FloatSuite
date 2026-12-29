@@ -386,7 +386,7 @@ pub fn tool_definitions_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "check_plugin",
-                "description": "在独立隔离的 QuickJS + 临时 .floatsuite/data/ 沙箱中全面校验指定的 .plugin/ 目录包（支持工作区 `.floatsuite/plugins/<name>.plugin` 或全局 `~/.floatsuite/plugins/<name>.plugin` 目录、入口脚本或包内任意子模块路径，自动解析 package.json 入口、相对子模块与 node_modules 依赖，拒绝旧单文件格式）：编译语法、manifest 与 actions 契约、floatsuite.bundle 资源读取、render(ctx) 页面结构 Schema（含出错位置 JSON 片段），并支持传入模拟 test_request / test_response / test_event / test_task 进行无副作用 dry-run（自动同步执行派发的 onTask，汇报未覆盖的 unreached_hooks 与捕获的 logs）。每次新建或修改插件后必须调用此工具确认通过。",
+                "description": "在独立隔离的 QuickJS + 临时 .floatsuite/data/ 沙箱中全面校验指定的 .plugin/ 目录包（支持工作区 `.floatsuite/plugins/<name>.plugin` 或全局 `~/.floatsuite/plugins/<name>.plugin` 目录、入口脚本或包内任意子模块路径，自动解析 package.json 入口、相对子模块与 node_modules 依赖，拒绝旧单文件格式）：编译语法、manifest 与 actions 契约、floatsuite.bundle 资源读取、render(ctx) 页面结构 Schema（含出错位置 JSON 片段、递归统计含 drawer/dialog 在内的 node_count/table_count/open_overlays），并支持传入模拟 test_request / test_response / test_event / test_events（多步事件序列，自动跨步透传 setValues）/ test_page_mount（模拟离开页面派发打开浮层的 page_leave closeEvent 并以 mountId+1 / isFirstRender:true 重挂复测）/ test_task 进行无副作用 dry-run。每次新建或修改插件后必须调用此工具确认通过。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -420,13 +420,30 @@ pub fn tool_definitions_json() -> serde_json::Value {
                         },
                         "test_event": {
                             "type": "object",
-                            "description": "可选，模拟页面交互事件以测试 onEvent(eventId, payload, ctx) 与重渲染",
+                            "description": "可选，模拟单次页面交互事件以测试 onEvent(eventId, payload, ctx) 与重渲染",
                             "properties": {
                                 "event_id": { "type": "string" },
                                 "payload": {},
                                 "values": { "type": "object" }
                             },
                             "required": ["event_id"]
+                        },
+                        "test_events": {
+                            "type": "array",
+                            "description": "可选，按顺序执行的页面交互事件序列（每步自动保留并合并上一步返回的 setValues 到 ctx.values，并回传每步 render_summary 含 node_count/table_count/open_overlays，可用于验证打开→关闭→同 id 再打开等时序行为）",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "event_id": { "type": "string" },
+                                    "payload": {},
+                                    "values": { "type": "object" }
+                                },
+                                "required": ["event_id"]
+                            }
+                        },
+                        "test_page_mount": {
+                            "type": "boolean",
+                            "description": "可选，为 true 时在事件执行后模拟一次「离开插件页 → 重新切回挂载」：自动对打开中的 ui.drawer/ui.dialog 派发 closeEvent（reason: 'page_leave'）、合并其 setValues，再以 ctx.page.mountId + 1 / isFirstRender: true 重跑 render(ctx) 并检查是否残留打开的浮层"
                         },
                         "test_task": {
                             "type": "object",
@@ -2908,6 +2925,26 @@ fn tool_check_plugin(
         },
         _ => None,
     };
+    let test_events: Vec<PluginCheckEvent> = match args.get("test_events") {
+        Some(v) if !v.is_null() => match serde_json::from_value(v.clone()) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                let err = format!("invalid test_events parameter: {e}");
+                return AiToolOutcome {
+                    ok: false,
+                    summary,
+                    output_preview: err.clone(),
+                    tool_result: format!("Error: {err}"),
+                    mutated_path: None,
+                };
+            }
+        },
+        _ => Vec::new(),
+    };
+    let test_page_mount = args
+        .get("test_page_mount")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let test_task: Option<PluginCheckTask> = match args.get("test_task") {
         Some(v) if !v.is_null() => match serde_json::from_value(v.clone()) {
             Ok(parsed) => Some(parsed),
@@ -2938,6 +2975,8 @@ fn tool_check_plugin(
             test_request,
             test_response,
             test_event,
+            test_events,
+            test_page_mount,
             test_task,
             initial_values: HashMap::new(),
         },

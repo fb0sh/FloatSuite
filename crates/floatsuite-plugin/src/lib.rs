@@ -35,10 +35,10 @@ pub use templates::{
     builtin_templates, extract_builtin_plugin,
 };
 pub use verify::{
-    EventCheckSummary, HookCheckSummary, PluginCheckEvent, PluginCheckHttpRequest,
-    PluginCheckHttpResponse, PluginCheckLogEntry, PluginCheckOptions, PluginCheckReport,
-    PluginCheckTask, PluginHooksSummary, PluginManifestSummary, RenderCheckSummary,
-    SearchCheckSummary, TaskCheckSummary, check_plugin_source,
+    EventCheckSummary, HookCheckSummary, PageMountCheckSummary, PluginCheckEvent,
+    PluginCheckHttpRequest, PluginCheckHttpResponse, PluginCheckLogEntry, PluginCheckOptions,
+    PluginCheckReport, PluginCheckTask, PluginHooksSummary, PluginManifestSummary,
+    RenderCheckSummary, SearchCheckSummary, TaskCheckSummary, check_plugin_source,
 };
 pub use types::{
     ActionContext, ActionEffects, ActionFileData, ActionFolderData, ActionHistoryData,

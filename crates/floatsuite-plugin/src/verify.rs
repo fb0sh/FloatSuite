@@ -88,6 +88,8 @@ pub struct PluginCheckOptions {
     pub test_request: Option<PluginCheckHttpRequest>,
     pub test_response: Option<PluginCheckHttpResponse>,
     pub test_event: Option<PluginCheckEvent>,
+    pub test_events: Vec<PluginCheckEvent>,
+    pub test_page_mount: bool,
     pub test_task: Option<PluginCheckTask>,
     pub initial_values: HashMap<String, serde_json::Value>,
 }
@@ -142,6 +144,7 @@ pub struct RenderCheckSummary {
     pub node_count: usize,
     pub table_count: usize,
     pub table_row_counts: Vec<usize>,
+    pub open_overlays: Vec<String>,
     pub error: Option<String>,
 }
 
@@ -170,7 +173,22 @@ pub struct EventCheckSummary {
     pub has_send_to_terminal: bool,
     pub has_open_history: bool,
     pub has_open_plugin: bool,
+    pub set_values_keys: Vec<String>,
     pub rerender_ok: bool,
+    pub render_summary: Option<RenderCheckSummary>,
+    pub error: Option<String>,
+}
+
+/// Summary of simulating a page leave (`closeEvent` with `reason: "page_leave"`) followed by
+/// remounting the plugin page (`mountId += 1`, `isFirstRender = true`).
+#[derive(Debug, Clone, Serialize)]
+pub struct PageMountCheckSummary {
+    pub ok: bool,
+    pub mount_id: u64,
+    pub page_leave_events: Vec<EventCheckSummary>,
+    pub open_overlays_before_leave: Vec<String>,
+    pub open_overlays_after_remount: Vec<String>,
+    pub render_summary: Option<RenderCheckSummary>,
     pub error: Option<String>,
 }
 
@@ -192,6 +210,8 @@ pub struct PluginCheckReport {
     pub request_check: Option<HookCheckSummary>,
     pub response_check: Option<HookCheckSummary>,
     pub event_check: Option<EventCheckSummary>,
+    pub event_sequence_checks: Vec<EventCheckSummary>,
+    pub page_mount_check: Option<PageMountCheckSummary>,
     pub search_check: Option<SearchCheckSummary>,
     pub task_checks: Vec<TaskCheckSummary>,
     pub logs: Vec<PluginLogEntry>,
@@ -246,6 +266,8 @@ pub fn check_plugin_source(
         request_check: None,
         response_check: None,
         event_check: None,
+        event_sequence_checks: Vec::new(),
+        page_mount_check: None,
         search_check: None,
         task_checks: Vec::new(),
         logs: Vec::new(),
@@ -338,7 +360,7 @@ pub fn check_plugin_source(
         total_us: 0,
         last_error: None,
     };
-    let ui_ctx = PluginUiContext {
+    let mut ui_ctx = PluginUiContext {
         workspace_name: opts.workspace_name.or_else(|| Some("workspace".to_owned())),
         values: opts.initial_values,
         tasks: Vec::new(),
@@ -348,6 +370,7 @@ pub fn check_plugin_source(
             is_first_render: true,
         },
     };
+    let mut last_rendered_page: Option<PluginUiPage> = None;
 
     // 2. Empty-state render(ctx) check (always runs when render() is exported).
     if compiled.has_render_hook {
@@ -366,6 +389,7 @@ pub fn check_plugin_source(
                     }
                 }
                 report.render_check = Some(summary);
+                last_rendered_page = Some(page);
             }
             Err(err) => {
                 let msg = err.to_string();
@@ -379,10 +403,12 @@ pub fn check_plugin_source(
                     node_count: 0,
                     table_count: 0,
                     table_row_counts: Vec::new(),
+                    open_overlays: Vec::new(),
                     error: Some(msg),
                 });
             }
         }
+        ui_ctx.page.is_first_render = false;
     }
 
     // 3. Optional onRequest(req) dry-run.
@@ -529,6 +555,7 @@ pub fn check_plugin_source(
         match vm.invoke_render(1, &compiled, &info, &snap_logs, &ui_ctx, &log_sink, &state_store) {
             Ok(page) => {
                 report.post_hook_render_check = Some(summarize_page(&page));
+                last_rendered_page = Some(page);
             }
             Err(err) => {
                 let msg = err.to_string();
@@ -544,47 +571,180 @@ pub fn check_plugin_source(
                     node_count: 0,
                     table_count: 0,
                     table_row_counts: Vec::new(),
+                    open_overlays: Vec::new(),
                     error: Some(msg),
                 });
             }
         }
     }
 
-    // 6. Optional onEvent(eventId, payload, ctx) + re-render dry-run.
+    // 6. Optional onEvent(eventId, payload, ctx) dry-run (single `test_event` and/or sequential
+    //    `test_events` where each step's `setValues` persists into the next step's `ctx.values`).
+    let mut run_one_event = |ev: PluginCheckEvent,
+                             ui_ctx: &mut PluginUiContext,
+                             last_rendered_page: &mut Option<PluginUiPage>,
+                             report: &mut PluginCheckReport|
+     -> EventCheckSummary {
+        for (k, v) in ev.values {
+            ui_ctx.values.insert(k, v);
+        }
+        ui_ctx.page.is_first_render = false;
+        let snap_logs = snapshot_logs(&captured_logs);
+        match vm.invoke_event(
+            1,
+            &compiled,
+            &info,
+            &snap_logs,
+            &ev.event_id,
+            &ev.payload,
+            ui_ctx,
+            &log_sink,
+            &state_store,
+        ) {
+            Ok(outcome) => {
+                let mut set_values_keys: Vec<String> = outcome.set_values.keys().cloned().collect();
+                set_values_keys.sort();
+                for (k, v) in outcome.set_values {
+                    ui_ctx.values.insert(k, v);
+                }
+                let render_summary = outcome.page.as_ref().map(summarize_page);
+                if let Some(page) = outcome.page {
+                    *last_rendered_page = Some(page);
+                }
+                EventCheckSummary {
+                    ok: true,
+                    event_id: ev.event_id,
+                    notify: outcome.effects.notify,
+                    has_open_repeater: outcome.effects.open_repeater.is_some(),
+                    has_save_file: outcome.effects.save_file.is_some(),
+                    has_send_to_ai: outcome.effects.send_to_ai.is_some(),
+                    has_send_to_terminal: outcome.effects.send_to_terminal.is_some(),
+                    has_open_history: outcome.effects.open_history.is_some(),
+                    has_open_plugin: outcome.effects.open_plugin.is_some(),
+                    set_values_keys,
+                    rerender_ok: !compiled.has_render_hook || render_summary.is_some(),
+                    render_summary,
+                    error: None,
+                }
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                report.ok = false;
+                report
+                    .stage_failed
+                    .get_or_insert_with(|| "onEvent".to_owned());
+                report
+                    .errors
+                    .push(format!("onEvent('{}') 执行失败: {msg}", ev.event_id));
+                EventCheckSummary {
+                    ok: false,
+                    event_id: ev.event_id,
+                    notify: None,
+                    has_open_repeater: false,
+                    has_save_file: false,
+                    has_send_to_ai: false,
+                    has_send_to_terminal: false,
+                    has_open_history: false,
+                    has_open_plugin: false,
+                    set_values_keys: Vec::new(),
+                    rerender_ok: false,
+                    render_summary: None,
+                    error: Some(msg),
+                }
+            }
+        }
+    };
+
     if let Some(ev) = opts.test_event {
         if !compiled.has_event_hook {
             report.warnings.push(
                 "提供了 test_event，但插件未导出 onEvent(eventId, payload, ctx)".to_owned(),
             );
         } else {
-            let mut ev_ui_ctx = ui_ctx.clone();
-            for (k, v) in ev.values {
-                ev_ui_ctx.values.insert(k, v);
+            let summary = run_one_event(ev, &mut ui_ctx, &mut last_rendered_page, &mut report);
+            report.event_check = Some(summary);
+        }
+    }
+
+    if !opts.test_events.is_empty() {
+        if !compiled.has_event_hook {
+            report.warnings.push(
+                "提供了 test_events，但插件未导出 onEvent(eventId, payload, ctx)".to_owned(),
+            );
+        } else {
+            for ev in opts.test_events {
+                let summary = run_one_event(ev, &mut ui_ctx, &mut last_rendered_page, &mut report);
+                report.event_sequence_checks.push(summary);
             }
+        }
+    }
+
+    // 6.5 Optional page leave + remount lifecycle simulation (`test_page_mount`).
+    if opts.test_page_mount {
+        let open_before = last_rendered_page
+            .as_ref()
+            .map(collect_open_overlays_with_close_events)
+            .unwrap_or_default();
+        let open_overlays_before_leave: Vec<String> =
+            open_before.iter().map(|(lbl, _, _)| lbl.clone()).collect();
+        let mut page_leave_events = Vec::new();
+        let mut leave_ok = true;
+        if compiled.has_event_hook {
+            for (_lbl, node_id, close_ev) in &open_before {
+                if let Some(ev_id) = close_ev.as_deref().filter(|s| !s.trim().is_empty()) {
+                    let ev = PluginCheckEvent {
+                        event_id: ev_id.to_owned(),
+                        payload: serde_json::json!({
+                            "id": node_id,
+                            "open": false,
+                            "reason": "page_leave",
+                        }),
+                        values: HashMap::new(),
+                    };
+                    let sum = run_one_event(ev, &mut ui_ctx, &mut last_rendered_page, &mut report);
+                    if !sum.ok {
+                        leave_ok = false;
+                    }
+                    page_leave_events.push(sum);
+                }
+            }
+        }
+
+        ui_ctx.page.mount_id = ui_ctx.page.mount_id.saturating_add(1);
+        ui_ctx.page.is_first_render = true;
+        let next_mount_id = ui_ctx.page.mount_id;
+
+        if compiled.has_render_hook {
             let snap_logs = snapshot_logs(&captured_logs);
-            match vm.invoke_event(
+            match vm.invoke_render(
                 1,
                 &compiled,
                 &info,
                 &snap_logs,
-                &ev.event_id,
-                &ev.payload,
-                &ev_ui_ctx,
+                &ui_ctx,
                 &log_sink,
                 &state_store,
             ) {
-                Ok(outcome) => {
-                    report.event_check = Some(EventCheckSummary {
-                        ok: true,
-                        event_id: ev.event_id,
-                        notify: outcome.effects.notify,
-                        has_open_repeater: outcome.effects.open_repeater.is_some(),
-                        has_save_file: outcome.effects.save_file.is_some(),
-                        has_send_to_ai: outcome.effects.send_to_ai.is_some(),
-                        has_send_to_terminal: outcome.effects.send_to_terminal.is_some(),
-                        has_open_history: outcome.effects.open_history.is_some(),
-                        has_open_plugin: outcome.effects.open_plugin.is_some(),
-                        rerender_ok: !compiled.has_render_hook || outcome.page.is_some(),
+                Ok(page) => {
+                    let summary = summarize_page(&page);
+                    let open_after = summary.open_overlays.clone();
+                    let still_open: Vec<&String> = open_after
+                        .iter()
+                        .filter(|o| open_overlays_before_leave.contains(o))
+                        .collect();
+                    if !still_open.is_empty() {
+                        report.warnings.push(format!(
+                            "页面重挂提示: 切走前打开的浮层 {:?} 在重新挂载（mountId={}）后仍为 open: true，请检查 closeEvent（reason: 'page_leave'）或 ctx.page.isFirstRender 清理逻辑",
+                            still_open, next_mount_id
+                        ));
+                    }
+                    report.page_mount_check = Some(PageMountCheckSummary {
+                        ok: leave_ok,
+                        mount_id: next_mount_id,
+                        page_leave_events,
+                        open_overlays_before_leave,
+                        open_overlays_after_remount: open_after,
+                        render_summary: Some(summary),
                         error: None,
                     });
                 }
@@ -593,25 +753,32 @@ pub fn check_plugin_source(
                     report.ok = false;
                     report
                         .stage_failed
-                        .get_or_insert_with(|| "onEvent".to_owned());
-                    report
-                        .errors
-                        .push(format!("onEvent('{}') 执行失败: {msg}", ev.event_id));
-                    report.event_check = Some(EventCheckSummary {
+                        .get_or_insert_with(|| "render".to_owned());
+                    report.errors.push(format!(
+                        "render(ctx) 在模拟切页重挂（mountId={next_mount_id}）后渲染失败: {msg}"
+                    ));
+                    report.page_mount_check = Some(PageMountCheckSummary {
                         ok: false,
-                        event_id: ev.event_id,
-                        notify: None,
-                        has_open_repeater: false,
-                        has_save_file: false,
-                        has_send_to_ai: false,
-                        has_send_to_terminal: false,
-                        has_open_history: false,
-                        has_open_plugin: false,
-                        rerender_ok: false,
+                        mount_id: next_mount_id,
+                        page_leave_events,
+                        open_overlays_before_leave,
+                        open_overlays_after_remount: Vec::new(),
+                        render_summary: None,
                         error: Some(msg),
                     });
                 }
             }
+            ui_ctx.page.is_first_render = false;
+        } else {
+            report.page_mount_check = Some(PageMountCheckSummary {
+                ok: leave_ok,
+                mount_id: next_mount_id,
+                page_leave_events,
+                open_overlays_before_leave,
+                open_overlays_after_remount: Vec::new(),
+                render_summary: None,
+                error: None,
+            });
         }
     }
 
@@ -744,6 +911,7 @@ pub fn check_plugin_source(
                     node_count: 0,
                     table_count: 0,
                     table_row_counts: Vec::new(),
+                    open_overlays: Vec::new(),
                     error: Some(msg),
                 });
             }
@@ -793,7 +961,14 @@ pub fn check_plugin_source(
     if compiled.has_action_hook {
         report.unreached_hooks.push("onAction".to_owned());
     }
-    if compiled.has_event_hook && report.event_check.is_none() {
+    if compiled.has_event_hook
+        && report.event_check.is_none()
+        && report.event_sequence_checks.is_empty()
+        && !report
+            .page_mount_check
+            .as_ref()
+            .is_some_and(|m| !m.page_leave_events.is_empty())
+    {
         report.unreached_hooks.push("onEvent".to_owned());
     }
     if compiled.has_task_hook && report.task_checks.is_empty() {
@@ -988,8 +1163,9 @@ fn summarize_response_patch(patch: &crate::types::ResponsePatch) -> Option<Strin
 fn summarize_page(page: &PluginUiPage) -> RenderCheckSummary {
     let mut node_count = 0usize;
     let mut table_row_counts = Vec::new();
+    let mut open_overlays = Vec::new();
     for node in &page.body {
-        walk_page_node(node, &mut node_count, &mut table_row_counts);
+        walk_page_node(node, &mut node_count, &mut table_row_counts, &mut open_overlays);
     }
     RenderCheckSummary {
         ok: true,
@@ -998,14 +1174,108 @@ fn summarize_page(page: &PluginUiPage) -> RenderCheckSummary {
         node_count,
         table_count: table_row_counts.len(),
         table_row_counts,
+        open_overlays,
         error: None,
     }
+}
+
+fn collect_open_overlays_with_close_events(
+    page: &PluginUiPage,
+) -> Vec<(String, String, Option<String>)> {
+    fn walk(node: &PluginUiNode, out: &mut Vec<(String, String, Option<String>)>) {
+        match node {
+            PluginUiNode::Drawer {
+                id,
+                open,
+                close_event,
+                body,
+                footer,
+                ..
+            } => {
+                if *open {
+                    out.push((format!("drawer:{id}"), id.clone(), close_event.clone()));
+                }
+                for child in body.iter().chain(footer.iter()) {
+                    walk(child, out);
+                }
+            }
+            PluginUiNode::Dialog {
+                id,
+                open,
+                close_event,
+                body,
+                footer,
+                ..
+            } => {
+                if *open {
+                    out.push((format!("dialog:{id}"), id.clone(), close_event.clone()));
+                }
+                for child in body.iter().chain(footer.iter()) {
+                    walk(child, out);
+                }
+            }
+            PluginUiNode::Column { children, .. }
+            | PluginUiNode::Row { children, .. }
+            | PluginUiNode::Flow { children, .. }
+            | PluginUiNode::Grid { children, .. }
+            | PluginUiNode::Card { children, .. }
+            | PluginUiNode::Scroll { children, .. }
+            | PluginUiNode::Container { children, .. }
+            | PluginUiNode::Collapse { children, .. }
+            | PluginUiNode::Popover { children, .. } => {
+                for child in children {
+                    walk(child, out);
+                }
+            }
+            PluginUiNode::Split { first, second, .. } => {
+                for child in first.iter().chain(second.iter()) {
+                    walk(child, out);
+                }
+            }
+            PluginUiNode::HoverCard {
+                trigger, children, ..
+            } => {
+                for child in trigger.iter().chain(children.iter()) {
+                    walk(child, out);
+                }
+            }
+            PluginUiNode::Tabs { items, .. } => {
+                for tab in items {
+                    for child in &tab.children {
+                        walk(child, out);
+                    }
+                }
+            }
+            PluginUiNode::Accordion { items, .. } => {
+                for item in items {
+                    for child in &item.children {
+                        walk(child, out);
+                    }
+                }
+            }
+            PluginUiNode::Reorderable { items, .. } => {
+                for item in items {
+                    for child in &item.children {
+                        walk(child, out);
+                    }
+                }
+            }
+            PluginUiNode::StateBound { node, .. } => walk(node, out),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for node in &page.body {
+        walk(node, &mut out);
+    }
+    out
 }
 
 fn walk_page_node(
     node: &PluginUiNode,
     node_count: &mut usize,
     table_row_counts: &mut Vec<usize>,
+    open_overlays: &mut Vec<String>,
 ) {
     *node_count += 1;
     match node {
@@ -1016,31 +1286,79 @@ fn walk_page_node(
         | PluginUiNode::Card { children, .. }
         | PluginUiNode::Scroll { children, .. }
         | PluginUiNode::Container { children, .. }
-        | PluginUiNode::Collapse { children, .. } => {
+        | PluginUiNode::Collapse { children, .. }
+        | PluginUiNode::Popover { children, .. } => {
             for child in children {
-                walk_page_node(child, node_count, table_row_counts);
+                walk_page_node(child, node_count, table_row_counts, open_overlays);
             }
         }
         PluginUiNode::Split { first, second, .. } => {
             for child in first {
-                walk_page_node(child, node_count, table_row_counts);
+                walk_page_node(child, node_count, table_row_counts, open_overlays);
             }
             for child in second {
-                walk_page_node(child, node_count, table_row_counts);
+                walk_page_node(child, node_count, table_row_counts, open_overlays);
             }
         }
-        PluginUiNode::Dialog { body, footer, .. } => {
+        PluginUiNode::HoverCard {
+            trigger, children, ..
+        } => {
+            for child in trigger.iter().chain(children.iter()) {
+                walk_page_node(child, node_count, table_row_counts, open_overlays);
+            }
+        }
+        PluginUiNode::Dialog {
+            id,
+            open,
+            body,
+            footer,
+            ..
+        } => {
+            if *open {
+                open_overlays.push(format!("dialog:{id}"));
+            }
             for child in body {
-                walk_page_node(child, node_count, table_row_counts);
+                walk_page_node(child, node_count, table_row_counts, open_overlays);
             }
             for child in footer {
-                walk_page_node(child, node_count, table_row_counts);
+                walk_page_node(child, node_count, table_row_counts, open_overlays);
+            }
+        }
+        PluginUiNode::Drawer {
+            id,
+            open,
+            body,
+            footer,
+            ..
+        } => {
+            if *open {
+                open_overlays.push(format!("drawer:{id}"));
+            }
+            for child in body {
+                walk_page_node(child, node_count, table_row_counts, open_overlays);
+            }
+            for child in footer {
+                walk_page_node(child, node_count, table_row_counts, open_overlays);
             }
         }
         PluginUiNode::Tabs { items, .. } => {
             for tab in items {
                 for child in &tab.children {
-                    walk_page_node(child, node_count, table_row_counts);
+                    walk_page_node(child, node_count, table_row_counts, open_overlays);
+                }
+            }
+        }
+        PluginUiNode::Accordion { items, .. } => {
+            for item in items {
+                for child in &item.children {
+                    walk_page_node(child, node_count, table_row_counts, open_overlays);
+                }
+            }
+        }
+        PluginUiNode::Reorderable { items, .. } => {
+            for item in items {
+                for child in &item.children {
+                    walk_page_node(child, node_count, table_row_counts, open_overlays);
                 }
             }
         }
@@ -1048,7 +1366,7 @@ fn walk_page_node(
             for item in items {
                 if let crate::types::PluginUiCellValue::Nodes(nodes) = &item.value {
                     for child in nodes {
-                        walk_page_node(child, node_count, table_row_counts);
+                        walk_page_node(child, node_count, table_row_counts, open_overlays);
                     }
                 }
             }
@@ -1059,7 +1377,7 @@ fn walk_page_node(
                 for cell in row.cells.values() {
                     if let crate::types::PluginUiCellValue::Nodes(nodes) = cell {
                         for child in nodes {
-                            walk_page_node(child, node_count, table_row_counts);
+                            walk_page_node(child, node_count, table_row_counts, open_overlays);
                         }
                     }
                 }
@@ -1067,7 +1385,7 @@ fn walk_page_node(
         }
         PluginUiNode::StateBound { node, .. } => {
             *node_count -= 1;
-            walk_page_node(node, node_count, table_row_counts);
+            walk_page_node(node, node_count, table_row_counts, open_overlays);
         }
         _ => {}
     }
@@ -1406,7 +1724,56 @@ fn analyze_plugin_ui_layout(page: &PluginUiPage, manifest_name: &str) -> Vec<Str
             "UI 设计建议: 单页使用了 {stat_count} 个 stat 指标卡，建议精简为 2–4 个核心指标或改为顶部紧凑徽标摘要行"
         ));
     }
+    if has_overlay_inside_tabs_or_scroll(page) {
+        out.push(
+            "UI 布局警告: ui.drawer / ui.dialog 不应嵌套在 ui.tabs 或 ui.scroll 子层中，请将其常驻在 ui.page.body 顶层并以固定 id + open 布尔值控制显隐".to_owned(),
+        );
+    }
     out
+}
+
+fn has_overlay_inside_tabs_or_scroll(page: &PluginUiPage) -> bool {
+    fn walk(node: &PluginUiNode, inside_risky_parent: bool) -> bool {
+        match node {
+            PluginUiNode::StateBound { node, .. } => walk(node, inside_risky_parent),
+            PluginUiNode::Drawer { body, footer, .. }
+            | PluginUiNode::Dialog { body, footer, .. } => {
+                inside_risky_parent || body.iter().chain(footer.iter()).any(|c| walk(c, false))
+            }
+            PluginUiNode::Scroll { children, .. } => children.iter().any(|c| walk(c, true)),
+            PluginUiNode::Tabs { items, .. } => items
+                .iter()
+                .any(|it| it.children.iter().any(|c| walk(c, true))),
+            PluginUiNode::Column { children, .. }
+            | PluginUiNode::Row { children, .. }
+            | PluginUiNode::Flow { children, .. }
+            | PluginUiNode::Grid { children, .. }
+            | PluginUiNode::Card { children, .. }
+            | PluginUiNode::Container { children, .. }
+            | PluginUiNode::Collapse { children, .. }
+            | PluginUiNode::Popover { children, .. } => {
+                children.iter().any(|c| walk(c, inside_risky_parent))
+            }
+            PluginUiNode::Split { first, second, .. } => first
+                .iter()
+                .chain(second.iter())
+                .any(|c| walk(c, inside_risky_parent)),
+            PluginUiNode::HoverCard {
+                trigger, children, ..
+            } => trigger
+                .iter()
+                .chain(children.iter())
+                .any(|c| walk(c, inside_risky_parent)),
+            PluginUiNode::Accordion { items, .. } => items
+                .iter()
+                .any(|it| it.children.iter().any(|c| walk(c, inside_risky_parent))),
+            PluginUiNode::Reorderable { items, .. } => items
+                .iter()
+                .any(|it| it.children.iter().any(|c| walk(c, inside_risky_parent))),
+            _ => false,
+        }
+    }
+    page.body.iter().any(|n| walk(n, false))
 }
 
 fn has_interactive_controls(page: &PluginUiPage) -> bool {
@@ -2367,6 +2734,167 @@ export function onEvent() { return {}; }
         assert!(
             rep.ok,
             "all 21 v2.8 cpui widgets and field aliases must pass check_plugin: {rep:?}"
+        );
+        let rc = rep.render_check.as_ref().expect("render_check");
+        assert!(
+            rc.open_overlays.iter().any(|o| o == "drawer:drw"),
+            "open drawer must be listed in render_check.open_overlays: {:?}",
+            rc.open_overlays
+        );
+    }
+
+    #[test]
+    fn check_plugin_counts_drawer_subtrees_supports_event_sequences_and_page_mount_lifecycle() {
+        let src = r#"
+export const manifest = { id: "drawer-seq", name: "Drawer Seq", version: "1.0.0", scopes: [] };
+
+export function render(ctx) {
+  const ui = floatsuite.ui;
+  const sel = (ctx.values && ctx.values.sel) || "";
+  const pageMeta = ctx.page || { mountId: 0, isFirstRender: false };
+  return ui.page({
+    layout: "full",
+    subtitle: "mount=" + pageMeta.mountId + " first=" + pageMeta.isFirstRender + " sel=" + sel,
+    body: [
+      ui.button("open_a", "打开 A"),
+      ui.drawer("app_drawer", {
+        title: sel || "详情",
+        open: Boolean(sel),
+        side: "right",
+        size: 460,
+        closeEvent: "clear_sel",
+        body: sel
+          ? [
+              ui.text("已选: " + sel),
+              ui.table(
+                [{ key: "k", title: "证据" }],
+                [{ id: "e1", cells: { k: "Shiro rememberMe" } }],
+                { id: "ev_tbl" }
+              ),
+            ]
+          : [],
+      }),
+    ],
+  });
+}
+
+export function onEvent(eventId, payload) {
+  if (eventId === "select_app") {
+    return { setValues: { sel: (payload && payload.id) || "app-1" } };
+  }
+  if (eventId === "clear_sel") {
+    return { setValues: { sel: "" } };
+  }
+  return {};
+}
+"#;
+        let rep = check_plugin_source(
+            PathBuf::from("drawer-seq.plugin/index.js"),
+            src.to_owned(),
+            PluginCheckOptions {
+                test_events: vec![
+                    // Step 1: open drawer -> drawer table & body nodes must be counted + open_overlays populated!
+                    PluginCheckEvent {
+                        event_id: "select_app".to_owned(),
+                        payload: serde_json::json!({ "id": "app-1" }),
+                        values: HashMap::new(),
+                    },
+                    // Step 2: close drawer -> setValues clears sel, open_overlays empty!
+                    PluginCheckEvent {
+                        event_id: "clear_sel".to_owned(),
+                        payload: serde_json::json!({ "id": "app_drawer", "open": false, "reason": "dismiss" }),
+                        values: HashMap::new(),
+                    },
+                    // Step 3: reopen SAME drawer id with another app!
+                    PluginCheckEvent {
+                        event_id: "select_app".to_owned(),
+                        payload: serde_json::json!({ "id": "app-2" }),
+                        values: HashMap::new(),
+                    },
+                ],
+                test_page_mount: true,
+                ..Default::default()
+            },
+        );
+        assert!(rep.ok, "sequence + page mount check must pass: {rep:?}");
+        assert!(
+            !rep.unreached_hooks.iter().any(|h| h == "onEvent"),
+            "onEvent must be marked reached when covered by test_events"
+        );
+        assert_eq!(rep.event_sequence_checks.len(), 3);
+
+        // Step 1: drawer is open, its inner table & nodes are counted!
+        let s1 = rep.event_sequence_checks[0]
+            .render_summary
+            .as_ref()
+            .expect("step 1 render");
+        assert_eq!(s1.open_overlays, vec!["drawer:app_drawer".to_owned()]);
+        assert_eq!(s1.table_count, 1, "table inside ui.drawer must be counted");
+        assert_eq!(s1.table_row_counts, vec![1]);
+        assert!(s1.node_count >= 4, "drawer body nodes must be counted: {}", s1.node_count);
+
+        // Step 2: drawer is closed!
+        let s2 = rep.event_sequence_checks[1]
+            .render_summary
+            .as_ref()
+            .expect("step 2 render");
+        assert!(s2.open_overlays.is_empty());
+        assert_eq!(s2.table_count, 0);
+
+        // Step 3: drawer reopened with app-2!
+        let s3 = rep.event_sequence_checks[2]
+            .render_summary
+            .as_ref()
+            .expect("step 3 render");
+        assert_eq!(s3.open_overlays, vec!["drawer:app_drawer".to_owned()]);
+        assert_eq!(s3.table_count, 1);
+
+        // Page mount simulation: dispatches `clear_sel` (`reason: "page_leave"`), persists setValues,
+        // remounts with mountId=2 & isFirstRender=true, and leaves zero open overlays!
+        let pm = rep.page_mount_check.as_ref().expect("page_mount_check");
+        assert!(pm.ok);
+        assert_eq!(pm.mount_id, 2);
+        assert_eq!(pm.open_overlays_before_leave, vec!["drawer:app_drawer".to_owned()]);
+        assert_eq!(pm.page_leave_events.len(), 1);
+        assert_eq!(pm.page_leave_events[0].event_id, "clear_sel");
+        assert_eq!(pm.page_leave_events[0].set_values_keys, vec!["sel".to_owned()]);
+        assert!(
+            pm.open_overlays_after_remount.is_empty(),
+            "after page_leave setValues clears sel, remount must have zero open overlays"
+        );
+        assert_eq!(
+            pm.render_summary
+                .as_ref()
+                .and_then(|r| r.subtitle.as_deref()),
+            Some("mount=2 first=true sel=")
+        );
+
+        // Nesting ui.drawer inside ui.tabs triggers the layout warning!
+        let nested_src = r#"
+export const manifest = { id: "nested-drw", name: "Nested", version: "1.0.0", scopes: [] };
+export function render() {
+  const ui = floatsuite.ui;
+  return ui.page({
+    layout: "full",
+    body: [
+      ui.tabs("t", [{ id: "a", label: "A", children: [ui.drawer("d", { title: "D", open: false, body: [] })] }]),
+    ],
+  });
+}
+export function onEvent() { return {}; }
+"#;
+        let nested_rep = check_plugin_source(
+            PathBuf::from("nested-drw.plugin/index.js"),
+            nested_src.to_owned(),
+            PluginCheckOptions::default(),
+        );
+        assert!(
+            nested_rep
+                .warnings
+                .iter()
+                .any(|w| w.contains("ui.tabs 或 ui.scroll")),
+            "expected nested drawer warning: {:?}",
+            nested_rep.warnings
         );
     }
 }

@@ -367,14 +367,14 @@ export function onSearch(query, ctx) {
   - `render(ctx)` 表格行及 `card`/`box`/`code`/`httpView` 支持 `contextMenu`（多级子菜单）与 `context`（自动注入发送到 Repeater/AI/终端/History/cURL 及其他插件右键动作；其中 `httpView` 即使省略 `context` 也会自动从 `raw` / `method` / `path` / `status` / `headers` / `body` 合成报文上下文，右键即可发送到 Repeater 或交给其他插件处理）。
 - **`async` 钩子支持**：`onAction` / `onEvent` / `onTask`（及短耗时 `onRequest` / `onResponse`）均支持 `export async function ...` 与 `await fetch(...)`；QuickJS 会自动排空微任务队列并解包最终返回值。
 
-### 5.3 声明式组件库与 `floatsuite.ui.*` DSL（SDK v2.7）
+### 5.3 声明式组件库与 `floatsuite.ui.*` DSL（SDK v2.8）
 
 `render(ctx)` 返回 `{ title?, subtitle?, layout?: "centered"|"full", padding?, body: [Node...] }`（上限 `4000` 节点 / `16` 层深度 / 单表 `500` 行）。
 `ctx` 暴露 `{ plugin, values, logs, tasks, workspace, page }`：
-- **`ctx.page`**：`{ id, mountId, isFirstRender }` — 每次打开或切回插件标签页时 `mountId` 自增，该次挂载的首帧渲染 `isFirstRender` 为 `true`，后续普通重渲染为 `false`。
-- **`ui.drawer` / `ui.dialog` 生命周期约定**：内置右上角 `✕` 关闭按钮；无论是点 `✕`、点遮罩、`Esc` 还是切换离开当前插件标签页，宿主都会自动关闭浮层并派发 `closeEvent`（`payload` 为 `{ id, open: false, reason: "dismiss" | "page_leave" }`），同一 `id` 再次以 `open: true` 渲染时可稳定重开，切页回来不会闪烁。
+- **`ctx.page`（v2.8）**：`{ id, mountId, isFirstRender }` — 每次打开或切回插件标签页时 `mountId` 自增，该次挂载的首帧渲染 `isFirstRender` 为 `true`，后续普通重渲染为 `false`。
+- **`ui.drawer` / `ui.dialog` 生命周期约定（v2.8）**：节点需常驻在 `ui.page.body` 顶层且 `id` 固定；内置右上角 `✕` 关闭按钮；无论是点 `✕`、点遮罩、`Esc` 还是切换离开当前插件标签页，宿主都会自动关闭浮层并派发 `closeEvent`（`payload` 为 `{ id, open: false, reason: "dismiss" | "page_leave" }`），同一 `id` 再次以 `open: true` 渲染时可稳定重开，切页回来不会闪烁。
 
-- **富节点单元格 & KV（SDK v2.7）**：
+- **富节点单元格 & KV（v2.7+）**：
   - `table.rows[].cells[col]` 与 `kv.items[].value` 不仅宽容转换标量（`string | number | boolean | null`），更**原生支持任意 UI 节点或节点数组**（`Node | Node[]`）！例如：
     ```js
     cells: {
@@ -384,11 +384,11 @@ export function onSearch(query, ctx) {
     }
     ```
   - 传入对象/数组时严格按 `PluginUiNode` schema 校验，`check_plugin` 会准确拦截任何非法节点类型或字段。
-- **高级表格能力（SDK v2.7）**：
+- **高级表格能力（v2.7+）**：
   - 列定义支持 `width`、`mono`、`align: "start" | "center" | "end"`、`sortable?: true`（点击表头自动升/降序排序，或触发 `sortEvent`）。
   - 表格支持 `compact?: true`、`selectable: "single" | "multi"` + `selectedIds`、`selectEvent`、`doubleClickEvent`、`maxHeight`。
   - 表格操作列自动表头：行声明 `action` 或 `table.rows[].actions?: RowAction[]`（每项支持 `{ id, label, variant?, icon?, tooltip?, confirm?, payload? }`）且未手写 `key: "actions"` 列时自动在右侧追加 `"操作"` 表头。
-- **自由布局与可交互容器（SDK v2.7）**：
+- **自由布局与可交互容器（v2.7+）**：
   - `ui.row` / `ui.col` / `ui.flow`（自动换行流式布局） / `ui.spacer` / `ui.grid` / `ui.split` / `ui.scroll` / `ui.box` / `ui.card` / `ui.tabs` / `ui.collapse`：
     - `box` / `card` / `stat` 支持 `event`/`onClick`、`payload`、`selected?: true`、`hoverable?: true`、`tone`、`tooltip`（可直接构造可点击卡片列表、KPI 筛选卡与主从视图）。
     - `box` 支持 `direction`、`gap`、`padding`、`align`、`justify`、`wrap`、`bordered`、`surface`、`fill`、`width`/`minWidth`/`maxWidth`/`height`/`minHeight`/`maxHeight`、`radius`。
@@ -397,7 +397,7 @@ export function onSearch(query, ctx) {
   - 统一事件别名：`event` / `changeEvent` / `submitEvent` / `onChange` / `onClick` / `onSubmit`（缺省自动回落到控件 `id`）。
   - `input`、`switch`、`checkbox`、`slider`、`radioGroup`、`select`、`segmented`、`tabs` 均支持可选 `stateKey`，自动持久化到 `.floatsuite/data/<plugin-id>/.ui-state.json`。
   - `button` 支持 `variant`（`primary | outline | ghost | danger`）、`icon`、`iconOnly`、`tooltip`、`loading`、`disabled`、`confirm`。
-- **内置图标体系与专业视图（SDK v2.7）**：
+- **内置图标体系与专业视图（v2.7+）**：
   - `ui.icon(name, { size?, tone?, tooltip? })` 及 `button`/`badge`/`heading`/`stat`/`link`/`tree` 的 `icon` 字段支持精选语义图标：`search`、`refresh`、`play`、`pause`、`stop`、`trash`、`copy`、`send`、`shield`、`globe`、`terminal`、`plus`、`minus`、`filter`、`code`、`eye`、`eye-off`、`external`、`link`、`check`、`close`、`warning`、`info`、`alert`、`sparkle`、`plug`、`database`、`folder`、`file`、`history`、`settings`、`edit`、`save`、`pin`、`zap`、`table`、`compare`、`upload`、`more`、`bell`。
   - **`ui.dialog(id, { title, subtitle?, open, width?, closeEvent?, body, footer })`**：原生模态弹窗（支持表单、详情预览、自定义底部按钮）。
   - **`ui.diff(left, right, { title?, leftTitle?, rightTitle?, maxHeight? })`**：行级差异对比（高亮新增/删除/未变行，带统计徽标）。
