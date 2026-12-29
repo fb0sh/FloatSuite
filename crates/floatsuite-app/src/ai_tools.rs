@@ -55,6 +55,45 @@ pub struct AiWriteApprovalRequest {
 pub type AiWriteApprover =
     Arc<dyn Fn(AiWriteApprovalRequest) -> AiWriteApprovalDecision + Send + Sync>;
 
+/// Execution permission level for AI workspace/filesystem tools, selectable per-session from
+/// the AI composer toolbar (`仅可查看` / `工作区内修改` / `完全权限`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AiPermissionMode {
+    /// Read-only inspection: allows reading/listing/searching/checking, blocks all file writes.
+    ReadOnly,
+    /// Default balanced mode: workspace files are writable (when workspace is trusted), while
+    /// global `~/.floatsuite/plugins/` edits and external reads require explicit confirmation.
+    #[default]
+    WorkspaceWrite,
+    /// Unrestricted full access: bypasses workspace sandboxing and confirmation modals for all
+    /// read, list, search, edit, and write operations on any path.
+    FullAccess,
+}
+
+impl AiPermissionMode {
+    pub const ALL: [AiPermissionMode; 3] = [
+        AiPermissionMode::ReadOnly,
+        AiPermissionMode::WorkspaceWrite,
+        AiPermissionMode::FullAccess,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            AiPermissionMode::ReadOnly => "仅可查看",
+            AiPermissionMode::WorkspaceWrite => "工作区内修改",
+            AiPermissionMode::FullAccess => "完全权限",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            AiPermissionMode::ReadOnly => "仅允许读取与检索，禁止修改任何文件",
+            AiPermissionMode::WorkspaceWrite => "工作区可读写，全局插件写入与工作区外读取需确认",
+            AiPermissionMode::FullAccess => "放开全部读写与路径限制，无需弹窗确认",
+        }
+    }
+}
+
 /// Workspace context snapshot passed into an AI agent turn.
 #[derive(Clone, Default)]
 pub struct AiWorkspaceContext {
@@ -70,6 +109,8 @@ pub struct AiWorkspaceContext {
     pub global_write_approver: Option<AiWriteApprover>,
     /// Whether the active workspace is trusted for AI file write/edit operations (fail-closed `false`).
     pub allow_workspace_writes: bool,
+    /// Active AI tool permission mode (`ReadOnly`, `WorkspaceWrite` [default], or `FullAccess`).
+    pub permission_mode: AiPermissionMode,
 }
 
 impl fmt::Debug for AiWorkspaceContext {
@@ -82,6 +123,7 @@ impl fmt::Debug for AiWorkspaceContext {
             .field("plugin_render_errors", &self.plugin_render_errors)
             .field("has_global_write_approver", &self.global_write_approver.is_some())
             .field("allow_workspace_writes", &self.allow_workspace_writes)
+            .field("permission_mode", &self.permission_mode)
             .finish()
     }
 }
@@ -508,6 +550,7 @@ pub fn execute_tool(
             &ctx.workspace_root,
             ctx.global_root.as_deref(),
             ctx.global_write_approver.as_ref(),
+            ctx.permission_mode,
             &args,
             summary,
         ),
@@ -515,6 +558,7 @@ pub fn execute_tool(
             &ctx.workspace_root,
             ctx.global_root.as_deref(),
             ctx.global_write_approver.as_ref(),
+            ctx.permission_mode,
             &args,
             summary,
         ),
@@ -522,6 +566,7 @@ pub fn execute_tool(
             &ctx.workspace_root,
             ctx.global_root.as_deref(),
             ctx.global_write_approver.as_ref(),
+            ctx.permission_mode,
             &args,
             summary,
         ),
@@ -530,6 +575,7 @@ pub fn execute_tool(
             ctx.global_root.as_deref(),
             ctx.global_write_approver.as_ref(),
             ctx.allow_workspace_writes,
+            ctx.permission_mode,
             &args,
             summary,
         ),
@@ -538,6 +584,7 @@ pub fn execute_tool(
             ctx.global_root.as_deref(),
             ctx.global_write_approver.as_ref(),
             ctx.allow_workspace_writes,
+            ctx.permission_mode,
             &args,
             summary,
         ),
@@ -987,15 +1034,74 @@ fn resolve_external_read_candidate(
     Some(Ok((canon, PathBuf::from(trimmed))))
 }
 
+/// Unrestricted path resolver used ONLY when `AiPermissionMode::FullAccess` is explicitly
+/// selected by the user. Supports workspace-relative paths (including `..`), `~/` paths,
+/// `~/.floatsuite/...`, and absolute paths with zero sandbox or approval restrictions.
+fn resolve_full_access_path(
+    workspace_root: &Path,
+    global_root: Option<&Path>,
+    raw_path: &str,
+    allow_empty: bool,
+) -> Result<(PathBuf, PathBuf), String> {
+    let trimmed = raw_path.trim();
+    if trimmed.contains('\0') {
+        return Err("path cannot contain NUL bytes".to_owned());
+    }
+    if trimmed.is_empty() || trimmed == "." {
+        if allow_empty {
+            return Ok((workspace_root.to_path_buf(), PathBuf::new()));
+        }
+        return Err("path cannot be empty".to_owned());
+    }
+    let normalized = trimmed.replace('\\', "/");
+    if normalized == "~/.floatsuite" || normalized == "~/.floatsuite/" {
+        if let Some(gr) = global_root {
+            return Ok((gr.to_path_buf(), PathBuf::from("~/.floatsuite")));
+        }
+    } else if let Some(rest) = normalized.strip_prefix("~/.floatsuite/")
+        && let Some(gr) = global_root
+    {
+        return Ok((gr.join(rest), PathBuf::from(trimmed)));
+    }
+    let full = if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        let home = global_root
+            .and_then(|gr| gr.parent().map(Path::to_path_buf))
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+            .ok_or_else(|| "cannot resolve home directory for '~' path".to_owned())?;
+        let rest = trimmed
+            .trim_start_matches('~')
+            .trim_start_matches(['/', '\\']);
+        if rest.is_empty() {
+            home
+        } else {
+            home.join(rest)
+        }
+    } else {
+        let p = Path::new(trimmed);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            workspace_root.join(p)
+        }
+    };
+    Ok((full, PathBuf::from(trimmed)))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn resolve_readable_path_with_approval(
     root: &Path,
     global_root: Option<&Path>,
     approver: Option<&AiWriteApprover>,
+    permission_mode: AiPermissionMode,
     tool_name: &str,
     action_summary: &str,
     raw_path: &str,
     allow_empty: bool,
 ) -> Result<(PathBuf, PathBuf), String> {
+    if permission_mode == AiPermissionMode::FullAccess {
+        return resolve_full_access_path(root, global_root, raw_path, allow_empty);
+    }
     if let Some(res) = global_root.and_then(|gr| {
         resolve_global_plugins_path(gr, raw_path, allow_empty, false)
             .or_else(|| resolve_global_docs_read_path(gr, raw_path, allow_empty))
@@ -1038,6 +1144,7 @@ fn tool_list_files(
     root: &Path,
     global_root: Option<&Path>,
     approver: Option<&AiWriteApprover>,
+    permission_mode: AiPermissionMode,
     args: &serde_json::Value,
     summary: String,
 ) -> AiToolOutcome {
@@ -1052,6 +1159,7 @@ fn tool_list_files(
         root,
         global_root,
         approver,
+        permission_mode,
         "list_files",
         "列出工作区外目录",
         rel,
@@ -1689,6 +1797,7 @@ fn tool_read_file(
     root: &Path,
     global_root: Option<&Path>,
     approver: Option<&AiWriteApprover>,
+    permission_mode: AiPermissionMode,
     args: &serde_json::Value,
     summary: String,
 ) -> AiToolOutcome {
@@ -1697,6 +1806,7 @@ fn tool_read_file(
         root,
         global_root,
         approver,
+        permission_mode,
         "read_file",
         "读取工作区外文件",
         rel,
@@ -1826,6 +1936,7 @@ fn tool_search_files(
     root: &Path,
     global_root: Option<&Path>,
     approver: Option<&AiWriteApprover>,
+    permission_mode: AiPermissionMode,
     args: &serde_json::Value,
     summary: String,
 ) -> AiToolOutcome {
@@ -1848,6 +1959,7 @@ fn tool_search_files(
         root,
         global_root,
         approver,
+        permission_mode,
         "search_files",
         "搜索工作区外内容",
         rel,
@@ -2043,9 +2155,19 @@ fn tool_edit_file(
     global_root: Option<&Path>,
     global_write_approver: Option<&AiWriteApprover>,
     allow_workspace_writes: bool,
+    permission_mode: AiPermissionMode,
     args: &serde_json::Value,
     summary: String,
 ) -> AiToolOutcome {
+    if permission_mode == AiPermissionMode::ReadOnly {
+        return AiToolOutcome {
+            ok: false,
+            summary,
+            output_preview: "当前为「仅可查看」模式，已禁止编辑文件".to_owned(),
+            tool_result: "Error: AI permission mode is set to ReadOnly ('仅可查看'); editing files is disabled".to_owned(),
+            mutated_path: None,
+        };
+    }
     let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
     let target_str = args.get("target").and_then(|v| v.as_str()).unwrap_or("");
     let replacement = args.get("replacement").and_then(|v| v.as_str()).unwrap_or("");
@@ -2064,7 +2186,10 @@ fn tool_edit_file(
         };
     }
 
-    let resolved = if let Some(res) =
+    let full_access = permission_mode == AiPermissionMode::FullAccess;
+    let resolved = if full_access {
+        resolve_full_access_path(root, global_root, rel, false).map(|(p, c)| (p, c, false, false))
+    } else if let Some(res) =
         global_root.and_then(|gr| resolve_global_plugins_path(gr, rel, false, true))
     {
         res.map(|(p, c)| (p, c, true, false))
@@ -2090,7 +2215,7 @@ fn tool_edit_file(
             };
         }
     };
-    if (!is_global_target || via_workspace_symlink) && !allow_workspace_writes {
+    if !full_access && (!is_global_target || via_workspace_symlink) && !allow_workspace_writes {
         let err = "current workspace is untrusted; trust the workspace before allowing AI to edit workspace files".to_owned();
         return AiToolOutcome {
             ok: false,
@@ -2268,9 +2393,19 @@ fn tool_write_file(
     global_root: Option<&Path>,
     global_write_approver: Option<&AiWriteApprover>,
     allow_workspace_writes: bool,
+    permission_mode: AiPermissionMode,
     args: &serde_json::Value,
     summary: String,
 ) -> AiToolOutcome {
+    if permission_mode == AiPermissionMode::ReadOnly {
+        return AiToolOutcome {
+            ok: false,
+            summary,
+            output_preview: "当前为「仅可查看」模式，已禁止写入文件".to_owned(),
+            tool_result: "Error: AI permission mode is set to ReadOnly ('仅可查看'); writing files is disabled".to_owned(),
+            mutated_path: None,
+        };
+    }
     let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
     let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
     let overwrite = args
@@ -2292,7 +2427,10 @@ fn tool_write_file(
         };
     }
 
-    let resolved = if let Some(res) =
+    let full_access = permission_mode == AiPermissionMode::FullAccess;
+    let resolved = if full_access {
+        resolve_full_access_path(root, global_root, rel, false).map(|(p, c)| (p, c, false, false))
+    } else if let Some(res) =
         global_root.and_then(|gr| resolve_global_plugins_path(gr, rel, false, true))
     {
         res.map(|(p, c)| (p, c, true, false))
@@ -2318,7 +2456,7 @@ fn tool_write_file(
             };
         }
     };
-    if (!is_global_target || via_workspace_symlink) && !allow_workspace_writes {
+    if !full_access && (!is_global_target || via_workspace_symlink) && !allow_workspace_writes {
         let err = "current workspace is untrusted; trust the workspace before allowing AI to write workspace files".to_owned();
         return AiToolOutcome {
             ok: false,
@@ -2882,6 +3020,7 @@ mod tests {
             plugin_render_errors: HashMap::new(),
             global_write_approver: None,
             allow_workspace_writes: true,
+            permission_mode: AiPermissionMode::WorkspaceWrite,
         };
 
         // 1) list_files & read_file & search_files & get_active_context
@@ -2994,6 +3133,7 @@ export function render() {
             plugin_render_errors: render_errors,
             global_write_approver: None,
             allow_workspace_writes: true,
+            permission_mode: AiPermissionMode::WorkspaceWrite,
         };
 
         // 0) Legacy single-file .plugin is explicitly rejected
@@ -3056,6 +3196,7 @@ export function render() {
             plugin_render_errors: HashMap::new(),
             global_write_approver: None,
             allow_workspace_writes: true,
+            permission_mode: AiPermissionMode::WorkspaceWrite,
         };
 
         let doc = execute_tool(
@@ -3101,6 +3242,7 @@ export function render() {
             plugin_render_errors: HashMap::new(),
             global_write_approver: None,
             allow_workspace_writes: true,
+            permission_mode: AiPermissionMode::WorkspaceWrite,
         };
 
         // 0) Default (no approver) MUST deny writes to `~/.floatsuite/plugins/`!
@@ -3322,6 +3464,7 @@ export function render() {
             plugin_render_errors: HashMap::new(),
             global_write_approver: Some(Arc::new(|_| AiWriteApprovalDecision::Deny)),
             allow_workspace_writes: true,
+            permission_mode: AiPermissionMode::WorkspaceWrite,
         };
         let denied_mkdir = execute_tool(
             &ctx_home_denied,
@@ -3357,6 +3500,7 @@ export function render() {
             plugin_render_errors: HashMap::new(),
             global_write_approver: Some(Arc::new(|_| AiWriteApprovalDecision::Deny)),
             allow_workspace_writes: true,
+            permission_mode: AiPermissionMode::WorkspaceWrite,
         };
         assert!(
             !execute_tool(
@@ -3417,6 +3561,7 @@ export function render() {
                 AiWriteApprovalDecision::AllowOnce
             })),
             allow_workspace_writes: true,
+            permission_mode: AiPermissionMode::WorkspaceWrite,
         };
         let raced = execute_tool(
             &ctx_race,
@@ -3443,6 +3588,7 @@ export function render() {
             plugin_render_errors: HashMap::new(),
             global_write_approver: None,
             allow_workspace_writes: false,
+            permission_mode: AiPermissionMode::WorkspaceWrite,
         };
         assert!(execute_tool(&ctx_untrusted, "read_file", r#"{"path": "note.txt"}"#).ok);
         assert!(
@@ -3494,6 +3640,7 @@ export function render(ctx) {
             plugin_render_errors: HashMap::new(),
             global_write_approver: None,
             allow_workspace_writes: true,
+            permission_mode: AiPermissionMode::WorkspaceWrite,
         };
 
         // 1) Without test_task: unreached_hooks includes onTask & onEvent and preview warns!
@@ -3560,6 +3707,7 @@ export function render(ctx) {
             plugin_render_errors: HashMap::new(),
             global_write_approver: Some(Arc::new(|_| AiWriteApprovalDecision::AllowOnce)),
             allow_workspace_writes: true,
+            permission_mode: AiPermissionMode::WorkspaceWrite,
         };
 
         let listed = execute_tool(&ctx, "list_files", r#"{"path": "~/.floatsuite/docs"}"#);
@@ -3761,6 +3909,7 @@ export function render(ctx) {
                 AiWriteApprovalDecision::Deny
             })),
             allow_workspace_writes: true,
+            permission_mode: AiPermissionMode::WorkspaceWrite,
         };
 
         let ext_arg = serde_json::json!({ "path": ext_file.to_string_lossy() }).to_string();
@@ -3804,5 +3953,76 @@ export function render(ctx) {
             !blocked_cfg.ok,
             "~/.floatsuite/config must NEVER be readable even with external-read approval"
         );
+    }
+
+    #[test]
+    fn permission_modes_enforce_readonly_workspace_and_unrestricted_full_access() {
+        let base = tempfile::tempdir().expect("base");
+        let ws = base.path().join("ws");
+        let outside = base.path().join("outside");
+        let global = base.path().join(".floatsuite");
+        fs::create_dir_all(&ws).expect("mkdir ws");
+        fs::create_dir_all(&outside).expect("mkdir outside");
+        fs::create_dir_all(global.join("config")).expect("mkdir config");
+        fs::write(ws.join("a.txt"), "hello").expect("write a");
+        fs::write(global.join("config/ai.toml"), "secret = true\n").expect("write cfg");
+
+        // 1) ReadOnly: reads succeed, workspace writes/edits are blocked even if workspace is trusted.
+        let ro_ctx = AiWorkspaceContext {
+            workspace_root: ws.clone(),
+            global_root: Some(global.clone()),
+            allow_workspace_writes: true,
+            permission_mode: AiPermissionMode::ReadOnly,
+            ..Default::default()
+        };
+        assert!(execute_tool(&ro_ctx, "read_file", r#"{"path": "a.txt"}"#).ok);
+        assert!(
+            !execute_tool(&ro_ctx, "write_file", r#"{"path": "b.txt", "content": "x"}"#).ok
+        );
+        assert!(
+            !execute_tool(
+                &ro_ctx,
+                "edit_file",
+                r#"{"path": "a.txt", "target": "hello", "replacement": "world"}"#
+            )
+            .ok
+        );
+        assert!(!ws.join("b.txt").exists());
+
+        // 2) FullAccess: no approval dialogs, no path/sandbox restrictions (even external & global!).
+        let full_ctx = AiWorkspaceContext {
+            workspace_root: ws.clone(),
+            global_root: Some(global.clone()),
+            allow_workspace_writes: false, // bypassed in FullAccess!
+            global_write_approver: None,
+            permission_mode: AiPermissionMode::FullAccess,
+            ..Default::default()
+        };
+        let ext_write_path = outside.join("nested/created.txt");
+        let ext_write_arg = serde_json::json!({
+            "path": ext_write_path.to_string_lossy(),
+            "content": "full-access-v1"
+        })
+        .to_string();
+        assert!(
+            execute_tool(&full_ctx, "write_file", &ext_write_arg).ok,
+            "FullAccess must write outside workspace without approval"
+        );
+        let ext_edit_arg = serde_json::json!({
+            "path": ext_write_path.to_string_lossy(),
+            "target": "v1",
+            "replacement": "v2"
+        })
+        .to_string();
+        assert!(execute_tool(&full_ctx, "edit_file", &ext_edit_arg).ok);
+        assert_eq!(fs::read_to_string(&ext_write_path).unwrap(), "full-access-v2");
+
+        // Can read global config without prompt in FullAccess.
+        let read_cfg = execute_tool(
+            &full_ctx,
+            "read_file",
+            r#"{"path": "~/.floatsuite/config/ai.toml"}"#,
+        );
+        assert!(read_cfg.ok && read_cfg.tool_result.contains("secret = true"));
     }
 }

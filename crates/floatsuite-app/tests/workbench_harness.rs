@@ -673,24 +673,28 @@ fn unreadable_file_shows_banner_and_repeater_rejects_invalid_port_in_ui() {
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
 
-    // 1) Unreadable/non-UTF-8 file shows danger alert banner and omits editable textarea.
+    // 1) Non-UTF-8 binary file opens in the Winc read-only Binary Hex Inspector (omits editable
+    //    textarea and refuses to overwrite disk on Cmd/Ctrl+S).
     h.click(Role::TreeItem, "raw.bin");
     assert!(h.find(Role::MultilineTextInput, "文件内容 raw.bin").is_none());
+    let file_state = h.app.files.values().next().expect("file tab state");
+    assert!(file_state.load_failed);
+    assert!(
+        file_state.rich_preview.is_some(),
+        "binary file must open in rich read-only Hex preview instead of UTF-8 error"
+    );
+    assert!(h.find(Role::Button, "使用系统默认程序打开").is_some());
+    h.shortcut(Shortcut::command('s'));
+    assert_eq!(fs::read(&bin_path).expect("read raw.bin"), original);
+
+    // 1b) Genuinely missing/unreadable file still shows the danger alert banner.
+    h.app.open_file_tab(dir.path().join("does-not-exist.txt"));
+    h.frame();
     assert!(
         h.all(Role::Alert)
             .iter()
             .any(|el| el.name().is_some_and(|n| n.contains("无法读取文件")))
     );
-    let file_state = h.app.files.values().next().expect("file tab state");
-    assert!(file_state.load_failed);
-    assert!(
-        file_state
-            .error
-            .as_deref()
-            .is_some_and(|e| e.contains("读取文件失败"))
-    );
-    h.shortcut(Shortcut::command('s'));
-    assert_eq!(fs::read(&bin_path).expect("read raw.bin"), original);
 
     // 2) Repeater hides manual Save button & "未保存" badge (edits auto-save silently when valid),
     //    while still refusing to send or overwrite disk when port input is invalid ("+443" / "abc").
@@ -11346,6 +11350,164 @@ fn ai_chat_main_tab_new_session_button_opens_new_tab_instead_of_overwriting_curr
         Some(TabKind::AiChat(_))
     ));
 }
+
+#[test]
+fn ai_permission_mode_picker_switches_readonly_workspace_and_full_access_modes() {
+    use floatsuite_app::ai_tools::AiPermissionMode;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut h = Harness::with(
+        Setup::new().size(1360, 860),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.app.ai_panel_visible = true;
+    h.frame();
+
+    // Default mode is WorkspaceWrite ("工作区内修改")
+    assert_eq!(h.app.ai.permission_mode, AiPermissionMode::WorkspaceWrite);
+    assert!(h.find(Role::Button, "AI 权限模式").is_some());
+
+    // Open popover and switch to FullAccess ("完全权限")
+    h.click(Role::Button, "AI 权限模式");
+    h.frame();
+    h.click(Role::Label, "完全权限");
+    h.frame();
+    assert_eq!(h.app.ai.permission_mode, AiPermissionMode::FullAccess);
+    assert_eq!(
+        h.app
+            .build_ai_workspace_context()
+            .expect("ctx")
+            .permission_mode,
+        AiPermissionMode::FullAccess
+    );
+    assert!(
+        h.app
+            .active_ai_system_prompt()
+            .contains("full_access")
+    );
+
+    // Open popover and switch to ReadOnly ("仅可查看")
+    h.click(Role::Button, "AI 权限模式");
+    h.frame();
+    h.click(Role::Label, "仅可查看");
+    h.frame();
+    assert_eq!(h.app.ai.permission_mode, AiPermissionMode::ReadOnly);
+    assert!(
+        h.app
+            .active_ai_system_prompt()
+            .contains("read_only")
+    );
+}
+
+#[test]
+fn rich_file_previewer_renders_png_zip_csv_table_and_binary_hex_without_utf8_error() {
+    use floatsuite_app::state::CsvViewMode;
+    use floatsuite_app::views::rich_preview::RichPreviewPayload;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1) Valid 1x1 PNG image (minimal red pixel PNG)
+    let png_path = dir.path().join("float.png");
+    let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([60, 120, 240, 255]));
+    img.save(&png_path).expect("save test png");
+
+    // 2) Valid minimal ZIP archive containing `plugin/index.js`
+    let zip_path = dir.path().join("plugins.zip");
+    {
+        let name = b"plugin/index.js";
+        let data = b"export default {};";
+        let mut zip = Vec::new();
+        zip.extend_from_slice(b"PK\x03\x04");
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(name);
+        zip.extend_from_slice(data);
+        let cd_offset = zip.len() as u32;
+        zip.extend_from_slice(b"PK\x01\x02");
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(name);
+        let cd_size = (zip.len() as u32) - cd_offset;
+        zip.extend_from_slice(b"PK\x05\x06");
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&cd_offset.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        fs::write(&zip_path, zip).expect("write plugins.zip");
+    }
+
+    // 3) CSV export file
+    let csv_path = dir.path().join("fofa_export.csv");
+    fs::write(&csv_path, "Host,Port,Title\n10.66.66.2,32774,Shiro Login\n").expect("write csv");
+
+    let mut h = Harness::with(
+        Setup::new().size(1360, 860),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.frame();
+
+    // Open PNG -> renders decoded Image preview with zero error banner & zoom/Hex toggle!
+    h.click(Role::TreeItem, "float.png");
+    h.frame();
+    assert!(h.all(Role::Alert).is_empty(), "PNG must not show error alert");
+    let png_tab = h.app.files.values().find(|f| f.path == png_path).expect("png tab");
+    assert!(matches!(
+        png_tab.rich_preview.as_ref().map(|p| &p.payload),
+        Some(RichPreviewPayload::Image { width: 4, height: 4, .. })
+    ));
+    assert!(h.find(Role::Button, "图片缩放 100%").is_some());
+    assert!(h.find(Role::Button, "Hex").is_some());
+    h.click(Role::Button, "Hex");
+    h.frame();
+    assert!(h.find(Role::Label, "00000000").is_some());
+
+    // Open ZIP -> renders archive entry table listing `plugin/index.js`!
+    h.click(Role::TreeItem, "plugins.zip");
+    h.frame();
+    assert!(h.all(Role::Alert).is_empty(), "ZIP must not show error alert");
+    assert!(h.find(Role::Label, "plugin/index.js").is_some());
+
+    // Open CSV -> defaults to Winc Table view and toggles cleanly to Source editor!
+    h.click(Role::TreeItem, "fofa_export.csv");
+    h.frame();
+    let csv_fid = h
+        .app
+        .files
+        .iter()
+        .find(|(_, f)| f.path == csv_path)
+        .map(|(&id, _)| id)
+        .expect("csv tab");
+    assert_eq!(h.app.files[&csv_fid].csv_mode, CsvViewMode::Table);
+    assert!(h.find(Role::Label, "Shiro Login").is_some());
+    h.click(Role::Button, "CSV 源码视图");
+    h.frame();
+    assert_eq!(h.app.files[&csv_fid].csv_mode, CsvViewMode::Source);
+    assert!(h.find(Role::MultilineTextInput, "文件内容 fofa_export.csv").is_some());
+}
+
 
 
 

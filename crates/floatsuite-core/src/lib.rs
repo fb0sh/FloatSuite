@@ -2,6 +2,7 @@ pub mod agent_resources;
 pub mod builtin_plugins;
 pub mod ca;
 pub mod chat_store;
+pub mod file_preview;
 pub mod fuzzer;
 pub mod http_file;
 pub mod http_wire;

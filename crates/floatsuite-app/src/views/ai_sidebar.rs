@@ -64,6 +64,7 @@ pub enum AiSidebarAction {
     RefreshModelInfo,
     SelectModel(String),
     SetReasoning(String),
+    SetPermissionMode(crate::ai_tools::AiPermissionMode),
 }
 
 /// Formats a token count cleanly (e.g., `128000` → `128K`, `1000000` → `1M`).
@@ -282,6 +283,7 @@ fn show_ai_surface(
     let sessions = &ai.sessions;
     let loaded_skills = &ai.loaded_skills;
     let mcp_servers = &ai.mcp_servers;
+    let permission_mode = ai.permission_mode;
     let last_error = ai.last_error.as_deref();
     let models = &ai.models;
     let models_error = ai.models_error.as_deref();
@@ -1828,15 +1830,15 @@ fn show_ai_surface(
                         // Sleek composer bottom bar: adapts cleanly down to 280pt min sidebar width.
                         let bar_avail_w = ui.available_width();
                         let show_token_text = is_main_tab || bar_avail_w >= 340.0;
-                        let split_toolbar_rows = !is_main_tab && bar_avail_w < 290.0;
-                        let model_max_chars = if is_main_tab || bar_avail_w >= 520.0 {
-                            48
-                        } else if bar_avail_w >= 380.0 {
-                            24
-                        } else if bar_avail_w >= 300.0 {
-                            14
+                        let split_toolbar_rows = !is_main_tab && bar_avail_w < 460.0;
+                        let model_max_chars = if is_main_tab || bar_avail_w >= 540.0 {
+                            42
+                        } else if bar_avail_w >= 400.0 {
+                            20
+                        } else if bar_avail_w >= 320.0 {
+                            12
                         } else {
-                            11
+                            9
                         };
 
                         let render_left_pickers = |ui: &mut Ui<'_>,
@@ -1999,6 +2001,124 @@ fn show_ai_surface(
                                                     *action = Some(AiSidebarAction::SetReasoning(
                                                         val.clone(),
                                                     ));
+                                                    ui.close_popover();
+                                                }
+                                            }
+                                        });
+                                    });
+                                });
+
+                            // 3-tier AI permission mode selector (`仅可查看` / `工作区内修改` / `完全权限`)
+                            let perm_is_full =
+                                permission_mode == crate::ai_tools::AiPermissionMode::FullAccess;
+                            let perm_is_ro =
+                                permission_mode == crate::ai_tools::AiPermissionMode::ReadOnly;
+                            let perm_label = permission_mode.label();
+                            let perm_trig = ui
+                                .row()
+                                .rounded(6)
+                                .when(perm_is_full, |r| {
+                                    r.bg(t.warning.alpha(if is_dark { 0.22 } else { 0.14 }))
+                                })
+                                .when(perm_is_ro, |r| {
+                                    r.bg(t.accent.alpha(if is_dark { 0.18 } else { 0.10 }))
+                                })
+                                .children(|ui| {
+                                    let show_perm_btn = |ui: &mut Ui<'_>| {
+                                        ui.button(format_args!("{perm_label} ▾"))
+                                            .icon(IconName::Shield)
+                                            .small()
+                                            .ghost()
+                                            .aria_label("AI 权限模式")
+                                            .tooltip(format_args!(
+                                                "当前权限：{} — {}",
+                                                perm_label,
+                                                permission_mode.description()
+                                            ))
+                                            .response()
+                                    };
+                                    if perm_is_full {
+                                        let mut warn_t = ui.theme();
+                                        warn_t.foreground = t.warning;
+                                        ui.with_theme(warn_t, show_perm_btn)
+                                    } else if perm_is_ro {
+                                        let mut acc_t = ui.theme();
+                                        acc_t.foreground = t.accent;
+                                        ui.with_theme(acc_t, show_perm_btn)
+                                    } else {
+                                        show_perm_btn(ui)
+                                    }
+                                });
+                            ui.popover(&perm_trig)
+                                .side(Side::Top)
+                                .align(Align::Start)
+                                .children(|ui| {
+                                    ui.with_theme(t, |ui| {
+                                        ui.column().w(214).p(5).gap(2).children(|ui| {
+                                            for mode in crate::ai_tools::AiPermissionMode::ALL {
+                                                let active = permission_mode == mode;
+                                                let is_full_opt = mode
+                                                    == crate::ai_tools::AiPermissionMode::FullAccess;
+                                                let active_bg = if is_full_opt {
+                                                    t.warning.alpha(if is_dark { 0.22 } else { 0.12 })
+                                                } else {
+                                                    t.accent.alpha(if is_dark { 0.20 } else { 0.10 })
+                                                };
+                                                let row_resp = ui
+                                                    .row()
+                                                    .w_fill()
+                                                    .px(8)
+                                                    .py(6)
+                                                    .gap(8)
+                                                    .items_center()
+                                                    .rounded(6)
+                                                    .when(active, |r| r.bg(active_bg))
+                                                    .when(!active, |r| {
+                                                        r.hover(|s| s.bg(t.muted))
+                                                    })
+                                                    .children_with_response(|ui| {
+                                                        ui.icon(IconName::Shield)
+                                                            .size(14)
+                                                            .text_color(if is_full_opt {
+                                                                t.warning
+                                                            } else if active {
+                                                                t.accent
+                                                            } else {
+                                                                t.muted_foreground
+                                                            });
+                                                        ui.column()
+                                                            .w_fill()
+                                                            .min_w(0)
+                                                            .gap(1)
+                                                            .children(|ui| {
+                                                                ui.text(mode.label())
+                                                                    .text_size(12.0)
+                                                                    .when(is_full_opt && active, |txt| {
+                                                                        txt.text_color(t.warning)
+                                                                    })
+                                                                    .when(!is_full_opt && active, |txt| {
+                                                                        txt.text_color(t.accent)
+                                                                    });
+                                                                ui.text(mode.description())
+                                                                    .text_size(10.0)
+                                                                    .muted()
+                                                                    .truncate();
+                                                            });
+                                                        if active {
+                                                            ui.text("✓")
+                                                                .text_size(12.0)
+                                                                .text_color(if is_full_opt {
+                                                                    t.warning
+                                                                } else {
+                                                                    t.accent
+                                                                });
+                                                        }
+                                                    })
+                                                    .1;
+                                                if row_resp.clicked() {
+                                                    *action = Some(
+                                                        AiSidebarAction::SetPermissionMode(mode),
+                                                    );
                                                     ui.close_popover();
                                                 }
                                             }

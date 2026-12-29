@@ -16,6 +16,7 @@ pub mod proxy;
 pub mod quick_open;
 pub mod repeater;
 pub mod response_render;
+pub mod rich_preview;
 pub mod settings;
 pub mod sidebar;
 pub mod site;
@@ -37,8 +38,9 @@ use cpui::{
 use crate::actions::{Cmd, cmd_shortcut_label};
 use crate::file_dialog::{self, DialogPurpose};
 use crate::state::{
-    BottomTerminalDrag, CaExportFormat, DEFAULT_BOTTOM_TERMINAL_HEIGHT, DEFAULT_SIDEBAR_WIDTH,
-    FloatSuiteApp, MarkdownViewMode, NoticeTone, SettingsSection, SidebarDrag, TabKind, ThemeMode,
+    BottomTerminalDrag, CaExportFormat, CsvViewMode, DEFAULT_BOTTOM_TERMINAL_HEIGHT,
+    DEFAULT_SIDEBAR_WIDTH, FloatSuiteApp, MarkdownViewMode, NoticeTone, SettingsSection,
+    SidebarDrag, TabKind, ThemeMode,
 };
 
 /// Sidebar expand/collapse slide duration matching Winc (`SIDEBAR_ANIMATION = 200ms`).
@@ -265,6 +267,7 @@ enum TabBarAction {
     ToggleSidebar,
     ToggleBottomTerminal,
     SetMarkdownMode(u64, MarkdownViewMode),
+    SetCsvMode(u64, CsvViewMode),
 }
 
 /// Renders the entire Winc-style FloatSuite workbench (floating sidebar + main card + shell footer).
@@ -789,6 +792,9 @@ fn dispatch_ai_sidebar_action(
         ai_sidebar::AiSidebarAction::SelectModel(model) => app.select_ai_model(model),
         ai_sidebar::AiSidebarAction::SetReasoning(level) => {
             app.set_ai_reasoning_effort(level);
+        }
+        ai_sidebar::AiSidebarAction::SetPermissionMode(mode) => {
+            app.set_ai_permission_mode(mode);
         }
     }
 }
@@ -1803,6 +1809,52 @@ fn show_tab_bar(
                 });
             }
 
+            let active_csv_tab = active_id
+                .and_then(|id| app.tabs.iter().find(|t| t.id == id))
+                .and_then(|tab| match tab.kind {
+                    TabKind::File(fid) => app
+                        .files
+                        .get(&fid)
+                        .filter(|f| f.is_csv_or_tsv())
+                        .map(|f| (fid, f.csv_mode)),
+                    _ => None,
+                });
+            if let Some((csv_file_id, current_mode)) = active_csv_tab {
+                ui.row().gap(2).items_center().children(|ui| {
+                    let modes = [
+                        (CsvViewMode::Table, IconName::Eye, "CSV 表格视图", "表格预览"),
+                        (CsvViewMode::Source, IconName::Code, "CSV 源码视图", "源码编辑"),
+                    ];
+                    for (mode, icon, aria, tip) in modes {
+                        let on = current_mode == mode;
+                        let mut mt = ui.theme();
+                        mt.control_height = 28.0;
+                        mt.font_size = 15.0;
+                        mt.radius = 7.0;
+                        mt.foreground = if on { t.foreground } else { chrome_icon(is_dark) };
+                        let fill = if on {
+                            tab_active_fill
+                        } else {
+                            t.background.alpha(0.0)
+                        };
+                        ui.row().rounded(7).bg(fill).children(|ui| {
+                            let clicked = ui.with_theme(mt, |ui| {
+                                ui.button(aria)
+                                    .icon(icon)
+                                    .icon_only()
+                                    .ghost()
+                                    .aria_label(aria)
+                                    .tooltip(tip)
+                                    .clicked()
+                            });
+                            if clicked {
+                                action = Some(TabBarAction::SetCsvMode(csv_file_id, mode));
+                            }
+                        });
+                    }
+                });
+            }
+
             show_window_controls(ui);
         });
 
@@ -1849,6 +1901,11 @@ fn show_tab_bar(
                     file.md_mode = mode;
                     file.md_editing_block = None;
                     file.md_editing_draft.clear();
+                }
+            }
+            TabBarAction::SetCsvMode(file_id, mode) => {
+                if let Some(file) = app.files.get_mut(&file_id) {
+                    file.csv_mode = mode;
                 }
             }
         }
@@ -2235,7 +2292,8 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 | TabBarAction::TogglePin(_)
                 | TabBarAction::DemoteTerminalToPanel(_)
                 | TabBarAction::PromptRename(_)
-                | TabBarAction::SetMarkdownMode(_, _) => {}
+                | TabBarAction::SetMarkdownMode(_, _)
+                | TabBarAction::SetCsvMode(_, _) => {}
             }
         }
         return;
@@ -2291,11 +2349,44 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             repeater::show_repeater_view(app, tab_id, rep_id, &title, ui);
         }
         TabKind::File(file_id) => {
+            let has_rich_preview = app
+                .files
+                .get(&file_id)
+                .is_some_and(|f| f.rich_preview.is_some());
+            let show_csv_table = app
+                .files
+                .get(&file_id)
+                .is_some_and(|f| f.is_csv_or_tsv() && f.csv_mode == CsvViewMode::Table);
             let is_config_toml = app
                 .files
                 .get(&file_id)
                 .is_some_and(|f| app.is_config_toml_path(&f.path));
-            if is_config_toml {
+            if has_rich_preview {
+                let mut rich_act: Option<rich_preview::RichPreviewAction> = None;
+                if let Some(file) = app.files.get_mut(&file_id)
+                    && let Some(prev) = file.rich_preview.as_mut()
+                {
+                    rich_act = rich_preview::show_rich_file_preview(&file.path, prev, ui);
+                }
+                if let Some(act) = rich_act {
+                    match act {
+                        rich_preview::RichPreviewAction::OpenInDefaultApp(p) => {
+                            app.open_with_default_app(p);
+                        }
+                        rich_preview::RichPreviewAction::RevealInFileManager(p) => {
+                            app.reveal_in_file_manager(p);
+                        }
+                        rich_preview::RichPreviewAction::CopyText { text, notice } => {
+                            app.clipboard.write_text(ui, &text);
+                            app.status_message = Some(notice);
+                        }
+                    }
+                }
+            } else if show_csv_table {
+                if let Some(file) = app.files.get_mut(&file_id) {
+                    rich_preview::show_csv_table_view(file, ui);
+                }
+            } else if is_config_toml {
                 settings::show_standalone_config_toml_tab(app, tab_id, file_id, &title, ui);
             } else {
                 let mut editor_plugin_actions =

@@ -790,6 +790,14 @@ fn site_tab_title(site_dir: &Path, dir_path: &Path) -> String {
     }
 }
 
+/// View mode for `.csv` / `.tsv` files (defaults to Winc Table view).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CsvViewMode {
+    #[default]
+    Table,
+    Source,
+}
+
 /// Active view mode for a Markdown (`.md` / `.markdown`) file tab (matching Winc's top-bar
 /// `Source | Split | Preview` switcher).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -875,6 +883,10 @@ pub struct FileTabState {
     pub md_toc_open: bool,
     pub md_jump_line: Option<usize>,
     pub md_active_heading: Option<usize>,
+    pub csv_mode: CsvViewMode,
+    pub csv_filter: String,
+    /// Optional Winc rich read-only preview for images, archives, or non-UTF-8 binary files.
+    pub rich_preview: Option<crate::views::rich_preview::RichFilePreview>,
     pub find: EditorFindState,
     pub pending_scroll_to_caret: bool,
     pub pending_center_caret: bool,
@@ -932,6 +944,9 @@ impl FileTabState {
             md_toc_open: false,
             md_jump_line: None,
             md_active_heading: None,
+            csv_mode: CsvViewMode::Table,
+            csv_filter: String::new(),
+            rich_preview: None,
             find: EditorFindState::default(),
             pending_scroll_to_caret: false,
             pending_center_caret: false,
@@ -940,6 +955,13 @@ impl FileTabState {
             content_rev: 0,
             text_meta_cache: Cell::new(FileTextMetaCache::default()),
         }
+    }
+
+    /// Returns `true` when this file tab is an editable UTF-8 `.csv` or `.tsv` file.
+    pub fn is_csv_or_tsv(&self) -> bool {
+        !self.load_failed
+            && self.rich_preview.is_none()
+            && floatsuite_core::file_preview::csv_delimiter_for_path(&self.path).is_some()
     }
 
     /// Bumps the monotonic `content_rev` counter after mutating `self.content`.
@@ -3159,6 +3181,8 @@ pub struct AiState {
     pub mcp_servers: Vec<crate::mcp_client::McpServerStatus>,
     /// Discovered Agent Skills (`~/.floatsuite/agents/skills/` + trusted project skills).
     pub loaded_skills: Vec<floatsuite_core::agent_resources::AgentSkill>,
+    /// Active AI tool permission mode (`仅可查看` / `工作区内修改` [default] / `完全权限`).
+    pub permission_mode: crate::ai_tools::AiPermissionMode,
     token_cache: RefCell<AiTokenCache>,
 }
 
@@ -6603,6 +6627,16 @@ impl FloatSuiteApp {
             prompt.push_str("</mcp_servers>");
         }
 
+        match self.ai.permission_mode {
+            crate::ai_tools::AiPermissionMode::ReadOnly => {
+                prompt.push_str("\n\n<permission_mode>read_only: 当前为「仅可查看」模式，禁止调用 write_file / edit_file，仅执行读取、分析与建议。</permission_mode>");
+            }
+            crate::ai_tools::AiPermissionMode::WorkspaceWrite => {}
+            crate::ai_tools::AiPermissionMode::FullAccess => {
+                prompt.push_str("\n\n<permission_mode>full_access: 用户已显式开启「完全权限」模式，所有路径的读取、搜索与编辑写入均已放行且无需弹窗确认。</permission_mode>");
+            }
+        }
+
         self.ai.cached_system_tokens = estimate_tokens(&prompt);
         prompt
     }
@@ -7322,21 +7356,27 @@ impl FloatSuiteApp {
         let is_config_toml = self.is_config_toml_path(&path);
         let builtin_section = self.settings_section_for_path(&path);
         let title = file_label(&path);
-        let (content, error, load_failed) = match fs::metadata(&path) {
-            Ok(meta) if meta.len() > MAX_OPEN_FILE_TAB_BYTES => (
-                String::new(),
-                Some(format!(
-                    "文件过大（{:.1} MiB，超过 {} MiB 编辑器直接读取上限），已阻止加载",
-                    meta.len() as f64 / (1024.0 * 1024.0),
-                    MAX_OPEN_FILE_TAB_BYTES / (1024 * 1024)
-                )),
-                true,
-            ),
+        let (content, error, load_failed, rich_preview) = match fs::metadata(&path) {
+            Ok(meta)
+                if crate::views::rich_preview::is_rich_preview_extension(&path)
+                    || meta.len() > MAX_OPEN_FILE_TAB_BYTES =>
+            {
+                match crate::views::rich_preview::load_rich_file_preview(&path) {
+                    Ok(prev) => (String::new(), None, true, Some(prev)),
+                    Err(err) => (String::new(), Some(err), true, None),
+                }
+            }
             Ok(_) => match fs::read_to_string(&path) {
-                Ok(text) => (text, None, false),
-                Err(err) => (String::new(), Some(format!("读取文件失败: {err}")), true),
+                Ok(text) => (text, None, false, None),
+                Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+                    match crate::views::rich_preview::load_rich_file_preview(&path) {
+                        Ok(prev) => (String::new(), None, true, Some(prev)),
+                        Err(prev_err) => (String::new(), Some(prev_err), true, None),
+                    }
+                }
+                Err(err) => (String::new(), Some(format!("读取文件失败: {err}")), true, None),
             },
-            Err(err) => (String::new(), Some(format!("读取文件失败: {err}")), true),
+            Err(err) => (String::new(), Some(format!("读取文件失败: {err}")), true, None),
         };
         let id = self.alloc_tab_id();
         let file_state = if let Some(existing_doc) = self.config_docs.remove(&path) {
@@ -7344,6 +7384,7 @@ impl FloatSuiteApp {
         } else {
             let mut st = FileTabState::new(path, content, error, load_failed);
             st.is_config_toml = is_config_toml;
+            st.rich_preview = rich_preview;
             st
         };
         let is_dirty = file_state.dirty;
@@ -8296,6 +8337,21 @@ impl FloatSuiteApp {
             if !file_matched || file.dirty {
                 continue;
             }
+            if file.rich_preview.is_some() {
+                match crate::views::rich_preview::load_rich_file_preview(&file.path) {
+                    Ok(prev) => {
+                        file.rich_preview = Some(prev);
+                        file.error = None;
+                        file.load_failed = true;
+                    }
+                    Err(err) => {
+                        file.rich_preview = None;
+                        file.error = Some(err);
+                        file.load_failed = true;
+                    }
+                }
+                continue;
+            }
             match fs::read_to_string(&file.path) {
                 Ok(disk) => {
                     if disk != file.content || file.load_failed || file.error.is_some() {
@@ -8394,6 +8450,21 @@ impl FloatSuiteApp {
                     .ok()
                     .is_some_and(|fp| changed_canon.iter().any(|cp| cp == &fp));
             if !file_matched || file.dirty {
+                continue;
+            }
+            if file.rich_preview.is_some() {
+                match crate::views::rich_preview::load_rich_file_preview(&file.path) {
+                    Ok(prev) => {
+                        file.rich_preview = Some(prev);
+                        file.error = None;
+                        file.load_failed = true;
+                    }
+                    Err(err) => {
+                        file.rich_preview = None;
+                        file.error = Some(err);
+                        file.load_failed = true;
+                    }
+                }
                 continue;
             }
             match fs::read_to_string(&file.path) {
@@ -9560,7 +9631,14 @@ impl FloatSuiteApp {
             plugin_render_errors,
             global_write_approver: None,
             allow_workspace_writes: self.workspace_trusted,
+            permission_mode: self.ai.permission_mode,
         })
+    }
+
+    /// Switches the active AI tool permission mode (`仅可查看` / `工作区内修改` / `完全权限`).
+    pub fn set_ai_permission_mode(&mut self, mode: crate::ai_tools::AiPermissionMode) {
+        self.ai.permission_mode = mode;
+        self.status_message = Some(format!("AI 权限模式已切换为「{}」", mode.label()));
     }
 
     /// Opens the AI assistant panel and dispatches a targeted repair request for a broken plugin
@@ -13531,7 +13609,10 @@ impl FloatSuiteApp {
                 let mut saved_path: Option<PathBuf> = None;
                 let mut blocked_msg = None;
                 if let Some(file) = self.files.get_mut(&id) {
-                    if file.load_failed {
+                    if file.rich_preview.is_some() {
+                        blocked_msg =
+                            Some("当前文件为只读预览，不支持直接保存覆盖".to_owned());
+                    } else if file.load_failed {
                         let msg = "当前文件读取失败，已阻止保存以避免覆盖原文件".to_owned();
                         file.error = Some(msg.clone());
                         blocked_msg = Some(msg);
@@ -20610,12 +20691,24 @@ mod tests {
         };
         let file = app.files.get_mut(&file_id).expect("file tab state");
         assert!(file.load_failed);
-        assert!(file.error.is_some());
+        assert!(file.rich_preview.is_some());
         file.content = "corrupted overwrite".to_owned();
 
         app.save_active_tab();
         assert_eq!(fs::read(&bin_path).expect("read original"), original);
-        assert!(app.files.get(&file_id).expect("file state").error.is_some());
+
+        // Truly unreadable / missing file still records an error and refuses overwrite.
+        let missing_path = dir.path().join("missing.txt");
+        app.open_file_tab(missing_path.clone());
+        let missing_active = app.active_tab_id.expect("missing active tab");
+        let missing_id = match app.tabs.iter().find(|t| t.id == missing_active).unwrap().kind {
+            TabKind::File(id) => id,
+            other => panic!("expected file tab, got {other:?}"),
+        };
+        let mf = app.files.get(&missing_id).expect("missing file state");
+        assert!(mf.load_failed && mf.error.is_some() && mf.rich_preview.is_none());
+        app.save_active_tab();
+        assert!(!missing_path.exists());
     }
 
     #[test]

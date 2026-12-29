@@ -6810,6 +6810,7 @@ mod tests {
             plugin_render_errors: HashMap::new(),
             global_write_approver: None,
             allow_workspace_writes: true,
+            permission_mode: crate::ai_tools::AiPermissionMode::WorkspaceWrite,
         };
         let messages = vec![AiWireMessage {
             role: "user".to_owned(),
@@ -7006,6 +7007,7 @@ mod tests {
             plugin_render_errors: HashMap::new(),
             global_write_approver: None,
             allow_workspace_writes: true,
+            permission_mode: crate::ai_tools::AiPermissionMode::WorkspaceWrite,
         };
         let messages = vec![
             AiWireMessage {
