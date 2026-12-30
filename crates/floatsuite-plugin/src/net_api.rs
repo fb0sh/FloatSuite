@@ -3065,6 +3065,7 @@ async fn execute_http_spec_inner(
                         headers.retain(|(k, _)| {
                             !k.eq_ignore_ascii_case("content-length")
                                 && !k.eq_ignore_ascii_case("content-type")
+                                && !k.eq_ignore_ascii_case("transfer-encoding")
                         });
                     }
                     url = next_url;
@@ -3126,13 +3127,9 @@ fn finalize_raw_response(
 ) -> CompletedHttpResponse {
     let headers_list = extract_headers_from_raw_head(&raw.raw_head);
     let (http_version, status_text) = parse_status_line(&raw.raw_head);
-    let content_encoding = headers_list
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
-        .map(|(_, v)| v.as_str());
 
     let body_bytes = if decompress
-        && let Some(enc) = content_encoding
+        && let Some(enc) = raw.content_encoding.as_deref()
         && let Some(decoded) = decompress_body_prefix(&raw.body, Some(enc), max_response_bytes)
     {
         decoded
@@ -3187,10 +3184,7 @@ fn record_exchange_to_history(
         .and_then(|ct| ct.split(';').next())
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
-    let content_encoding = extract_headers_from_raw_head(&raw_resp.raw_head)
-        .into_iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
-        .map(|(_, v)| v);
+    let content_encoding = raw_resp.content_encoding.clone();
     let mut response_raw = Vec::with_capacity(raw_resp.raw_head.len() + 4 + raw_resp.body.len());
     response_raw.extend_from_slice(&raw_resp.raw_head);
     response_raw.extend_from_slice(b"\r\n\r\n");
@@ -6687,6 +6681,132 @@ mod tests {
                 && reqs[1].contains("/from-proxy-opt HTTP/1.1\r\n"),
             "unexpected second forwarded wire: {}",
             reqs[1]
+        );
+    }
+
+    #[test]
+    fn stacked_content_encoding_decompresses_and_302_redirect_strips_transfer_encoding() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::{Read as _, Write as _};
+
+        // 1) Stacked Content-Encoding: gzip (inner) then br (outer) across two separate headers.
+        let plain = b"stacked-encoding-payload-ok";
+        let mut gz_enc = GzEncoder::new(Vec::new(), Compression::default());
+        gz_enc.write_all(plain).expect("gz write");
+        let gz_bytes = gz_enc.finish().expect("gz finish");
+
+        let mut br_bytes = Vec::new();
+        {
+            let mut br_enc = brotli::CompressorWriter::new(&mut br_bytes, 4096, 4, 22);
+            br_enc.write_all(&gz_bytes).expect("br write");
+            br_enc.flush().expect("br flush");
+        }
+
+        let raw_head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Encoding: br\r\nContent-Length: {}",
+            br_bytes.len()
+        );
+        let raw_resp = RawHttpResponse {
+            raw_head: raw_head.into_bytes(),
+            body: br_bytes.clone(),
+            status_code: 200,
+            reason: "OK".to_owned(),
+            content_type: None,
+            content_encoding: Some("gzip, br".to_owned()),
+            is_chunked: false,
+            keep_alive: false,
+            is_upgrade_101: false,
+            truncated: false,
+        };
+        let finalized = finalize_raw_response(
+            &raw_resp,
+            "http://example.test/stacked".to_owned(),
+            5,
+            Vec::new(),
+            true,
+            1024 * 1024,
+            Vec::new(),
+        );
+        assert_eq!(
+            finalized.body_bytes, plain,
+            "stacked Content-Encoding headers must both be decompressed via raw.content_encoding"
+        );
+
+        // 2) Live server test: POST with Transfer-Encoding: chunked redirected 302 -> GET
+        //    must strip Transfer-Encoding on the redirected GET request, and live multi-header
+        //    Content-Encoding response must decompress cleanly end-to-end.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind redirect server");
+        let port = listener.local_addr().expect("addr").port();
+        let captured_get = Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_get_srv = Arc::clone(&captured_get);
+        let br_body_srv = br_bytes;
+
+        let srv = std::thread::spawn(move || {
+            for step in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                if step == 0 {
+                    let resp = "HTTP/1.1 302 Found\r\nLocation: /after\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    *captured_get_srv.lock().unwrap() = req;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Encoding: br\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        br_body_srv.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&br_body_srv);
+                }
+                let _ = stream.flush();
+            }
+        });
+
+        let state = PluginStateStore::new();
+        let body: String = run_js_with_state(
+            state,
+            HookKind::Task,
+            5_000,
+            &format!(
+                r#"
+                const r = fs.http.request({{
+                    method: "POST",
+                    url: "http://127.0.0.1:{port}/start",
+                    headers: {{
+                        "Transfer-Encoding": "chunked",
+                        "Content-Type": "text/plain"
+                    }},
+                    body: "4\r\ntest\r\n0\r\n\r\n",
+                    autoContentLength: false,
+                    followRedirects: true
+                }});
+                if (r.status !== 200) throw new Error("expected 200, got " + r.status);
+                r.body
+                "#
+            ),
+        )
+        .expect("redirect + stacked encoding request");
+        let _ = srv.join();
+
+        assert_eq!(body, "stacked-encoding-payload-ok");
+        let get_req = captured_get.lock().unwrap().clone();
+        assert!(
+            get_req.starts_with("GET /after HTTP/1.1\r\n"),
+            "expected GET /after on redirect, got: {get_req}"
+        );
+        let get_lower = get_req.to_ascii_lowercase();
+        assert!(
+            !get_lower.contains("transfer-encoding:"),
+            "Transfer-Encoding must be stripped on 302 POST->GET redirect: {get_req}"
+        );
+        assert!(
+            !get_lower.contains("content-type:"),
+            "Content-Type must be stripped on 302 POST->GET redirect: {get_req}"
         );
     }
 }

@@ -811,7 +811,7 @@ fn is_windows_reserved(name: &str) -> bool {
     {
         return true;
     }
-    if base.len() == 4 {
+    if base.len() == 4 && base.is_ascii() {
         let prefix = &base[..3];
         let last = base.as_bytes()[3];
         if (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
@@ -904,6 +904,18 @@ mod tests {
         assert!(mgr.read_text("demo-plugin", "../other/secret.txt").is_err());
         assert!(mgr.write_text("demo-plugin", "/tmp/evil.txt", "x").is_err());
         assert!(mgr.write_text("demo-plugin", "CON", "x").is_err());
+        assert!(mgr.write_text("demo-plugin", "COM1.txt", "x").is_err());
+
+        // 4-byte non-ASCII UTF-8 stems never panic on char-boundary slicing.
+        for name in ["a中.txt", "🔥.txt", "αβ.txt", "a中"] {
+            mgr.write_text("demo-plugin", name, "utf8-ok")
+                .expect("write 4-byte utf8 filename");
+            assert_eq!(
+                mgr.read_text("demo-plugin", name).unwrap().as_deref(),
+                Some("utf8-ok")
+            );
+            assert!(mgr.remove("demo-plugin", name).unwrap());
+        }
 
         // Cross-plugin isolation.
         assert_eq!(mgr.read_text("other-plugin", "events.jsonl").unwrap(), None);

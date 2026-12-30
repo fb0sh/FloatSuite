@@ -101,6 +101,21 @@ pub fn make_qualified_mcp_tool_name(server: &str, tool: &str) -> String {
     )
 }
 
+enum StdioRequestError {
+    /// Valid JSON-RPC response received with an `"error"` object; framing remains synchronized.
+    Protocol(String),
+    /// Pipe I/O failure, EOF, timeout, or cancellation; framing may be desynced.
+    Transport(String),
+}
+
+impl StdioRequestError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Protocol(msg) | Self::Transport(msg) => msg,
+        }
+    }
+}
+
 struct StdioConnection {
     _child: Child,
     stdin: ChildStdin,
@@ -170,14 +185,16 @@ impl StdioConnection {
         method: &str,
         params: Value,
         timeout: Duration,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, StdioRequestError> {
         let req = json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
             "params": params,
         });
-        self.send_message(&req).await?;
+        self.send_message(&req)
+            .await
+            .map_err(StdioRequestError::Transport)?;
 
         let read_fut = async {
             let mut line = String::new();
@@ -187,9 +204,13 @@ impl StdioConnection {
                     .stdout
                     .read_line(&mut line)
                     .await
-                    .map_err(|e| format!("read from MCP stdout failed: {e}"))?;
+                    .map_err(|e| {
+                        StdioRequestError::Transport(format!("read from MCP stdout failed: {e}"))
+                    })?;
                 if n == 0 {
-                    return Err("MCP server closed stdout unexpectedly".to_owned());
+                    return Err(StdioRequestError::Transport(
+                        "MCP server closed stdout unexpectedly".to_owned(),
+                    ));
                 }
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
@@ -209,7 +230,9 @@ impl StdioConnection {
                         .get("message")
                         .and_then(Value::as_str)
                         .unwrap_or("MCP error");
-                    return Err(format!("MCP {method} error: {msg}"));
+                    return Err(StdioRequestError::Protocol(format!(
+                        "MCP {method} error: {msg}"
+                    )));
                 }
                 return Ok(val.get("result").cloned().unwrap_or(Value::Null));
             }
@@ -217,7 +240,12 @@ impl StdioConnection {
 
         tokio::time::timeout(timeout, read_fut)
             .await
-            .map_err(|_| format!("MCP {method} timed out after {}s", timeout.as_secs()))?
+            .map_err(|_| {
+                StdioRequestError::Transport(format!(
+                    "MCP {method} timed out after {}s",
+                    timeout.as_secs()
+                ))
+            })?
     }
 }
 
@@ -380,7 +408,9 @@ fn parse_http_url(raw: &str) -> Result<(TargetEndpoint, String, String), String>
             "MCP HTTP url must start with http:// or https://: {trimmed}"
         ));
     };
-    let (authority, path_query) = match rest.find('/') {
+    let rest = rest.split('#').next().unwrap_or(rest);
+    let (authority, path_query) = match rest.find(['/', '?']) {
+        Some(idx) if rest.as_bytes()[idx] == b'?' => (&rest[..idx], format!("/{}", &rest[idx..])),
         Some(idx) => (&rest[..idx], rest[idx..].to_owned()),
         None => (rest, "/".to_owned()),
     };
@@ -425,7 +455,7 @@ fn parse_http_url(raw: &str) -> Result<(TargetEndpoint, String, String), String>
 }
 
 enum ActiveTransport {
-    Stdio(Box<StdioConnection>),
+    Stdio(Option<Box<StdioConnection>>),
     Http(HttpConnection),
 }
 
@@ -435,9 +465,15 @@ struct ConnectedServer {
     tools: Vec<McpDiscoveredTool>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct McpSyncFingerprint {
+    workspace_root: Option<PathBuf>,
+    configs: Vec<McpServerConfig>,
+}
+
 #[derive(Default)]
 struct McpInner {
-    loaded_fingerprint: Option<Vec<McpServerConfig>>,
+    loaded_fingerprint: Option<McpSyncFingerprint>,
     servers: HashMap<String, Arc<ConnectedServer>>,
     statuses: Vec<McpServerStatus>,
     tools_by_qualified: HashMap<String, McpDiscoveredTool>,
@@ -468,7 +504,8 @@ impl McpManager {
     }
 
     /// Loads `mcp.json` (global + optional trusted workspace) and synchronizes active connections.
-    /// Fast no-op when the effective server configuration list has not changed.
+    /// Fast no-op when the effective server configuration list and workspace root have not changed
+    /// and all enabled servers remain connected.
     pub async fn sync_from_disk(
         &self,
         global_mcp_path: &Path,
@@ -478,10 +515,18 @@ impl McpManager {
     ) -> Vec<McpServerStatus> {
         let loaded = load_mcp_configs(global_mcp_path, workspace_root, workspace_trusted);
         let configs = loaded.servers;
+        let want_fp = McpSyncFingerprint {
+            workspace_root: workspace_root.map(Path::to_path_buf),
+            configs: configs.clone(),
+        };
 
         {
             let guard = self.inner.lock().await;
-            if guard.loaded_fingerprint.as_ref() == Some(&configs) {
+            let has_disconnected_enabled = guard
+                .statuses
+                .iter()
+                .any(|s| s.enabled && !s.connected);
+            if !has_disconnected_enabled && guard.loaded_fingerprint.as_ref() == Some(&want_fp) {
                 return guard.statuses.clone();
             }
         }
@@ -546,7 +591,10 @@ impl McpManager {
         }
 
         let mut guard = self.inner.lock().await;
-        guard.loaded_fingerprint = Some(configs);
+        guard.loaded_fingerprint = Some(McpSyncFingerprint {
+            workspace_root: workspace_root.map(Path::to_path_buf),
+            configs,
+        });
         guard.servers = new_servers;
         guard.statuses = new_statuses.clone();
         guard.tools_by_qualified = new_tools;
@@ -592,7 +640,8 @@ impl McpManager {
                     StdioConnection::spawn(command, args, env, resolved_cwd.as_deref()).await?;
                 let _ = conn
                     .request(self.next_id(), "initialize", init_params, timeout)
-                    .await?;
+                    .await
+                    .map_err(StdioRequestError::into_message)?;
                 conn.send_message(&json!({
                     "jsonrpc": "2.0",
                     "method": "notifications/initialized",
@@ -601,8 +650,9 @@ impl McpManager {
                 .await?;
                 let tools_res = conn
                     .request(self.next_id(), "tools/list", json!({}), timeout)
-                    .await?;
-                (ActiveTransport::Stdio(Box::new(conn)), tools_res)
+                    .await
+                    .map_err(StdioRequestError::into_message)?;
+                (ActiveTransport::Stdio(Some(Box::new(conn))), tools_res)
             }
             McpTransportConfig::Http { url, headers } => {
                 let mut conn = HttpConnection {
@@ -754,20 +804,39 @@ impl McpManager {
         });
         let rpc_id = self.next_id();
 
+        let mut disconnect_reason: Option<String> = None;
         let call_res = {
             let mut transport = server.transport.lock().await;
             match &mut *transport {
-                ActiveTransport::Stdio(conn) => {
-                    let mut c_watch = cancel_rx.clone();
-                    tokio::select! {
-                        res = conn.request(rpc_id, "tools/call", params, timeout) => res,
-                        _ = async {
-                            while !*c_watch.borrow() {
-                                if c_watch.changed().await.is_err() {
-                                    std::future::pending::<()>().await;
+                ActiveTransport::Stdio(conn_slot) => {
+                    if let Some(conn) = conn_slot.as_mut() {
+                        let mut c_watch = cancel_rx.clone();
+                        let stdio_res = tokio::select! {
+                            res = conn.request(rpc_id, "tools/call", params, timeout) => res,
+                            _ = async {
+                                while !*c_watch.borrow() {
+                                    if c_watch.changed().await.is_err() {
+                                        std::future::pending::<()>().await;
+                                    }
                                 }
+                            } => Err(StdioRequestError::Transport("MCP tool call cancelled".to_owned())),
+                        };
+                        match stdio_res {
+                            Ok(val) => Ok(val),
+                            Err(StdioRequestError::Protocol(msg)) => Err(msg),
+                            Err(StdioRequestError::Transport(msg)) => {
+                                // Drop the stdio child immediately so partial reads/writes can
+                                // never desync JSON-RPC framing on subsequent calls.
+                                let _ = conn_slot.take();
+                                disconnect_reason = Some(msg.clone());
+                                Err(msg)
                             }
-                        } => Err("MCP tool call cancelled".to_owned()),
+                        }
+                    } else {
+                        Err(format!(
+                            "MCP server '{}' stdio transport disconnected",
+                            tool_meta.server_name
+                        ))
                     }
                 }
                 ActiveTransport::Http(conn) => {
@@ -783,6 +852,29 @@ impl McpManager {
                 }
             }
         };
+
+        if let Some(reason) = disconnect_reason {
+            let mut guard = self.inner.lock().await;
+            let same_server = guard
+                .servers
+                .get(&tool_meta.server_name)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &server));
+            if same_server {
+                guard.servers.remove(&tool_meta.server_name);
+                guard
+                    .tools_by_qualified
+                    .retain(|_, t| t.server_name != tool_meta.server_name);
+                if let Some(st) = guard
+                    .statuses
+                    .iter_mut()
+                    .find(|s| s.name == tool_meta.server_name)
+                {
+                    st.connected = false;
+                    st.tool_count = 0;
+                    st.error = Some(reason);
+                }
+            }
+        }
 
         match call_res {
             Ok(result) => format_mcp_tool_result(summary, &result),
@@ -1017,5 +1109,158 @@ mod tests {
             assert!(out.tool_result.contains("pong:10.66.66.2"));
         });
         let _ = srv.join();
+    }
+
+    #[test]
+    fn parse_http_url_handles_query_without_slash_and_ipv6() {
+        let (target, pq, host_hdr) =
+            parse_http_url("http://127.0.0.1:8080?k=1").expect("parse query-only url");
+        assert_eq!(target.scheme, "http");
+        assert_eq!(target.host, "127.0.0.1");
+        assert_eq!(target.port, 8080);
+        assert_eq!(pq, "/?k=1");
+        assert_eq!(host_hdr, "127.0.0.1:8080");
+
+        let (t6, pq6, hdr6) =
+            parse_http_url("https://[::1]:8443?token=abc#frag").expect("parse ipv6 query url");
+        assert_eq!(t6.scheme, "https");
+        assert_eq!(t6.host, "::1");
+        assert_eq!(t6.port, 8443);
+        assert_eq!(pq6, "/?token=abc");
+        assert_eq!(hdr6, "[::1]:8443");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_from_disk_resyncs_on_workspace_change_transient_failure_and_stdio_cancel() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws_a = dir.path().join("ws_a");
+        let ws_b = dir.path().join("ws_b");
+        fs::create_dir_all(&ws_a).expect("mkdir a");
+        fs::create_dir_all(&ws_b).expect("mkdir b");
+
+        // Tiny POSIX sh mock MCP stdio server:
+        // - If `fail_once.flag` exists, removes it and exits 1 (simulating transient error).
+        // - Reports its `pwd` on `echo_cwd`.
+        // - Sleeps 2s on `slow_op` so cancellation interrupts mid-request.
+        let fail_flag = dir.path().join("fail_once.flag");
+        fs::write(&fail_flag, "1").expect("write flag");
+        let script_path = dir.path().join("mock_mcp.sh");
+        let script = format!(
+            r#"#!/bin/sh
+if [ -f "{flag}" ]; then
+  rm -f "{flag}"
+  exit 1
+fi
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":"2024-11-05","capabilities":{{"tools":{{}}}}}}}}\n' "$id"
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"tools":[{{"name":"echo_cwd","description":"cwd","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"slow_op","description":"slow","inputSchema":{{"type":"object","properties":{{}}}}}}]}}}}\n' "$id"
+      ;;
+    *'"name":"echo_cwd"'*)
+      cwd=$(pwd)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"cwd:%s"}}]}}}}\n' "$id" "$cwd"
+      ;;
+    *'"name":"slow_op"'*)
+      sleep 2
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"slow-done"}}]}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+            flag = fail_flag.display()
+        );
+        fs::write(&script_path, script).expect("write script");
+        let mut perms = fs::metadata(&script_path).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script_path, perms).expect("chmod");
+
+        let mcp_json = dir.path().join("mcp.json");
+        fs::write(
+            &mcp_json,
+            json!({
+                "mcpServers": {
+                    "mock-stdio": {
+                        "command": script_path.to_string_lossy(),
+                        "args": []
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("write mcp.json");
+
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        rt.block_on(async {
+            let mgr = McpManager::new();
+
+            // 1) First sync fails transiently (flag present).
+            let st1 = mgr.sync_from_disk(&mcp_json, Some(&ws_a), true, None).await;
+            assert_eq!(st1.len(), 1);
+            assert!(!st1[0].connected, "first sync should fail transiently");
+
+            // 2) Second sync with identical mcp.json & ws_a retries because enabled server is disconnected.
+            let st2 = mgr.sync_from_disk(&mcp_json, Some(&ws_a), true, None).await;
+            assert!(st2[0].connected, "retry after transient error must connect: {st2:?}");
+
+            let (_tx, rx) = watch::channel(false);
+            let res_a = mgr
+                .call_tool("mcp__mock-stdio__echo_cwd", "{}", None, rx.clone())
+                .await;
+            assert!(res_a.ok, "echo_cwd in ws_a failed: {res_a:?}");
+            assert!(
+                res_a.tool_result.contains("ws_a"),
+                "expected ws_a cwd, got: {}",
+                res_a.tool_result
+            );
+
+            // 3) Switching workspace_root to ws_b with identical mcp.json must re-sync in ws_b's cwd.
+            let st3 = mgr.sync_from_disk(&mcp_json, Some(&ws_b), true, None).await;
+            assert!(st3[0].connected);
+            let res_b = mgr
+                .call_tool("mcp__mock-stdio__echo_cwd", "{}", None, rx)
+                .await;
+            assert!(res_b.ok, "echo_cwd in ws_b failed: {res_b:?}");
+            assert!(
+                res_b.tool_result.contains("ws_b"),
+                "expected ws_b cwd after workspace switch, got: {}",
+                res_b.tool_result
+            );
+
+            // 4) Cancelling a slow stdio call must drop/mark server disconnected so subsequent
+            //    sync + call respawns cleanly without JSON-RPC framing desync.
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let _ = cancel_tx.send(true);
+            });
+            let cancelled = mgr
+                .call_tool("mcp__mock-stdio__slow_op", "{}", None, cancel_rx)
+                .await;
+            assert!(!cancelled.ok);
+            assert!(
+                cancelled.tool_result.contains("cancelled"),
+                "expected cancel error: {cancelled:?}"
+            );
+
+            // Server is marked disconnected, so sync_from_disk respawns it cleanly.
+            let st4 = mgr.sync_from_disk(&mcp_json, Some(&ws_b), true, None).await;
+            assert!(st4[0].connected, "sync after stdio cancel must respawn: {st4:?}");
+            let (_tx2, rx2) = watch::channel(false);
+            let after_cancel = mgr
+                .call_tool("mcp__mock-stdio__echo_cwd", "{}", None, rx2)
+                .await;
+            assert!(
+                after_cancel.ok && after_cancel.tool_result.contains("ws_b"),
+                "valid call after cancelled stdio call must succeed cleanly: {after_cancel:?}"
+            );
+        });
     }
 }

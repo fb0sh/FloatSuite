@@ -764,6 +764,19 @@ impl CdpWsConn {
         }
     }
 
+    async fn dismiss_js_dialog(&mut self) {
+        let dismiss_id = self.next_id;
+        self.next_id += 1;
+        let dismiss_msg = json!({
+            "id": dismiss_id,
+            "method": "Page.handleJavaScriptDialog",
+            "params": { "accept": false },
+        });
+        if let Ok(bytes) = serde_json::to_vec(&dismiss_msg) {
+            let _ = self.write_frame(0x1, &bytes).await;
+        }
+    }
+
     async fn send_command_with_events<F>(
         &mut self,
         method: &str,
@@ -806,16 +819,7 @@ impl CdpWsConn {
                 let ev_params = doc.get("params").unwrap_or(&JsonValue::Null);
                 if ev_method == "Page.javascriptDialogOpening" {
                     // Auto-dismiss modal alert/confirm/prompt so headless/Fuzz sessions never hang.
-                    let dismiss_id = self.next_id;
-                    self.next_id += 1;
-                    let dismiss_msg = json!({
-                        "id": dismiss_id,
-                        "method": "Page.handleJavaScriptDialog",
-                        "params": { "accept": false },
-                    });
-                    if let Ok(bytes) = serde_json::to_vec(&dismiss_msg) {
-                        let _ = self.write_frame(0x1, &bytes).await;
-                    }
+                    self.dismiss_js_dialog().await;
                 }
                 on_event(ev_method, ev_params);
             }
@@ -1220,13 +1224,17 @@ async fn cdp_eval_js_with_mode(
         })
         .await;
 
-    let res = conn
+    // Evaluate once with `returnByValue: false, generatePreview: true` so side effects never
+    // execute twice when the result is a cyclic/DOM object. For non-primitive `objectId` results,
+    // attempt by-value serialization via `Runtime.callFunctionOn` on the already-evaluated handle,
+    // falling back cleanly to the preview if serialization fails.
+    let eval_res = conn
         .send_command_with_events(
             "Runtime.evaluate",
             json!({
                 "expression": expression,
                 "awaitPromise": await_promise,
-                "returnByValue": true,
+                "returnByValue": false,
                 "replMode": repl_mode,
                 "includeCommandLineAPI": repl_mode,
                 "generatePreview": true,
@@ -1239,37 +1247,6 @@ async fn cdp_eval_js_with_mode(
         )
         .await;
 
-    // Fallback: if `returnByValue: true` fails on cyclic/DOM objects (e.g. `window` or `document`),
-    // re-run with `returnByValue: false` + `generatePreview: true` for rich DevTools preview.
-    let eval_res = match res {
-        Ok(val) => Ok(val),
-        Err(ref err)
-            if err.contains("circular")
-                || err.contains("reference chain")
-                || err.contains("serialize") =>
-        {
-            conn.send_command_with_events(
-                "Runtime.evaluate",
-                json!({
-                    "expression": expression,
-                    "awaitPromise": await_promise,
-                    "returnByValue": false,
-                    "replMode": repl_mode,
-                    "includeCommandLineAPI": repl_mode,
-                    "generatePreview": true,
-                    "userGesture": true,
-                }),
-                deadline,
-                |m, p| {
-                    collect_cdp_event(m, p, &mut console_logs, &mut dialogs, None);
-                },
-            )
-            .await
-        }
-        Err(err) => Err(err),
-    };
-
-    let elapsed_ms = started.elapsed().as_millis() as u64;
     match eval_res {
         Ok(doc) => {
             if let Some(ex) = doc.get("exceptionDetails") {
@@ -1281,7 +1258,7 @@ async fn cdp_eval_js_with_mode(
                     console_logs,
                     dialogs,
                     exception: Some(truncate_chars(&format_exception_details(ex), 8192)),
-                    elapsed_ms,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
                 };
             }
             let remote = doc.get("result").unwrap_or(&JsonValue::Null);
@@ -1290,7 +1267,28 @@ async fn cdp_eval_js_with_mode(
                 .and_then(JsonValue::as_str)
                 .unwrap_or("undefined")
                 .to_owned();
-            let value_json = remote.get("value").cloned();
+            let mut value_json = remote.get("value").cloned();
+            if value_json.is_none()
+                && let Some(object_id) = remote.get("objectId").and_then(JsonValue::as_str)
+                && let Ok(val_doc) = conn
+                    .send_command_with_events(
+                        "Runtime.callFunctionOn",
+                        json!({
+                            "objectId": object_id,
+                            "functionDeclaration": "function() { return this; }",
+                            "returnByValue": true,
+                            "silent": true,
+                        }),
+                        deadline,
+                        |m, p| {
+                            collect_cdp_event(m, p, &mut console_logs, &mut dialogs, None);
+                        },
+                    )
+                    .await
+                && val_doc.get("exceptionDetails").is_none()
+            {
+                value_json = val_doc.pointer("/result/value").cloned();
+            }
             let raw_text = match value_json.as_ref() {
                 Some(JsonValue::String(s)) => s.clone(),
                 Some(other) => {
@@ -1306,7 +1304,7 @@ async fn cdp_eval_js_with_mode(
                 console_logs,
                 dialogs,
                 exception: None,
-                elapsed_ms,
+                elapsed_ms: started.elapsed().as_millis() as u64,
             }
         }
         Err(err) => CdpEvalResult {
@@ -1317,7 +1315,7 @@ async fn cdp_eval_js_with_mode(
             console_logs,
             dialogs,
             exception: Some(err),
-            elapsed_ms,
+            elapsed_ms: started.elapsed().as_millis() as u64,
         },
     }
 }
@@ -1402,6 +1400,9 @@ pub async fn cdp_navigate(ws_url: &str, url: &str, timeout: Duration) -> CdpNavi
                         && let Some(m) = doc.get("method").and_then(JsonValue::as_str)
                     {
                         let p = doc.get("params").unwrap_or(&JsonValue::Null);
+                        if m == "Page.javascriptDialogOpening" {
+                            conn.dismiss_js_dialog().await;
+                        }
                         collect_cdp_event(m, p, &mut console_logs, &mut dialogs, None);
                         if m == "Page.loadEventFired" {
                             break;
@@ -1848,16 +1849,7 @@ pub async fn cdp_dom_xss_probe(
                     {
                         let p = doc.get("params").unwrap_or(&JsonValue::Null);
                         if m == "Page.javascriptDialogOpening" {
-                            let dismiss_id = conn.next_id;
-                            conn.next_id += 1;
-                            let dismiss_msg = json!({
-                                "id": dismiss_id,
-                                "method": "Page.handleJavaScriptDialog",
-                                "params": { "accept": false },
-                            });
-                            if let Ok(bytes) = serde_json::to_vec(&dismiss_msg) {
-                                let _ = conn.write_frame(0x1, &bytes).await;
-                            }
+                            conn.dismiss_js_dialog().await;
                         }
                         collect_cdp_event(
                             m,
@@ -2200,5 +2192,268 @@ mod tests {
         assert_eq!(items[1].detail, "getter");
         assert!(items[1].is_own);
         assert_eq!(items[2].kind, CdpCompletionKind::Function);
+    }
+
+    async fn accept_ws_handshake(stream: &mut TcpStream) {
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).await.unwrap_or(0);
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let key = req
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| v.trim().to_owned())
+            })
+            .unwrap_or_default();
+        let mut h = Sha1::new();
+        h.update(key.as_bytes());
+        h.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+        let accept = B64_STD.encode(h.finalize());
+        let hs = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        stream.write_all(hs.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cdp_navigate_auto_dismisses_js_dialog_without_hanging() {
+        let listener = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_url = format!("ws://{addr}/devtools/page/NAV1");
+
+        let srv = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            accept_ws_handshake(&mut stream).await;
+            let mut dialog_dismissed = false;
+            while let Some(txt) = read_client_ws_text(&mut stream).await {
+                let Ok(cmd) = serde_json::from_str::<JsonValue>(&txt) else {
+                    break;
+                };
+                let id = cmd["id"].as_u64().unwrap_or(0);
+                let method = cmd["method"].as_str().unwrap_or("");
+                match method {
+                    "Page.navigate" => {
+                        write_server_ws_text(
+                            &mut stream,
+                            &json!({ "id": id, "result": { "frameId": "F1" } }).to_string(),
+                        )
+                        .await;
+                        // Emit a modal alert() before Page.loadEventFired; browser blocks load
+                        // until Page.handleJavaScriptDialog arrives.
+                        write_server_ws_text(
+                            &mut stream,
+                            &json!({
+                                "method": "Page.javascriptDialogOpening",
+                                "params": { "type": "alert", "message": "xss-alert" }
+                            })
+                            .to_string(),
+                        )
+                        .await;
+                    }
+                    "Page.handleJavaScriptDialog" => {
+                        dialog_dismissed = true;
+                        write_server_ws_text(
+                            &mut stream,
+                            &json!({ "id": id, "result": {} }).to_string(),
+                        )
+                        .await;
+                        write_server_ws_text(
+                            &mut stream,
+                            &json!({ "method": "Page.loadEventFired", "params": { "timestamp": 1.0 } })
+                                .to_string(),
+                        )
+                        .await;
+                    }
+                    "Runtime.evaluate" => {
+                        assert!(
+                            dialog_dismissed,
+                            "dialog must be dismissed before post-load Runtime.evaluate"
+                        );
+                        write_server_ws_text(
+                            &mut stream,
+                            &json!({
+                                "id": id,
+                                "result": {
+                                    "result": {
+                                        "type": "object",
+                                        "value": { "url": "https://modal.test/page", "title": "Loaded" }
+                                    }
+                                }
+                            })
+                            .to_string(),
+                        )
+                        .await;
+                    }
+                    _ => {
+                        write_server_ws_text(
+                            &mut stream,
+                            &json!({ "id": id, "result": {} }).to_string(),
+                        )
+                        .await;
+                    }
+                }
+            }
+            dialog_dismissed
+        });
+
+        let started = Instant::now();
+        let nav = cdp_navigate(&ws_url, "https://modal.test/page", Duration::from_secs(5)).await;
+        let dismissed = srv.await.unwrap();
+        assert!(dismissed, "cdp_navigate must send Page.handleJavaScriptDialog");
+        assert!(nav.ok, "nav must succeed: {nav:?}");
+        assert_eq!(nav.title, "Loaded");
+        assert_eq!(nav.dialogs.len(), 1);
+        assert_eq!(nav.dialogs[0].message, "xss-alert");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cdp_navigate must not hang waiting for loadEventFired: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn cdp_eval_js_executes_once_for_cyclic_and_plain_objects_via_call_function_on() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_url = format!("ws://{addr}/devtools/page/EV1");
+        let eval_calls = Arc::new(AtomicUsize::new(0));
+        let call_fn_calls = Arc::new(AtomicUsize::new(0));
+        let eval_calls_srv = Arc::clone(&eval_calls);
+        let call_fn_calls_srv = Arc::clone(&call_fn_calls);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                accept_ws_handshake(&mut stream).await;
+                while let Some(txt) = read_client_ws_text(&mut stream).await {
+                    let Ok(cmd) = serde_json::from_str::<JsonValue>(&txt) else {
+                        break;
+                    };
+                    let id = cmd["id"].as_u64().unwrap_or(0);
+                    let method = cmd["method"].as_str().unwrap_or("");
+                    match method {
+                        "Runtime.evaluate" => {
+                            eval_calls_srv.fetch_add(1, Ordering::SeqCst);
+                            assert_eq!(
+                                cmd["params"]["returnByValue"], false,
+                                "Runtime.evaluate must use returnByValue: false to avoid double execution"
+                            );
+                            let expr = cmd["params"]["expression"].as_str().unwrap_or("");
+                            if expr.contains("cyclic") {
+                                write_server_ws_text(
+                                    &mut stream,
+                                    &json!({
+                                        "id": id,
+                                        "result": {
+                                            "result": {
+                                                "type": "object",
+                                                "className": "HTMLDocument",
+                                                "objectId": "obj-cyclic",
+                                                "preview": {
+                                                    "type": "object",
+                                                    "description": "HTMLDocument",
+                                                    "properties": [
+                                                        { "name": "title", "type": "string", "value": "CyclicDoc" }
+                                                    ]
+                                                }
+                                            }
+                                        }
+                                    })
+                                    .to_string(),
+                                )
+                                .await;
+                            } else {
+                                write_server_ws_text(
+                                    &mut stream,
+                                    &json!({
+                                        "id": id,
+                                        "result": {
+                                            "result": {
+                                                "type": "object",
+                                                "className": "Object",
+                                                "objectId": "obj-plain",
+                                                "preview": {
+                                                    "type": "object",
+                                                    "description": "Object",
+                                                    "properties": [
+                                                        { "name": "n", "type": "number", "value": "7" }
+                                                    ]
+                                                }
+                                            }
+                                        }
+                                    })
+                                    .to_string(),
+                                )
+                                .await;
+                            }
+                        }
+                        "Runtime.callFunctionOn" => {
+                            call_fn_calls_srv.fetch_add(1, Ordering::SeqCst);
+                            let oid = cmd["params"]["objectId"].as_str().unwrap_or("");
+                            if oid == "obj-cyclic" {
+                                write_server_ws_text(
+                                    &mut stream,
+                                    &json!({
+                                        "id": id,
+                                        "error": { "code": -32000, "message": "Object reference chain is too long" }
+                                    })
+                                    .to_string(),
+                                )
+                                .await;
+                            } else {
+                                write_server_ws_text(
+                                    &mut stream,
+                                    &json!({
+                                        "id": id,
+                                        "result": {
+                                            "result": {
+                                                "type": "object",
+                                                "value": { "n": 7 }
+                                            }
+                                        }
+                                    })
+                                    .to_string(),
+                                )
+                                .await;
+                            }
+                        }
+                        _ => {
+                            write_server_ws_text(
+                                &mut stream,
+                                &json!({ "id": id, "result": {} }).to_string(),
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+        });
+
+        // 1) Cyclic object: only 1 Runtime.evaluate, falls back to preview cleanly.
+        let cyclic = cdp_eval_js(&ws_url, "(() => { n++; return cyclic; })()", true, Duration::from_secs(3)).await;
+        assert!(cyclic.ok, "cyclic eval must succeed: {cyclic:?}");
+        assert!(cyclic.value_json.is_none());
+        assert!(
+            cyclic.value_text.contains("HTMLDocument") && cyclic.value_text.contains("CyclicDoc"),
+            "expected preview text, got: {}",
+            cyclic.value_text
+        );
+        assert_eq!(eval_calls.load(Ordering::SeqCst), 1, "must evaluate expression only once");
+        assert_eq!(call_fn_calls.load(Ordering::SeqCst), 1);
+
+        // 2) Plain object: only 1 Runtime.evaluate + 1 callFunctionOn -> serialized value_json.
+        let plain = cdp_eval_js(&ws_url, "({ n: 7 })", true, Duration::from_secs(3)).await;
+        assert!(plain.ok, "plain eval must succeed: {plain:?}");
+        assert_eq!(plain.value_json, Some(json!({ "n": 7 })));
+        assert_eq!(eval_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(call_fn_calls.load(Ordering::SeqCst), 2);
+
+        let _ = srv.await;
     }
 }

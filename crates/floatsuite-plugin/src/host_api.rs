@@ -1029,6 +1029,10 @@ impl PluginStateStore {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.mem_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.revisions
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -5819,6 +5823,21 @@ mod tests {
 
         // Switching workspaces clears mem_cache so project A never leaks into project B.
         store.attach_workspace_data_dir(None);
+        assert_eq!(store.cache_size("fp-plugin"), 0);
+
+        // clear_all() must also clear mem_cache (e.g. when resetting plugin state or entering untrusted workspace).
+        store
+            .cache_set("fp-plugin", "session:tok".to_owned(), "\"secret\"".to_owned(), None)
+            .expect("cache_set");
+        assert_eq!(
+            store.cache_get("fp-plugin", "session:tok").as_deref(),
+            Some("\"secret\"")
+        );
+        store.clear_all();
+        assert!(
+            store.cache_get("fp-plugin", "session:tok").is_none(),
+            "clear_all() must clear mem_cache entries"
+        );
         assert_eq!(store.cache_size("fp-plugin"), 0);
     }
 }

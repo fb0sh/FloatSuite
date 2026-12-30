@@ -9,6 +9,7 @@
 //! - In `DryRun` mode (`check_plugin`), real subprocesses are never spawned; queued `test_browser`
 //!   mocks (`PluginStateStore::pop_dry_run_browser_mock`) are consumed deterministically.
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -85,25 +86,65 @@ fn build_status_json(state: &PluginStateStore) -> JsonValue {
     })
 }
 
-fn block_on_cdp_val<F, T>(fut: F) -> std::result::Result<T, String>
+fn ensure_browser_session_allowed(
+    inv: &ActiveInvocationContext,
+    api: &str,
+) -> std::result::Result<(), String> {
+    match inv.hook_kind() {
+        HookKind::Render => Err(format!(
+            "{api} cannot be called inside render(); use floatsuite.task.spawn()"
+        )),
+        HookKind::Search => Err(format!("{api} cannot be called inside onSearch()")),
+        HookKind::Load => Err(format!(
+            "{api} cannot be called during plugin load; call inside onTask()"
+        )),
+        HookKind::Request | HookKind::Response => Err(format!(
+            "{api} cannot be called inside onRequest/onResponse; use floatsuite.task.spawn()"
+        )),
+        HookKind::Task | HookKind::Event | HookKind::Action => Ok(()),
+    }
+}
+
+fn block_on_cdp_val_cancellable<F, T>(
+    inv: &ActiveInvocationContext,
+    requested_timeout_ms: u64,
+    build_fut: impl FnOnce(Duration) -> F,
+) -> std::result::Result<T, String>
 where
     F: std::future::Future<Output = T>,
 {
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        return Ok(handle.block_on(fut));
-    }
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("初始化 CDP 异步运行时失败: {e}"))?;
-    Ok(rt.block_on(fut))
+    let (eff_timeout, _, _) = inv.remaining_timeout_detailed(requested_timeout_ms)?;
+    let cancel = inv.cancel_flag();
+    let fut = build_fut(eff_timeout);
+    crate::net_api::shared_tokio_runtime().block_on(async move {
+        let cancel_wait = async {
+            loop {
+                if cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = cancel_wait => Err("operation cancelled".to_owned()),
+            res = tokio::time::timeout(eff_timeout, fut) => match res {
+                Ok(val) => Ok(val),
+                Err(_) => Err(format!("CDP 操作超时 ({}ms)", eff_timeout.as_millis())),
+            }
+        }
+    })
 }
 
-fn block_on_cdp<F, T>(fut: F) -> std::result::Result<T, String>
+fn block_on_cdp_cancellable<F, T>(
+    inv: &ActiveInvocationContext,
+    requested_timeout_ms: u64,
+    build_fut: impl FnOnce(Duration) -> F,
+) -> std::result::Result<T, String>
 where
     F: std::future::Future<Output = std::result::Result<T, String>>,
 {
-    block_on_cdp_val(fut)?
+    block_on_cdp_val_cancellable(inv, requested_timeout_ms, build_fut)?
 }
 
 struct PluginCdpSessionInner {
@@ -119,14 +160,19 @@ struct PluginCdpSessionInner {
 }
 
 impl PluginCdpSessionInner {
-    fn resolve_ws_url(&mut self) -> std::result::Result<(String, String), String> {
+    fn resolve_ws_url(
+        &mut self,
+        inv: &ActiveInvocationContext,
+    ) -> std::result::Result<(String, String), String> {
         if self.closed {
             return Err("floatsuite.browser.session 已关闭".to_owned());
         }
         if let Some(ws) = self.ws_url.clone() {
             return Ok((ws, self.target_title.clone()));
         }
-        let targets = block_on_cdp(cdp_list_targets(&self.cdp_http_url, Duration::from_secs(4)))?;
+        let targets = block_on_cdp_cancellable(inv, 4_000, |dur| {
+            cdp_list_targets(&self.cdp_http_url, dur)
+        })?;
         let chosen = if let Some(tid) = self.target_id.as_deref() {
             targets.into_iter().find(|t| t.id == tid)
         } else {
@@ -134,11 +180,9 @@ impl PluginCdpSessionInner {
         };
         let target = match chosen {
             Some(t) => t,
-            None => block_on_cdp(cdp_create_target(
-                &self.cdp_http_url,
-                "about:blank",
-                Duration::from_secs(5),
-            ))?,
+            None => block_on_cdp_cancellable(inv, 5_000, |dur| {
+                cdp_create_target(&self.cdp_http_url, "about:blank", dur)
+            })?,
         };
         if target.ws_debugger_url.trim().is_empty() {
             return Err("浏览器标签页缺少 webSocketDebuggerUrl".to_owned());
@@ -171,7 +215,7 @@ fn build_plugin_session_object<'js>(
         sess_obj.set(
             "targets",
             Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Value<'js>> {
-                inv.ensure_not_render("browser.session.targets")
+                ensure_browser_session_allowed(&inv, "browser.session.targets")
                     .map_err(|e| throw_err(&ctx, e))?;
                 let (dry_run, dry_url, cdp_url, cur_id) = {
                     let g = inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -193,8 +237,10 @@ fn build_plugin_session_object<'js>(
                         "isActive": true,
                     })]
                 } else {
-                    let list = block_on_cdp(cdp_list_targets(&cdp_url, Duration::from_secs(4)))
-                        .map_err(|e| throw_err(&ctx, e))?;
+                    let list = block_on_cdp_cancellable(&inv, 4_000, |dur| {
+                        cdp_list_targets(&cdp_url, dur)
+                    })
+                    .map_err(|e| throw_err(&ctx, e))?;
                     list.into_iter()
                         .map(|t| {
                             let is_active = cur_id.as_deref() == Some(t.id.as_str());
@@ -223,7 +269,7 @@ fn build_plugin_session_object<'js>(
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, target_id: String| -> Result<bool> {
-                    inv.ensure_not_render("browser.session.useTarget")
+                    ensure_browser_session_allowed(&inv, "browser.session.useTarget")
                         .map_err(|e| throw_err(&ctx, e))?;
                     let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
                     if g.closed {
@@ -233,10 +279,10 @@ fn build_plugin_session_object<'js>(
                         g.target_id = Some(target_id);
                         return Ok(true);
                     }
-                    let list = block_on_cdp(cdp_list_targets(
-                        &g.cdp_http_url,
-                        Duration::from_secs(4),
-                    ))
+                    let cdp_url = g.cdp_http_url.clone();
+                    let list = block_on_cdp_cancellable(&inv, 4_000, |dur| {
+                        cdp_list_targets(&cdp_url, dur)
+                    })
                     .map_err(|e| throw_err(&ctx, e))?;
                     if let Some(found) = list.into_iter().find(|t| t.id == target_id) {
                         g.target_id = Some(found.id);
@@ -265,7 +311,7 @@ fn build_plugin_session_object<'js>(
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, url_opt: Opt<String>| -> Result<Value<'js>> {
-                    inv.ensure_not_render("browser.session.newTab")
+                    ensure_browser_session_allowed(&inv, "browser.session.newTab")
                         .map_err(|e| throw_err(&ctx, e))?;
                     let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
                     if g.closed {
@@ -278,11 +324,14 @@ fn build_plugin_session_object<'js>(
                         g.target_id = Some("dry-run-tab-new".to_owned());
                         json!({ "id": "dry-run-tab-new", "title": "DryRun Page", "url": u })
                     } else {
-                        let created = block_on_cdp(cdp_create_target(
-                            &g.cdp_http_url,
-                            url.as_deref().unwrap_or("about:blank"),
-                            Duration::from_secs(6),
-                        ))
+                        let cdp_url = g.cdp_http_url.clone();
+                        let created = block_on_cdp_cancellable(&inv, 6_000, |dur| {
+                            cdp_create_target(
+                                &cdp_url,
+                                url.as_deref().unwrap_or("about:blank"),
+                                dur,
+                            )
+                        })
                         .map_err(|e| throw_err(&ctx, e))?;
                         g.target_id = Some(created.id.clone());
                         g.ws_url = (!created.ws_debugger_url.trim().is_empty())
@@ -319,7 +368,7 @@ fn build_plugin_session_object<'js>(
                       url: String,
                       opts_val: Opt<Value<'js>>|
                       -> Result<Value<'js>> {
-                    inv.ensure_not_render("browser.session.goto")
+                    ensure_browser_session_allowed(&inv, "browser.session.goto")
                         .map_err(|e| throw_err(&ctx, e))?;
                     let mut timeout_ms = 15_000u64;
                     if let Some(v) = opts_val.0
@@ -336,14 +385,13 @@ fn build_plugin_session_object<'js>(
                         g.dry_run_url = url.clone();
                         json!({ "ok": true, "url": url })
                     } else {
-                        let (ws, title) = g.resolve_ws_url().map_err(|e| throw_err(&ctx, e))?;
+                        let (ws, title) =
+                            g.resolve_ws_url(&inv).map_err(|e| throw_err(&ctx, e))?;
                         let mirror = g.mirror_to_console;
                         drop(g);
-                        let nav = block_on_cdp_val(cdp_navigate(
-                            &ws,
-                            &url,
-                            Duration::from_millis(timeout_ms),
-                        ))
+                        let nav = block_on_cdp_val_cancellable(&inv, timeout_ms, |dur| {
+                            cdp_navigate(&ws, &url, dur)
+                        })
                         .map_err(|e| throw_err(&ctx, e))?;
                         if !nav.ok {
                             return Err(throw_err(
@@ -385,7 +433,7 @@ fn build_plugin_session_object<'js>(
                       code: String,
                       opts_val: Opt<Value<'js>>|
                       -> Result<Value<'js>> {
-                    inv.ensure_not_render("browser.session.eval")
+                    ensure_browser_session_allowed(&inv, "browser.session.eval")
                         .map_err(|e| throw_err(&ctx, e))?;
                     let mut await_promise = true;
                     let mut timeout_ms = 20_000u64;
@@ -415,15 +463,13 @@ fn build_plugin_session_object<'js>(
                             "elapsedMs": 1,
                         })
                     } else {
-                        let (ws, title) = g.resolve_ws_url().map_err(|e| throw_err(&ctx, e))?;
+                        let (ws, title) =
+                            g.resolve_ws_url(&inv).map_err(|e| throw_err(&ctx, e))?;
                         let mirror = g.mirror_to_console;
                         drop(g);
-                        let res = block_on_cdp_val(cdp_eval_js(
-                            &ws,
-                            &code,
-                            await_promise,
-                            Duration::from_millis(timeout_ms),
-                        ))
+                        let res = block_on_cdp_val_cancellable(&inv, timeout_ms, |dur| {
+                            cdp_eval_js(&ws, &code, await_promise, dur)
+                        })
                         .map_err(|e| throw_err(&ctx, e))?;
                         let ok = res.ok && res.exception.is_none();
                         if mirror {
@@ -482,7 +528,7 @@ fn build_plugin_session_object<'js>(
                       url: String,
                       opts_val: Opt<Value<'js>>|
                       -> Result<Value<'js>> {
-                    inv.ensure_not_render("browser.session.fetch")
+                    ensure_browser_session_allowed(&inv, "browser.session.fetch")
                         .map_err(|e| throw_err(&ctx, e))?;
                     let mut method = "GET".to_owned();
                     let mut headers: Vec<(String, String)> = Vec::new();
@@ -549,7 +595,8 @@ fn build_plugin_session_object<'js>(
                             }),
                         }
                     } else {
-                        let (ws, title) = g.resolve_ws_url().map_err(|e| throw_err(&ctx, e))?;
+                        let (ws, title) =
+                            g.resolve_ws_url(&inv).map_err(|e| throw_err(&ctx, e))?;
                         let mirror = g.mirror_to_console;
                         drop(g);
                         let req = CdpHttpFetchSpec {
@@ -560,12 +607,9 @@ fn build_plugin_session_object<'js>(
                             body_base64: None,
                             transport,
                         };
-                        let res = block_on_cdp_val(cdp_fetch_in_page(
-                            &ws,
-                            &req,
-                            pre_script.as_deref(),
-                            Duration::from_millis(timeout_ms),
-                        ))
+                        let res = block_on_cdp_val_cancellable(&inv, timeout_ms, |dur| {
+                            cdp_fetch_in_page(&ws, &req, pre_script.as_deref(), dur)
+                        })
                         .map_err(|e| throw_err(&ctx, e))?;
                         if !res.ok {
                             return Err(throw_err(
@@ -622,7 +666,7 @@ fn build_plugin_session_object<'js>(
                       method: String,
                       params_val: Opt<Value<'js>>|
                       -> Result<Value<'js>> {
-                    inv.ensure_not_render("browser.session.cdp")
+                    ensure_browser_session_allowed(&inv, "browser.session.cdp")
                         .map_err(|e| throw_err(&ctx, e))?;
                     let params = if let Some(v) = params_val.0 {
                         let s = ctx
@@ -640,14 +684,12 @@ fn build_plugin_session_object<'js>(
                     let out = if g.dry_run {
                         json!({ "dryRun": true, "method": method })
                     } else {
-                        let (ws, _title) = g.resolve_ws_url().map_err(|e| throw_err(&ctx, e))?;
+                        let (ws, _title) =
+                            g.resolve_ws_url(&inv).map_err(|e| throw_err(&ctx, e))?;
                         drop(g);
-                        block_on_cdp(cdp_send_raw_command(
-                            &ws,
-                            &method,
-                            params,
-                            Duration::from_secs(15),
-                        ))
+                        block_on_cdp_cancellable(&inv, 15_000, |dur| {
+                            cdp_send_raw_command(&ws, &method, params, dur)
+                        })
                         .map_err(|e| throw_err(&ctx, e))?
                     };
                     let text = serde_json::to_string(&out)
@@ -1072,7 +1114,7 @@ pub(crate) fn install_browser_api<'js>(
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, opts_val: Opt<Value<'js>>| -> Result<Object<'js>> {
-                    inv.ensure_not_render("floatsuite.browser.session")
+                    ensure_browser_session_allowed(&inv, "floatsuite.browser.session")
                         .map_err(|e| throw_err(&ctx, e))?;
                     let mut mode = "active".to_owned();
                     let mut cdp_url_opt: Option<String> = None;
@@ -1135,12 +1177,14 @@ pub(crate) fn install_browser_api<'js>(
                                 Some("none") | None => None,
                                 Some(other) => normalize_proxy_url_for_browser(other),
                             };
-                            let server = block_on_cdp(ManagedMoliServer::start(
-                                &moli.path,
-                                proxy_addr.as_deref(),
-                                false,
-                                Duration::from_secs(12),
-                            ))
+                            let server = block_on_cdp_cancellable(&inv, 12_000, |dur| {
+                                ManagedMoliServer::start(
+                                    &moli.path,
+                                    proxy_addr.as_deref(),
+                                    false,
+                                    dur,
+                                )
+                            })
                             .map_err(|e| throw_err(&ctx, e))?;
                             let url = server.http_endpoint().to_owned();
                             PluginCdpSessionInner {
@@ -1375,5 +1419,151 @@ mod tests {
         assert!(out["f"]["body"].as_str().unwrap().contains("admin"));
         assert_eq!(out["raw"]["dryRun"], true);
         assert_eq!(out["closed"], true);
+    }
+
+    #[test]
+    fn browser_session_rejects_fast_lane_hooks_and_aborts_promptly_on_cancel() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD as B64_STD;
+        use sha1::{Digest as _, Sha1};
+        use std::io::{Read as _, Write as _};
+        use std::sync::atomic::AtomicBool;
+
+        let state = PluginStateStore::new();
+        state.set_mode(PluginHostMode::DryRun);
+        for blocked_hook in [
+            HookKind::Render,
+            HookKind::Search,
+            HookKind::Load,
+            HookKind::Request,
+            HookKind::Response,
+        ] {
+            let err = run_js_with_state::<bool>(
+                state.clone(),
+                blocked_hook,
+                5_000,
+                r#"Boolean(floatsuite.browser.session({ mode: "active" }))"#,
+            )
+            .expect_err("browser.session() must be rejected in fast-lane/read-only hooks");
+            assert!(
+                err.contains("cannot be called"),
+                "unexpected error for {blocked_hook:?}: {err}"
+            );
+        }
+
+        // Mock stalled CDP WebSocket server: accepts in a non-blocking loop (never deadlocks
+        // on early client exit), completes the 101 WS handshake, then flips `cancel` 50ms AFTER
+        // the handshake so we deterministically test aborting an in-flight CDP call even under
+        // heavy parallel test CPU load.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock ws");
+        listener
+            .set_nonblocking(true)
+            .expect("set_nonblocking mock ws");
+        let addr = listener.local_addr().expect("addr");
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_bg = Arc::clone(&stop_srv);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel);
+        let cancelled_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let cancelled_at_srv = Arc::clone(&cancelled_at);
+        let srv = std::thread::spawn(move || {
+            let mut stream = loop {
+                if stop_srv_bg.load(Ordering::Acquire) {
+                    return;
+                }
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => return,
+                }
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let key = req
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_owned())
+                })
+                .unwrap_or_default();
+            let mut h = Sha1::new();
+            h.update(key.as_bytes());
+            h.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+            let accept = B64_STD.encode(h.finalize());
+            let hs = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            let _ = stream.write_all(hs.as_bytes());
+            let _ = stream.flush();
+
+            // Trigger cancellation 50ms after handshake while the client is stalled waiting on CDP.
+            std::thread::sleep(Duration::from_millis(50));
+            *cancelled_at_srv.lock().unwrap() = Some(Instant::now());
+            cancel_trigger.store(true, Ordering::Release);
+
+            // Hold socket open until test signals stop so client only exits via cancellation.
+            while !stop_srv_bg.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let live_state = PluginStateStore::new();
+        live_state.set_browser_config(PluginBrowserHostConfig {
+            browsers: Vec::new(),
+            preferred_browser: String::new(),
+            active_cdp_url: Some(format!("http://{addr}")),
+            active_cdp_target_id: Some("tab-stall".to_owned()),
+            active_cdp_ws_url: Some(format!("ws://{addr}/devtools/page/tab-stall")),
+            active_cdp_target_title: "Stalled Tab".to_owned(),
+        });
+
+        let rt = Runtime::new().expect("rt");
+        let ctx = Context::full(&rt).expect("ctx");
+        let inv = ActiveInvocationContext::default();
+        inv.begin("browser-cancel-test", HookKind::Task, 30_000, Some(cancel));
+        let log_sink: LogSink = Arc::new(|_, _, _| {});
+        let err = ctx.with(|c| {
+            install_host_api(&c, inv.clone(), log_sink, live_state).expect("install");
+            let res: rquickjs::Result<String> = c.eval(
+                r#"
+                    const s = floatsuite.browser.session({ mode: "active" });
+                    JSON.stringify(s.eval("1 + 1", { timeoutMs: 20000 }))
+                "#,
+            );
+            res.map_err(|e| {
+                let exc = c.catch();
+                if let Some(obj) = exc.as_object()
+                    && let Ok(msg) = obj.get::<_, String>("message")
+                {
+                    return msg;
+                }
+                e.to_string()
+            })
+        })
+        .expect_err("cancelled session.eval must abort");
+        let cancel_instant = cancelled_at
+            .lock()
+            .unwrap()
+            .expect("mock WS server must have completed handshake and triggered cancel");
+        let abort_latency = cancel_instant.elapsed();
+
+        stop_srv.store(true, Ordering::Release);
+        let _ = srv.join();
+
+        assert!(
+            err.contains("cancelled"),
+            "expected cancellation error, got: {err}"
+        );
+        assert!(
+            abort_latency < Duration::from_millis(250),
+            "cancelled session.eval took too long to abort after cancel signal: {abort_latency:?}"
+        );
     }
 }

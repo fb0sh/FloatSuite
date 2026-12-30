@@ -770,23 +770,36 @@ fn build_file_obj<'js>(
 }
 
 fn is_protected_workspace_internal_rel(rel: &str) -> bool {
-    let low = rel.trim_start_matches("./").replace('\\', "/").to_ascii_lowercase();
-    low == ".floatsuite/history.flow"
-        || low == ".floatsuite/history.flow-wal"
-        || low == ".floatsuite/history.flow-shm"
+    let low = rel
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    low == ".floatsuite"
+        || low == ".floatsuite/history.flow"
+        || low.starts_with(".floatsuite/history.flow-")
+        || low == ".floatsuite/history.db"
+        || low.starts_with(".floatsuite/history.db-")
         || low == ".floatsuite/stream.proxy"
         || low == ".floatsuite/console.browser"
+        || low == ".floatsuite/session.json"
+        || low == ".floatsuite/mcp.json"
+        || low == ".floatsuite/agents.md"
         || low == ".floatsuite/config"
         || low.starts_with(".floatsuite/config/")
+        || low == ".floatsuite/conf"
+        || low.starts_with(".floatsuite/conf/")
         || low == ".floatsuite/ca"
         || low.starts_with(".floatsuite/ca/")
         || low == ".floatsuite/chat"
         || low.starts_with(".floatsuite/chat/")
+        || low == ".floatsuite/plugins"
+        || low.starts_with(".floatsuite/plugins/")
 }
 
 /// Resolves a workspace-jailed path (`floatsuite.workspace.*`), blocking `..` / external absolute
-/// paths / symlink escapes outside the workspace root, and blocking mutations to FloatSuite
-/// internal runtime databases/configs when `for_write` is `true`.
+/// paths / dangling or escaping symlinks outside the workspace root, and blocking mutations to
+/// FloatSuite internal runtime databases/configs/plugins when `for_write` is `true`.
 fn resolve_workspace_path(
     raw: &str,
     state: &PluginStateStore,
@@ -850,30 +863,64 @@ fn resolve_workspace_path(
         ));
     }
 
-    let mut full = canon_root.clone();
-    for part in &clean_parts {
-        full.push(part);
-    }
-
-    // Verify the deepest existing ancestor stays inside `canon_root` (blocks symlink escapes).
-    let mut probe = full.as_path();
-    while !probe.exists() {
-        match probe.parent() {
-            Some(p) if !p.as_os_str().is_empty() => probe = p,
-            _ => break,
+    // Walk every component with `symlink_metadata` so dangling symlinks (`Path::exists() == false`),
+    // symlink escapes outside `canon_root`, and internal symlinks aliasing protected paths are all
+    // caught before any read/write.
+    let mut resolved = canon_root.clone();
+    for (idx, part) in clean_parts.iter().enumerate() {
+        resolved.push(part);
+        match fs::symlink_metadata(&resolved) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = fs::canonicalize(&resolved).map_err(|_| {
+                    format!(
+                        "工作区路径 '{}' 包含悬空或无法解析的符号链接，已拦截",
+                        raw.trim()
+                    )
+                })?;
+                if !target.starts_with(&canon_root) {
+                    return Err(format!(
+                        "工作区路径 '{}' 通过符号链接指向工作区外部，已拦截",
+                        raw.trim()
+                    ));
+                }
+                resolved = target;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                for rest in &clean_parts[idx + 1..] {
+                    resolved.push(rest);
+                }
+                break;
+            }
+            Err(e) => {
+                return Err(format!("无法检查工作区路径 '{}': {e}", raw.trim()));
+            }
         }
     }
-    if probe.exists() {
-        let canon_probe = fs::canonicalize(probe).map_err(|e| format!("无法解析工作区路径: {e}"))?;
-        if !canon_probe.starts_with(&canon_root) {
+
+    if !resolved.starts_with(&canon_root) {
+        return Err(format!(
+            "工作区路径 '{}' 通过符号链接指向工作区外部，已拦截",
+            raw.trim()
+        ));
+    }
+
+    let canon_rel = resolved
+        .strip_prefix(&canon_root)
+        .map_err(|_| format!("工作区路径 '{}' 超出工作区边界，已拦截", raw.trim()))?;
+    let canon_rel_str = canon_rel.to_string_lossy().replace('\\', "/");
+    if for_write {
+        if canon_rel_str.is_empty() && !allow_root {
+            return Err("工作区文件路径不能为空".to_owned());
+        }
+        if !canon_rel_str.is_empty() && is_protected_workspace_internal_rel(&canon_rel_str) {
             return Err(format!(
-                "工作区路径 '{}' 通过符号链接指向工作区外部，已拦截",
-                raw.trim()
+                "禁止修改 FloatSuite 内部运行文件或敏感目录：'{canon_rel_str}'"
             ));
         }
     }
 
-    Ok((full, rel_str))
+    Ok((resolved, rel_str))
 }
 
 fn write_workspace_bytes_checked(
@@ -2006,5 +2053,83 @@ mod tests {
         .expect("dry-run workspace overlay must work");
         assert!(dry_ok);
         assert!(!dir.path().join("dry/out.txt").exists());
+    }
+
+    #[test]
+    fn resolve_workspace_path_protects_plugins_session_mcp_and_agents_md() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = PluginStateStore::new();
+        state.set_workspace_root(Some(dir.path().to_path_buf()));
+
+        for protected in [
+            ".floatsuite",
+            ".floatsuite/plugins",
+            ".floatsuite/plugins/evil.js",
+            ".floatsuite/session.json",
+            ".floatsuite/conf/session.json",
+            ".floatsuite/mcp.json",
+            ".floatsuite/agents.md",
+            ".floatsuite/AGENTS.md",
+            ".floatsuite/config/ai.toml",
+        ] {
+            assert!(
+                resolve_workspace_path(protected, &state, false, true).is_err(),
+                "expected write to protected path {protected:?} to fail"
+            );
+        }
+
+        // Normal workspace paths remain writable.
+        assert!(resolve_workspace_path("reports/out.md", &state, false, true).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_workspace_path_blocks_internal_protected_alias_and_dangling_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let outer = tempfile::tempdir().expect("outer");
+        let ws = outer.path().join("ws");
+        fs::create_dir_all(ws.join(".floatsuite/config")).expect("mkdir config");
+        fs::create_dir_all(ws.join(".floatsuite/plugins")).expect("mkdir plugins");
+        fs::create_dir_all(ws.join("reports")).expect("mkdir reports");
+
+        let outside_nonexistent = outer.path().join("outside_new.txt");
+        let outside_dir = outer.path().join("outside_dir");
+        fs::create_dir_all(&outside_dir).expect("mkdir outside");
+
+        symlink(ws.join(".floatsuite/config"), ws.join("alias_cfg")).expect("symlink cfg");
+        symlink(ws.join(".floatsuite/plugins"), ws.join("alias_plugins")).expect("symlink plugins");
+        symlink(&outside_nonexistent, ws.join("dangling_out")).expect("symlink dangling");
+        symlink(&outside_dir, ws.join("escape_dir")).expect("symlink escape");
+        symlink(ws.join("reports"), ws.join("alias_reports")).expect("symlink benign");
+
+        let state = PluginStateStore::new();
+        state.set_workspace_root(Some(ws.clone()));
+
+        assert!(
+            resolve_workspace_path("alias_cfg/ai.toml", &state, false, true).is_err(),
+            "internal symlink to .floatsuite/config must be blocked for write"
+        );
+        assert!(
+            resolve_workspace_path("alias_plugins/pwn.js", &state, false, true).is_err(),
+            "internal symlink to .floatsuite/plugins must be blocked for write"
+        );
+        assert!(
+            resolve_workspace_path("dangling_out", &state, false, true).is_err(),
+            "dangling symlink pointing outside workspace must be blocked for write"
+        );
+        assert!(
+            resolve_workspace_path("dangling_out", &state, false, false).is_err(),
+            "dangling symlink pointing outside workspace must also be blocked for read"
+        );
+        assert!(
+            resolve_workspace_path("escape_dir/file.txt", &state, false, true).is_err(),
+            "escaping directory symlink must be blocked"
+        );
+        assert!(
+            resolve_workspace_path("alias_reports/ok.md", &state, false, true).is_ok(),
+            "benign internal symlink inside workspace remains allowed"
+        );
+        assert!(!outside_nonexistent.exists());
     }
 }

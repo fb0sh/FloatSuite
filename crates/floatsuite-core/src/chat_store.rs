@@ -267,7 +267,7 @@ fn is_windows_reserved_stem(stem: &str) -> bool {
     {
         return true;
     }
-    if base.len() == 4 {
+    if base.len() == 4 && base.is_ascii() {
         let prefix = &base[..3];
         let last = base.as_bytes()[3];
         if (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
@@ -745,6 +745,11 @@ mod tests {
         }
         assert_eq!(sanitize_chat_filename("CONCEPT"), "CONCEPT");
         assert_eq!(sanitize_chat_filename("COM10"), "COM10");
+
+        // 1b) 4-byte non-ASCII UTF-8 stems never panic on byte-index slicing
+        assert_eq!(sanitize_chat_filename("a中"), "a中");
+        assert_eq!(sanitize_chat_filename("🔥"), "🔥");
+        assert_eq!(sanitize_chat_filename("αβ"), "αβ");
 
         // 2) Corrupt JSONL lines are counted instead of silently dropped
         let dir = tempfile::tempdir().expect("tempdir");

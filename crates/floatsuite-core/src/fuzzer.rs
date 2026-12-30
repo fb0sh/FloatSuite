@@ -17,6 +17,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use regex::Regex;
 use thiserror::Error;
 use tokio::sync::{Semaphore, watch};
+use tokio::task::JoinSet;
 
 use crate::http_wire::{
     RawHttpResponse, TargetEndpoint, apply_auto_content_length, decompress_body,
@@ -1044,9 +1045,10 @@ where
 
     let sem = Arc::new(Semaphore::new(concurrency));
     let completed = Arc::new(AtomicUsize::new(0));
-    let mut handles = Vec::with_capacity(plan.total_requests.min(concurrency * 2));
+    let mut tasks: JoinSet<()> = JoinSet::new();
 
     for idx in 0..plan.total_requests {
+        while tasks.try_join_next().is_some() {}
         if !wait_if_paused(&mut control_rx).await {
             break;
         }
@@ -1077,7 +1079,7 @@ where
         let on_item_c = Arc::clone(&on_item);
         let completed_c = Arc::clone(&completed);
 
-        handles.push(tokio::spawn(async move {
+        tasks.spawn(async move {
             let _permit = permit;
             if *cancel_c.borrow() {
                 return;
@@ -1167,12 +1169,10 @@ where
                     } => {}
                 }
             }
-        }));
+        });
     }
 
-    for h in handles {
-        let _ = h.await;
-    }
+    while tasks.join_next().await.is_some() {}
     cancel_bridge.abort();
     Ok(completed.load(Ordering::Relaxed))
 }
@@ -1380,5 +1380,103 @@ mod tests {
             .expect("alpha row");
         assert_eq!(miss.status_code, 404);
         assert!(!miss.grep_matched);
+    }
+
+    #[tokio::test]
+    async fn run_fuzz_plan_reaps_tasks_incrementally_and_tears_down_on_early_stop() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().unwrap().port();
+
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        let payloads: Vec<String> = (0..64).map(|i| format!("p{i}")).collect();
+        let tpl = format!("GET /item/§x§ HTTP/1.1\nHost: 127.0.0.1:{port}");
+        let plan = Arc::new(
+            FuzzPlan::build(&tpl, AttackMode::Sniper, vec![payloads]).expect("plan"),
+        );
+
+        // 1) Full 64-request multi-batch run with concurrency=4 completes cleanly.
+        let (_tx_full, rx_full) = watch::channel(FuzzControl::Running);
+        let seen = Arc::new(AtomicUsize::new(0));
+        let seen_cb = Arc::clone(&seen);
+        let done = run_fuzz_plan(
+            Arc::clone(&plan),
+            FuzzRunConfig {
+                target: TargetEndpoint {
+                    scheme: "http".to_owned(),
+                    host: "127.0.0.1".to_owned(),
+                    port,
+                },
+                auto_content_length: true,
+                concurrency: 4,
+                delay_ms: 0,
+                timeout_ms: 5_000,
+                strict_tls: false,
+                upstream_rules: None,
+                grep_pattern: String::new(),
+                grep_regex: false,
+                max_capture_bytes: DEFAULT_FUZZ_MAX_CAPTURE_BYTES,
+            },
+            rx_full,
+            move |item| {
+                assert_eq!(item.status_code, 200);
+                seen_cb.fetch_add(1, Ordering::Relaxed);
+            },
+        )
+        .await
+        .expect("full run");
+        assert_eq!(done, 64);
+        assert_eq!(seen.load(Ordering::Relaxed), 64);
+
+        // 2) Early FuzzControl::Stopped tears down promptly before completing all 64 requests.
+        let (tx_stop, rx_stop) = watch::channel(FuzzControl::Running);
+        let stop_seen = Arc::new(AtomicUsize::new(0));
+        let stop_seen_cb = Arc::clone(&stop_seen);
+        let done_early = run_fuzz_plan(
+            plan,
+            FuzzRunConfig {
+                target: TargetEndpoint {
+                    scheme: "http".to_owned(),
+                    host: "127.0.0.1".to_owned(),
+                    port,
+                },
+                auto_content_length: true,
+                concurrency: 2,
+                delay_ms: 40,
+                timeout_ms: 5_000,
+                strict_tls: false,
+                upstream_rules: None,
+                grep_pattern: String::new(),
+                grep_regex: false,
+                max_capture_bytes: DEFAULT_FUZZ_MAX_CAPTURE_BYTES,
+            },
+            rx_stop,
+            move |_| {
+                if stop_seen_cb.fetch_add(1, Ordering::Relaxed) + 1 >= 3 {
+                    let _ = tx_stop.send(FuzzControl::Stopped);
+                }
+            },
+        )
+        .await
+        .expect("early stop run");
+        assert!(
+            (3..64).contains(&done_early),
+            "expected early teardown before all 64 requests, got {done_early}"
+        );
+
+        accept_task.abort();
     }
 }
