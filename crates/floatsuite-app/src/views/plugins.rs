@@ -80,6 +80,7 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
     ui.column().fill().min_w(0).bg(t.background).children(|ui| {
         // Slim Winc toolbar
+        let toolbar_w = ui.available_width();
         ui.flow()
             .w_fill()
             .px(10)
@@ -139,7 +140,9 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     action = Some(PluginsUiAction::Reload);
                 }
 
-                ui.spacer();
+                if toolbar_w >= 760.0 {
+                    ui.spacer();
+                }
 
                 if has_workspace {
                     if workspace_trusted {
@@ -219,11 +222,8 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         } else {
             ui.row().fill().min_w(0).gap(1).bg(t.border).children(|ui| {
                 // Left: active workspace plugins + read-only global catalog (responsive width)
-                let rail_w = if ui.available_width() < 760.0 {
-                    280
-                } else {
-                    350
-                };
+                let avail_w = ui.available_width();
+                let rail_w = (avail_w * 0.40).clamp(180.0, 350.0);
                 ui.scroll()
                     .w(rail_w)
                     .h_fill()

@@ -170,18 +170,147 @@ pub(crate) fn estimate_badge_pill_width(text: &str) -> f32 {
     (text_w + 10.0).clamp(18.0, 96.0).round()
 }
 
-enum PinnedNodeRef<'a> {
-    Borrowed(&'a FileTreeNode),
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct SidebarTreeSliceFp {
+    ptr: usize,
+    len: usize,
+    first_path_ptr: usize,
+    first_children_ptr: usize,
+    first_children_len: usize,
+    last_path_ptr: usize,
+    last_children_ptr: usize,
+    last_children_len: usize,
+}
+
+impl SidebarTreeSliceFp {
+    fn of(nodes: &[FileTreeNode]) -> Self {
+        let first = nodes.first();
+        let last = nodes.last();
+        Self {
+            ptr: nodes.as_ptr() as usize,
+            len: nodes.len(),
+            first_path_ptr: first
+                .map_or(0, |n| n.path.as_os_str().as_encoded_bytes().as_ptr() as usize),
+            first_children_ptr: first.map_or(0, |n| n.children.as_ptr() as usize),
+            first_children_len: first.map_or(0, |n| n.children.len()),
+            last_path_ptr: last
+                .map_or(0, |n| n.path.as_os_str().as_encoded_bytes().as_ptr() as usize),
+            last_children_ptr: last.map_or(0, |n| n.children.as_ptr() as usize),
+            last_children_len: last.map_or(0, |n| n.children.len()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct SidebarTreesFingerprint {
+    has_workspace: bool,
+    ws_root_ptr: usize,
+    ws_root_len: usize,
+    floatsuite: SidebarTreeSliceFp,
+    global: SidebarTreeSliceFp,
+    file: SidebarTreeSliceFp,
+    repeater_http_count: usize,
+    site_host_count: usize,
+}
+
+impl SidebarTreesFingerprint {
+    fn of(ws_root: Option<&Path>, app: &FloatSuiteApp) -> Self {
+        let (ws_root_ptr, ws_root_len) = ws_root.map_or((0, 0), |p| {
+            let b = p.as_os_str().as_encoded_bytes();
+            (b.as_ptr() as usize, b.len())
+        });
+        Self {
+            has_workspace: ws_root.is_some(),
+            ws_root_ptr,
+            ws_root_len,
+            floatsuite: SidebarTreeSliceFp::of(&app.floatsuite_tree),
+            global: SidebarTreeSliceFp::of(&app.global_tree),
+            file: SidebarTreeSliceFp::of(&app.file_tree),
+            repeater_http_count: app.cached_repeater_http_count,
+            site_host_count: app.cached_site_host_count,
+        }
+    }
+}
+
+struct SidebarTreeSetsCache {
+    last_trees_fp: SidebarTreesFingerprint,
+    expanded_dirty: bool,
+    pinned_expanded_dirty: bool,
+    expanded: Rc<BTreeSet<PathBuf>>,
+    expanded_rev: u64,
+    pinned_expanded: Rc<BTreeSet<PathBuf>>,
+    pinned_expanded_rev: u64,
+    multi_selected: Option<Rc<BTreeSet<PathBuf>>>,
+}
+
+impl Default for SidebarTreeSetsCache {
+    fn default() -> Self {
+        Self {
+            last_trees_fp: SidebarTreesFingerprint::default(),
+            expanded_dirty: true,
+            pinned_expanded_dirty: true,
+            expanded: Rc::new(BTreeSet::new()),
+            expanded_rev: 0,
+            pinned_expanded: Rc::new(BTreeSet::new()),
+            pinned_expanded_rev: 0,
+            multi_selected: None,
+        }
+    }
+}
+
+fn btreeset_paths_changed(
+    cached: &BTreeSet<PathBuf>,
+    live: &BTreeSet<PathBuf>,
+    force_exact: bool,
+) -> bool {
+    if cached.len() != live.len()
+        || cached.first() != live.first()
+        || cached.last() != live.last()
+    {
+        return true;
+    }
+    if force_exact || live.len() <= 32 {
+        cached != live
+    } else {
+        false
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TreeRootKind {
+    Floatsuite,
+    Global,
+    Workspace,
+}
+
+enum CachedPinnedTarget {
+    TreePath {
+        root: TreeRootKind,
+        indices: Vec<usize>,
+    },
     Fallback(FileTreeNode),
 }
 
-impl PinnedNodeRef<'_> {
-    fn as_node(&self) -> &FileTreeNode {
-        match self {
-            Self::Borrowed(n) => n,
-            Self::Fallback(n) => n,
-        }
-    }
+#[derive(Default)]
+struct SidebarPinnedCache {
+    initialized: bool,
+    has_workspace: bool,
+    trees_fp: SidebarTreesFingerprint,
+    pinned_keys: Vec<(PathBuf, bool)>,
+    resolved: Rc<Vec<CachedPinnedTarget>>,
+    rev: u64,
+}
+
+#[derive(Default)]
+struct SidebarVisibleCountsCache {
+    pinned_key: Option<(u64, u64)>,
+    pinned_visible_base: usize,
+    global_key: Option<(SidebarTreeSliceFp, u64, bool)>,
+    global_visible_base: usize,
+    fs_key: Option<(SidebarTreeSliceFp, u64, bool)>,
+    fs_visible_base: usize,
+    file_key: Option<(SidebarTreeSliceFp, u64)>,
+    file_visible_base: usize,
 }
 
 /// Drag-and-drop payload representing one or more workspace files/directories dragged from the sidebar.
@@ -699,48 +828,71 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                         && !app.tree_pinned.is_empty()
                         && !app.pinned_tree_expanded.is_empty();
                     let need_multi_sel = app.tree_selection.len() > 1;
-                    // Copy-on-change `Rc<BTreeSet<PathBuf>>` snapshots: zero BTreeSet / PathBuf
-                    // heap allocations on steady frames while preserving direct `BTreeSet` fields.
-                    let (expanded_snapshot, pinned_expanded_snapshot, multi_selected_snapshot) = ui
-                        .local_mut(
-                            "sb_tree_sets_cache",
-                            || {
-                                (
-                                    std::rc::Rc::new(BTreeSet::<PathBuf>::new()),
-                                    std::rc::Rc::new(BTreeSet::<PathBuf>::new()),
-                                    None::<std::rc::Rc<BTreeSet<PathBuf>>>,
-                                )
-                            },
-                            |slot| {
-                                if slot.0.as_ref() != &app.tree_expanded {
-                                    slot.0 = std::rc::Rc::new(app.tree_expanded.clone());
+                    let trees_fp = SidebarTreesFingerprint::of(ws_root, app);
+                    // Copy-on-change `Rc<BTreeSet<PathBuf>>` snapshots with O(1) idle fast-paths
+                    // and revision counters so steady frames do zero BTreeSet clones or walks.
+                    let (
+                        expanded_snapshot,
+                        pinned_expanded_snapshot,
+                        multi_selected_snapshot,
+                        expanded_rev,
+                        pinned_expanded_rev,
+                    ) = ui.local_mut(
+                        "sb_tree_sets_cache",
+                        SidebarTreeSetsCache::default,
+                        |slot| {
+                            let trees_changed = slot.last_trees_fp != trees_fp;
+                            if btreeset_paths_changed(
+                                slot.expanded.as_ref(),
+                                &app.tree_expanded,
+                                slot.expanded_dirty || trees_changed,
+                            ) {
+                                slot.expanded = Rc::new(app.tree_expanded.clone());
+                                slot.expanded_rev = slot.expanded_rev.wrapping_add(1);
+                            }
+                            slot.expanded_dirty = false;
+
+                            if need_pinned_exp {
+                                if btreeset_paths_changed(
+                                    slot.pinned_expanded.as_ref(),
+                                    &app.pinned_tree_expanded,
+                                    slot.pinned_expanded_dirty || trees_changed,
+                                ) {
+                                    slot.pinned_expanded =
+                                        Rc::new(app.pinned_tree_expanded.clone());
+                                    slot.pinned_expanded_rev =
+                                        slot.pinned_expanded_rev.wrapping_add(1);
                                 }
-                                if need_pinned_exp {
-                                    if slot.1.as_ref() != &app.pinned_tree_expanded {
-                                        slot.1 =
-                                            std::rc::Rc::new(app.pinned_tree_expanded.clone());
-                                    }
-                                } else if !slot.1.is_empty() {
-                                    slot.1 = std::rc::Rc::new(BTreeSet::new());
+                            } else if !slot.pinned_expanded.is_empty() {
+                                slot.pinned_expanded = Rc::new(BTreeSet::new());
+                                slot.pinned_expanded_rev =
+                                    slot.pinned_expanded_rev.wrapping_add(1);
+                            }
+                            slot.pinned_expanded_dirty = false;
+
+                            if need_multi_sel {
+                                if slot.multi_selected.as_deref().is_none_or(|cached| {
+                                    btreeset_paths_changed(
+                                        cached,
+                                        &app.tree_selection,
+                                        trees_changed,
+                                    )
+                                }) {
+                                    slot.multi_selected = Some(Rc::new(app.tree_selection.clone()));
                                 }
-                                if need_multi_sel {
-                                    if slot
-                                        .2
-                                        .as_deref()
-                                        .is_none_or(|cached| cached != &app.tree_selection)
-                                    {
-                                        slot.2 = Some(std::rc::Rc::new(app.tree_selection.clone()));
-                                    }
-                                } else if slot.2.is_some() {
-                                    slot.2 = None;
-                                }
-                                (
-                                    std::rc::Rc::clone(&slot.0),
-                                    std::rc::Rc::clone(&slot.1),
-                                    slot.2.as_ref().map(std::rc::Rc::clone),
-                                )
-                            },
-                        );
+                            } else if slot.multi_selected.is_some() {
+                                slot.multi_selected = None;
+                            }
+                            slot.last_trees_fp = trees_fp;
+                            (
+                                Rc::clone(&slot.expanded),
+                                Rc::clone(&slot.pinned_expanded),
+                                slot.multi_selected.as_ref().map(Rc::clone),
+                                slot.expanded_rev,
+                                slot.pinned_expanded_rev,
+                            )
+                        },
+                    );
                     let alt_held = crate::macos_titlebar::is_alt_modifier_held(ui);
                     let ctx = TreeRenderCtx {
                         ws_root,
@@ -775,48 +927,84 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
 
                     // Pinned workspace entries rendered with the exact same `ui.tree` widget as
                     // `.floatsuite` below: identical chevron gutter, icon alignment line, guide
-                    // lines, and recursive folder expansion. Nodes are borrowed directly from
-                    // cached trees with zero `FileTreeNode` subtree cloning.
-                    let pinned_nodes: Vec<PinnedNodeRef<'_>> =
-                        if ws_root.is_some() && !app.tree_pinned.is_empty() {
-                            app.tree_pinned
-                                .iter()
-                                .map(|item| {
-                                    find_node_in_all_trees(
-                                        &app.floatsuite_tree,
-                                        &app.global_tree,
-                                        &app.file_tree,
-                                        ws_floatsuite_dir,
-                                        global_root,
-                                        &item.path,
-                                    )
-                                    .map(PinnedNodeRef::Borrowed)
-                                    .unwrap_or_else(|| {
-                                        PinnedNodeRef::Fallback(FileTreeNode {
-                                            name: path_name_cow(&item.path).into_owned(),
-                                            path: item.path.clone(),
-                                            is_dir: item.is_dir,
-                                            is_http_file: !item.is_dir
-                                                && item
-                                                    .path
-                                                    .extension()
-                                                    .and_then(|e| e.to_str())
-                                                    .is_some_and(|e| {
-                                                        e.eq_ignore_ascii_case("http")
-                                                    }),
-                                            is_symlink: false,
-                                            children: Vec::new(),
-                                        })
-                                    })
-                                })
-                                .collect()
-                        } else {
-                            Vec::new()
-                        };
+                    // lines, and recursive folder expansion. Index paths into the cached trees
+                    // are memoized per `(trees_fp, tree_pinned)` so idle frames do zero DFS walks
+                    // and zero `FileTreeNode` / fallback allocations.
+                    let (pinned_resolved, pinned_rev): (Rc<Vec<CachedPinnedTarget>>, u64) = ui
+                        .local_mut(
+                            "sb_pinned_cache",
+                            SidebarPinnedCache::default,
+                            |cache| {
+                                let has_ws = ws_root.is_some();
+                                let hit = cache.initialized
+                                    && cache.has_workspace == has_ws
+                                    && cache.trees_fp == trees_fp
+                                    && cache.pinned_keys.len() == app.tree_pinned.len()
+                                    && cache.pinned_keys.iter().zip(&app.tree_pinned).all(
+                                        |((p, d), item)| p == &item.path && *d == item.is_dir,
+                                    );
+                                if !hit {
+                                    cache.initialized = true;
+                                    cache.has_workspace = has_ws;
+                                    cache.trees_fp = trees_fp;
+                                    cache.pinned_keys.clear();
+                                    let resolved = if has_ws && !app.tree_pinned.is_empty() {
+                                        cache.pinned_keys.extend(
+                                            app.tree_pinned
+                                                .iter()
+                                                .map(|item| (item.path.clone(), item.is_dir)),
+                                        );
+                                        app.tree_pinned
+                                            .iter()
+                                            .map(|item| {
+                                                find_node_path_in_all_trees(
+                                                    &app.floatsuite_tree,
+                                                    &app.global_tree,
+                                                    &app.file_tree,
+                                                    ws_floatsuite_dir,
+                                                    global_root,
+                                                    &item.path,
+                                                )
+                                                .map(|(root, indices)| {
+                                                    CachedPinnedTarget::TreePath { root, indices }
+                                                })
+                                                .unwrap_or_else(|| {
+                                                    CachedPinnedTarget::Fallback(FileTreeNode {
+                                                        name: path_name_cow(&item.path)
+                                                            .into_owned(),
+                                                        path: item.path.clone(),
+                                                        is_dir: item.is_dir,
+                                                        is_http_file: !item.is_dir
+                                                            && item
+                                                                .path
+                                                                .extension()
+                                                                .and_then(|e| e.to_str())
+                                                                .is_some_and(|e| {
+                                                                    e.eq_ignore_ascii_case("http")
+                                                                }),
+                                                        is_symlink: false,
+                                                        children: Vec::new(),
+                                                    })
+                                                })
+                                            })
+                                            .collect()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    cache.resolved = Rc::new(resolved);
+                                    cache.rev = cache.rev.wrapping_add(1);
+                                }
+                                (Rc::clone(&cache.resolved), cache.rev)
+                            },
+                        );
                     let (_, win_h) = ui.window_size();
                     let global_expanded = ws_root.is_some()
                         && !app.global_tree.is_empty()
                         && app.tree_expanded.contains(global_root);
+                    let floatsuite_is_pinned = ws_floatsuite_dir
+                        .is_some_and(|dir| app.tree_pinned.iter().any(|p| p.path == dir));
+                    let show_floatsuite_below =
+                        !app.floatsuite_tree.is_empty() && !floatsuite_is_pinned;
                     let inline_extra_pinned = usize::from(app.sidebar_modal.as_ref().is_some_and(
                         |m| {
                             matches!(
@@ -842,12 +1030,65 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                             _ => false,
                         },
                     ));
-                    let pinned_visible_rows =
-                        count_visible_pinned_nodes(&pinned_nodes, &app.pinned_tree_expanded)
-                            + inline_extra_pinned;
+                    let (
+                        pinned_visible_base,
+                        global_visible_base,
+                        fs_below_rows,
+                        file_tree_rows,
+                    ) = ui.local_mut(
+                        "sb_visible_counts_cache",
+                        SidebarVisibleCountsCache::default,
+                        |cache| {
+                            let p_key = Some((pinned_rev, pinned_expanded_rev));
+                            if cache.pinned_key != p_key {
+                                cache.pinned_visible_base = count_visible_cached_pinned(
+                                    &pinned_resolved,
+                                    &app.floatsuite_tree,
+                                    &app.global_tree,
+                                    &app.file_tree,
+                                    &app.pinned_tree_expanded,
+                                );
+                                cache.pinned_key = p_key;
+                            }
+                            let g_key = Some((trees_fp.global, expanded_rev, global_expanded));
+                            if cache.global_key != g_key {
+                                cache.global_visible_base = if global_expanded {
+                                    count_visible_nodes(&app.global_tree, &app.tree_expanded)
+                                } else {
+                                    0
+                                };
+                                cache.global_key = g_key;
+                            }
+                            let fs_key = Some((
+                                trees_fp.floatsuite,
+                                expanded_rev,
+                                show_floatsuite_below,
+                            ));
+                            if cache.fs_key != fs_key {
+                                cache.fs_visible_base = if show_floatsuite_below {
+                                    count_visible_nodes(&app.floatsuite_tree, &app.tree_expanded)
+                                } else {
+                                    0
+                                };
+                                cache.fs_key = fs_key;
+                            }
+                            let f_key = Some((trees_fp.file, expanded_rev));
+                            if cache.file_key != f_key {
+                                cache.file_visible_base =
+                                    count_visible_nodes(&app.file_tree, &app.tree_expanded);
+                                cache.file_key = f_key;
+                            }
+                            (
+                                cache.pinned_visible_base,
+                                cache.global_visible_base,
+                                cache.fs_visible_base,
+                                cache.file_visible_base,
+                            )
+                        },
+                    );
+                    let pinned_visible_rows = pinned_visible_base + inline_extra_pinned;
                     let global_visible_rows = if global_expanded {
-                        count_visible_nodes(&app.global_tree, &app.tree_expanded)
-                            + inline_extra_global
+                        global_visible_base + inline_extra_global
                     } else {
                         0
                     };
@@ -871,9 +1112,9 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                         rename_waiting_layout: false,
                     });
 
-                    if !pinned_nodes.is_empty() {
+                    if !pinned_resolved.is_empty() {
                         let needs_scroll =
-                            !app.pinned_tree_expanded.is_empty() || pinned_nodes.len() > 6;
+                            !app.pinned_tree_expanded.is_empty() || pinned_resolved.len() > 6;
                         let pinned_ctx = TreeRenderCtx {
                             expanded_paths: &pinned_expanded_snapshot,
                             badge_section: BadgeSection::Pinned,
@@ -905,8 +1146,20 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                      menu_open: &mut bool,
                                      inline_slot: &mut Option<InlineEditSlot>| {
                                         ui.column().w_fill().children(|ui| {
-                                            for pinned in &pinned_nodes {
-                                                let node = pinned.as_node();
+                                            for (target, item) in
+                                                pinned_resolved.iter().zip(&app.tree_pinned)
+                                            {
+                                                let Some(node) = resolve_cached_pinned_node(
+                                                    target,
+                                                    &item.path,
+                                                    &app.floatsuite_tree,
+                                                    &app.global_tree,
+                                                    &app.file_tree,
+                                                    ws_floatsuite_dir,
+                                                    global_root,
+                                                ) else {
+                                                    continue;
+                                                };
                                                 // Isolate each top-level pinned root in its own
                                                 // `ui.tree` scope so expanding a pinned parent
                                                 // folder (e.g. `.floatsuite`) whose child (e.g.
@@ -1017,12 +1270,6 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                 return;
                             }
 
-                            let floatsuite_is_pinned = ws_floatsuite_dir.is_some_and(|dir| {
-                                app.tree_pinned.iter().any(|p| p.path == dir)
-                            });
-                            let show_floatsuite_below =
-                                !app.floatsuite_tree.is_empty() && !floatsuite_is_pinned;
-
                             let new_in_ws_root = inline_slot.as_ref().is_some_and(|slot| {
                                 !slot.rendered
                                     && ws_root.is_some_and(|r| slot.matches_new_in(r, false))
@@ -1119,14 +1366,8 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                             // or double-clicking anywhere in the blank sidebar area works just
                             // like Winc (`tree_menu(None)`).
                             if let Some(root) = ws_root {
-                                let fs_below_rows = if show_floatsuite_below {
-                                    count_visible_nodes(&app.floatsuite_tree, &app.tree_expanded)
-                                } else {
-                                    0
-                                };
-                                let main_tree_rows = fs_below_rows
-                                    + count_visible_nodes(&app.file_tree, &app.tree_expanded);
-                                let pinned_est = if pinned_nodes.is_empty() {
+                                let main_tree_rows = fs_below_rows + file_tree_rows;
+                                let pinned_est = if pinned_resolved.is_empty() {
                                     0.0
                                 } else {
                                     (pinned_visible_rows as f32 * 28.0 + 36.0).min(pinned_max_h + 36.0)
@@ -1676,6 +1917,16 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                     inv.action_title,
                 ),
         }
+        // Any sidebar action may mutate `tree_expanded` or `pinned_tree_expanded`; force an
+        // exact check on the next frame/pass without penalizing idle frames.
+        ui.local_mut(
+            "sb_tree_sets_cache",
+            SidebarTreeSetsCache::default,
+            |slot| {
+                slot.expanded_dirty = true;
+                slot.pinned_expanded_dirty = true;
+            },
+        );
     }
 }
 
@@ -1883,6 +2134,111 @@ fn find_node_in_tree<'a>(nodes: &'a [FileTreeNode], target: &Path) -> Option<&'a
         }
     }
     None
+}
+
+fn find_node_path_in_tree(
+    nodes: &[FileTreeNode],
+    target: &Path,
+    path_out: &mut Vec<usize>,
+) -> bool {
+    for (idx, n) in nodes.iter().enumerate() {
+        if n.path == target {
+            path_out.push(idx);
+            return true;
+        }
+        if !n.children.is_empty() && target.starts_with(&n.path) {
+            path_out.push(idx);
+            if find_node_path_in_tree(&n.children, target, path_out) {
+                return true;
+            }
+            path_out.pop();
+        }
+    }
+    false
+}
+
+fn find_node_path_in_all_trees(
+    floatsuite_tree: &[FileTreeNode],
+    global_tree: &[FileTreeNode],
+    file_tree: &[FileTreeNode],
+    ws_floatsuite_dir: Option<&Path>,
+    global_root: &Path,
+    target: &Path,
+) -> Option<(TreeRootKind, Vec<usize>)> {
+    let order: [(TreeRootKind, &[FileTreeNode]); 3] = if target.starts_with(global_root) {
+        [
+            (TreeRootKind::Global, global_tree),
+            (TreeRootKind::Floatsuite, floatsuite_tree),
+            (TreeRootKind::Workspace, file_tree),
+        ]
+    } else if ws_floatsuite_dir.is_some_and(|dir| target.starts_with(dir)) {
+        [
+            (TreeRootKind::Floatsuite, floatsuite_tree),
+            (TreeRootKind::Workspace, file_tree),
+            (TreeRootKind::Global, global_tree),
+        ]
+    } else {
+        [
+            (TreeRootKind::Workspace, file_tree),
+            (TreeRootKind::Floatsuite, floatsuite_tree),
+            (TreeRootKind::Global, global_tree),
+        ]
+    };
+    let mut indices = Vec::with_capacity(4);
+    for (root, tree) in order {
+        indices.clear();
+        if find_node_path_in_tree(tree, target, &mut indices) {
+            return Some((root, indices));
+        }
+    }
+    None
+}
+
+fn get_node_by_indices<'a>(
+    nodes: &'a [FileTreeNode],
+    indices: &[usize],
+) -> Option<&'a FileTreeNode> {
+    let (&first, rest) = indices.split_first()?;
+    let mut cur = nodes.get(first)?;
+    for &idx in rest {
+        cur = cur.children.get(idx)?;
+    }
+    Some(cur)
+}
+
+fn resolve_cached_pinned_node<'a>(
+    target: &'a CachedPinnedTarget,
+    expected_path: &Path,
+    floatsuite_tree: &'a [FileTreeNode],
+    global_tree: &'a [FileTreeNode],
+    file_tree: &'a [FileTreeNode],
+    ws_floatsuite_dir: Option<&Path>,
+    global_root: &Path,
+) -> Option<&'a FileTreeNode> {
+    match target {
+        CachedPinnedTarget::TreePath { root, indices } => {
+            let slice = match root {
+                TreeRootKind::Floatsuite => floatsuite_tree,
+                TreeRootKind::Global => global_tree,
+                TreeRootKind::Workspace => file_tree,
+            };
+            if let Some(node) = get_node_by_indices(slice, indices)
+                && node.path == expected_path
+            {
+                return Some(node);
+            }
+            find_node_in_all_trees(
+                floatsuite_tree,
+                global_tree,
+                file_tree,
+                ws_floatsuite_dir,
+                global_root,
+                expected_path,
+            )
+            .or_else(|| get_node_by_indices(slice, indices))
+        }
+        CachedPinnedTarget::Fallback(node) => Some(node),
+    }
 }
 
 fn find_node_in_all_trees<'a>(
@@ -3766,13 +4122,29 @@ fn count_visible_nodes(nodes: &[FileTreeNode], expanded: &BTreeSet<PathBuf>) -> 
     count
 }
 
-fn count_visible_pinned_nodes(
-    pinned_nodes: &[PinnedNodeRef<'_>],
+fn count_visible_cached_pinned(
+    pinned_targets: &[CachedPinnedTarget],
+    floatsuite_tree: &[FileTreeNode],
+    global_tree: &[FileTreeNode],
+    file_tree: &[FileTreeNode],
     expanded: &BTreeSet<PathBuf>,
 ) -> usize {
     let mut count = 0usize;
-    for item in pinned_nodes {
-        let node = item.as_node();
+    for target in pinned_targets {
+        let node = match target {
+            CachedPinnedTarget::TreePath { root, indices } => {
+                let slice = match root {
+                    TreeRootKind::Floatsuite => floatsuite_tree,
+                    TreeRootKind::Global => global_tree,
+                    TreeRootKind::Workspace => file_tree,
+                };
+                match get_node_by_indices(slice, indices) {
+                    Some(n) => n,
+                    None => continue,
+                }
+            }
+            CachedPinnedTarget::Fallback(n) => n,
+        };
         count += 1;
         if node.is_dir && expanded.contains(&node.path) {
             count += count_visible_nodes(&node.children, expanded);
@@ -3937,6 +4309,90 @@ mod tests {
                 false
             ),
             IconName::Folder
+        );
+    }
+
+    #[test]
+    fn cached_pinned_path_resolution_and_visible_counts_match_tree_walks() {
+        let mk_file = |name: &str, path: &str| FileTreeNode {
+            name: name.to_owned(),
+            path: PathBuf::from(path),
+            is_dir: false,
+            is_http_file: name.ends_with(".http"),
+            is_symlink: false,
+            children: Vec::new(),
+        };
+        let fs_tree = vec![FileTreeNode {
+            name: ".floatsuite".to_owned(),
+            path: PathBuf::from("/ws/.floatsuite"),
+            is_dir: true,
+            is_http_file: false,
+            is_symlink: false,
+            children: vec![
+                mk_file("history.flow", "/ws/.floatsuite/history.flow"),
+                FileTreeNode {
+                    name: "requests".to_owned(),
+                    path: PathBuf::from("/ws/.floatsuite/requests"),
+                    is_dir: true,
+                    is_http_file: false,
+                    is_symlink: false,
+                    children: vec![
+                        mk_file("a.http", "/ws/.floatsuite/requests/a.http"),
+                        mk_file("b.http", "/ws/.floatsuite/requests/b.http"),
+                    ],
+                },
+            ],
+        }];
+        let global_tree = vec![FileTreeNode {
+            name: ".floatsuite".to_owned(),
+            path: PathBuf::from("/home/.floatsuite"),
+            is_dir: true,
+            is_http_file: false,
+            is_symlink: false,
+            children: vec![mk_file("ai.toml", "/home/.floatsuite/ai.toml")],
+        }];
+        let file_tree = vec![mk_file("README.md", "/ws/README.md")];
+        let ws_fs = Some(Path::new("/ws/.floatsuite"));
+        let global_root = Path::new("/home/.floatsuite");
+
+        let req_path = Path::new("/ws/.floatsuite/requests");
+        let (root, indices) = find_node_path_in_all_trees(
+            &fs_tree,
+            &global_tree,
+            &file_tree,
+            ws_fs,
+            global_root,
+            req_path,
+        )
+        .expect("should resolve requests dir");
+        assert!(matches!(root, TreeRootKind::Floatsuite));
+        assert_eq!(indices, vec![0, 1]);
+
+        let targets = vec![
+            CachedPinnedTarget::TreePath { root, indices },
+            CachedPinnedTarget::Fallback(mk_file("missing.http", "/ws/missing.http")),
+        ];
+        let resolved = resolve_cached_pinned_node(
+            &targets[0],
+            req_path,
+            &fs_tree,
+            &global_tree,
+            &file_tree,
+            ws_fs,
+            global_root,
+        )
+        .expect("should resolve via cached index path");
+        assert_eq!(resolved.path, req_path);
+
+        let mut expanded = BTreeSet::new();
+        assert_eq!(
+            count_visible_cached_pinned(&targets, &fs_tree, &global_tree, &file_tree, &expanded),
+            2
+        );
+        expanded.insert(req_path.to_path_buf());
+        assert_eq!(
+            count_visible_cached_pinned(&targets, &fs_tree, &global_tree, &file_tree, &expanded),
+            4
         );
     }
 }

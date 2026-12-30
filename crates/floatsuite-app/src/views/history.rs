@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use cpui::{Align, IconName, TableColumn, Theme, Tone, Ui};
+use floatsuite_core::storage::HistorySummary;
 use floatsuite_plugin::{ActionTarget, ResolvedPluginMenuAction};
 
 use crate::state::{FloatSuiteApp, PayloadViewMode, format_history_url};
@@ -22,6 +23,54 @@ use crate::views::{
 
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
 const NOTE_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
+
+type HistoryRowsFingerprint = (usize, usize, Option<i64>, Option<i64>, Option<i64>);
+type HistorySelectedIdsFingerprint = (usize, Option<i64>, Option<i64>, u64);
+
+#[derive(Default)]
+struct HistorySelectedRowsCache {
+    valid: bool,
+    rows_fp: HistoryRowsFingerprint,
+    sel_fp: HistorySelectedIdsFingerprint,
+    selected_rows: BTreeSet<usize>,
+}
+
+fn history_rows_fingerprint(rows: &[HistorySummary]) -> HistoryRowsFingerprint {
+    let len = rows.len();
+    (
+        rows.as_ptr() as usize,
+        len,
+        rows.first().map(|r| r.id),
+        rows.get(len / 2).map(|r| r.id),
+        rows.last().map(|r| r.id),
+    )
+}
+
+fn history_selected_ids_fingerprint(
+    selected_ids: &BTreeSet<i64>,
+) -> HistorySelectedIdsFingerprint {
+    let len = selected_ids.len();
+    let first = selected_ids.first().copied();
+    let last = selected_ids.last().copied();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (len as u64);
+    let mix = |acc: &mut u64, v: i64| {
+        *acc ^= v as u64;
+        *acc = acc.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    if len <= 64 {
+        for &id in selected_ids {
+            mix(&mut h, id);
+        }
+    } else {
+        for &id in selected_ids.iter().take(4) {
+            mix(&mut h, id);
+        }
+        for &id in selected_ids.iter().rev().take(4) {
+            mix(&mut h, id);
+        }
+    }
+    (len, first, last, h)
+}
 
 const METHOD_OPTIONS: [(&str, &str); 8] = [
     ("ALL", "全部方法"),
@@ -268,12 +317,28 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         .history
                         .selected_id
                         .and_then(|id| app.history.row_index_for_id(id));
-                    let mut selected_rows: BTreeSet<usize> = app
-                        .history
-                        .selected_ids
-                        .iter()
-                        .filter_map(|&id| app.history.row_index_for_id(id))
-                        .collect();
+                    let rows_fp = history_rows_fingerprint(&app.history.rows);
+                    let mut sel_fp = history_selected_ids_fingerprint(&app.history.selected_ids);
+                    let mut selected_rows = ui.local_mut(
+                        "history_selected_rows_cache",
+                        HistorySelectedRowsCache::default,
+                        |cache| {
+                            let hit =
+                                cache.valid && cache.rows_fp == rows_fp && cache.sel_fp == sel_fp;
+                            cache.valid = false;
+                            let mut set = std::mem::take(&mut cache.selected_rows);
+                            if !hit {
+                                set.clear();
+                                set.extend(
+                                    app.history
+                                        .selected_ids
+                                        .iter()
+                                        .filter_map(|&id| app.history.row_index_for_id(id)),
+                                );
+                            }
+                            set
+                        },
+                    );
                     let selected_ids_ref = &app.history.selected_ids;
 
                     let rows_ref = &app.history.rows;
@@ -364,12 +429,23 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             .iter()
                             .filter_map(|&idx| app.history.rows.get(idx).map(|r| r.id))
                             .collect();
+                        sel_fp = history_selected_ids_fingerprint(&app.history.selected_ids);
                         if let Some(idx) = selected_row
                             && let Some(summary) = app.history.rows.get(idx)
                         {
                             action = Some(HistoryAction::SelectRow(summary.id));
                         }
                     }
+                    ui.local_mut(
+                        "history_selected_rows_cache",
+                        HistorySelectedRowsCache::default,
+                        |cache| {
+                            cache.rows_fp = rows_fp;
+                            cache.sel_fp = sel_fp;
+                            cache.selected_rows = selected_rows;
+                            cache.valid = true;
+                        },
+                    );
                 }
             })
             .second(|ui| {
@@ -542,18 +618,18 @@ fn render_row_context_menu(
     action: &mut Option<HistoryAction>,
     menu_open: &mut bool,
 ) {
-    let delete_targets: Vec<i64> = if selected_ids.len() > 1 && selected_ids.contains(&row_id) {
-        selected_ids.iter().copied().collect()
-    } else {
-        vec![row_id]
-    };
-    let delete_label = if delete_targets.len() > 1 {
-        format!("删除 ({} 条)", delete_targets.len())
-    } else {
-        "删除".to_owned()
-    };
     ui.context_menu(resp).children(|ui| {
         *menu_open = true;
+        let delete_targets: Vec<i64> = if selected_ids.len() > 1 && selected_ids.contains(&row_id) {
+            selected_ids.iter().copied().collect()
+        } else {
+            vec![row_id]
+        };
+        let delete_label = if delete_targets.len() > 1 {
+            format!("删除 ({} 条)", delete_targets.len())
+        } else {
+            "删除".to_owned()
+        };
         render_history_packet_actions(ui, row_id, &delete_targets, downstreams, action);
         if let Some(inv) = show_plugin_menu_items(ui, ActionTarget::History, plugin_actions, false, true)
         {
@@ -1033,5 +1109,30 @@ fn status_color(code: u16, t: &Theme) -> cpui::Color {
         t.danger
     } else {
         t.muted_foreground
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selected_ids_fingerprint_tracks_small_and_large_mutations() {
+        let mut small = BTreeSet::from([1_i64, 2, 3]);
+        let fp1 = history_selected_ids_fingerprint(&small);
+        assert_eq!(fp1, history_selected_ids_fingerprint(&small));
+
+        // Same len, same first/last, middle element replaced (<= 64 exact hash).
+        small.remove(&2);
+        small.insert(20);
+        let fp2 = history_selected_ids_fingerprint(&small);
+        assert_ne!(fp1, fp2);
+
+        // Large selection (> 64): O(1) bounded sample detects add/remove.
+        let mut large: BTreeSet<i64> = (1..=200).collect();
+        let fp_large1 = history_selected_ids_fingerprint(&large);
+        large.remove(&100);
+        let fp_large2 = history_selected_ids_fingerprint(&large);
+        assert_ne!(fp_large1, fp_large2);
     }
 }

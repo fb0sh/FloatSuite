@@ -361,11 +361,12 @@ fn render_host_slot(
         "proxy.ca_export" => {
             ui.row()
                 .w_fill()
+                .min_w(0)
                 .items_center()
                 .justify_between()
                 .gap(12)
                 .children(|ui| {
-                    ui.column().gap(2).w_fill().children(|ui| {
+                    ui.column().gap(2).w_fill().min_w(0).children(|ui| {
                         ui.text("Root CA 证书").text_sm();
                         ui.text(format_args!("{}", snap.ca_cert_path))
                             .text_size(11.0)
@@ -388,11 +389,12 @@ fn render_host_slot(
         "workbench.appearance" => {
             ui.row()
                 .w_fill()
+                .min_w(0)
                 .items_center()
                 .justify_between()
                 .gap(12)
                 .children(|ui| {
-                    ui.column().gap(2).children(|ui| {
+                    ui.column().gap(2).w_fill().min_w(0).children(|ui| {
                         ui.text("界面外观").text_sm();
                         ui.text("在 Winc 浅色与深色浮岛主题之间切换（即时生效）")
                             .text_size(11.5)
@@ -460,14 +462,15 @@ fn render_host_slot(
 
             ui.column().w_fill().gap(14).children(|ui| {
                 // 1) System GUI browsers (reuse installed Chrome / Edge / Brave / Chromium)
-                ui.column().w_fill().gap(8).children(|ui| {
+                ui.column().w_fill().min_w(0).gap(8).children(|ui| {
                     ui.row()
                         .w_fill()
+                        .min_w(0)
                         .items_center()
                         .justify_between()
                         .gap(8)
                         .children(|ui| {
-                            ui.column().gap(2).children(|ui| {
+                            ui.column().gap(2).w_fill().min_w(0).children(|ui| {
                                 ui.text("有界面代理浏览器（复用本机）").text_sm();
                                 ui.text("以独立临时配置启动本机浏览器，自动挂载 FloatSuite 代理并忽略证书错误")
                                     .text_size(11.5)
@@ -549,9 +552,10 @@ fn render_host_slot(
                 ui.separator();
 
                 // 2) Moli headless engine (on-demand download, NOT bundled by default)
-                ui.column().w_fill().gap(8).children(|ui| {
+                ui.column().w_fill().min_w(0).gap(8).children(|ui| {
                     ui.row()
                         .w_fill()
+                        .min_w(0)
                         .items_center()
                         .justify_between()
                         .gap(8)
@@ -2053,5 +2057,66 @@ pub fn apply_theme_mode(app: &mut FloatSuiteApp, mode: ThemeMode, ui: &mut Ui<'_
     if app.theme_mode != mode {
         app.theme_mode = mode;
         ui.set_theme(build_theme(mode));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cpui_test::{Harness, Role, Setup};
+
+    #[test]
+    fn settings_rows_keep_right_controls_within_800px_viewport() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+        let mut h = Harness::with(Setup::new().size(800, 720), app);
+
+        // 1) Workbench / Appearance
+        h.app.open_settings_tab(SettingsSection::Workbench);
+        h.frame();
+        h.frame();
+        let dark_rect = h
+            .find(Role::RadioButton, "深色")
+            .or_else(|| h.find(Role::Button, "深色"))
+            .expect("appearance dark toggle should render")
+            .rect();
+        assert!(
+            dark_rect.x + dark_rect.w <= 800.5,
+            "workbench.appearance toggle overflowed 800px viewport: {dark_rect:?}"
+        );
+
+        // 2) Browser engines
+        h.app.open_settings_tab(SettingsSection::Browser);
+        h.frame();
+        h.frame();
+        let rescan_rect = h
+            .find(Role::Button, "重新扫描本机浏览器")
+            .expect("rescan button should render")
+            .rect();
+        let launch_rect = h
+            .find(Role::Button, "立即打开默认代理浏览器")
+            .expect("launch button should render")
+            .rect();
+        assert!(
+            rescan_rect.x + rescan_rect.w <= 800.5,
+            "browser.engines rescan button overflowed 800px viewport: {rescan_rect:?}"
+        );
+        assert!(
+            launch_rect.x + launch_rect.w <= 800.5,
+            "browser.engines launch button overflowed 800px viewport: {launch_rect:?}"
+        );
+
+        // 3) Proxy CA export
+        h.app.open_settings_tab(SettingsSection::Proxy);
+        h.frame();
+        h.frame();
+        let ca_rect = h
+            .find(Role::Button, "设置页导出 CA 证书")
+            .expect("CA export button should render")
+            .rect();
+        assert!(
+            ca_rect.x + ca_rect.w <= 800.5,
+            "proxy.ca_export button overflowed 800px viewport: {ca_rect:?}"
+        );
     }
 }

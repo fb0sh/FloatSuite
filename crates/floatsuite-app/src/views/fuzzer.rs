@@ -1,7 +1,9 @@
 //! Two-stage full-width Fuzzer / Intruder view (`配置` ↔ `结果`, Caido Automate style)
 //! rendered inside a `.http` request tab when `RepeaterMode::Fuzzer` is active.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use cpui::{Align, FileDialog, IconName, TableColumn, Tone, Ui};
 use floatsuite_core::fuzzer::{
@@ -647,6 +649,7 @@ pub fn show_repeater_fuzzer_view(
                     .min_rest(min_pane)
                     .first(|ui| {
                         ui.column().fill().min_w(0).bg(t.background).children(|ui| {
+                            let left_hdr_w = ui.available_width();
                             ui.flow()
                                 .w_fill()
                                 .min_w(0)
@@ -736,7 +739,9 @@ pub fn show_repeater_fuzzer_view(
                                         edited = true;
                                     }
 
-                                    ui.spacer();
+                                    if left_hdr_w >= 430.0 {
+                                        ui.spacer();
+                                    }
                                     with_toolbar_controls(ui, |ui| {
                                         if ui
                                             .checkbox(&mut rep.auto_content_length, "Auto CL")
@@ -916,9 +921,12 @@ pub fn show_repeater_fuzzer_view(
                                             if let Some(set) =
                                                 rep.fuzz.payload_sets.get_mut(set_idx)
                                             {
-                                                ui.row()
+                                                let src_row_w = ui.available_width();
+                                                ui.flow()
                                                     .w_fill()
-                                                    .gap(10)
+                                                    .min_w(0)
+                                                    .gap_x(10)
+                                                    .gap_y(6)
                                                     .items_center()
                                                     .children(|ui| {
                                                         ui.text("载荷来源")
@@ -943,7 +951,9 @@ pub fn show_repeater_fuzzer_view(
                                                             .muted()
                                                             .tabular_nums(true);
                                                         }
-                                                        ui.spacer();
+                                                        if src_row_w >= 360.0 {
+                                                            ui.spacer();
+                                                        }
                                                         if set.kind == PayloadSourceKind::List
                                                             && !set.list_text.is_empty()
                                                             && ui
@@ -1125,19 +1135,47 @@ pub fn show_repeater_fuzzer_view(
                                                                         PayloadSourceKind::List;
                                                                 }
                                                             });
-                                                        let preview_items = set.builtin.payloads();
-                                                        let preview_text: String = preview_items
-                                                            .iter()
-                                                            .take(10)
-                                                            .map(|s| {
-                                                                if s.is_empty() {
-                                                                    "(空串)"
-                                                                } else {
-                                                                    s.as_str()
+                                                        let preset = set.builtin;
+                                                        let (preview_count, preview_text): (
+                                                            usize,
+                                                            Arc<String>,
+                                                        ) = ui.local_mut(
+                                                            ("fuzz_builtin_preview", set_idx),
+                                                            || {
+                                                                (
+                                                                    None::<BuiltInPreset>,
+                                                                    0usize,
+                                                                    Arc::new(String::new()),
+                                                                )
+                                                            },
+                                                            |cache| {
+                                                                if cache.0 != Some(preset) {
+                                                                    let preview_items =
+                                                                        preset.payloads();
+                                                                    let mut joined = String::new();
+                                                                    for (i, s) in preview_items
+                                                                        .iter()
+                                                                        .take(10)
+                                                                        .enumerate()
+                                                                    {
+                                                                        if i > 0 {
+                                                                            joined.push('\n');
+                                                                        }
+                                                                        if s.is_empty() {
+                                                                            joined.push_str(
+                                                                                "(空串)",
+                                                                            );
+                                                                        } else {
+                                                                            joined.push_str(s);
+                                                                        }
+                                                                    }
+                                                                    cache.0 = Some(preset);
+                                                                    cache.1 = preview_items.len();
+                                                                    cache.2 = Arc::new(joined);
                                                                 }
-                                                            })
-                                                            .collect::<Vec<_>>()
-                                                            .join("\n");
+                                                                (cache.1, Arc::clone(&cache.2))
+                                                            },
+                                                        );
                                                         ui.column()
                                                             .w_fill()
                                                             .p(10)
@@ -1147,8 +1185,7 @@ pub fn show_repeater_fuzzer_view(
                                                             .border(1.0, t.border)
                                                             .children(|ui| {
                                                                 ui.text(format_args!(
-                                                                    "预设预览（共 {} 条）",
-                                                                    preview_items.len()
+                                                                    "预设预览（共 {preview_count} 条）"
                                                                 ))
                                                                 .text_size(11.0)
                                                                 .muted();
@@ -1751,16 +1788,17 @@ pub fn show_repeater_fuzzer_view(
                                                 item,
                                                 baseline_len,
                                             );
-                                            let payload_str = if item.payloads.len() == 1 {
-                                                item.payloads[0].clone()
-                                            } else {
-                                                item.payloads.join(" | ")
-                                            };
+                                            let payload_str: Cow<'_, str> =
+                                                match item.payloads.as_slice() {
+                                                    [] => Cow::Borrowed(""),
+                                                    [single] => Cow::Borrowed(single.as_str()),
+                                                    many => Cow::Owned(many.join(" | ")),
+                                                };
                                             row.text(format_args!("{}", item.index + 1))
                                                 .tabular_nums(true)
                                                 .muted();
                                             row.cell(|ui| {
-                                                ui.text(payload_str.as_str()).mono().truncate();
+                                                ui.text(payload_str.as_ref()).mono().truncate();
                                                 ui.context_menu(&row_resp).children(|ui| {
                                                     dropdown_open = true;
                                                     if ui
@@ -1790,7 +1828,7 @@ pub fn show_repeater_fuzzer_view(
                                                         .clicked()
                                                     {
                                                         action = Some(FuzzViewAction::CopyText(
-                                                            payload_str.clone(),
+                                                            payload_str.as_ref().to_owned(),
                                                             "已复制 Payload",
                                                         ));
                                                     }

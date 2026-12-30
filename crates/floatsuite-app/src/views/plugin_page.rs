@@ -294,6 +294,23 @@ struct CachedTableOrder {
     key: Option<TableOrderCacheKey>,
     /// `(orig_idx, dup_occ)` in display order.
     entries: Arc<Vec<(usize, usize)>>,
+    max_row_actions: usize,
+    has_rich_cells: bool,
+}
+
+fn format_usize_stack(mut n: usize, buf: &mut [u8; 20]) -> &str {
+    let mut pos = buf.len();
+    if n == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        while n > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+    }
+    std::str::from_utf8(&buf[pos..]).unwrap_or("")
 }
 
 #[derive(Debug, Default)]
@@ -1087,6 +1104,7 @@ fn show_default_plugin_overview(
             // Metadata card
             ui.column()
                 .w_fill()
+                .min_w(0)
                 .p(14)
                 .gap(8)
                 .rounded(10)
@@ -1094,18 +1112,49 @@ fn show_default_plugin_overview(
                 .border(1, t.border)
                 .children(|ui| {
                     ui.text("运行契约").text_size(13.0);
-                    ui.row().w_fill().justify_between().children(|ui| {
-                        ui.text("插件 ID").text_size(12.0).muted();
-                        ui.text(format_args!("{}", info.manifest.id))
-                            .text_size(12.0)
-                            .mono();
-                    });
-                    ui.row().w_fill().justify_between().children(|ui| {
-                        ui.text("生效域名 (scopes)").text_size(12.0).muted();
-                        ui.text(format_args!("{scope_text}"))
-                            .text_size(12.0)
-                            .mono();
-                    });
+                    ui.row()
+                        .w_fill()
+                        .min_w(0)
+                        .gap(12)
+                        .justify_between()
+                        .children(|ui| {
+                            ui.text("插件 ID").text_size(12.0).muted();
+                            ui.row()
+                                .w_fill()
+                                .min_w(0)
+                                .overflow_hidden()
+                                .justify_end()
+                                .children(|ui| {
+                                    ui.text(format_args!("{}", info.manifest.id))
+                                        .w_fill()
+                                        .text_size(12.0)
+                                        .mono()
+                                        .text_align(cpui::Align::End)
+                                        .truncate();
+                                });
+                        });
+                    ui.row()
+                        .w_fill()
+                        .min_w(0)
+                        .gap(12)
+                        .justify_between()
+                        .children(|ui| {
+                            ui.text("生效域名 (scopes)").text_size(12.0).muted();
+                            ui.row()
+                                .w_fill()
+                                .min_w(0)
+                                .overflow_hidden()
+                                .justify_end()
+                                .children(|ui| {
+                                    ui.text(format_args!("{scope_text}"))
+                                        .w_fill()
+                                        .text_size(12.0)
+                                        .mono()
+                                        .text_align(cpui::Align::End)
+                                        .truncate()
+                                        .tooltip(scope_text.as_str());
+                                });
+                        });
                     let mut hooks = Vec::new();
                     if info.has_request_hook {
                         hooks.push("onRequest");
@@ -1116,16 +1165,31 @@ fn show_default_plugin_overview(
                     if info.has_action_hook {
                         hooks.push("onAction");
                     }
-                    ui.row().w_fill().justify_between().children(|ui| {
-                        ui.text("已导出钩子").text_size(12.0).muted();
-                        ui.text(if hooks.is_empty() {
-                            "无".to_owned()
-                        } else {
-                            hooks.join(" · ")
-                        })
-                        .text_size(12.0)
-                        .mono();
-                    });
+                    ui.row()
+                        .w_fill()
+                        .min_w(0)
+                        .gap(12)
+                        .justify_between()
+                        .children(|ui| {
+                            ui.text("已导出钩子").text_size(12.0).muted();
+                            ui.row()
+                                .w_fill()
+                                .min_w(0)
+                                .overflow_hidden()
+                                .justify_end()
+                                .children(|ui| {
+                                    ui.text(if hooks.is_empty() {
+                                        "无".to_owned()
+                                    } else {
+                                        hooks.join(" · ")
+                                    })
+                                    .w_fill()
+                                    .text_size(12.0)
+                                    .mono()
+                                    .text_align(cpui::Align::End)
+                                    .truncate();
+                                });
+                        });
                 });
 
             // Live fs.log card
@@ -3535,7 +3599,7 @@ fn render_node_with_state_key(
                     .cloned()
                     .unwrap_or_default(),
             };
-            let current_sort = page_state.table_sorts.get(tbl_key).cloned();
+            let current_sort_ref = page_state.table_sorts.get(tbl_key);
             let mut next_sort_click: Option<String> = None;
 
             let hdr_bg = if is_dark {
@@ -3543,11 +3607,91 @@ fn render_node_with_state_key(
             } else {
                 Color::hex(0xf4f6fa)
             };
-            let max_row_actions = rows
-                .iter()
-                .map(floatsuite_plugin::PluginUiTableRow::action_count)
-                .max()
-                .unwrap_or(0);
+            let visible_count = rows.len().min(MAX_PLUGIN_TABLE_ROWS);
+            let (order, max_row_actions, has_rich_cells): (Arc<Vec<(usize, usize)>>, usize, bool) =
+                ui.local_mut(
+                    ("ptbl_order", plugin_id, path_hash),
+                    CachedTableOrder::default,
+                    |cache| {
+                        let hit = cache.key.as_ref().is_some_and(|(seq, len, sort)| {
+                            *seq == page_state.page_render_seq
+                                && *len == rows.len()
+                                && sort.as_ref().map(|(c, a)| (c.as_str(), *a))
+                                    == current_sort_ref.map(|(c, a)| (c.as_str(), *a))
+                        });
+                        if !hit {
+                            let sorted_indices: Vec<usize> =
+                                if let Some((sort_col, asc)) = current_sort_ref {
+                                    // Schwartzian transform: extract each row's sort key once (O(N))
+                                    // instead of allocating plain_text + to_lowercase per comparison.
+                                    let mut keyed: Vec<(usize, Option<f64>, String)> =
+                                        (0..visible_count)
+                                            .map(|idx| {
+                                                let raw = rows[idx]
+                                                    .cells
+                                                    .get(sort_col)
+                                                    .map(PluginUiCellValue::plain_text)
+                                                    .unwrap_or_default();
+                                                let num = raw.trim().parse::<f64>().ok();
+                                                let lower = raw.to_lowercase();
+                                                (idx, num, lower)
+                                            })
+                                            .collect();
+                                    keyed.sort_by(|a, b| {
+                                        let cmp = match (a.1, b.1) {
+                                            (Some(na), Some(nb)) => na.total_cmp(&nb),
+                                            _ => a.2.cmp(&b.2),
+                                        };
+                                        if *asc { cmp } else { cmp.reverse() }
+                                    });
+                                    keyed.into_iter().map(|(idx, _, _)| idx).collect()
+                                } else {
+                                    (0..visible_count).collect()
+                                };
+                            let mut seen: HashMap<Cow<'_, str>, usize> =
+                                HashMap::with_capacity(visible_count);
+                            let built: Vec<(usize, usize)> = sorted_indices
+                                .into_iter()
+                                .map(|orig_idx| {
+                                    let eff_id: Cow<'_, str> = match rows[orig_idx]
+                                        .id
+                                        .as_deref()
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        Some(s) => Cow::Borrowed(s),
+                                        None => Cow::Owned(orig_idx.to_string()),
+                                    };
+                                    let slot = seen.entry(eff_id).or_insert(0);
+                                    let dup_occ = *slot;
+                                    *slot += 1;
+                                    (orig_idx, dup_occ)
+                                })
+                                .collect();
+                            cache.max_row_actions = rows
+                                .iter()
+                                .map(floatsuite_plugin::PluginUiTableRow::action_count)
+                                .max()
+                                .unwrap_or(0);
+                            cache.has_rich_cells = rows.iter().take(visible_count).any(|r| {
+                                r.cells
+                                    .values()
+                                    .any(|c| matches!(c, PluginUiCellValue::Nodes(_)))
+                            });
+                            cache.entries = Arc::new(built);
+                            cache.key = Some((
+                                page_state.page_render_seq,
+                                rows.len(),
+                                current_sort_ref.cloned(),
+                            ));
+                        }
+                        (
+                            Arc::clone(&cache.entries),
+                            cache.max_row_actions,
+                            cache.has_rich_cells,
+                        )
+                    },
+                );
+            let current_sort = current_sort_ref.cloned();
             let has_actions = max_row_actions > 0;
             let has_manual_actions_col = columns
                 .iter()
@@ -3559,70 +3703,6 @@ fn render_node_with_state_key(
             let mut newly_selected: Option<(String, serde_json::Value)> = None;
             let mut newly_double_clicked: Option<serde_json::Value> = None;
             let mut multi_changed: Option<(String, serde_json::Value)> = None;
-
-            let visible_count = rows.len().min(MAX_PLUGIN_TABLE_ROWS);
-            let order_cache_key = Some((
-                page_state.page_render_seq,
-                rows.len(),
-                current_sort.clone(),
-            ));
-            let order: Arc<Vec<(usize, usize)>> = ui.local_mut(
-                ("ptbl_order", plugin_id, path_hash),
-                CachedTableOrder::default,
-                |cache| {
-                    if cache.key != order_cache_key {
-                        let sorted_indices: Vec<usize> =
-                            if let Some((ref sort_col, asc)) = current_sort {
-                                // Schwartzian transform: extract each row's sort key once (O(N))
-                                // instead of allocating plain_text + to_lowercase per comparison.
-                                let mut keyed: Vec<(usize, Option<f64>, String)> = (0..visible_count)
-                                    .map(|idx| {
-                                        let raw = rows[idx]
-                                            .cells
-                                            .get(sort_col)
-                                            .map(PluginUiCellValue::plain_text)
-                                            .unwrap_or_default();
-                                        let num = raw.trim().parse::<f64>().ok();
-                                        let lower = raw.to_lowercase();
-                                        (idx, num, lower)
-                                    })
-                                    .collect();
-                                keyed.sort_by(|a, b| {
-                                    let cmp = match (a.1, b.1) {
-                                        (Some(na), Some(nb)) => na.total_cmp(&nb),
-                                        _ => a.2.cmp(&b.2),
-                                    };
-                                    if asc { cmp } else { cmp.reverse() }
-                                });
-                                keyed.into_iter().map(|(idx, _, _)| idx).collect()
-                            } else {
-                                (0..visible_count).collect()
-                            };
-                        let mut seen: HashMap<Cow<'_, str>, usize> =
-                            HashMap::with_capacity(visible_count);
-                        let built: Vec<(usize, usize)> = sorted_indices
-                            .into_iter()
-                            .map(|orig_idx| {
-                                let eff_id: Cow<'_, str> = match rows[orig_idx]
-                                    .id
-                                    .as_deref()
-                                    .filter(|s| !s.is_empty())
-                                {
-                                    Some(s) => Cow::Borrowed(s),
-                                    None => Cow::Owned(orig_idx.to_string()),
-                                };
-                                let slot = seen.entry(eff_id).or_insert(0);
-                                let dup_occ = *slot;
-                                *slot += 1;
-                                (orig_idx, dup_occ)
-                            })
-                            .collect();
-                        cache.entries = Arc::new(built);
-                        cache.key = order_cache_key;
-                    }
-                    Arc::clone(&cache.entries)
-                },
-            );
 
             let row_py = if *compact { 4.0 } else { 7.0 };
 
@@ -3652,14 +3732,16 @@ fn render_node_with_state_key(
                         .children(|ui| {
                             if is_multi {
                                 let all_selected = visible_count > 0
+                                    && active_multi.len() >= visible_count
                                     && (0..visible_count).all(|idx| {
-                                        let rid = rows[idx]
-                                            .id
-                                            .as_deref()
-                                            .filter(|s| !s.is_empty())
-                                            .map(str::to_owned)
-                                            .unwrap_or_else(|| idx.to_string());
-                                        active_multi.contains(&rid)
+                                        match rows[idx].id.as_deref().filter(|s| !s.is_empty()) {
+                                            Some(rid) => active_multi.contains(rid),
+                                            None => {
+                                                let mut buf = [0u8; 20];
+                                                active_multi
+                                                    .contains(format_usize_stack(idx, &mut buf))
+                                            }
+                                        }
                                     });
                                 let mut checked = all_selected;
                                 ui.row().w(22).items_center().children(|ui| {
@@ -4165,11 +4247,6 @@ fn render_node_with_state_key(
                             };
 
                         if let Some(mh) = *max_height {
-                            let has_rich_cells = rows.iter().take(visible_count).any(|r| {
-                                r.cells
-                                    .values()
-                                    .any(|c| matches!(c, PluginUiCellValue::Nodes(_)))
-                            });
                             let est_row_h = match (*compact, has_rich_cells) {
                                 (true, false) => 30.0,
                                 (true, true) => 34.0,
@@ -7625,4 +7702,17 @@ fn render_plugin_bar_chart_node(
                 });
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_usize_stack_matches_to_string_for_boundary_values() {
+        let mut buf = [0u8; 20];
+        for n in [0usize, 1, 9, 10, 42, 999_999, usize::MAX] {
+            assert_eq!(format_usize_stack(n, &mut buf), n.to_string());
+        }
+    }
 }

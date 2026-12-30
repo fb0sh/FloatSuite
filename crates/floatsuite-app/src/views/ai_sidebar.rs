@@ -282,6 +282,7 @@ fn show_live_streaming_wave(
     tokens_per_sec: Option<u32>,
     tps_calibrated: bool,
     thinking_line: Option<&str>,
+    surface_bg: Color,
     is_dark: bool,
 ) -> bool {
     let t = ui.theme();
@@ -317,7 +318,7 @@ fn show_live_streaming_wave(
     let mut measured_target: Option<f32> = None;
     let mut ticker_clicked = false;
     let text_col = t.muted_foreground.alpha(if is_dark { 0.68 } else { 0.74 });
-    let bg_col = t.background;
+    let bg_col = surface_bg;
 
     ui.row()
         .w_fill()
@@ -371,9 +372,11 @@ fn show_live_streaming_wave(
             }
 
             if let Some(think_text) = thinking_line {
-                ui.text("·")
-                    .text_size(11.5)
-                    .text_color(t.muted_foreground.alpha(0.50));
+                if tokens_per_sec.is_some() {
+                    ui.text("·")
+                        .text_size(11.5)
+                        .text_color(t.muted_foreground.alpha(0.50));
+                }
                 let think_owned = think_text.to_owned();
                 let resp = ui
                     .canvas(Sizing::Grow(1.0), Sizing::Fixed(18.0))
@@ -1613,6 +1616,7 @@ fn show_ai_surface(
                                                 live_tps,
                                                 live_tps_calibrated,
                                                 live_think.as_deref(),
+                                                surface_bg,
                                                 is_dark,
                                             ) && !msg.reasoning.trim().is_empty()
                                             {
@@ -3902,13 +3906,18 @@ fn show_model_picker_popover(
 
         // Compact models.dev summary tucked cleanly inside the model popover
         if let Some(info) = model_info {
-            ui.column().w_fill().px(4).gap(3).children(|ui| {
-                ui.row().w_fill().gap(4).items_center().children(|ui| {
-                    ui.text(format_args!("{} · {}", info.provider, info.name))
-                        .text_size(11.0)
-                        .muted()
-                        .truncate();
-                    ui.spacer();
+            ui.column().w_fill().min_w(0).px(4).gap(3).children(|ui| {
+                ui.row().w_fill().min_w(0).gap(4).items_center().children(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .min_w(0)
+                        .overflow_hidden()
+                        .children(|ui| {
+                            ui.text(format_args!("{} · {}", info.provider, info.name))
+                                .text_size(11.0)
+                                .muted()
+                                .truncate();
+                        });
                     with_chrome_icons(ui, |ui| {
                         if ui
                             .button("刷新模型参数")
@@ -6196,5 +6205,51 @@ fn get_or_collect_mention_candidates_cached(
         },
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cpui::App;
+    use cpui_test::{Harness, Role, Setup};
+
+    struct WaveTestApp {
+        tps: Option<u32>,
+    }
+
+    impl App for WaveTestApp {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let is_dark = ui.theme().is_dark();
+            let surface_bg = sidebar_bg(is_dark);
+            ui.column().fill().bg(surface_bg).children(|ui| {
+                show_live_streaming_wave(
+                    ui,
+                    1,
+                    self.tps,
+                    true,
+                    Some("正在分析请求头结构"),
+                    surface_bg,
+                    is_dark,
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn live_streaming_wave_omits_middot_without_tps_and_shows_with_tps() {
+        let mut h = Harness::with(Setup::new().size(420, 80), WaveTestApp { tps: None });
+        h.frame();
+        assert!(
+            h.find(Role::Label, "·").is_none(),
+            "thinking ticker should not render an orphaned middot when tokens_per_sec is None"
+        );
+        h.app.tps = Some(48);
+        h.frame();
+        assert!(
+            h.find(Role::Label, "·").is_some(),
+            "thinking ticker should render middot separator when tokens_per_sec is Some"
+        );
+    }
+}
+
 
 
