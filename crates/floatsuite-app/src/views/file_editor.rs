@@ -203,6 +203,11 @@ pub struct EditorCanvasOutcome {
     pub dirty_changed: Option<bool>,
     pub edited: bool,
     pub focused: bool,
+    /// Exact window-space rect of the caret (`(x, y, 1.5, line_h)`) when visible in the viewport,
+    /// used by floating VS Code / Winc-style inline completion overlays.
+    pub caret_screen_rect: Option<Rect>,
+    /// Window-space rect of the editor canvas viewport.
+    pub canvas_rect: Rect,
     pub save_clicked: bool,
     pub send_to_repeater_clicked: bool,
     pub ai_action: Option<AiContextAction>,
@@ -583,6 +588,7 @@ pub(crate) fn show_http_pane_canvas_with_menu(
         read_only,
         true,
         false,
+        None,
         copy_all_label,
         send_to_repeater_label,
         plugin_target,
@@ -596,14 +602,15 @@ pub(crate) fn show_http_pane_canvas_with_menu(
 }
 
 /// Renders an embedded Winc JavaScript code canvas (line numbers, JS syntax highlighting,
-/// selection, auto-indent, undo/redo, bracket matching, and right-click context menu) backed
-/// by `text` and `editor` (whose virtual `path` should end in `.js`).
+/// selection, auto-indent, undo/redo, bracket matching, optional inline ghost completion text,
+/// and right-click context menu) backed by `text` and `editor` (whose virtual `path` should end in `.js`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn show_js_pane_canvas_with_menu(
     editor: &mut FileTabState,
     text: &mut String,
     aria_label: &str,
     read_only: bool,
+    ghost_suffix: Option<&str>,
     plugin_actions: &[ResolvedPluginMenuAction],
     clipboard: &Clipboard,
     ui: &mut Ui<'_>,
@@ -617,6 +624,7 @@ pub(crate) fn show_js_pane_canvas_with_menu(
         read_only,
         false,
         false,
+        ghost_suffix,
         "复制",
         None,
         ActionTarget::Editor,
@@ -652,6 +660,7 @@ pub(crate) fn show_code_canvas(
         false,
         ext_is_http || is_http_req || looks_like_http_response_text(&file.content),
         true,
+        None,
         "复制",
         send_label,
         ActionTarget::Editor,
@@ -670,6 +679,7 @@ fn show_code_canvas_core(
     read_only: bool,
     is_http_message: bool,
     show_save_item: bool,
+    ghost_suffix: Option<&str>,
     copy_all_label: &str,
     send_to_repeater_label: Option<&str>,
     plugin_target: ActionTarget,
@@ -876,6 +886,7 @@ fn show_code_canvas_core(
     );
     let mut measured_metrics: Option<(f32, f32)> = None;
     let mut measured_viewport: (f32, f32) = (0.0, 0.0);
+    let mut measured_caret_local: Option<(f32, f32, f32)> = None;
     let mut canvas_res: Option<cpui::Response> = None;
     let mut find_out = find_bar::FindBarOutcome::default();
     let pointer_now = ui.pointer();
@@ -1228,8 +1239,8 @@ fn show_code_canvas_core(
                 }
                 drop(span_cache);
 
-                // 3) Caret & IME preedit on active line (editable mode only)
-                if focused && !read_only {
+                // 3) Caret, inline ghost completion preview & IME preedit on active line (editable mode only)
+                if !read_only {
                     let cy = TOP_PAD + (cursor_line_idx as f32) * line_h - scroll_y;
                     if cy + line_h > 0.0 && cy < h {
                         let (ls, le) = line_byte_bounds(&file.content, line_starts, cursor_line_idx);
@@ -1238,25 +1249,54 @@ fn show_code_canvas_core(
                             + measure_prefix(p, base_font, &file.content[ls..ls + col_bytes])
                             - scroll_x;
                         if cx >= gutter_w - 2.0 && cx <= w {
-                            if !preedit.is_empty() {
-                                let pw = p.measure(base_font, preedit).max(char_w);
-                                let pre_bg = if is_dark {
-                                    Color::hex(0x283040)
+                            measured_caret_local = Some((cx, cy, line_h));
+                            if focused {
+                                if !preedit.is_empty() {
+                                    let pw = p.measure(base_font, preedit).max(char_w);
+                                    let pre_bg = if is_dark {
+                                        Color::hex(0x283040)
+                                    } else {
+                                        Color::hex(0xeef4ff)
+                                    };
+                                    p.rounded(
+                                        Rect::new(cx, cy + 1.0, pw + 4.0, line_h - 2.0),
+                                        3.0,
+                                        pre_bg,
+                                    );
+                                    p.text(
+                                        base_font,
+                                        (cx + 2.0, cy + text_y_off),
+                                        preedit,
+                                        caret_color,
+                                    );
+                                    p.line(
+                                        (cx, cy + line_h - 1.5),
+                                        (cx + pw + 4.0, cy + line_h - 1.5),
+                                        1.5,
+                                        t.accent,
+                                    );
+                                    p.ime_caret(Rect::new(cx + pw + 4.0, cy, 2.0, line_h));
                                 } else {
-                                    Color::hex(0xeef4ff)
-                                };
-                                p.rounded(Rect::new(cx, cy + 1.0, pw + 4.0, line_h - 2.0), 3.0, pre_bg);
-                                p.text(base_font, (cx + 2.0, cy + text_y_off), preedit, caret_color);
-                                p.line(
-                                    (cx, cy + line_h - 1.5),
-                                    (cx + pw + 4.0, cy + line_h - 1.5),
-                                    1.5,
-                                    t.accent,
-                                );
-                                p.ime_caret(Rect::new(cx + pw + 4.0, cy, 2.0, line_h));
-                            } else {
-                                p.rect(Rect::new(cx, cy + 2.0, 1.5, line_h - 4.0), caret_color);
-                                p.ime_caret(Rect::new(cx, cy, 2.0, line_h));
+                                    if let Some(ghost) =
+                                        ghost_suffix.filter(|g| !g.is_empty() && !g.contains('\n'))
+                                        && file.anchor == file.cursor
+                                        && col_bytes == (le - ls)
+                                    {
+                                        let ghost_col = t.muted_foreground.alpha(if is_dark {
+                                            0.50
+                                        } else {
+                                            0.55
+                                        });
+                                        p.text(
+                                            base_font,
+                                            (cx + 1.5, cy + text_y_off),
+                                            ghost,
+                                            ghost_col,
+                                        );
+                                    }
+                                    p.rect(Rect::new(cx, cy + 2.0, 1.5, line_h - 4.0), caret_color);
+                                    p.ime_caret(Rect::new(cx, cy, 2.0, line_h));
+                                }
                             }
                         }
                     }
@@ -2186,10 +2226,14 @@ fn show_code_canvas_core(
         }
     }
 
+    let caret_screen_rect = measured_caret_local
+        .map(|(cx, cy, lh)| Rect::new(rect.x + cx, rect.y + cy, 1.5, lh));
     EditorCanvasOutcome {
         dirty_changed: dirty_update,
         edited,
         focused: res.focused(),
+        caret_screen_rect,
+        canvas_rect: rect,
         save_clicked,
         send_to_repeater_clicked,
         ai_action,

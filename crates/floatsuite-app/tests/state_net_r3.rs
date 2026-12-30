@@ -557,10 +557,16 @@ fn browser_console_split_js_editor_selection_execution_caret_completion_and_devt
     let mut h = Harness::with(Setup::new().size(1280.0, 820.0), app);
     h.frame();
 
-    // 1) Caret-aware V8 autocomplete detects `document.co` at mid-buffer caret & offers `cookie`.
+    // 1) Caret-aware V8 autocomplete detects `document.co` at mid-buffer caret, floats right under
+    //    the caret line like VS Code / Winc (NOT docked at the bottom of the 820px pane!), and offers `cookie`.
+    let cookie_rect = h
+        .find(Role::Button, "补全项 cookie")
+        .expect("caret-aware V8 autocomplete must offer `cookie` at mid-buffer caret")
+        .rect();
     assert!(
-        h.find(Role::Button, "补全项 cookie").is_some(),
-        "caret-aware V8 autocomplete must offer `cookie` at mid-buffer caret"
+        cookie_rect.y < 320.0,
+        "VS Code / Winc completion overlay must float right beneath the caret line (got y={})",
+        cookie_rect.y
     );
     h.click(Role::Button, "补全项 cookie");
     h.frame();

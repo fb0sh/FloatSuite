@@ -1104,12 +1104,14 @@ fn render_devtools_json_node(
     });
 }
 
-/// Renders a single full-row-clickable V8 completion row (`ui.stack` with transparent top button
-/// canvas so clicking anywhere across the row — icon, label, type badge, or whitespace — works).
+/// Renders a single full-row-clickable VS Code / Winc-style V8 completion row (`ui.stack` with
+/// transparent top button canvas so clicking anywhere across the row works), with matched prefix
+/// highlighting and compact kind badge.
 #[allow(clippy::too_many_arguments)]
 fn render_completion_row(
     ui: &mut Ui<'_>,
     item: &CdpCompletionItem,
+    prefix: &str,
     is_sel: bool,
     rs: usize,
     re: usize,
@@ -1127,10 +1129,15 @@ fn render_completion_row(
         CdpCompletionKind::Keyword => ("kw", t.muted_foreground),
         CdpCompletionKind::CommandApi => ("$", t.success),
     };
+    let prefix_match_len = if !prefix.is_empty() && starts_with_ignore_ascii_case(&item.label, prefix) {
+        prefix.len().min(item.label.len())
+    } else {
+        0
+    };
     ui.stack()
         .w_fill()
-        .h(26)
-        .rounded(5)
+        .h(24)
+        .rounded(4)
         .bg(if is_sel {
             sel_bg
         } else {
@@ -1140,18 +1147,42 @@ fn render_completion_row(
         .children(|ui| {
             ui.row()
                 .fill()
-                .px(8)
-                .gap(8)
+                .px(7)
+                .gap(7)
                 .items_center()
                 .children(|ui| {
-                    ui.text(glyph)
-                        .font(FontKind::Mono)
-                        .text_size(11.0)
-                        .text_color(glyph_col);
-                    ui.text(&item.label)
-                        .font(FontKind::Mono)
-                        .text_size(12.0)
-                        .truncate();
+                    ui.row()
+                        .w(15)
+                        .justify_center()
+                        .items_center()
+                        .children(|ui| {
+                            ui.text(glyph)
+                                .font(FontKind::Mono)
+                                .text_size(11.0)
+                                .text_color(glyph_col);
+                        });
+                    if prefix_match_len > 0 && item.label.is_char_boundary(prefix_match_len) {
+                        let head = &item.label[..prefix_match_len];
+                        let tail = &item.label[prefix_match_len..];
+                        ui.row().min_w(0).items_center().children(|ui| {
+                            ui.text(head)
+                                .font(FontKind::Mono)
+                                .text_size(12.0)
+                                .font_semibold()
+                                .text_color(t.accent);
+                            if !tail.is_empty() {
+                                ui.text(tail)
+                                    .font(FontKind::Mono)
+                                    .text_size(12.0)
+                                    .truncate();
+                            }
+                        });
+                    } else {
+                        ui.text(&item.label)
+                            .font(FontKind::Mono)
+                            .text_size(12.0)
+                            .truncate();
+                    }
                     ui.spacer();
                     if !item.detail.is_empty() {
                         ui.text(&item.detail)
@@ -1369,6 +1400,35 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let completions_live = app.browser_console.completion_memo_live;
     let completion_fetching = dispatch_completion_receiver.is_some()
         || app.browser_console.completion_inflight.is_some();
+    let completion_prefix: String = match completion_replace_start {
+        Some(rs) if rs <= completion_replace_end && completion_replace_end <= app.browser_console.js_input.len()
+            && app.browser_console.js_input.is_char_boundary(rs)
+            && app.browser_console.js_input.is_char_boundary(completion_replace_end) =>
+        {
+            app.browser_console.js_input[rs..completion_replace_end].to_owned()
+        }
+        _ => String::new(),
+    };
+    let ghost_completion_suffix: Option<String> = if popup_open {
+        app.browser_console
+            .completion_memo_items
+            .get(selected_completion_idx)
+            .and_then(|item| {
+                if completion_prefix.is_empty() {
+                    Some(item.label.clone())
+                } else {
+                    item.label
+                        .strip_prefix(completion_prefix.as_str())
+                        .filter(|rest| !rest.is_empty())
+                        .map(str::to_owned)
+                }
+            })
+    } else {
+        None
+    };
+    let cached_split_caret = ui.local("bc_split_caret_rect", || Option::<cpui::Rect>::None);
+    let mut split_caret_rect: Option<cpui::Rect> = cached_split_caret;
+    let mut split_canvas_rect = cpui::Rect::default();
 
     if app.browser_console.cached_distinct_sources_rev != app.browser_console.entries_rev {
         let mut seen: Vec<BrowserConsoleSource> = Vec::new();
@@ -2549,6 +2609,7 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                             render_completion_row(
                                                                 ui,
                                                                 item,
+                                                                &completion_prefix,
                                                                 idx == selected_completion_idx,
                                                                 rs,
                                                                 completion_replace_end,
@@ -2780,6 +2841,7 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                                 &mut app.browser_console.js_input,
                                                                 "Browser Console JS 代码编辑器",
                                                                 false,
+                                                                ghost_completion_suffix.as_deref(),
                                                                 &[],
                                                                 &app.clipboard,
                                                                 ui,
@@ -2819,90 +2881,16 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                         },
                                                     );
                                                     editor_focused = ed_out.focused;
+                                                    if ed_out.caret_screen_rect.is_some() {
+                                                        split_caret_rect = ed_out.caret_screen_rect;
+                                                    }
+                                                    split_canvas_rect = ed_out.canvas_rect;
                                                     if let Some(ai_act) = ed_out.ai_action {
                                                         action = Some(
                                                             ConsoleAction::EditorAiAction(ai_act),
                                                         );
                                                     }
                                                 });
-
-                                            // Virtualized full-row-clickable V8 autocomplete panel
-                                            if popup_open
-                                                && let Some(rs) = completion_replace_start
-                                            {
-                                                let visible_rows = completion_count.min(6);
-                                                let list_h = (visible_rows as f32) * 26.0;
-                                                ui.row()
-                                                    .w_fill()
-                                                    .h(1)
-                                                    .bg(divider_color)
-                                                    .children(|_| {});
-                                                ui.column()
-                                                    .w_fill()
-                                                    .min_w(0)
-                                                    .bg(t.background)
-                                                    .px(10)
-                                                    .py(5)
-                                                    .gap(4)
-                                                    .children(|ui| {
-                                                        ui.row()
-                                                            .w_fill()
-                                                            .items_center()
-                                                            .justify_between()
-                                                            .children(|ui| {
-                                                                let badge = if completions_live {
-                                                                    "V8 实时补全"
-                                                                } else if completion_fetching {
-                                                                    "正在读取 V8 属性…"
-                                                                } else {
-                                                                    "DevTools 补全"
-                                                                };
-                                                                ui.text(badge)
-                                                                    .text_size(10.5)
-                                                                    .text_color(
-                                                                        if completions_live {
-                                                                            t.success
-                                                                        } else {
-                                                                            t.muted_foreground
-                                                                        },
-                                                                    );
-                                                                ui.text(
-                                                                    "↑↓ 选择 · Tab 补全 · Esc 关闭",
-                                                                )
-                                                                .text_size(10.0)
-                                                                .muted();
-                                                            });
-
-                                                        let list_resp = ui
-                                                            .list(completion_count)
-                                                            .row_height(26.0)
-                                                            .h(list_h)
-                                                            .show(|ui, idx| {
-                                                                let item = &app
-                                                                    .browser_console
-                                                                    .completion_memo_items[idx];
-                                                                render_completion_row(
-                                                                    ui,
-                                                                    item,
-                                                                    idx == selected_completion_idx,
-                                                                    rs,
-                                                                    completion_replace_end,
-                                                                    &t,
-                                                                    sel_bg,
-                                                                    hover_bg,
-                                                                    fn_color,
-                                                                    obj_color,
-                                                                    &mut action,
-                                                                );
-                                                            });
-                                                        if nav_moved {
-                                                            ui.scroll_to_row(
-                                                                &list_resp,
-                                                                selected_completion_idx,
-                                                            );
-                                                        }
-                                                    });
-                                            }
 
                                             // Left footer: quick snippets & caret/selection status hint
                                             ui.row()
@@ -3000,6 +2988,7 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                                             .pre_request_js,
                                                                         "前置签名脚本编辑器",
                                                                         false,
+                                                                        None,
                                                                         &[],
                                                                         &app.clipboard,
                                                                         ui,
@@ -3711,8 +3700,113 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             }
         });
 
-    // Write back editor focus state at the EXACT same top scope as the read above.
+    // VS Code / Winc floating caret-anchored V8 autocomplete overlay for Split mode!
+    if layout_mode == BrowserConsoleLayoutMode::Split
+        && editor_tab == BrowserConsoleEditorTab::Script
+        && popup_open
+        && let Some(rs) = completion_replace_start
+        && let Some(caret_rect) = split_caret_rect
+    {
+        let (win_w, win_h) = ui.window_size();
+        let eff_w = if win_w > 100.0 { win_w } else { 1280.0 };
+        let eff_h = if win_h > 100.0 { win_h } else { 800.0 };
+        let popup_w = 320.0_f32.min((eff_w - 24.0).max(220.0));
+        let visible_rows = completion_count.min(8);
+        let list_h = (visible_rows as f32) * 24.0;
+        let popup_h = list_h + 34.0;
+        let char_w = app.browser_console.script_editor.last_metrics.0.max(7.2);
+        let prefix_offset = (completion_prefix.chars().count() as f32) * char_w;
+        let min_x = if split_canvas_rect.w > 1.0 {
+            split_canvas_rect.x + 8.0
+        } else {
+            8.0
+        };
+        let popup_x = (caret_rect.x - prefix_offset - 8.0)
+            .clamp(min_x, (eff_w - popup_w - 8.0).max(min_x));
+        let below_y = caret_rect.y + caret_rect.h + 4.0;
+        let popup_y = if below_y + popup_h <= eff_h - 12.0 {
+            below_y
+        } else {
+            (caret_rect.y - popup_h - 4.0).max(8.0)
+        };
+
+        ui.overlay(cpui::Place::At(popup_x, popup_y))
+            .w(popup_w)
+            .bg(t.background)
+            .border(1.0, crate::views::card_border(is_dark))
+            .rounded(8)
+            .shadow(18.0, 4.0, crate::views::card_shadow(is_dark))
+            .p(4)
+            .gap(2)
+            .children(|ui| {
+                let list_resp = ui
+                    .list(completion_count)
+                    .row_height(24.0)
+                    .w(Sizing::FILL)
+                    .h(list_h)
+                    .show(|ui, idx| {
+                        let item = &app.browser_console.completion_memo_items[idx];
+                        render_completion_row(
+                            ui,
+                            item,
+                            &completion_prefix,
+                            idx == selected_completion_idx,
+                            rs,
+                            completion_replace_end,
+                            &t,
+                            sel_bg,
+                            hover_bg,
+                            fn_color,
+                            obj_color,
+                            &mut action,
+                        );
+                    });
+                if nav_moved {
+                    ui.scroll_to_row(&list_resp, selected_completion_idx);
+                }
+                ui.row().w_fill().h(1).bg(row_hairline).children(|_| {});
+                ui.row()
+                    .w_fill()
+                    .min_w(0)
+                    .h(20)
+                    .px(6)
+                    .gap(6)
+                    .items_center()
+                    .justify_between()
+                    .children(|ui| {
+                        let badge = if completions_live {
+                            "V8 实时补全"
+                        } else if completion_fetching {
+                            "读取 V8 属性…"
+                        } else {
+                            "DevTools 补全"
+                        };
+                        ui.text(badge)
+                            .text_size(10.0)
+                            .text_color(if completions_live {
+                                t.success
+                            } else {
+                                t.muted_foreground
+                            })
+                            .truncate();
+                        ui.text(format_args!(
+                            "{}/{} · Tab 补全 · Esc",
+                            selected_completion_idx + 1,
+                            completion_count
+                        ))
+                        .text_size(10.0)
+                        .muted();
+                    });
+            });
+    }
+
+    // Write back editor focus & caret screen rect at the EXACT same top scope as the reads above.
     ui.local_mut("bc_editor_focused", || false, |slot| *slot = editor_focused);
+    ui.local_mut(
+        "bc_split_caret_rect",
+        || Option::<cpui::Rect>::None,
+        |slot| *slot = split_caret_rect,
+    );
 
     if let Some(receiver) = dispatch_completion_receiver {
         app.browser_console_request_completions(receiver);
