@@ -13038,20 +13038,56 @@ fn console_browser_file_opens_interactive_tab_and_repeater_fuzzer_expose_browser
             target_title: "搜索 - Microsoft 必应".to_owned(),
             code_or_summary: "document.cookie".to_owned(),
             result_text: "MUID=".to_owned() + &"A1B2C3D4E5F6".repeat(120),
+            value_type: "string".to_owned(),
             console_logs: Vec::new(),
             dialogs: Vec::new(),
             ok: true,
             elapsed_ms: 12,
         });
+    h.app
+        .browser_console_push_entry(floatsuite_app::BrowserConsoleEntry {
+            id: 0,
+            timestamp_ms: 2,
+            source: floatsuite_app::BrowserConsoleSource::Manual,
+            source_label: "手动".to_owned(),
+            target_title: "搜索 - Microsoft 必应".to_owned(),
+            code_or_summary: "document.title".to_owned(),
+            result_text: "搜索 - Microsoft 必应".to_owned(),
+            value_type: "string".to_owned(),
+            console_logs: Vec::new(),
+            dialogs: Vec::new(),
+            ok: true,
+            elapsed_ms: 4,
+        });
     h.app.open_browser_console_tab();
     h.frame();
     h.frame();
 
-    let copy_rect = h.get(Role::Button, "复制").rect();
+    let copy1_rect = h.get(Role::Button, "复制第 1 条结果").rect();
+    let copy2_rect = h.get(Role::Button, "复制第 2 条结果").rect();
     assert!(
-        copy_rect.x + copy_rect.w <= 1280.0,
-        "console.browser copy button must stay inside window viewport (not blown out by long cookie): {copy_rect:?}"
+        copy1_rect.x + copy1_rect.w <= 1280.0,
+        "console.browser copy button must stay inside window viewport (not blown out by long cookie): {copy1_rect:?}"
     );
+    assert!(
+        copy2_rect.y > copy1_rect.y + 40.0,
+        "console.browser log entries must render at full natural height (never squished to 16px!): row1={copy1_rect:?}, row2={copy2_rect:?}"
+    );
+    // DevTools autocomplete & `clear()` command work smoothly in the REPL prompt.
+    h.app.browser_console.js_input = "doc".to_owned();
+    h.frame();
+    assert!(h.find(Role::Button, "document.cookie").is_some());
+    h.click(Role::Button, "document.cookie");
+    h.frame();
+    assert_eq!(h.app.browser_console.js_input, "document.cookie");
+    h.app.browser_console_eval(
+        "clear()".to_owned(),
+        floatsuite_app::BrowserConsoleSource::Manual,
+        "手动".to_owned(),
+    );
+    h.frame();
+    assert!(h.app.browser_console.entries.is_empty());
+
     let new_tab_rect = h.get(Role::Button, "新建标签页").rect();
     assert!(
         new_tab_rect.x + new_tab_rect.w <= 1280.0,

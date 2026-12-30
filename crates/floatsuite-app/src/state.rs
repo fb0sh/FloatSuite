@@ -3516,8 +3516,13 @@ pub struct BrowserConsoleState {
     pub selected_target_id: Option<String>,
     pub nav_url_input: String,
     pub js_input: String,
+    pub js_draft_backup: String,
     pub js_history: Vec<String>,
     pub js_history_idx: Option<usize>,
+    pub focus_js_input: bool,
+    pub move_caret_to_end: bool,
+    pub auto_scroll_bottom: bool,
+    pub expanded_entries: std::collections::HashSet<u64>,
     pub pre_request_enabled: bool,
     pub pre_request_js: String,
     pub pre_request_expanded: bool,
@@ -3545,8 +3550,13 @@ impl Default for BrowserConsoleState {
             selected_target_id: None,
             nav_url_input: String::new(),
             js_input: String::new(),
+            js_draft_backup: String::new(),
             js_history: Vec::new(),
             js_history_idx: None,
+            focus_js_input: false,
+            move_caret_to_end: false,
+            auto_scroll_bottom: false,
+            expanded_entries: std::collections::HashSet::new(),
             pre_request_enabled: cfg.pre_request_enabled,
             pre_request_js: cfg.pre_request_js,
             pre_request_expanded: false,
@@ -6601,6 +6611,7 @@ impl FloatSuiteApp {
     /// Focuses or creates the singleton `console.browser` interactive CDP Browser Console tab.
     pub fn open_browser_console_tab(&mut self) {
         self.refresh_browser_console_file();
+        self.browser_console.focus_js_input = true;
         if let Some(tab) = self.tabs.iter().find(|t| t.kind == TabKind::BrowserConsole) {
             self.active_tab_id = Some(tab.id);
             return;
@@ -6798,6 +6809,14 @@ impl FloatSuiteApp {
         if trimmed.is_empty() {
             return;
         }
+        if source == crate::backend::BrowserConsoleSource::Manual
+            && matches!(trimmed.as_str(), "clear()" | "clear();" | "clear")
+        {
+            self.browser_console.entries.clear();
+            self.browser_console.expanded_entries.clear();
+            self.browser_console.focus_js_input = true;
+            return;
+        }
         let Some((_cdp, ws_url, target_title)) = self.browser_console_active_ws_and_title() else {
             self.browser_console.last_error = Some(
                 "尚未连接可用浏览器标签页：请先在顶部点击「启动浏览器」或连接 CDP 端口".to_owned(),
@@ -6825,6 +6844,7 @@ impl FloatSuiteApp {
         entry.id = self.browser_console.next_entry_id;
         self.browser_console.next_entry_id = self.browser_console.next_entry_id.saturating_add(1);
         self.browser_console.entries.push(entry);
+        self.browser_console.auto_scroll_bottom = true;
         if self.browser_console.entries.len() > 400 {
             let drain = self.browser_console.entries.len() - 400;
             self.browser_console.entries.drain(0..drain);
@@ -13554,6 +13574,7 @@ impl FloatSuiteApp {
                     target_title,
                     code_or_summary: code,
                     result_text,
+                    value_type: if ok { "string" } else { "error" }.to_owned(),
                     console_logs: Vec::new(),
                     dialogs: Vec::new(),
                     ok,
@@ -20763,6 +20784,11 @@ impl FloatSuiteApp {
                                 target_title,
                                 code_or_summary: code,
                                 result_text,
+                                value_type: if ok {
+                                    eval.value_type
+                                } else {
+                                    "error".to_owned()
+                                },
                                 console_logs,
                                 dialogs,
                                 ok,
@@ -20779,6 +20805,7 @@ impl FloatSuiteApp {
                                 target_title,
                                 code_or_summary: code,
                                 result_text: err,
+                                value_type: "error".to_owned(),
                                 console_logs: Vec::new(),
                                 dialogs: Vec::new(),
                                 ok: false,
@@ -20800,6 +20827,7 @@ impl FloatSuiteApp {
                                 target_title: final_url.clone(),
                                 code_or_summary: format!("goto({url})"),
                                 result_text: format!("已跳转 → {final_url}"),
+                                value_type: "info".to_owned(),
                                 console_logs: Vec::new(),
                                 dialogs: Vec::new(),
                                 ok: true,

@@ -793,6 +793,51 @@ fn format_cdp_remote_object(obj: &JsonValue) -> String {
         }
         return v.to_string();
     }
+    if let Some(preview) = obj.get("preview")
+        && let Some(props) = preview.get("properties").and_then(JsonValue::as_array)
+        && !props.is_empty()
+    {
+        let header = obj
+            .get("className")
+            .or_else(|| preview.get("description"))
+            .or_else(|| obj.get("description"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("Object");
+        let is_array = preview.get("subtype").and_then(JsonValue::as_str) == Some("array");
+        let mut parts = Vec::with_capacity(props.len());
+        for p in props {
+            let name = p.get("name").and_then(JsonValue::as_str).unwrap_or("");
+            let ptype = p.get("type").and_then(JsonValue::as_str).unwrap_or("");
+            let val = p
+                .get("value")
+                .and_then(JsonValue::as_str)
+                .map(|s| {
+                    if ptype == "string" {
+                        format!("{s:?}")
+                    } else {
+                        s.to_owned()
+                    }
+                })
+                .unwrap_or_else(|| ptype.to_owned());
+            if is_array {
+                parts.push(val);
+            } else {
+                parts.push(format!("{name}: {val}"));
+            }
+        }
+        let overflow = preview
+            .get("overflow")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        if overflow {
+            parts.push("…".to_owned());
+        }
+        return if is_array {
+            format!("{header} [{}]", parts.join(", "))
+        } else {
+            format!("{header} {{ {} }}", parts.join(", "))
+        };
+    }
     if let Some(desc) = obj.get("description").and_then(JsonValue::as_str) {
         return desc.to_owned();
     }
@@ -889,11 +934,22 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     format!("{prefix}\n...[truncated]")
 }
 
-/// Evaluates arbitrary JavaScript (supporting top-level `await`) inside a browser page target.
+/// Evaluates arbitrary JavaScript (supporting top-level `await` & Chrome DevTools Command Line API)
+/// inside a browser page target.
 pub async fn cdp_eval_js(
     ws_url: &str,
     expression: &str,
     await_promise: bool,
+    timeout: Duration,
+) -> CdpEvalResult {
+    cdp_eval_js_with_mode(ws_url, expression, await_promise, true, timeout).await
+}
+
+async fn cdp_eval_js_with_mode(
+    ws_url: &str,
+    expression: &str,
+    await_promise: bool,
+    repl_mode: bool,
     timeout: Duration,
 ) -> CdpEvalResult {
     let started = Instant::now();
@@ -935,7 +991,9 @@ pub async fn cdp_eval_js(
                 "expression": expression,
                 "awaitPromise": await_promise,
                 "returnByValue": true,
-                "replMode": true,
+                "replMode": repl_mode,
+                "includeCommandLineAPI": repl_mode,
+                "generatePreview": true,
                 "userGesture": true,
             }),
             deadline,
@@ -946,7 +1004,7 @@ pub async fn cdp_eval_js(
         .await;
 
     // Fallback: if `returnByValue: true` fails on cyclic/DOM objects (e.g. `window` or `document`),
-    // re-run with `returnByValue: false` to return the object's DevTools preview/description cleanly.
+    // re-run with `returnByValue: false` + `generatePreview: true` for rich DevTools preview.
     let eval_res = match res {
         Ok(val) => Ok(val),
         Err(ref err)
@@ -960,7 +1018,9 @@ pub async fn cdp_eval_js(
                     "expression": expression,
                     "awaitPromise": await_promise,
                     "returnByValue": false,
-                    "replMode": true,
+                    "replMode": repl_mode,
+                    "includeCommandLineAPI": repl_mode,
+                    "generatePreview": true,
                     "userGesture": true,
                 }),
                 deadline,
@@ -1238,6 +1298,15 @@ pub async fn cdp_fetch_in_page(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("");
+    let pre_runner = if pre_block.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "const __preFn = async (req) => {{\n{pre_block}\nreturn req;\n}};\n\
+             const __preOut = await __preFn(req);\n\
+             if (__preOut && typeof __preOut === \"object\") {{ Object.assign(req, __preOut); }}\n"
+        )
+    };
 
     let expr = format!(
         r#"(async () => {{
@@ -1248,7 +1317,7 @@ pub async fn cdp_fetch_in_page(
     for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
     req.body = arr;
   }}
-  {pre_block}
+  {pre_runner}
   const init = {{
     method: req.method || "GET",
     headers: req.headers || {{}},
@@ -1280,6 +1349,7 @@ pub async fn cdp_fetch_in_page(
   return {{
     status: resp.status,
     statusText: resp.statusText || "",
+    responseType: resp.type || "",
     url: resp.url || req.url,
     headers,
     body,
@@ -1289,7 +1359,10 @@ pub async fn cdp_fetch_in_page(
 }})()"#
     );
 
-    let eval_res = cdp_eval_js(ws_url, &expr, true, timeout).await;
+    // IMPORTANT: `repl_mode = false` so Chromium V8 awaits the returned Promise directly instead
+    // of wrapping it in an outer REPL async function (which otherwise serializes the inner Promise
+    // as `{}` under `returnByValue: true`!).
+    let eval_res = cdp_eval_js_with_mode(ws_url, &expr, true, false, timeout).await;
     let elapsed_ms = started.elapsed().as_millis() as u64;
     if !eval_res.ok {
         return CdpHttpFetchResult {
@@ -1329,6 +1402,30 @@ pub async fn cdp_fetch_in_page(
         .get("status")
         .and_then(JsonValue::as_u64)
         .unwrap_or(0) as u16;
+    if status == 0 {
+        let resp_type = val
+            .get("responseType")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        let reason = if resp_type == "opaque" || resp_type == "opaqueredirect" {
+            format!("浏览器 fetch 返回受限响应 ({resp_type})：请确保浏览器当前标签页与目标站点同源，或目标接口允许 CORS")
+        } else {
+            "Browser Console fetch 未返回有效 HTTP 状态码（可能被浏览器跨域/混合内容拦截）".to_owned()
+        };
+        return CdpHttpFetchResult {
+            ok: false,
+            status: 0,
+            status_text: String::new(),
+            url: spec.url.clone(),
+            headers: Vec::new(),
+            body: String::new(),
+            body_base64: None,
+            skipped_headers,
+            console_logs: eval_res.console_logs,
+            elapsed_ms,
+            error: Some(reason),
+        };
+    }
     let status_text = val
         .get("statusText")
         .and_then(JsonValue::as_str)
@@ -1658,6 +1755,11 @@ mod tests {
                                 )
                                 .await;
                                 let result_val = if expr.contains("fetch(req.url") {
+                                    // Verify replMode is false so Chromium V8 awaits the async IIFE
+                                    // directly instead of returning an empty `{}` Promise object,
+                                    // and pre_script is isolated inside `__preFn`.
+                                    assert_eq!(cmd["params"]["replMode"], false);
+                                    assert!(expr.contains("__preFn"));
                                     json!({
                                         "status": 200,
                                         "statusText": "OK",
@@ -1719,7 +1821,7 @@ mod tests {
                 body: Some("{\"x\":1}".to_owned()),
                 body_base64: None,
             },
-            Some("req.headers['X-Sign'] = 'signed';"),
+            Some("req.headers['X-Sign'] = 'signed'; return req;"),
             Duration::from_secs(3),
         )
         .await;
