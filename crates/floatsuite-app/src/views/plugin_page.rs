@@ -3582,12 +3582,18 @@ fn render_node_with_state_key(
                 .bg(t.background)
                 .border(1, t.border)
                 .children(|ui| {
-                    // Header row
+                    // Header row (reserve matching 14px scrollbar gutter when virtualized list body is active)
+                    let hdr_pr = if max_height.is_some() && !rows.is_empty() {
+                        24.0
+                    } else {
+                        10.0
+                    };
                     ui.row()
                         .w_fill()
                         .min_w(0)
                         .h(30)
-                        .px(10)
+                        .pl(10)
+                        .pr(hdr_pr)
                         .gap(8)
                         .items_center()
                         .rounded_t(7)
@@ -3725,6 +3731,10 @@ fn render_node_with_state_key(
                                     || has_context_menu(&row.context_menu, row.context.as_ref());
 
                                 ui.key(("ptbl", tbl_key, row_id, dup_occ), |ui| {
+                                    // Wrap in a vertical column so `ui.separator()` stacks ABOVE
+                                    // the row even inside `ui.list()` (whose row container is a
+                                    // horizontal `Style::row()`).
+                                    ui.column().w_fill().min_w(0).children(|ui| {
                                         ui.separator();
                                         let row_hovered = row_interactive
                                             && ui.local(
@@ -4073,6 +4083,7 @@ fn render_node_with_state_key(
                                             ui,
                                             out_action,
                                         );
+                                    });
                                     });
                             };
 

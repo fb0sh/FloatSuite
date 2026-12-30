@@ -647,3 +647,89 @@ export function render() {
     );
 }
 
+#[test]
+fn plugin_table_with_max_height_aligns_header_and_virtualized_body_columns() {
+    let dir = tempfile::tempdir().expect("temp workspace");
+    let plugin_code = r#"
+const ui = floatsuite.ui;
+
+export const manifest = {
+  id: "table-maxh-align",
+  name: "Table MaxHeight Align"
+};
+
+export function render() {
+  const cols = [
+    { key: "app", title: "应用列头", width: 260, mono: true },
+    { key: "verdict", title: "结论列头", noWrap: true },
+    { key: "ai", title: "AI研判列头", width: 96, noWrap: true }
+  ];
+  const rows = [
+    {
+      id: "r0",
+      cells: {
+        app: "https://app.example.test/iauth",
+        verdict: "Shiro: 85",
+        ai: "研判通过"
+      }
+    }
+  ];
+  return ui.page({
+    title: "Table MaxHeight Alignment",
+    layout: "full",
+    body: [
+      ui.table(cols, rows, { id: "t_maxh", maxHeight: 420 })
+    ]
+  });
+}
+"#;
+    write_plugin_bundle(dir.path(), "table-maxh-align.plugin", plugin_code);
+
+    let mut h = Harness::with(
+        Setup::new().size(1200, 760),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.app.trust_current_workspace();
+    h.app.open_plugin_bundle_tab(
+        dir.path()
+            .join(".floatsuite/plugins/table-maxh-align.plugin"),
+    );
+
+    pump_until(&mut h, Duration::from_secs(5), |h| {
+        h.find(Role::Label, "应用列头").is_some()
+            && h.find(Role::Label, "https://app.example.test/iauth")
+                .is_some()
+    });
+    h.frame();
+
+    let h_app = h.find(Role::Label, "应用列头").expect("hdr app").rect();
+    let c_app = h
+        .find(Role::Label, "https://app.example.test/iauth")
+        .expect("cell app")
+        .rect();
+    let h_ver = h.find(Role::Label, "结论列头").expect("hdr verdict").rect();
+    let c_ver = h.find(Role::Label, "Shiro: 85").expect("cell verdict").rect();
+    let h_ai = h.find(Role::Label, "AI研判列头").expect("hdr ai").rect();
+    let c_ai = h.find(Role::Label, "研判通过").expect("cell ai").rect();
+
+    assert!(
+        (h_app.x - c_app.x).abs() < 1.5,
+        "col 0 (app) header x={} must match virtualized body cell x={} (not shifted right by ui.list row!)",
+        h_app.x,
+        c_app.x
+    );
+    assert!(
+        (h_ver.x - c_ver.x).abs() < 1.5,
+        "col 1 (verdict) header x={} must match virtualized body cell x={}",
+        h_ver.x,
+        c_ver.x
+    );
+    assert!(
+        (h_ai.x - c_ai.x).abs() < 1.5,
+        "col 2 (ai) header x={} must match virtualized body cell x={} (scrollbar gutter must align!)",
+        h_ai.x,
+        c_ai.x
+    );
+}
+
+
