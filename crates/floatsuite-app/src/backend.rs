@@ -319,7 +319,7 @@ pub(crate) fn now_unix_ms() -> u64 {
 
 /// Converts a raw HTTP/1.1 wire request + [`TargetEndpoint`] into a [`CdpHttpFetchSpec`] suitable
 /// for in-page `fetch(..., { credentials: "include" })` execution via Browser Console.
-pub(crate) fn build_cdp_fetch_request_from_wire(
+pub fn build_cdp_fetch_request_from_wire(
     target: &TargetEndpoint,
     raw_wire: &[u8],
 ) -> Result<CdpHttpFetchSpec, String> {
@@ -353,10 +353,17 @@ pub(crate) fn build_cdp_fetch_request_from_wire(
             "http"
         };
         let default_port = if scheme == "https" { 443 } else { 80 };
-        let host_port = if target.port == default_port {
-            target.host.clone()
+        let host_str = if target.host.contains(':')
+            && !(target.host.starts_with('[') && target.host.ends_with(']'))
+        {
+            format!("[{}]", target.host)
         } else {
-            format!("{}:{}", target.host, target.port)
+            target.host.clone()
+        };
+        let host_port = if target.port == default_port {
+            host_str
+        } else {
+            format!("{host_str}:{}", target.port)
         };
         let path = if raw_path.starts_with('/') {
             raw_path.to_owned()
@@ -376,23 +383,30 @@ pub(crate) fn build_cdp_fetch_request_from_wire(
         }
     }
 
-    let body = if body_bytes.is_empty() || matches!(method.as_str(), "GET" | "HEAD") {
-        None
-    } else {
-        Some(String::from_utf8_lossy(body_bytes).into_owned())
-    };
+    let (body, body_base64) =
+        if body_bytes.is_empty() || matches!(method.as_str(), "GET" | "HEAD") {
+            (None, None)
+        } else if let Ok(text) = std::str::from_utf8(body_bytes) {
+            (Some(text.to_owned()), None)
+        } else {
+            use base64::Engine as _;
+            (
+                None,
+                Some(base64::engine::general_purpose::STANDARD.encode(body_bytes)),
+            )
+        };
 
     Ok(CdpHttpFetchSpec {
         method,
         url,
         headers,
         body,
-        body_base64: None,
+        body_base64,
         transport: CdpHttpTransport::Fetch,
     })
 }
 
-pub(crate) fn cdp_fetch_result_to_repeater_outcome(
+pub fn cdp_fetch_result_to_repeater_outcome(
     res: CdpHttpFetchResult,
     transport: CdpHttpTransport,
 ) -> RepeaterOutcome {
@@ -419,8 +433,15 @@ pub(crate) fn cdp_fetch_result_to_repeater_outcome(
         CdpHttpTransport::Fetch => "browser-console-cdp",
         CdpHttpTransport::Xhr => "browser-console-cdp-xhr",
     };
-    head.push_str(&format!("X-FloatSuite-Transport: {transport_hdr}\r\n\r\n"));
-    let body = res.body.into_bytes();
+    head.push_str(&format!("X-FloatSuite-Transport: {transport_hdr}"));
+    let body = if let Some(b64) = res.body_base64.as_deref().filter(|s| !s.is_empty()) {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap_or_else(|_| res.body.into_bytes())
+    } else {
+        res.body.into_bytes()
+    };
     RepeaterOutcome {
         response: floatsuite_core::http_wire::RawHttpResponse {
             raw_head: head.into_bytes(),
@@ -667,6 +688,7 @@ pub enum BackendEvent {
     },
     /// Connecting `console.browser` to a Chromium or managed Moli CDP endpoint finished.
     BrowserConsoleConnected {
+        session_gen: u64,
         cdp_http_url: String,
         engine_label: String,
         managed_moli: bool,
@@ -675,6 +697,7 @@ pub enum BackendEvent {
     },
     /// Refreshing the list of open browser pages/tabs via CDP `/json/list` finished.
     BrowserConsoleTargetsLoaded {
+        session_gen: u64,
         cdp_http_url: String,
         select_target_id: Option<String>,
         result: Result<Vec<CdpTarget>, String>,
@@ -689,6 +712,7 @@ pub enum BackendEvent {
     },
     /// Navigating the active browser tab finished.
     BrowserConsoleNavFinished {
+        session_gen: u64,
         url: String,
         result: Result<String, String>,
     },
@@ -696,9 +720,15 @@ pub enum BackendEvent {
     BrowserConsoleEntryAppended(BrowserConsoleEntry),
     /// Live V8 property completion candidates loaded for `(target_id, receiver)` via CDP.
     BrowserConsoleCompletionsLoaded {
+        session_gen: u64,
         target_id: String,
         receiver: String,
         items: Vec<CdpCompletionItem>,
+    },
+    /// Background `mtime` check for `~/.floatsuite/config/*.toml` detected external edits.
+    GlobalConfigMtimeChecked {
+        fingerprint: u64,
+        reloaded_files: Vec<(PathBuf, String)>,
     },
     PluginActionFinished {
         workspace_gen: u64,
@@ -3587,6 +3617,8 @@ pub struct BackendBridge {
     ai_cancel_txs: Arc<Mutex<HashMap<u64, watch::Sender<bool>>>>,
     mcp_manager: Arc<McpManager>,
     managed_moli: Arc<Mutex<Option<ManagedMoliServer>>>,
+    browser_console_gen: Arc<AtomicU64>,
+    config_mtime_checking: Arc<AtomicBool>,
     active_cdp: Arc<RwLock<ActiveCdpSession>>,
 }
 
@@ -3703,10 +3735,68 @@ impl BackendBridge {
             ai_cancel_txs: Arc::new(Mutex::new(HashMap::new())),
             mcp_manager: Arc::new(McpManager::new()),
             managed_moli: Arc::new(Mutex::new(None)),
+            browser_console_gen: Arc::new(AtomicU64::new(0)),
+            config_mtime_checking: Arc::new(AtomicBool::new(false)),
             active_cdp: Arc::new(RwLock::new(ActiveCdpSession::default())),
         };
         bridge.start_global_watch(&global_root);
         bridge
+    }
+
+    /// Injects a synthetic [`BackendEvent`] into the UI event queue (used by regression tests).
+    pub fn push_backend_event(&self, event: BackendEvent) {
+        let _ = self.event_tx.send(RawBackendEvent::Other(event));
+    }
+
+    /// Returns the current Browser Console connection generation token.
+    pub fn browser_console_gen(&self) -> u64 {
+        self.browser_console_gen.load(Ordering::Acquire)
+    }
+
+    /// Performs a non-blocking `mtime` check for `~/.floatsuite/config/*.toml` on the background
+    /// blocking pool and reads modified open config files off the UI thread.
+    pub fn check_global_config_mtime_async(
+        &self,
+        global_dir: GlobalConfigDir,
+        last_fingerprint: u64,
+        clean_open_config_paths: Vec<PathBuf>,
+    ) {
+        if self
+            .config_mtime_checking
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let flag = Arc::clone(&self.config_mtime_checking);
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn_blocking(move || {
+            struct ResetFlag(Arc<AtomicBool>);
+            impl Drop for ResetFlag {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _guard = ResetFlag(flag);
+            let fp = global_dir.config_mtime_fingerprint();
+            if fp == last_fingerprint {
+                return;
+            }
+            let mut reloaded_files = Vec::new();
+            for path in clean_open_config_paths {
+                if let Ok(disk) = std::fs::read_to_string(&path) {
+                    reloaded_files.push((path, disk));
+                }
+            }
+            let _ = event_tx.send(RawBackendEvent::Other(
+                BackendEvent::GlobalConfigMtimeChecked {
+                    fingerprint: fp,
+                    reloaded_files,
+                },
+            ));
+            wake();
+        });
     }
 
     /// Returns the shared [`PluginManager`].
@@ -3952,7 +4042,12 @@ impl BackendBridge {
         cdp_http_url: String,
         engine_label: String,
         managed_moli: bool,
-    ) {
+    ) -> u64 {
+        let session_gen = self
+            .browser_console_gen
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
+        let gen_counter = Arc::clone(&self.browser_console_gen);
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
         self.runtime.spawn(async move {
@@ -3961,6 +4056,9 @@ impl BackendBridge {
             // Poll up to ~10s because freshly launched system Chrome/Edge on cold boot may take
             // a few seconds to initialize its isolated temp profile and bind the CDP port.
             for attempt in 0..40usize {
+                if gen_counter.load(Ordering::Acquire) != session_gen {
+                    return;
+                }
                 match cdp_get_version(&cdp_http_url, Duration::from_millis(1500)).await {
                     Ok(v) => {
                         let prod = v
@@ -3979,10 +4077,16 @@ impl BackendBridge {
                     }
                 }
             }
+            if gen_counter.load(Ordering::Acquire) != session_gen {
+                return;
+            }
             let (browser_product, targets) = match product_ok {
                 Some(prod) => {
                     let mut targets = Vec::new();
                     for attempt in 0..8usize {
+                        if gen_counter.load(Ordering::Acquire) != session_gen {
+                            return;
+                        }
                         match cdp_list_targets(&cdp_http_url, Duration::from_secs(4)).await {
                             Ok(list) if !list.is_empty() => {
                                 targets = list;
@@ -3998,8 +4102,12 @@ impl BackendBridge {
                 }
                 None => (Err(last_err), Vec::new()),
             };
+            if gen_counter.load(Ordering::Acquire) != session_gen {
+                return;
+            }
             let _ = event_tx.send(RawBackendEvent::Other(
                 BackendEvent::BrowserConsoleConnected {
+                    session_gen,
                     cdp_http_url,
                     engine_label,
                     managed_moli,
@@ -4009,11 +4117,17 @@ impl BackendBridge {
             ));
             wake();
         });
+        session_gen
     }
 
     /// Launches a FloatSuite-managed headless `moli serve` CDP daemon (stopping any previous one)
     /// and emits [`BackendEvent::BrowserConsoleConnected`].
-    pub fn start_managed_moli_console(&self, moli_path: PathBuf, proxy_addr: Option<String>) {
+    pub fn start_managed_moli_console(&self, moli_path: PathBuf, proxy_addr: Option<String>) -> u64 {
+        let session_gen = self
+            .browser_console_gen
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
+        let gen_counter = Arc::clone(&self.browser_console_gen);
         let managed_slot = Arc::clone(&self.managed_moli);
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
@@ -4025,6 +4139,9 @@ impl BackendBridge {
                     .unwrap_or_else(PoisonError::into_inner);
                 *guard = None;
             }
+            if gen_counter.load(Ordering::Acquire) != session_gen {
+                return;
+            }
             match ManagedMoliServer::start(
                 &moli_path,
                 proxy_addr.as_deref(),
@@ -4033,7 +4150,11 @@ impl BackendBridge {
             )
             .await
             {
-                Ok(server) => {
+                Ok(mut server) => {
+                    if gen_counter.load(Ordering::Acquire) != session_gen {
+                        server.stop();
+                        return;
+                    }
                     let url = server.http_endpoint().to_owned();
                     let browser_product = cdp_get_version(&url, Duration::from_secs(3))
                         .await
@@ -4043,6 +4164,10 @@ impl BackendBridge {
                                 .unwrap_or("Moli CDP")
                                 .to_owned()
                         });
+                    if gen_counter.load(Ordering::Acquire) != session_gen {
+                        server.stop();
+                        return;
+                    }
                     let mut targets = cdp_list_targets(&url, Duration::from_secs(3))
                         .await
                         .unwrap_or_default();
@@ -4057,10 +4182,15 @@ impl BackendBridge {
                         let mut guard = managed_slot
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner);
+                        if gen_counter.load(Ordering::Acquire) != session_gen {
+                            server.stop();
+                            return;
+                        }
                         *guard = Some(server);
                     }
                     let _ = event_tx.send(RawBackendEvent::Other(
                         BackendEvent::BrowserConsoleConnected {
+                            session_gen,
                             cdp_http_url: url,
                             engine_label: "Moli 无头引擎 (CDP)".to_owned(),
                             managed_moli: true,
@@ -4070,8 +4200,12 @@ impl BackendBridge {
                     ));
                 }
                 Err(err) => {
+                    if gen_counter.load(Ordering::Acquire) != session_gen {
+                        return;
+                    }
                     let _ = event_tx.send(RawBackendEvent::Other(
                         BackendEvent::BrowserConsoleConnected {
+                            session_gen,
                             cdp_http_url: String::new(),
                             engine_label: "Moli 无头引擎 (CDP)".to_owned(),
                             managed_moli: false,
@@ -4083,15 +4217,22 @@ impl BackendBridge {
             }
             wake();
         });
+        session_gen
     }
 
-    /// Terminates any FloatSuite-managed `moli serve` child process.
-    pub fn stop_managed_moli_console(&self) {
+    /// Terminates any FloatSuite-managed `moli serve` child process and invalidates any
+    /// in-flight Browser Console connect/boot/nav/completion tasks.
+    pub fn stop_managed_moli_console(&self) -> u64 {
+        let session_gen = self
+            .browser_console_gen
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
         let mut guard = self
             .managed_moli
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         *guard = None;
+        session_gen
     }
 
     /// Refreshes the open page/tab list for `cdp_http_url`.
@@ -4100,12 +4241,14 @@ impl BackendBridge {
         cdp_http_url: String,
         select_target_id: Option<String>,
     ) {
+        let session_gen = self.browser_console_gen();
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
         self.runtime.spawn(async move {
             let result = cdp_list_targets(&cdp_http_url, Duration::from_secs(4)).await;
             let _ = event_tx.send(RawBackendEvent::Other(
                 BackendEvent::BrowserConsoleTargetsLoaded {
+                    session_gen,
                     cdp_http_url,
                     select_target_id,
                     result,
@@ -4117,6 +4260,7 @@ impl BackendBridge {
 
     /// Opens a new browser tab on the connected CDP endpoint and refreshes the target list.
     pub fn create_browser_console_tab(&self, cdp_http_url: String, url: Option<String>) {
+        let session_gen = self.browser_console_gen();
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
         self.runtime.spawn(async move {
@@ -4131,6 +4275,7 @@ impl BackendBridge {
             let result = cdp_list_targets(&cdp_http_url, Duration::from_secs(4)).await;
             let _ = event_tx.send(RawBackendEvent::Other(
                 BackendEvent::BrowserConsoleTargetsLoaded {
+                    session_gen,
                     cdp_http_url,
                     select_target_id: created_id,
                     result,
@@ -4148,6 +4293,7 @@ impl BackendBridge {
         ws_url: String,
         receiver: String,
     ) {
+        let session_gen = self.browser_console_gen();
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
         self.runtime.spawn(async move {
@@ -4156,6 +4302,7 @@ impl BackendBridge {
                 .unwrap_or_default();
             let _ = event_tx.send(RawBackendEvent::Other(
                 BackendEvent::BrowserConsoleCompletionsLoaded {
+                    session_gen,
                     target_id,
                     receiver,
                     items,
@@ -4203,6 +4350,7 @@ impl BackendBridge {
         ws_url: Option<String>,
         url: String,
     ) {
+        let session_gen = self.browser_console_gen();
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
         self.runtime.spawn(async move {
@@ -4229,6 +4377,7 @@ impl BackendBridge {
             };
             let _ = event_tx.send(RawBackendEvent::Other(
                 BackendEvent::BrowserConsoleNavFinished {
+                    session_gen,
                     url: normalized_url,
                     result: nav_res,
                 },
@@ -4236,6 +4385,7 @@ impl BackendBridge {
             if let Ok(targets) = cdp_list_targets(&cdp_http_url, Duration::from_secs(4)).await {
                 let _ = event_tx.send(RawBackendEvent::Other(
                     BackendEvent::BrowserConsoleTargetsLoaded {
+                        session_gen,
                         cdp_http_url,
                         select_target_id: select_id,
                         result: Ok(targets),

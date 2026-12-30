@@ -85,7 +85,7 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let history_plugin_actions = app.plugin_actions_for_target(ActionTarget::History);
     let history_req_plugin_actions = app.plugin_actions_for_target(ActionTarget::HistoryRequest);
     let history_resp_plugin_actions = app.plugin_actions_for_target(ActionTarget::HistoryResponse);
-    let downstream_menu = DownstreamMenuSnapshot::from_rules(&app.proxy.rules);
+    let downstream_menu = app.proxy.downstream_menu_snapshot();
 
     // Fire debounced search query once its virtual deadline elapses (tracked in its own flag so
     // a row/button click on the same frame never drops the pending search).
@@ -121,7 +121,7 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         TableColumn::new("Note").w(160).resizable(),
     ];
 
-    ui.column().fill().bg(t.background).children(|ui| {
+    ui.column().fill().min_w(0).bg(t.background).children(|ui| {
         // Slim Winc-style filter toolbar on pure card background
         let filter_bar_w = ui.available_width();
         ui.flow()
@@ -190,7 +190,12 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     }
                 });
 
-                if filter_bar_w >= 820.0 {
+                let spacer_thresh = if app.history.rows.len() != app.history.total_count {
+                    940.0
+                } else {
+                    880.0
+                };
+                if filter_bar_w >= spacer_thresh {
                     ui.spacer();
                 }
 
@@ -290,12 +295,29 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             row.text(host_port.as_str()).mono().truncate();
                             row.text(format_args!("{}", item.method)).mono();
                             row.cell(|ui| {
-                                ui.row().w_fill().gap(4).items_center().children(|ui| {
-                                    ui.text(format_args!("{}", item.path)).mono().truncate();
-                                    for tag in &item.tags {
-                                        ui.badge(format_args!("{tag}")).tone(Tone::Warning);
-                                    }
-                                });
+                                ui.row()
+                                    .w_fill()
+                                    .h_fill()
+                                    .min_w(0)
+                                    .overflow_hidden()
+                                    .gap(4)
+                                    .items_center()
+                                    .children(|ui| {
+                                        ui.row()
+                                            .w_fill()
+                                            .h_fill()
+                                            .min_w(0)
+                                            .items_center()
+                                            .overflow_hidden()
+                                            .children(|ui| {
+                                                ui.text(format_args!("{}", item.path))
+                                                    .mono()
+                                                    .truncate();
+                                            });
+                                        for tag in &item.tags {
+                                            ui.badge(format_args!("{tag}")).tone(Tone::Warning);
+                                        }
+                                    });
                                 render_row_context_menu(
                                     ui,
                                     &resp,
@@ -617,12 +639,15 @@ fn show_inspector(
     let before_w = split_w;
 
     ui.column().fill().min_w(0).bg(t.background).children(|ui| {
-        ui.row()
+        let note_bar_w = ui.available_width();
+        let note_w = if note_bar_w < 460.0 { 200.0 } else { 320.0 };
+        ui.flow()
             .w_fill()
             .min_w(0)
             .px(10)
             .py(4)
-            .gap(8)
+            .gap_x(8)
+            .gap_y(4)
             .items_center()
             .bg(t.background)
             .children(|ui| {
@@ -632,7 +657,7 @@ fn show_inspector(
                         .text_input(&mut detail_mut.summary.note)
                         .placeholder("添加 Note 备注…（插件可通过 floatsuite.history.setNote 读写）")
                         .small()
-                        .w(320)
+                        .w(note_w)
                         .aria_label("History 报文 Note 备注")
                         .changed()
                 {
@@ -652,66 +677,84 @@ fn show_inspector(
             .first(|ui| {
                 ui.column().fill().min_w(0).bg(t.background).children(|ui| {
                     let req_w = ui.available_width();
-                    ui.flow()
-                        .w_fill()
-                        .min_w(0)
-                        .px(10)
-                        .py(4)
-                        .gap_x(6)
-                        .gap_y(4)
-                        .items_center()
-                        .bg(t.background)
-                        .children(|ui| {
-                            ui.text("Request").text_size(12.0);
-                            if req_w >= 320.0 {
-                                ui.text(format_byte_size(req_bytes))
-                                    .text_size(11.0)
-                                    .muted()
-                                    .tabular_nums(true);
-                            }
-                            with_chrome_icons(ui, |ui| {
-                                let send_btn = ui
-                                    .button("保存为 Request")
-                                    .icon(IconName::Send)
-                                    .small()
-                                    .ghost()
-                                    .aria_label("保存为 Request")
-                                    .tooltip("将此请求保存为 Request");
-                                let clicked = if req_w < 380.0 {
-                                    send_btn.icon_only().clicked()
-                                } else {
-                                    send_btn.clicked()
-                                };
-                                if clicked {
-                                    *action = Some(HistoryAction::SendToRepeater(selected_id));
-                                }
-                            });
-                            if ui
-                                .segmented(&mut history.req_view)
+                    let mut render_req_hdr = |ui: &mut Ui<'_>, use_spacer: bool| {
+                        ui.text("Request").text_size(12.0);
+                        if req_w >= 340.0 {
+                            ui.text(format_byte_size(req_bytes))
+                                .text_size(11.0)
+                                .muted()
+                                .tabular_nums(true);
+                        }
+                        if use_spacer {
+                            ui.spacer();
+                        }
+                        with_chrome_icons(ui, |ui| {
+                            let send_btn = ui
+                                .button("保存为 Request")
+                                .icon(IconName::Send)
                                 .small()
-                                .aria_label("Request 视图模式")
-                                .children(|g| {
-                                    g.item(PayloadViewMode::Raw, "Raw");
-                                    g.item(PayloadViewMode::Pretty, "Pretty");
-                                })
-                            {
-                                *req_view_changed = true;
+                                .ghost()
+                                .aria_label("保存为 Request")
+                                .tooltip("将此请求保存为 Request");
+                            let clicked = if req_w < 420.0 {
+                                send_btn.icon_only().clicked()
+                            } else {
+                                send_btn.clicked()
+                            };
+                            if clicked {
+                                *action = Some(HistoryAction::SendToRepeater(selected_id));
                             }
-                            with_chrome_icons(ui, |ui| {
-                                if ui
-                                    .button("复制")
-                                    .icon(IconName::Copy)
-                                    .icon_only()
-                                    .small()
-                                    .ghost()
-                                    .aria_label("复制 Request")
-                                    .tooltip("复制 Request")
-                                    .clicked()
-                                {
-                                    *action = Some(HistoryAction::CopyInspectorReq);
-                                }
-                            });
                         });
+                        if ui
+                            .segmented(&mut history.req_view)
+                            .small()
+                            .aria_label("Request 视图模式")
+                            .children(|g| {
+                                g.item(PayloadViewMode::Raw, "Raw");
+                                g.item(PayloadViewMode::Pretty, "Pretty");
+                            })
+                        {
+                            *req_view_changed = true;
+                        }
+                        with_chrome_icons(ui, |ui| {
+                            if ui
+                                .button("复制")
+                                .icon(IconName::Copy)
+                                .icon_only()
+                                .small()
+                                .ghost()
+                                .aria_label("复制 Request")
+                                .tooltip("复制 Request")
+                                .clicked()
+                            {
+                                *action = Some(HistoryAction::CopyInspectorReq);
+                            }
+                        });
+                    };
+                    if req_w >= 300.0 {
+                        ui.row()
+                            .w_fill()
+                            .min_w(0)
+                            .h(32)
+                            .px(10)
+                            .gap(6)
+                            .items_center()
+                            .overflow_hidden()
+                            .bg(t.background)
+                            .children(|ui| render_req_hdr(ui, true));
+                    } else {
+                        ui.flow()
+                            .w_fill()
+                            .min_w(0)
+                            .min_h(32)
+                            .px(10)
+                            .py(4)
+                            .gap_x(6)
+                            .gap_y(4)
+                            .items_center()
+                            .bg(t.background)
+                            .children(|ui| render_req_hdr(ui, false));
+                    }
                     ui.separator();
 
                     if let Some(notice) = &history.req_inspector_notice {
@@ -766,57 +809,75 @@ fn show_inspector(
             .second(|ui| {
                 ui.column().fill().min_w(0).bg(t.background).children(|ui| {
                     let resp_w = ui.available_width();
-                    ui.flow()
-                        .w_fill()
-                        .min_w(0)
-                        .px(10)
-                        .py(4)
-                        .gap_x(6)
-                        .gap_y(4)
-                        .items_center()
-                        .bg(t.background)
-                        .children(|ui| {
-                            ui.text("Response").text_size(12.0);
-                            if status_code > 0 {
-                                ui.badge(format_args!("{status_code}"))
-                                    .tone(status_tone(status_code));
-                                if resp_w >= 360.0 {
-                                    ui.text(format_args!(
-                                        "{duration_ms}ms · {}",
-                                        format_byte_size(resp_bytes)
-                                    ))
-                                    .text_size(11.0)
-                                    .muted()
-                                    .tabular_nums(true);
-                                }
+                    let mut render_resp_hdr = |ui: &mut Ui<'_>, use_spacer: bool| {
+                        ui.text("Response").text_size(12.0);
+                        if status_code > 0 {
+                            ui.badge(format_args!("{status_code}"))
+                                .tone(status_tone(status_code));
+                            if resp_w >= 435.0 {
+                                ui.text(format_args!(
+                                    "{duration_ms}ms · {}",
+                                    format_byte_size(resp_bytes)
+                                ))
+                                .text_size(11.0)
+                                .muted()
+                                .tabular_nums(true);
                             }
+                        }
+                        if use_spacer {
+                            ui.spacer();
+                        }
+                        if ui
+                            .segmented(&mut history.resp_view)
+                            .small()
+                            .aria_label("Response 视图模式")
+                            .children(|g| {
+                                g.item(PayloadViewMode::Raw, "Raw");
+                                g.item(PayloadViewMode::Pretty, "Pretty");
+                                g.item(PayloadViewMode::Render, "Render");
+                            })
+                        {
+                            *resp_view_changed = true;
+                        }
+                        with_chrome_icons(ui, |ui| {
                             if ui
-                                .segmented(&mut history.resp_view)
+                                .button("复制")
+                                .icon(IconName::Copy)
+                                .icon_only()
                                 .small()
-                                .aria_label("Response 视图模式")
-                                .children(|g| {
-                                    g.item(PayloadViewMode::Raw, "Raw");
-                                    g.item(PayloadViewMode::Pretty, "Pretty");
-                                    g.item(PayloadViewMode::Render, "Render");
-                                })
+                                .ghost()
+                                .aria_label("复制 Response")
+                                .tooltip("复制 Response")
+                                .clicked()
                             {
-                                *resp_view_changed = true;
+                                *action = Some(HistoryAction::CopyInspectorResp);
                             }
-                            with_chrome_icons(ui, |ui| {
-                                if ui
-                                    .button("复制")
-                                    .icon(IconName::Copy)
-                                    .icon_only()
-                                    .small()
-                                    .ghost()
-                                    .aria_label("复制 Response")
-                                    .tooltip("复制 Response")
-                                    .clicked()
-                                {
-                                    *action = Some(HistoryAction::CopyInspectorResp);
-                                }
-                            });
                         });
+                    };
+                    if resp_w >= 300.0 {
+                        ui.row()
+                            .w_fill()
+                            .min_w(0)
+                            .h(32)
+                            .px(10)
+                            .gap(6)
+                            .items_center()
+                            .overflow_hidden()
+                            .bg(t.background)
+                            .children(|ui| render_resp_hdr(ui, true));
+                    } else {
+                        ui.flow()
+                            .w_fill()
+                            .min_w(0)
+                            .min_h(32)
+                            .px(10)
+                            .py(4)
+                            .gap_x(6)
+                            .gap_y(4)
+                            .items_center()
+                            .bg(t.background)
+                            .children(|ui| render_resp_hdr(ui, false));
+                    }
                     ui.separator();
 
                     let mut render_menu_open = false;

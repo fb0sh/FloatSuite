@@ -455,13 +455,18 @@ pub enum SiteViewSection {
 #[derive(Debug, Clone)]
 pub struct SiteNodeTabState {
     pub path: PathBuf,
-    pub snapshot: Option<floatsuite_core::site::SiteNodeSnapshot>,
+    pub snapshot: Option<Arc<floatsuite_core::site::SiteNodeSnapshot>>,
     pub loading: bool,
     pub req_id: u64,
     pub section: SiteViewSection,
     pub section_initialized: bool,
     pub group_by_apex: bool,
     pub filter_query: String,
+    /// Memoized `(Arc::as_ptr(snap), filter_hash, filter_len, group_by_apex)` key for child/endpoint filtering.
+    pub cached_children_filter_key: Option<(usize, u64, usize, bool)>,
+    pub cached_filtered_child_indices: Vec<usize>,
+    pub cached_filtered_endpoint_indices: Vec<usize>,
+    pub cached_apex_groups: Vec<(String, Vec<usize>)>,
     pub selected_method: String,
     pub resp_mode: PayloadViewMode,
     pub req_canvas: FileTabState,
@@ -493,6 +498,10 @@ impl SiteNodeTabState {
             section_initialized: false,
             group_by_apex: true,
             filter_query: String::new(),
+            cached_children_filter_key: None,
+            cached_filtered_child_indices: Vec::new(),
+            cached_filtered_endpoint_indices: Vec::new(),
+            cached_apex_groups: Vec::new(),
             selected_method: String::new(),
             resp_mode: PayloadViewMode::Pretty,
             req_canvas: FileTabState::new(PathBuf::from("site.http"), String::new(), None, false),
@@ -742,6 +751,7 @@ pub struct PluginPageState {
     pub loading: bool,
     pub error: Option<String>,
     pub in_flight_render_id: u64,
+    pub in_flight_reload_gen: u64,
     pub rendered_reload_gen: u64,
     pub rendered_state_rev: u64,
     pub latest_state_rev: u64,
@@ -1280,6 +1290,22 @@ pub enum FuzzInspectorTab {
     Request,
 }
 
+/// Cached `FuzzTemplate::parse` result for `RepeaterFuzzState` (avoids re-parsing every frame).
+#[derive(Debug, Clone, Default)]
+pub struct FuzzTemplateCache {
+    pub key: Option<(usize, u64, bool)>,
+    pub pos_count: usize,
+    pub pos_previews: Vec<String>,
+    pub err: Option<String>,
+}
+
+/// Cached `PayloadSetConfig::estimate_count()` result for one payload set.
+#[derive(Debug, Clone, Default)]
+pub struct FuzzPayloadCountCache {
+    pub key: Option<(u8, usize, u64, u64, u8, bool)>,
+    pub count: Option<usize>,
+}
+
 type FuzzFilterCacheKey = (
     u64,
     u64,
@@ -1340,7 +1366,10 @@ pub struct RepeaterFuzzState {
     cached_summary_rev: Option<u64>,
     cached_summary: FuzzResultsSummary,
     cached_filter_key: Option<FuzzFilterCacheKey>,
-    cached_filtered_indices: Vec<usize>,
+    cached_filtered_indices: Arc<Vec<usize>>,
+    cached_selected_filtered_pos: Option<(Option<usize>, Option<usize>)>,
+    pub cached_template: FuzzTemplateCache,
+    pub cached_set_counts: Vec<FuzzPayloadCountCache>,
     pub inspector_req_canvas: FileTabState,
     pub inspector_resp_canvas: FileTabState,
     pub left_vsplit_ratio: f32,
@@ -1394,7 +1423,10 @@ impl Default for RepeaterFuzzState {
             cached_summary_rev: None,
             cached_summary: FuzzResultsSummary::default(),
             cached_filter_key: None,
-            cached_filtered_indices: Vec::new(),
+            cached_filtered_indices: Arc::new(Vec::new()),
+            cached_selected_filtered_pos: None,
+            cached_template: FuzzTemplateCache::default(),
+            cached_set_counts: Vec::new(),
             inspector_req_canvas: FileTabState::new(
                 PathBuf::from("fuzz-request.http"),
                 String::new(),
@@ -1420,6 +1452,7 @@ impl RepeaterFuzzState {
         self.results_rev = self.results_rev.wrapping_add(1);
         self.cached_summary_rev = None;
         self.cached_filter_key = None;
+        self.cached_selected_filtered_pos = None;
     }
 
     /// Returns cached status-code distribution & anomaly stats in O(1) on steady frames.
@@ -1441,6 +1474,118 @@ impl RepeaterFuzzState {
             self.sort_desc = false;
         }
         self.cached_filter_key = None;
+        self.cached_selected_filtered_pos = None;
+    }
+
+    /// Memoizes `FuzzTemplate::parse(template_ref)` (skipping preview generation when
+    /// `need_previews == false`, e.g. on `FuzzViewStage::Results`).
+    pub fn ensure_template_cached(&mut self, template_ref: &str, need_previews: bool) {
+        let key = (
+            template_ref.len(),
+            fast_content_sample_hash(template_ref.as_bytes()),
+            need_previews,
+        );
+        if self.cached_template.key == Some(key) {
+            return;
+        }
+        match floatsuite_core::fuzzer::FuzzTemplate::parse(template_ref) {
+            Ok(tpl) => {
+                let pos_count = tpl.positions.len();
+                let pos_previews = if need_previews {
+                    tpl.positions
+                        .iter()
+                        .map(|p| {
+                            let v = p.base_value.trim();
+                            if v.is_empty() {
+                                "(空)".to_owned()
+                            } else if v.chars().count() > 14 {
+                                let s: String = v.chars().take(14).collect();
+                                format!("{s}…")
+                            } else {
+                                v.to_owned()
+                            }
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                self.cached_template = FuzzTemplateCache {
+                    key: Some(key),
+                    pos_count,
+                    pos_previews,
+                    err: None,
+                };
+            }
+            Err(e) => {
+                self.cached_template = FuzzTemplateCache {
+                    key: Some(key),
+                    pos_count: 0,
+                    pos_previews: Vec::new(),
+                    err: Some(e.to_string()),
+                };
+            }
+        }
+    }
+
+    /// Memoizes `PayloadSetConfig::estimate_count()` for `payload_sets[0..needed_sets]`.
+    pub fn ensure_payload_set_counts_cached(&mut self, needed_sets: usize) -> Vec<Option<usize>> {
+        let n = needed_sets.min(self.payload_sets.len());
+        if self.cached_set_counts.len() < n {
+            self.cached_set_counts
+                .resize_with(n, FuzzPayloadCountCache::default);
+        }
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let s = &self.payload_sets[i];
+            let num_hash = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                s.num_start.hash(&mut h);
+                s.num_end.hash(&mut h);
+                s.num_step.hash(&mut h);
+                s.file_path.hash(&mut h);
+                h.finish()
+            };
+            let key = (
+                s.kind as u8,
+                s.list_text.len(),
+                fast_content_sample_hash(s.list_text.as_bytes()),
+                num_hash,
+                s.builtin as u8,
+                s.transform.skip_empty,
+            );
+            let slot = &mut self.cached_set_counts[i];
+            if slot.key != Some(key) {
+                slot.count = s.estimate_count();
+                slot.key = Some(key);
+            }
+            out.push(slot.count);
+        }
+        out
+    }
+
+    /// Returns cached filtered & sorted indices in O(1) (`Arc::clone`, zero copy on steady frames).
+    pub fn ensure_filtered_sorted_indices_arc(&mut self) -> Arc<Vec<usize>> {
+        let _ = self.ensure_filtered_sorted_indices();
+        Arc::clone(&self.cached_filtered_indices)
+    }
+
+    /// Returns the filtered table row position of `self.selected_result_index` in O(1) on steady frames.
+    pub fn selected_filtered_row(&mut self) -> Option<usize> {
+        let _ = self.ensure_filtered_sorted_indices();
+        let target = self.selected_result_index;
+        if let Some((cached_target, cached_pos)) = self.cached_selected_filtered_pos
+            && cached_target == target
+        {
+            return cached_pos;
+        }
+        let pos = target.and_then(|vec_idx| {
+            self.cached_filtered_indices
+                .iter()
+                .position(|&i| i == vec_idx)
+        });
+        self.cached_selected_filtered_pos = Some((target, pos));
+        pos
     }
 
     /// Returns cached filtered & sorted indices in O(1) with zero allocations on steady frames.
@@ -1462,8 +1607,9 @@ impl RepeaterFuzzState {
             } else {
                 None
             };
-            self.cached_filtered_indices = self.compute_filtered_sorted_indices(baseline);
+            self.cached_filtered_indices = Arc::new(self.compute_filtered_sorted_indices(baseline));
             self.cached_filter_key = Some(key);
+            self.cached_selected_filtered_pos = None;
         }
         &self.cached_filtered_indices
     }
@@ -1917,6 +2063,8 @@ pub struct RepeaterTabState {
     pub view_mode: PayloadViewMode,
     pub history: Vec<RepeaterHistoryItem>,
     pub history_index: Option<usize>,
+    history_item_ids: Vec<u64>,
+    next_history_item_id: u64,
     pub split_ratio: f32,
     pub error: Option<String>,
     pub error_is_send: bool,
@@ -1926,15 +2074,17 @@ pub struct RepeaterTabState {
     pub resp_view_text: String,
     pub resp_view_notice: Option<String>,
     pub resp_rendered: Option<crate::views::response_render::RenderedResponse>,
-    cached_render_idx: Option<usize>,
+    cached_render_item_id: Option<u64>,
     pub req_canvas: FileTabState,
     pub resp_canvas: FileTabState,
-    resp_preview_cache: HashMap<(usize, PayloadViewMode), (String, Option<String>)>,
-    cached_resp_key: Option<(usize, PayloadViewMode)>,
+    resp_preview_cache: HashMap<(u64, PayloadViewMode), (String, Option<String>)>,
+    cached_resp_key: Option<(u64, PayloadViewMode)>,
     pub preview_format_count: u64,
 }
 
 const MAX_PREVIEW_CACHE_ENTRIES: usize = 64;
+pub const MAX_REPEATER_HISTORY_ITEMS: usize = 50;
+pub const MAX_REPEATER_HISTORY_BYTES: usize = 64 * 1024 * 1024;
 
 impl RepeaterTabState {
     /// Builds a Repeater tab state from a parsed [`HttpFileDoc`].
@@ -1978,6 +2128,8 @@ impl RepeaterTabState {
             view_mode: PayloadViewMode::Pretty,
             history: Vec::new(),
             history_index: None,
+            history_item_ids: Vec::new(),
+            next_history_item_id: 1,
             split_ratio: 0.5,
             error: None,
             error_is_send: false,
@@ -1987,7 +2139,7 @@ impl RepeaterTabState {
             resp_view_text: String::new(),
             resp_view_notice: None,
             resp_rendered: None,
-            cached_render_idx: None,
+            cached_render_item_id: None,
             req_canvas: FileTabState::new(req_path, String::new(), None, false),
             resp_canvas: FileTabState::new(
                 PathBuf::from("response.http"),
@@ -2032,6 +2184,8 @@ impl RepeaterTabState {
             view_mode: PayloadViewMode::Pretty,
             history: Vec::new(),
             history_index: None,
+            history_item_ids: Vec::new(),
+            next_history_item_id: 1,
             split_ratio: 0.5,
             error: Some(error_msg),
             error_is_send: false,
@@ -2041,7 +2195,7 @@ impl RepeaterTabState {
             resp_view_text: String::new(),
             resp_view_notice: None,
             resp_rendered: None,
-            cached_render_idx: None,
+            cached_render_item_id: None,
             req_canvas: FileTabState::new(req_path, String::new(), None, false),
             resp_canvas: FileTabState::new(
                 PathBuf::from("response.http"),
@@ -2158,30 +2312,90 @@ impl RepeaterTabState {
         }
     }
 
+    fn history_item_bytes(item: &RepeaterHistoryItem) -> usize {
+        item.raw_response
+            .as_ref()
+            .map(|r| r.raw_head.len() + r.body.len())
+            .unwrap_or(0)
+    }
+
+    fn sync_history_item_ids(&mut self) {
+        if self.history_item_ids.len() > self.history.len() {
+            self.history_item_ids.truncate(self.history.len());
+        }
+        while self.history_item_ids.len() < self.history.len() {
+            let id = self.next_history_item_id;
+            self.next_history_item_id = self.next_history_item_id.saturating_add(1);
+            self.history_item_ids.push(id);
+        }
+    }
+
+    /// Total response payload bytes currently retained in `self.history`.
+    pub fn history_total_bytes(&self) -> usize {
+        self.history.iter().map(Self::history_item_bytes).sum()
+    }
+
+    /// Appends a [`RepeaterHistoryItem`] while enforcing [`MAX_REPEATER_HISTORY_ITEMS`] and
+    /// [`MAX_REPEATER_HISTORY_BYTES`], evicting oldest entries and pruning stale cache keys.
+    pub fn push_history_item(&mut self, item: RepeaterHistoryItem) {
+        self.sync_history_item_ids();
+        let id = self.next_history_item_id;
+        self.next_history_item_id = self.next_history_item_id.saturating_add(1);
+        self.history.push(item);
+        self.history_item_ids.push(id);
+
+        let mut total_bytes = self.history_total_bytes();
+        while self.history.len() > MAX_REPEATER_HISTORY_ITEMS
+            || (self.history.len() > 1 && total_bytes > MAX_REPEATER_HISTORY_BYTES)
+        {
+            let evicted = self.history.remove(0);
+            let evicted_id = self.history_item_ids.remove(0);
+            total_bytes = total_bytes.saturating_sub(Self::history_item_bytes(&evicted));
+            self.resp_preview_cache
+                .retain(|(k_id, _), _| *k_id != evicted_id);
+            if self.cached_render_item_id == Some(evicted_id) {
+                self.cached_render_item_id = None;
+            }
+            if self.cached_resp_key.is_some_and(|(k_id, _)| k_id == evicted_id) {
+                self.cached_resp_key = None;
+            }
+        }
+        self.history_index = Some(self.history.len() - 1);
+    }
+
     /// Recomputes cached response preview text from the active history entry and `view_mode`,
-    /// reusing memoized `(history_index, view_mode)` entries to avoid re-decompressing or
+    /// reusing memoized `(item_id, view_mode)` entries to avoid re-decompressing or
     /// re-formatting on repeated toggles or frames.
     pub fn sync_response_view(&mut self) {
+        self.sync_history_item_ids();
         let Some(idx) = self.history_index else {
             self.resp_view_text.clear();
             self.resp_view_notice = None;
             self.resp_rendered = None;
-            self.cached_render_idx = None;
+            self.cached_render_item_id = None;
+            self.cached_resp_key = None;
+            return;
+        };
+        let Some(&item_id) = self.history_item_ids.get(idx) else {
+            self.resp_view_text.clear();
+            self.resp_view_notice = None;
+            self.resp_rendered = None;
+            self.cached_render_item_id = None;
             self.cached_resp_key = None;
             return;
         };
         if self.view_mode == PayloadViewMode::Render {
-            if self.cached_render_idx != Some(idx) {
+            if self.cached_render_item_id != Some(item_id) {
                 self.resp_rendered = self
                     .history
                     .get(idx)
                     .and_then(|item| item.raw_response.as_ref())
                     .map(crate::views::response_render::build_rendered_response);
-                self.cached_render_idx = Some(idx);
+                self.cached_render_item_id = Some(item_id);
             }
             return;
         }
-        let key = (idx, self.view_mode);
+        let key = (item_id, self.view_mode);
         if self.cached_resp_key == Some(key) {
             return;
         }
@@ -2473,6 +2687,7 @@ pub struct ProxyState {
     pub auto_content_length: bool,
     pub strict_upstream_tls: bool,
     pub rules: ProxyRuntimeRules,
+    cached_downstream_menu: Option<Arc<crate::views::proxy::DownstreamMenuSnapshot>>,
     pub queue: Vec<InterceptedRequest>,
     pub selected_id: Option<u64>,
     pub queue_split_size: f32,
@@ -2546,6 +2761,26 @@ pub struct ProxyState {
 }
 
 impl ProxyState {
+    /// Invalidates the cached [`DownstreamMenuSnapshot`] after `self.rules` changes.
+    #[inline]
+    pub fn invalidate_downstream_menu_cache(&mut self) {
+        self.cached_downstream_menu = None;
+    }
+
+    /// Returns a cached `Arc<DownstreamMenuSnapshot>` (O(1) `Arc::clone` on steady frames).
+    pub(crate) fn downstream_menu_snapshot(
+        &mut self,
+    ) -> Arc<crate::views::proxy::DownstreamMenuSnapshot> {
+        if let Some(cached) = self.cached_downstream_menu.as_ref() {
+            return Arc::clone(cached);
+        }
+        let snap = Arc::new(crate::views::proxy::DownstreamMenuSnapshot::from_rules(
+            &self.rules,
+        ));
+        self.cached_downstream_menu = Some(Arc::clone(&snap));
+        snap
+    }
+
     /// Returns `true` iff the intercepted request body is inline editable as UTF-8.
     pub fn is_inline_editable(&self) -> bool {
         is_inline_editable_body(&self.editor_body)
@@ -2801,6 +3036,7 @@ impl Default for ProxyState {
             auto_content_length: true,
             strict_upstream_tls: false,
             rules: ProxyRuntimeRules::default(),
+            cached_downstream_menu: None,
             queue: Vec::new(),
             selected_id: None,
             queue_split_size: 230.0,
@@ -3672,6 +3908,14 @@ pub struct BrowserState {
     pub last_error: Option<String>,
 }
 
+/// Lazily cached per-entry presentation fields for `console.browser` stream rows.
+#[derive(Debug, Clone)]
+pub struct BrowserConsoleStreamEntryCache {
+    pub is_large: bool,
+    pub code_display: String,
+    pub compact_preview: Option<String>,
+}
+
 /// Top-level layout mode of `console.browser`:
 /// - `Console` (default): Chrome DevTools-style inline stream with filter bar & bottom-of-stream `›` prompt.
 /// - `Split`: Two-pane workbench with Left Editor (`脚本` | `前置签名`) and Right (`Output` | `History`).
@@ -3764,6 +4008,20 @@ pub struct BrowserConsoleState {
     pub output_wrap_cache: Option<(u64, usize, String)>,
     /// Memoized wrapped output text per `(entry_id, wrap_cols)` for the Console stream (zero per-frame wrapping).
     pub stream_wrap_cache: HashMap<(u64, usize), String>,
+    /// Lazily cached `(is_large, code_display, compact_preview)` per `(entry_id, wrap_cols)`.
+    pub stream_entry_cache: HashMap<(u64, usize), BrowserConsoleStreamEntryCache>,
+    /// Last `wrap_cols` used for `stream_wrap_cache` / `stream_entry_cache`.
+    pub cached_wrap_cols: usize,
+    /// Monotonic revision bumped whenever `entries` is pushed to or cleared.
+    pub entries_rev: u64,
+    /// Cached distinct sources derived from `entries` at `cached_distinct_sources_rev`.
+    pub cached_distinct_sources_rev: u64,
+    pub cached_distinct_sources: Vec<crate::backend::BrowserConsoleSource>,
+    /// Cached filtered indices keyed by `(entries_rev, source_filter, filter_len, filter_hash)`.
+    pub cached_filter_key: Option<(u64, Option<crate::backend::BrowserConsoleSource>, usize, u64)>,
+    pub cached_filtered_indices: Vec<usize>,
+    /// Monotonic connection generation guarding async CDP connect/Moli boot/nav/completions.
+    pub session_gen: u64,
 }
 
 impl Default for BrowserConsoleState {
@@ -3819,11 +4077,36 @@ impl Default for BrowserConsoleState {
             completion_dismissed_for: None,
             output_wrap_cache: None,
             stream_wrap_cache: HashMap::new(),
+            stream_entry_cache: HashMap::new(),
+            cached_wrap_cols: 0,
+            entries_rev: 0,
+            cached_distinct_sources_rev: u64::MAX,
+            cached_distinct_sources: Vec::new(),
+            cached_filter_key: None,
+            cached_filtered_indices: Vec::new(),
+            session_gen: 0,
         }
     }
 }
 
 impl BrowserConsoleState {
+    /// Clears all console stream entries and resets associated caches cleanly.
+    pub fn clear_entries(&mut self) {
+        self.entries.clear();
+        self.expanded_entries.clear();
+        self.selected_entry_id = None;
+        self.output_wrap_cache = None;
+        self.stream_wrap_cache.clear();
+        self.stream_entry_cache.clear();
+        self.cached_filter_key = None;
+        self.cached_filtered_indices.clear();
+        self.cached_distinct_sources.clear();
+        self.cached_distinct_sources_rev = u64::MAX;
+        self.entries_rev = self.entries_rev.wrapping_add(1);
+        self.console_cleared_notice = true;
+        self.focus_js_input = true;
+    }
+
     pub fn selected_target(&self) -> Option<&floatsuite_core::browser_cdp::CdpTarget> {
         let id = self.selected_target_id.as_deref();
         if let Some(id) = id
@@ -3848,6 +4131,10 @@ pub struct FloatSuiteApp {
     pub floatsuite_tree: Vec<FileTreeNode>,
     pub file_tree: Vec<FileTreeNode>,
     pub http_files_cache: Vec<PathBuf>,
+    /// Cached `.http` request count under `.floatsuite/requests` (updated when `floatsuite_tree` changes).
+    pub cached_repeater_http_count: usize,
+    /// Cached site host folder count under `.floatsuite/site` (updated when `floatsuite_tree` changes).
+    pub cached_site_host_count: usize,
     pub tree_selected: Option<PathBuf>,
     pub tree_selection: BTreeSet<PathBuf>,
     pub tree_expanded: BTreeSet<PathBuf>,
@@ -3928,6 +4215,10 @@ pub struct FloatSuiteApp {
     pending_live_history_requery: bool,
     last_live_plugin_refresh_at: Option<Instant>,
     pending_live_plugin_refresh: bool,
+    last_site_tree_refresh_at: Option<Instant>,
+    pending_site_tree_refresh: bool,
+    last_site_tabs_refresh_at: Option<Instant>,
+    pending_site_tabs_refresh: bool,
     waker_installed: bool,
     pub active_history_req_id: u64,
     pub theme_mode: ThemeMode,
@@ -3946,6 +4237,7 @@ pub struct FloatSuiteApp {
     pub pending_fuzz_wordlist_target: Option<(u64, usize)>,
     last_session_fingerprint: u64,
     session_dirty_since: Option<Instant>,
+    last_session_fp_check_at: Option<Duration>,
     scratch_seq: u64,
     pub ca_cert_display: String,
     pub backend: BackendBridge,
@@ -3957,6 +4249,7 @@ pub struct FloatSuiteApp {
     pub preview_webview_slot: Option<crate::views::webview_host::PreviewWebViewSlot>,
     pub preview_webview_obscured: bool,
     pub preview_allow_external: bool,
+    headless_test: bool,
     temp_config_dir: Option<PathBuf>,
 }
 
@@ -4028,6 +4321,7 @@ impl FloatSuiteApp {
             Clipboard::new_headless(),
             Some(temp_config),
         );
+        app.headless_test = true;
         if let Some(dir) = workspace_dir {
             app.open_workspace(dir).expect("open test workspace");
         }
@@ -4148,6 +4442,8 @@ impl FloatSuiteApp {
             floatsuite_tree: Vec::new(),
             file_tree: Vec::new(),
             http_files_cache: Vec::new(),
+            cached_repeater_http_count: 0,
+            cached_site_host_count: 0,
             tree_selected: None,
             tree_selection: BTreeSet::new(),
             tree_expanded: initial_expanded,
@@ -4222,6 +4518,10 @@ impl FloatSuiteApp {
             pending_live_history_requery: false,
             last_live_plugin_refresh_at: None,
             pending_live_plugin_refresh: false,
+            last_site_tree_refresh_at: None,
+            pending_site_tree_refresh: false,
+            last_site_tabs_refresh_at: None,
+            pending_site_tabs_refresh: false,
             waker_installed: false,
             active_history_req_id: 0,
             theme_mode: ThemeMode::Light,
@@ -4239,6 +4539,7 @@ impl FloatSuiteApp {
             pending_fuzz_wordlist_target: None,
             last_session_fingerprint: 0,
             session_dirty_since: None,
+            last_session_fp_check_at: None,
             scratch_seq: 0,
             ca_cert_display,
             backend,
@@ -4257,6 +4558,7 @@ impl FloatSuiteApp {
             preview_webview_slot: None,
             preview_webview_obscured: false,
             preview_allow_external: true,
+            headless_test: false,
             temp_config_dir,
         };
         app.refresh_config_meta();
@@ -4487,6 +4789,7 @@ impl FloatSuiteApp {
         self.proxy.listen_addr_input = effective.listen_addr.clone();
         self.proxy.intercept_enabled = effective.intercept_on_start;
         self.proxy.rules = effective.proxy_rules.clone();
+        self.proxy.invalidate_downstream_menu_cache();
         self.backend
             .set_intercept_enabled(self.proxy.intercept_enabled);
         self.backend.update_proxy_rules(self.proxy.rules.clone());
@@ -4686,7 +4989,6 @@ impl FloatSuiteApp {
                         f.dirty.hash(&mut h);
                         f.content_rev.hash(&mut h);
                         f.content.len().hash(&mut h);
-                        fast_content_sample_hash(f.content.as_bytes()).hash(&mut h);
                         f.cursor.hash(&mut h);
                         f.anchor.hash(&mut h);
                         f.scroll_x.to_bits().hash(&mut h);
@@ -5133,10 +5435,18 @@ impl FloatSuiteApp {
         let Some(root) = self.workspace.as_ref().map(|w| w.root.clone()) else {
             return;
         };
-        let fp = self.compute_workspace_session_fingerprint();
-        if fp != self.last_session_fingerprint {
-            self.last_session_fingerprint = fp;
-            self.session_dirty_since = Some(Instant::now());
+        const FP_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+        let now_ui = ui.elapsed();
+        let should_check = self.last_session_fp_check_at.is_none_or(|prev| {
+            now_ui < prev || now_ui.saturating_sub(prev) >= FP_CHECK_INTERVAL
+        });
+        if should_check {
+            self.last_session_fp_check_at = Some(now_ui);
+            let fp = self.compute_workspace_session_fingerprint();
+            if fp != self.last_session_fingerprint {
+                self.last_session_fingerprint = fp;
+                self.session_dirty_since = Some(Instant::now());
+            }
         }
         if let Some(since) = self.session_dirty_since {
             const AUTOSAVE_DEBOUNCE: Duration = Duration::from_millis(800);
@@ -5818,6 +6128,43 @@ impl FloatSuiteApp {
         self.http_files_cache.clear();
         collect_http_files_into(&self.floatsuite_tree, &mut self.http_files_cache);
         collect_http_files_into(&self.file_tree, &mut self.http_files_cache);
+        self.rebuild_sidebar_tree_badge_counts();
+    }
+
+    fn rebuild_sidebar_tree_badge_counts(&mut self) {
+        fn find_tree_node<'a>(nodes: &'a [FileTreeNode], target: &Path) -> Option<&'a FileTreeNode> {
+            for n in nodes {
+                if n.path == target {
+                    return Some(n);
+                }
+                if n.is_dir
+                    && target.starts_with(&n.path)
+                    && let Some(found) = find_tree_node(&n.children, target)
+                {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        fn count_http(node: &FileTreeNode) -> usize {
+            if !node.is_dir {
+                return usize::from(node.is_http_file);
+            }
+            node.children.iter().map(count_http).sum()
+        }
+        let Some(ws) = self.workspace.as_ref() else {
+            self.cached_repeater_http_count = 0;
+            self.cached_site_host_count = 0;
+            return;
+        };
+        let rep_dir = ws.repeater_dir();
+        let site_dir = ws.site_dir();
+        self.cached_repeater_http_count = find_tree_node(&self.floatsuite_tree, &rep_dir)
+            .map(count_http)
+            .unwrap_or(0);
+        self.cached_site_host_count = find_tree_node(&self.floatsuite_tree, &site_dir)
+            .map(|n| n.children.iter().filter(|c| c.is_dir).count())
+            .unwrap_or(0);
     }
 
     /// Rescans `~/.floatsuite`, `.floatsuite`, and the workspace directory tree on demand.
@@ -6841,7 +7188,7 @@ impl FloatSuiteApp {
             })
             .collect();
         for id in to_close {
-            self.force_close_tab(id);
+            self.force_close_tab_inner(id, false);
         }
     }
 
@@ -6962,8 +7309,9 @@ impl FloatSuiteApp {
         self.browser_console.last_error = None;
         self.browser_console.engine_label = engine_label.clone();
         self.browser_console.cdp_url_input = trimmed.clone();
-        self.backend
-            .connect_browser_console(trimmed, engine_label, managed_moli);
+        self.browser_console.session_gen =
+            self.backend
+                .connect_browser_console(trimmed, engine_label, managed_moli);
     }
 
     /// Launches a FloatSuite-managed headless `moli serve` CDP daemon wired to the local proxy.
@@ -7003,18 +7351,18 @@ impl FloatSuiteApp {
         self.browser_console.connecting = true;
         self.browser_console.last_error = None;
         self.browser_console.engine_label = "Moli 无头引擎 (CDP)".to_owned();
-        self.backend
+        self.browser_console.session_gen = self
+            .backend
             .start_managed_moli_console(moli.path, proxy_addr);
     }
 
     /// Disconnects the active `console.browser` session (and stops managed `moli serve` if running).
     pub fn browser_console_disconnect(&mut self) {
-        if self.browser_console.managed_moli {
-            self.backend.stop_managed_moli_console();
-        }
+        self.browser_console.session_gen = self.backend.stop_managed_moli_console();
         self.browser_console.connected = false;
         self.browser_console.connecting = false;
         self.browser_console.managed_moli = false;
+        self.browser_console.nav_busy = false;
         self.browser_console.cdp_http_url.clear();
         self.browser_console.browser_product.clear();
         self.browser_console.targets.clear();
@@ -7121,13 +7469,7 @@ impl FloatSuiteApp {
         if source == crate::backend::BrowserConsoleSource::Manual
             && matches!(trimmed.as_str(), "clear()" | "clear();")
         {
-            self.browser_console.entries.clear();
-            self.browser_console.expanded_entries.clear();
-            self.browser_console.selected_entry_id = None;
-            self.browser_console.output_wrap_cache = None;
-            self.browser_console.stream_wrap_cache.clear();
-            self.browser_console.console_cleared_notice = true;
-            self.browser_console.focus_js_input = true;
+            self.browser_console.clear_entries();
             return;
         }
         let Some((_cdp, ws_url, target_title)) = self.browser_console_active_ws_and_title() else {
@@ -7173,8 +7515,24 @@ impl FloatSuiteApp {
         }
         if self.browser_console.entries.len() > 400 {
             let drain = self.browser_console.entries.len() - 400;
-            self.browser_console.entries.drain(0..drain);
+            let drained_ids: Vec<u64> = self
+                .browser_console
+                .entries
+                .drain(0..drain)
+                .map(|e| e.id)
+                .collect();
+            for old_id in drained_ids {
+                self.browser_console.expanded_entries.remove(&old_id);
+                let detail_id = old_id | (1u64 << 63);
+                self.browser_console
+                    .stream_wrap_cache
+                    .retain(|(id, _), _| *id != old_id && *id != detail_id);
+                self.browser_console
+                    .stream_entry_cache
+                    .retain(|(id, _), _| *id != old_id);
+            }
         }
+        self.browser_console.entries_rev = self.browser_console.entries_rev.wrapping_add(1);
     }
 
     /// Navigates from a `console.browser` entry to its originating workbench tab/view.
@@ -8640,10 +8998,12 @@ impl FloatSuiteApp {
     pub fn request_plugin_page_render(&mut self, plugin_id: &str) {
         self.plugin_page_render_seq = self.plugin_page_render_seq.saturating_add(1);
         let render_id = self.plugin_page_render_seq;
+        let reload_gen = self.plugins.last_reload_id;
         let ctx = self.build_plugin_ui_context(plugin_id);
         let entry = self.plugin_pages.entry(plugin_id.to_owned()).or_default();
         entry.loading = true;
         entry.in_flight_render_id = render_id;
+        entry.in_flight_reload_gen = reload_gen;
         self.backend
             .render_plugin_page(render_id, plugin_id.to_owned(), ctx);
     }
@@ -8657,10 +9017,12 @@ impl FloatSuiteApp {
     ) {
         self.plugin_page_render_seq = self.plugin_page_render_seq.saturating_add(1);
         let render_id = self.plugin_page_render_seq;
+        let reload_gen = self.plugins.last_reload_id;
         let ctx = self.build_plugin_ui_context(plugin_id);
         let entry = self.plugin_pages.entry(plugin_id.to_owned()).or_default();
         entry.loading = true;
         entry.in_flight_render_id = render_id;
+        entry.in_flight_reload_gen = reload_gen;
         self.backend.dispatch_plugin_ui_event(
             render_id,
             plugin_id.to_owned(),
@@ -9102,6 +9464,7 @@ impl FloatSuiteApp {
         self.proxy.strict_upstream_tls = next.strict_upstream_tls;
         if prev.proxy_rules != next.proxy_rules {
             self.proxy.rules = next.proxy_rules.clone();
+            self.proxy.invalidate_downstream_menu_cache();
             self.backend.update_proxy_rules(self.proxy.rules.clone());
         }
         if intercept_changed {
@@ -9256,34 +9619,51 @@ impl FloatSuiteApp {
         Ok(())
     }
 
-    /// Lightweight `mtime` check invoked on window focus gain to hot-reload external edits to
-    /// `~/.floatsuite/config/*.toml` and refresh any unmodified open editor tabs for those files.
+    /// Non-blocking `mtime` check invoked on window focus gain to hot-reload external edits to
+    /// `~/.floatsuite/config/*.toml` and refresh any unmodified open editor tabs for those files
+    /// off the UI thread. (In isolated `headless_test` runs, runs synchronously on temp config dir
+    /// so single-frame harness assertions observe the hot-reload immediately.)
     pub fn check_config_mtime_on_focus(&mut self) {
-        let fp = self.global_dir.config_mtime_fingerprint();
-        if fp == self.global_config_fingerprint {
+        let cfg_dir = self.global_dir.config_dir();
+        if self.headless_test {
+            let fp = self.global_dir.config_mtime_fingerprint();
+            if fp == self.global_config_fingerprint {
+                return;
+            }
+            for file in self.files.values_mut() {
+                if !file.dirty
+                    && file.path.starts_with(&cfg_dir)
+                    && let Ok(disk) = fs::read_to_string(&file.path)
+                {
+                    file.content = disk.clone();
+                    file.saved_content = disk;
+                    file.bump_content_rev();
+                    file.error = None;
+                    file.load_failed = false;
+                    file.clamp_offsets();
+                }
+            }
+            match self.reload_global_config() {
+                Ok(()) => {
+                    self.status_message = Some("检测到外部配置改动，已自动热重载".to_owned());
+                }
+                Err(err) => {
+                    self.status_message = Some(err);
+                }
+            }
             return;
         }
-        let cfg_dir = self.global_dir.config_dir();
-        for file in self.files.values_mut() {
-            if !file.dirty
-                && file.path.starts_with(&cfg_dir)
-                && let Ok(disk) = fs::read_to_string(&file.path)
-            {
-                file.content = disk.clone();
-                file.saved_content = disk;
-                file.error = None;
-                file.load_failed = false;
-                file.clamp_offsets();
-            }
-        }
-        match self.reload_global_config() {
-            Ok(()) => {
-                self.status_message = Some("检测到外部配置改动，已自动热重载".to_owned());
-            }
-            Err(err) => {
-                self.status_message = Some(err);
-            }
-        }
+        let clean_open_config_paths: Vec<PathBuf> = self
+            .files
+            .values()
+            .filter(|f| !f.dirty && f.path.starts_with(&cfg_dir))
+            .map(|f| f.path.clone())
+            .collect();
+        self.backend.check_global_config_mtime_async(
+            self.global_dir.clone(),
+            self.global_config_fingerprint,
+            clean_open_config_paths,
+        );
     }
 
     /// Applies external workspace filesystem changes in real time: refreshes clean open File
@@ -9293,9 +9673,16 @@ impl FloatSuiteApp {
         if changed_paths.is_empty() || self.workspace.is_none() {
             return;
         }
-        let global_plugins_dir = self.global_dir.plugins_dir();
-        let global_plugins_canon = fs::canonicalize(&global_plugins_dir).ok();
-        let (streams_changed, plugins_changed, global_plugins_changed) = {
+        let all_under_site = self.workspace.as_ref().is_some_and(|ws| {
+            let sd = ws.site_dir();
+            changed_paths.iter().all(|p| p == &sd || p.starts_with(&sd))
+        });
+
+        let (streams_changed, plugins_changed) = if all_under_site {
+            (false, false)
+        } else {
+            let global_plugins_dir = self.global_dir.plugins_dir();
+            let global_plugins_canon = fs::canonicalize(&global_plugins_dir).ok();
             let ws = self.workspace.as_ref().expect("checked workspace");
             let ws_plugins_dir = ws.plugins_dir();
             let ws_plugins_canon = fs::canonicalize(&ws_plugins_dir).ok();
@@ -9314,26 +9701,28 @@ impl FloatSuiteApp {
             (
                 changed_paths.contains(&ws.stream_proxy_path()),
                 is_ws_plugin || is_global_plugin,
-                is_global_plugin,
             )
         };
 
-        let ws_skills_changed = self.workspace.as_ref().is_some_and(|ws| {
-            let fs_skills = ws.floatsuite_dir().join("skills");
-            let dot_agents_skills = ws.root.join(".agents").join("skills");
-            changed_paths
-                .iter()
-                .any(|p| p.starts_with(&fs_skills) || p.starts_with(&dot_agents_skills))
-        });
-        let ws_mcp_changed = self.workspace.as_ref().is_some_and(|ws| {
-            let ws_mcp = ws.floatsuite_dir().join("mcp.json");
-            changed_paths.iter().any(|p| p == &ws_mcp)
-        });
+        let ws_skills_changed = !all_under_site
+            && self.workspace.as_ref().is_some_and(|ws| {
+                let fs_skills = ws.floatsuite_dir().join("skills");
+                let dot_agents_skills = ws.root.join(".agents").join("skills");
+                changed_paths
+                    .iter()
+                    .any(|p| p.starts_with(&fs_skills) || p.starts_with(&dot_agents_skills))
+            });
+        let ws_mcp_changed = !all_under_site
+            && self.workspace.as_ref().is_some_and(|ws| {
+                let ws_mcp = ws.floatsuite_dir().join("mcp.json");
+                changed_paths.iter().any(|p| p == &ws_mcp)
+            });
 
-        let site_changed = self.workspace.as_ref().is_some_and(|ws| {
-            let sd = ws.site_dir();
-            changed_paths.iter().any(|p| p == &sd || p.starts_with(&sd))
-        });
+        let site_changed = all_under_site
+            || self.workspace.as_ref().is_some_and(|ws| {
+                let sd = ws.site_dir();
+                changed_paths.iter().any(|p| p == &sd || p.starts_with(&sd))
+            });
         if site_changed && !self.site_tabs.is_empty() {
             let ids: Vec<u64> = self.site_tabs.keys().copied().collect();
             for sid in ids {
@@ -9346,52 +9735,63 @@ impl FloatSuiteApp {
         }
 
         // Sync clean open File tabs (including TOML source / visual editors & symlinked global plugins).
-        let changed_canon: Vec<PathBuf> = changed_paths
-            .iter()
-            .filter_map(|p| fs::canonicalize(p).ok())
-            .collect();
-        for file in self.files.values_mut() {
-            let file_matched = changed_paths.iter().any(|p| p == &file.path)
-                || fs::canonicalize(&file.path)
-                    .ok()
-                    .is_some_and(|fp| changed_canon.iter().any(|cp| cp == &fp));
-            if !file_matched || file.dirty {
-                continue;
-            }
-            if file.rich_preview.is_some() {
-                match crate::views::rich_preview::load_rich_file_preview(&file.path) {
-                    Ok(prev) => {
-                        file.rich_preview = Some(prev);
-                        file.error = None;
-                        file.load_failed = true;
+        // Skip `fs::canonicalize` loops when `self.files` is empty or all paths are under `.floatsuite/site/`.
+        if !self.files.is_empty() {
+            let changed_canon: Vec<PathBuf> = if all_under_site {
+                Vec::new()
+            } else {
+                changed_paths
+                    .iter()
+                    .filter_map(|p| fs::canonicalize(p).ok())
+                    .collect()
+            };
+            for file in self.files.values_mut() {
+                if file.dirty {
+                    continue;
+                }
+                let file_matched = changed_paths.iter().any(|p| p == &file.path)
+                    || (!changed_canon.is_empty()
+                        && fs::canonicalize(&file.path)
+                            .ok()
+                            .is_some_and(|fp| changed_canon.iter().any(|cp| cp == &fp)));
+                if !file_matched {
+                    continue;
+                }
+                if file.rich_preview.is_some() {
+                    match crate::views::rich_preview::load_rich_file_preview(&file.path) {
+                        Ok(prev) => {
+                            file.rich_preview = Some(prev);
+                            file.error = None;
+                            file.load_failed = true;
+                        }
+                        Err(err) => {
+                            file.rich_preview = None;
+                            file.error = Some(err);
+                            file.load_failed = true;
+                        }
+                    }
+                    continue;
+                }
+                match fs::read_to_string(&file.path) {
+                    Ok(disk) => {
+                        if disk != file.content || file.load_failed || file.error.is_some() {
+                            file.content = disk.clone();
+                            file.saved_content = disk;
+                            file.bump_content_rev();
+                            file.error = None;
+                            file.load_failed = false;
+                            file.undo_stack.clear();
+                            file.redo_stack.clear();
+                            file.toml_array_drafts.clear();
+                            file.md_editing_block = None;
+                            file.md_editing_draft.clear();
+                            file.clamp_offsets();
+                        }
                     }
                     Err(err) => {
-                        file.rich_preview = None;
-                        file.error = Some(err);
                         file.load_failed = true;
+                        file.error = Some(format!("文件已在磁盘上删除或不可读: {err}"));
                     }
-                }
-                continue;
-            }
-            match fs::read_to_string(&file.path) {
-                Ok(disk) => {
-                    if disk != file.content || file.load_failed || file.error.is_some() {
-                        file.content = disk.clone();
-                        file.saved_content = disk;
-                        file.bump_content_rev();
-                        file.error = None;
-                        file.load_failed = false;
-                        file.undo_stack.clear();
-                        file.redo_stack.clear();
-                        file.toml_array_drafts.clear();
-                        file.md_editing_block = None;
-                        file.md_editing_draft.clear();
-                        file.clamp_offsets();
-                    }
-                }
-                Err(err) => {
-                    file.load_failed = true;
-                    file.error = Some(format!("文件已在磁盘上删除或不可读: {err}"));
                 }
             }
         }
@@ -9424,9 +9824,6 @@ impl FloatSuiteApp {
             }
         }
 
-        if global_plugins_changed {
-            self.refresh_file_tree_async();
-        }
         if plugins_changed {
             self.reload_plugins_with_workspace_config();
         }
@@ -15760,6 +16157,10 @@ impl FloatSuiteApp {
     }
 
     fn force_close_tab(&mut self, tab_id: u64) {
+        self.force_close_tab_inner(tab_id, true);
+    }
+
+    fn force_close_tab_inner(&mut self, tab_id: u64, flush_save: bool) {
         let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) else {
             return;
         };
@@ -15781,10 +16182,14 @@ impl FloatSuiteApp {
                 self.plugin_tabs.remove(&id);
             }
             TabKind::Repeater(id) => {
-                self.auto_save_repeater_tab(tab_id, id, true);
+                if flush_save {
+                    self.auto_save_repeater_tab(tab_id, id, true);
+                }
                 self.backend.cancel_repeater(id);
                 self.backend.set_fuzz_control(id, FuzzControl::Stopped);
-                self.persist_fuzz_results_for_tab(id, false);
+                if flush_save {
+                    self.persist_fuzz_results_for_tab(id, false);
+                }
                 self.repeaters.remove(&id);
             }
             TabKind::Database(id) => {
@@ -15847,7 +16252,7 @@ impl FloatSuiteApp {
             .map(|t| t.id)
             .collect();
         for id in to_close {
-            self.force_close_tab(id);
+            self.force_close_tab_inner(id, false);
         }
     }
 
@@ -15860,7 +16265,7 @@ impl FloatSuiteApp {
             .map(|t| t.id)
             .collect();
         for id in to_close {
-            self.force_close_tab(id);
+            self.force_close_tab_inner(id, false);
         }
     }
 
@@ -16047,6 +16452,7 @@ impl FloatSuiteApp {
     /// Persists `self.proxy.rules` to `~/.floatsuite/config/proxy.toml` and pushes them live to
     /// the running proxy without restarting the listener.
     pub fn sync_and_persist_proxy_rules(&mut self) {
+        self.proxy.invalidate_downstream_menu_cache();
         self.global_dir.config.proxy_rules = self.proxy.rules.clone();
         let proxy_cfg_path = self.global_dir.proxy_config_path();
         if let Err(err) = self.guard_programmatic_config_save(&proxy_cfg_path) {
@@ -18220,7 +18626,7 @@ impl FloatSuiteApp {
                         Ok(outcome) => {
                             rep.error = None;
                             rep.error_is_send = false;
-                            rep.history.push(RepeaterHistoryItem {
+                            rep.push_history_item(RepeaterHistoryItem {
                                 status_code: outcome.response.status_code,
                                 duration_ms: outcome.duration_ms,
                                 response_len: outcome.response.raw_head.len()
@@ -18228,7 +18634,6 @@ impl FloatSuiteApp {
                                 raw_response: Some(outcome.response),
                                 error: None,
                             });
-                            rep.history_index = Some(rep.history.len() - 1);
                             rep.sync_response_view();
                         }
                         Err(err) => {
@@ -20399,7 +20804,8 @@ impl FloatSuiteApp {
         }
     }
 
-    fn process_backend_events(&mut self) {
+    /// Drains all pending asynchronous [`BackendEvent`]s and applies them to UI state.
+    pub fn process_backend_events(&mut self) {
         self.tick_status_message_timeout();
         self.sync_live_terminal_titles();
 
@@ -20427,6 +20833,28 @@ impl FloatSuiteApp {
             if !self.plugins.list.is_empty() {
                 self.plugins.list = self.backend.plugin_manager().list_plugins();
                 self.refresh_selected_plugin_logs();
+            }
+        }
+        const SITE_SYNC_COALESCE: Duration = Duration::from_millis(500);
+        if self.pending_site_tree_refresh
+            && self
+                .last_site_tree_refresh_at
+                .is_none_or(|t| t.elapsed() >= SITE_SYNC_COALESCE)
+        {
+            self.pending_site_tree_refresh = false;
+            self.last_site_tree_refresh_at = Some(Instant::now());
+            self.refresh_file_tree_async();
+        }
+        if self.pending_site_tabs_refresh
+            && self
+                .last_site_tabs_refresh_at
+                .is_none_or(|t| t.elapsed() >= SITE_SYNC_COALESCE)
+        {
+            self.pending_site_tabs_refresh = false;
+            self.last_site_tabs_refresh_at = Some(Instant::now());
+            let ids: Vec<u64> = self.site_tabs.keys().copied().collect();
+            for sid in ids {
+                self.refresh_site_node_tab(sid);
             }
         }
 
@@ -20596,7 +21024,7 @@ impl FloatSuiteApp {
                             Ok(outcome) => {
                                 rep.error = None;
                                 rep.error_is_send = false;
-                                rep.history.push(RepeaterHistoryItem {
+                                rep.push_history_item(RepeaterHistoryItem {
                                     status_code: outcome.response.status_code,
                                     duration_ms: outcome.duration_ms,
                                     response_len: outcome.response.raw_head.len()
@@ -20604,19 +21032,17 @@ impl FloatSuiteApp {
                                     raw_response: Some(outcome.response),
                                     error: None,
                                 });
-                                rep.history_index = Some(rep.history.len() - 1);
                             }
                             Err(err) => {
                                 rep.error = Some(err.clone());
                                 rep.error_is_send = true;
-                                rep.history.push(RepeaterHistoryItem {
+                                rep.push_history_item(RepeaterHistoryItem {
                                     status_code: 0,
                                     duration_ms: 0,
                                     response_len: 0,
                                     raw_response: None,
                                     error: Some(err),
                                 });
-                                rep.history_index = Some(rep.history.len() - 1);
                             }
                         }
                         rep.sync_response_view();
@@ -21775,12 +22201,16 @@ impl FloatSuiteApp {
                     }
                 }
                 BackendEvent::BrowserConsoleConnected {
+                    session_gen,
                     cdp_http_url,
                     engine_label,
                     managed_moli,
                     browser_product,
                     targets,
                 } => {
+                    if session_gen != self.browser_console.session_gen {
+                        continue;
+                    }
                     self.browser_console.connecting = false;
                     match browser_product {
                         Ok(prod) => {
@@ -21814,10 +22244,16 @@ impl FloatSuiteApp {
                     }
                 }
                 BackendEvent::BrowserConsoleTargetsLoaded {
+                    session_gen,
                     cdp_http_url,
                     select_target_id,
                     result,
                 } => {
+                    if session_gen != self.browser_console.session_gen
+                        || !self.browser_console.connected
+                    {
+                        continue;
+                    }
                     if cdp_http_url == self.browser_console.cdp_http_url {
                         match result {
                             Ok(targets) => {
@@ -21952,7 +22388,16 @@ impl FloatSuiteApp {
                         }
                     }
                 }
-                BackendEvent::BrowserConsoleNavFinished { url, result } => {
+                BackendEvent::BrowserConsoleNavFinished {
+                    session_gen,
+                    url,
+                    result,
+                } => {
+                    if session_gen != self.browser_console.session_gen
+                        || !self.browser_console.connected
+                    {
+                        continue;
+                    }
                     self.browser_console.nav_busy = false;
                     match result {
                         Ok(final_url) => {
@@ -21991,10 +22436,16 @@ impl FloatSuiteApp {
                     self.browser_console_push_entry(entry);
                 }
                 BackendEvent::BrowserConsoleCompletionsLoaded {
+                    session_gen,
                     target_id,
                     receiver,
                     items,
                 } => {
+                    if session_gen != self.browser_console.session_gen
+                        || !self.browser_console.connected
+                    {
+                        continue;
+                    }
                     let key = (target_id, receiver);
                     if self.browser_console.completion_inflight.as_ref() == Some(&key) {
                         self.browser_console.completion_inflight = None;
@@ -22006,6 +22457,35 @@ impl FloatSuiteApp {
                     self.browser_console.completion_cache.insert(key, items);
                     self.browser_console.completion_cache_rev =
                         self.browser_console.completion_cache_rev.wrapping_add(1);
+                }
+                BackendEvent::GlobalConfigMtimeChecked {
+                    fingerprint,
+                    reloaded_files,
+                } => {
+                    if fingerprint == self.global_config_fingerprint {
+                        continue;
+                    }
+                    for (path, disk) in reloaded_files {
+                        for file in self.files.values_mut() {
+                            if !file.dirty && file.path == path {
+                                file.content = disk.clone();
+                                file.saved_content = disk.clone();
+                                file.bump_content_rev();
+                                file.error = None;
+                                file.load_failed = false;
+                                file.clamp_offsets();
+                            }
+                        }
+                    }
+                    match self.reload_global_config() {
+                        Ok(()) => {
+                            self.status_message =
+                                Some("检测到外部配置改动，已自动热重载".to_owned());
+                        }
+                        Err(err) => {
+                            self.status_message = Some(err);
+                        }
+                    }
                 }
                 BackendEvent::WorkspaceFilesChanged {
                     workspace_gen,
@@ -22031,6 +22511,7 @@ impl FloatSuiteApp {
                     if workspace_gen == self.workspace_gen && self.workspace.is_some() {
                         if let Some(ft) = floatsuite_tree {
                             self.floatsuite_tree = ft;
+                            self.rebuild_sidebar_tree_badge_counts();
                         }
                         if let Some(tree) = file_tree {
                             self.file_tree = tree;
@@ -22066,7 +22547,8 @@ impl FloatSuiteApp {
                             };
                             st.section_initialized = true;
                         }
-                        st.snapshot = Some(*snapshot);
+                        st.snapshot = Some(Arc::new(*snapshot));
+                        st.cached_children_filter_key = None;
                         st.cached_sample_key = None;
                         st.sync_selected_method_views();
                     }
@@ -22093,10 +22575,45 @@ impl FloatSuiteApp {
                             }
                         }
                         if imported > 0 {
-                            self.refresh_file_tree();
-                            let ids: Vec<u64> = self.site_tabs.keys().copied().collect();
-                            for sid in ids {
-                                self.refresh_site_node_tab(sid);
+                            if manual {
+                                self.pending_site_tree_refresh = false;
+                                self.last_site_tree_refresh_at = Some(Instant::now());
+                                self.refresh_file_tree_async();
+                                self.pending_site_tabs_refresh = false;
+                                self.last_site_tabs_refresh_at = Some(Instant::now());
+                                let ids: Vec<u64> = self.site_tabs.keys().copied().collect();
+                                for sid in ids {
+                                    self.refresh_site_node_tab(sid);
+                                }
+                            } else {
+                                if self
+                                    .last_site_tree_refresh_at
+                                    .is_none_or(|t| t.elapsed() >= SITE_SYNC_COALESCE)
+                                {
+                                    self.pending_site_tree_refresh = false;
+                                    self.last_site_tree_refresh_at = Some(Instant::now());
+                                    self.refresh_file_tree_async();
+                                } else {
+                                    self.pending_site_tree_refresh = true;
+                                    self.backend.schedule_wake_after(SITE_SYNC_COALESCE);
+                                }
+                                if !self.site_tabs.is_empty() {
+                                    if self
+                                        .last_site_tabs_refresh_at
+                                        .is_none_or(|t| t.elapsed() >= SITE_SYNC_COALESCE)
+                                    {
+                                        self.pending_site_tabs_refresh = false;
+                                        self.last_site_tabs_refresh_at = Some(Instant::now());
+                                        let ids: Vec<u64> =
+                                            self.site_tabs.keys().copied().collect();
+                                        for sid in ids {
+                                            self.refresh_site_node_tab(sid);
+                                        }
+                                    } else {
+                                        self.pending_site_tabs_refresh = true;
+                                        self.backend.schedule_wake_after(SITE_SYNC_COALESCE);
+                                    }
+                                }
                             }
                         }
                     }
@@ -22167,11 +22684,10 @@ impl FloatSuiteApp {
                     }
                     self.plugins.list = self.backend.plugin_manager().list_plugins();
                     self.refresh_selected_plugin_logs();
-                    let reload_gen = self.plugins.last_reload_id;
                     let entry = self.plugin_pages.entry(plugin_id.clone()).or_default();
                     if render_id >= entry.in_flight_render_id {
                         entry.loading = false;
-                        entry.rendered_reload_gen = reload_gen;
+                        entry.rendered_reload_gen = entry.in_flight_reload_gen;
                         entry.rendered_state_rev = state_rev;
                         match result {
                             Ok(page) => {
@@ -22205,14 +22721,13 @@ impl FloatSuiteApp {
                         .find(|p| p.manifest.id == plugin_id)
                         .map(|p| p.manifest.name.clone())
                         .unwrap_or_else(|| plugin_id.clone());
-                    let reload_gen = self.plugins.last_reload_id;
                     let mut pending_effects: Option<ActionEffects> = None;
                     {
                         let entry = self.plugin_pages.entry(plugin_id.clone()).or_default();
                         let is_latest = render_id >= entry.in_flight_render_id;
                         if is_latest {
                             entry.loading = false;
-                            entry.rendered_reload_gen = reload_gen;
+                            entry.rendered_reload_gen = entry.in_flight_reload_gen;
                             entry.rendered_state_rev = state_rev;
                         }
                         match result {

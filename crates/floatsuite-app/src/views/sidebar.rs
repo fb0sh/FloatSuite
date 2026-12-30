@@ -688,23 +688,59 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                         app.proxy.queue.len(),
                         app.browser_console.connected,
                         app.history.total_count,
-                        &app.floatsuite_tree,
+                        app.cached_repeater_http_count,
+                        app.cached_site_host_count,
                         &app.plugins.list,
                         &app.plugin_badges,
                         &paths_cache,
                     );
                     let primary_selected_snapshot = app.tree_selected.clone();
-                    let multi_selected_snapshot: Option<BTreeSet<PathBuf>> =
-                        (app.tree_selection.len() > 1).then(|| app.tree_selection.clone());
-                    let expanded_snapshot = app.tree_expanded.clone();
-                    let pinned_expanded_snapshot = if ws_root.is_some()
+                    let need_pinned_exp = ws_root.is_some()
                         && !app.tree_pinned.is_empty()
-                        && !app.pinned_tree_expanded.is_empty()
-                    {
-                        app.pinned_tree_expanded.clone()
-                    } else {
-                        BTreeSet::new()
-                    };
+                        && !app.pinned_tree_expanded.is_empty();
+                    let need_multi_sel = app.tree_selection.len() > 1;
+                    // Copy-on-change `Rc<BTreeSet<PathBuf>>` snapshots: zero BTreeSet / PathBuf
+                    // heap allocations on steady frames while preserving direct `BTreeSet` fields.
+                    let (expanded_snapshot, pinned_expanded_snapshot, multi_selected_snapshot) = ui
+                        .local_mut(
+                            "sb_tree_sets_cache",
+                            || {
+                                (
+                                    std::rc::Rc::new(BTreeSet::<PathBuf>::new()),
+                                    std::rc::Rc::new(BTreeSet::<PathBuf>::new()),
+                                    None::<std::rc::Rc<BTreeSet<PathBuf>>>,
+                                )
+                            },
+                            |slot| {
+                                if slot.0.as_ref() != &app.tree_expanded {
+                                    slot.0 = std::rc::Rc::new(app.tree_expanded.clone());
+                                }
+                                if need_pinned_exp {
+                                    if slot.1.as_ref() != &app.pinned_tree_expanded {
+                                        slot.1 =
+                                            std::rc::Rc::new(app.pinned_tree_expanded.clone());
+                                    }
+                                } else if !slot.1.is_empty() {
+                                    slot.1 = std::rc::Rc::new(BTreeSet::new());
+                                }
+                                if need_multi_sel {
+                                    if slot
+                                        .2
+                                        .as_deref()
+                                        .is_none_or(|cached| cached != &app.tree_selection)
+                                    {
+                                        slot.2 = Some(std::rc::Rc::new(app.tree_selection.clone()));
+                                    }
+                                } else if slot.2.is_some() {
+                                    slot.2 = None;
+                                }
+                                (
+                                    std::rc::Rc::clone(&slot.0),
+                                    std::rc::Rc::clone(&slot.1),
+                                    slot.2.as_ref().map(std::rc::Rc::clone),
+                                )
+                            },
+                        );
                     let alt_held = crate::macos_titlebar::is_alt_modifier_held(ui);
                     let ctx = TreeRenderCtx {
                         ws_root,
@@ -722,8 +758,8 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                         has_clipboard,
                         alt_held,
                         primary_selected: primary_selected_snapshot.as_deref(),
-                        selected_paths: multi_selected_snapshot.as_ref(),
-                        expanded_paths: &expanded_snapshot,
+                        selected_paths: multi_selected_snapshot.as_deref(),
+                        expanded_paths: expanded_snapshot.as_ref(),
                         pinned_items: &app.tree_pinned,
                         global_catalog: &app.plugins.global_catalog,
                         plugin_manager: app.backend.plugin_manager(),
@@ -2021,13 +2057,6 @@ fn format_badge_count(n: usize) -> String {
     }
 }
 
-fn count_http_files_in_node(node: &FileTreeNode) -> usize {
-    if !node.is_dir {
-        return usize::from(node.is_http_file);
-    }
-    node.children.iter().map(count_http_files_in_node).sum()
-}
-
 struct SidebarBadges<'a> {
     stream_proxy: Option<(&'a Path, usize)>,
     console_browser: Option<&'a Path>,
@@ -2089,11 +2118,13 @@ impl<'a> SidebarBadges<'a> {
 /// - `history.flow`: captured history count (`Neutral` muted pill when > 0)
 /// - `repeater`: `.http` request count (`Neutral` muted pill when > 0)
 /// - `*.plugin/`: plugin-controlled badge via `floatsuite.badge.set/clear`
+#[allow(clippy::too_many_arguments)]
 fn collect_sidebar_badges<'a>(
     proxy_queue_len: usize,
     browser_console_connected: bool,
     history_total_count: usize,
-    floatsuite_tree: &'a [FileTreeNode],
+    repeater_http_count: usize,
+    site_host_count: usize,
     plugins_list: &'a [floatsuite_plugin::PluginInfo],
     plugin_badges_map: &'a std::collections::HashMap<String, SidebarBadge>,
     paths: &'a SidebarPathsCache,
@@ -2112,16 +2143,16 @@ fn collect_sidebar_badges<'a>(
         .then_some(paths.ws_history_db.as_deref())
         .flatten()
         .map(|p| (p, history_total_count));
-    let repeater_dir = paths.ws_repeater_dir.as_deref().and_then(|rep_dir| {
-        let rep_node = find_node_in_tree(floatsuite_tree, rep_dir)?;
-        let http_count = count_http_files_in_node(rep_node);
-        (http_count > 0).then_some((rep_dir, http_count))
-    });
-    let site_dir = paths.ws_site_dir.as_deref().and_then(|sd| {
-        let site_node = find_node_in_tree(floatsuite_tree, sd)?;
-        let host_count = site_node.children.iter().filter(|c| c.is_dir).count();
-        (host_count > 0).then_some((sd, host_count))
-    });
+    let repeater_dir = paths
+        .ws_repeater_dir
+        .as_deref()
+        .filter(|_| repeater_http_count > 0)
+        .map(|rep_dir| (rep_dir, repeater_http_count));
+    let site_dir = paths
+        .ws_site_dir
+        .as_deref()
+        .filter(|_| site_host_count > 0)
+        .map(|sd| (sd, site_host_count));
     let mut plugin_badges = Vec::new();
     if !plugin_badges_map.is_empty() {
         for plugin in plugins_list {

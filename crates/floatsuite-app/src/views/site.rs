@@ -11,9 +11,10 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use cpui::accesskit::Role;
-use cpui::{Color, IconName, Sizing, Tone, Ui};
+use cpui::{Color, IconName, Scrollbar, Sizing, Tone, Ui};
 use floatsuite_core::site::{
     SiteCaptureMode, SiteChildSummary, SiteEndpointSummary, SiteNodeKind, SiteNodeSnapshot,
 };
@@ -100,7 +101,7 @@ pub fn show_site_node_view(app: &mut FloatSuiteApp, tab_id: u64, ui: &mut Ui<'_>
     let site_row_plugin_actions = app.plugin_actions_for_target(ActionTarget::History);
     let site_req_plugin_actions = app.plugin_actions_for_target(ActionTarget::HistoryRequest);
     let site_resp_plugin_actions = app.plugin_actions_for_target(ActionTarget::HistoryResponse);
-    let downstream_menu = DownstreamMenuSnapshot::from_rules(&app.proxy.rules);
+    let downstream_menu = app.proxy.downstream_menu_snapshot();
     let mut action: Option<SiteAction> = None;
     let mut webview_slot: Option<PreviewWebViewSlot> = None;
 
@@ -111,54 +112,69 @@ pub fn show_site_node_view(app: &mut FloatSuiteApp, tab_id: u64, ui: &mut Ui<'_>
         };
         st.sync_selected_method_views();
 
-        ui.column().fill().bg(t.background).children(|ui| {
-            // 1. Single-row top header: clickable URI breadcrumb + quiet chrome actions
+        ui.column().fill().min_w(0).bg(t.background).children(|ui| {
+            // 1. Single-row top header: scrollable clickable URI breadcrumb + quiet chrome actions
             let node_path = st.path.clone();
             let loading = st.loading;
             let snap_opt = st.snapshot.clone();
 
             ui.row()
                 .w_fill()
+                .min_w(0)
                 .h(40)
                 .px(14)
                 .gap(6)
                 .items_center()
+                .overflow_hidden()
                 .children(|ui| {
                     ui.icon(IconName::Globe).size(14).text_color(t.accent);
-                    if let Some(snap) = snap_opt.as_ref() {
-                        let last_idx = snap.breadcrumbs.len().saturating_sub(1);
-                        ui.breadcrumb().children(|b| {
-                            for (idx, (label, crumb_path)) in snap.breadcrumbs.iter().enumerate() {
-                                if idx == last_idx {
-                                    b.current(label.as_str());
-                                } else if b
-                                    .item(label.as_str())
-                                    .aria_label(format_args!("跳转到站点层级 {label}"))
-                                    .clicked()
-                                {
-                                    action = Some(SiteAction::Navigate(crumb_path.clone()));
+                    ui.scroll()
+                        .w(Sizing::Grow(1.0))
+                        .min_w(0)
+                        .h(28)
+                        .flex_row()
+                        .scrollbar(Scrollbar::Never)
+                        .children(|ui| {
+                            ui.row().h(28).gap(6).items_center().children(|ui| {
+                                if let Some(snap) = snap_opt.as_ref() {
+                                    let last_idx = snap.breadcrumbs.len().saturating_sub(1);
+                                    ui.breadcrumb().children(|b| {
+                                        for (idx, (label, crumb_path)) in
+                                            snap.breadcrumbs.iter().enumerate()
+                                        {
+                                            if idx == last_idx {
+                                                b.current(label.as_str());
+                                            } else if b
+                                                .item(label.as_str())
+                                                .aria_label(format_args!(
+                                                    "跳转到站点层级 {label}"
+                                                ))
+                                                .clicked()
+                                            {
+                                                action =
+                                                    Some(SiteAction::Navigate(crumb_path.clone()));
+                                            }
+                                        }
+                                    });
+                                    if let SiteNodeKind::Port { port, .. } = &snap.kind {
+                                        let scheme = snap
+                                            .meta
+                                            .as_ref()
+                                            .filter(|m| !m.scheme.is_empty())
+                                            .map(|m| m.scheme.as_str())
+                                            .unwrap_or(if *port == 443 { "https" } else { "http" });
+                                        ui.badge(format_args!("{scheme} :{port}"))
+                                            .tone(Tone::Neutral);
+                                    }
+                                } else {
+                                    let fallback = node_path
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| "site".to_owned());
+                                    ui.text(fallback).text_size(13.0).font_semibold();
                                 }
-                            }
+                            });
                         });
-                        if let SiteNodeKind::Port { port, .. } = &snap.kind {
-                            let scheme = snap
-                                .meta
-                                .as_ref()
-                                .filter(|m| !m.scheme.is_empty())
-                                .map(|m| m.scheme.as_str())
-                                .unwrap_or(if *port == 443 { "https" } else { "http" });
-                            ui.badge(format_args!("{scheme} :{port}"))
-                                .tone(Tone::Neutral);
-                        }
-                    } else {
-                        let fallback = node_path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "site".to_owned());
-                        ui.text(fallback).text_size(13.0).font_semibold();
-                    }
-
-                    ui.spacer();
 
                     if let Some(snap) = snap_opt.as_ref()
                         && matches!(snap.kind, SiteNodeKind::Root)
@@ -282,11 +298,14 @@ pub fn show_site_node_view(app: &mut FloatSuiteApp, tab_id: u64, ui: &mut Ui<'_>
                 .is_some_and(|s| !s.trim().is_empty())
                 || st.notes_dirty;
 
-            ui.row()
+            ui.flow()
                 .w_fill()
-                .h(34)
+                .min_w(0)
+                .min_h(34)
                 .px(12)
-                .gap(4)
+                .py(4)
+                .gap_x(4)
+                .gap_y(4)
                 .items_center()
                 .children(|ui| {
                     if has_children {
@@ -372,7 +391,6 @@ pub fn show_site_node_view(app: &mut FloatSuiteApp, tab_id: u64, ui: &mut Ui<'_>
                         &mut action,
                     );
 
-                    ui.spacer();
                     if loading {
                         ui.text("同步中…").text_size(11.0).muted();
                     }
@@ -593,7 +611,7 @@ fn render_section_tab(
 fn show_children_section(
     ui: &mut Ui<'_>,
     st: &mut crate::state::SiteNodeTabState,
-    snap: &SiteNodeSnapshot,
+    snap: &Arc<SiteNodeSnapshot>,
     is_dark: bool,
     row_plugin_actions: &[ResolvedPluginMenuAction],
     downstreams: &DownstreamMenuSnapshot,
@@ -601,18 +619,22 @@ fn show_children_section(
 ) {
     let t = ui.theme();
     let is_root = matches!(snap.kind, SiteNodeKind::Root);
+    let avail_w = ui.available_width();
+    let filter_w = if avail_w < 520.0 { 170.0 } else { 240.0 };
 
-    // Filter + quick toolbar row directly on `t.background`
-    ui.row()
+    // Filter + quick toolbar row directly on `t.background` (wraps cleanly when narrow)
+    ui.flow()
         .w_fill()
+        .min_w(0)
         .px(14)
         .py(8)
-        .gap(8)
+        .gap_x(8)
+        .gap_y(6)
         .items_center()
         .children(|ui| {
             ui.text_input(&mut st.filter_query)
                 .placeholder("筛选 Host / 端口 / 路径 / 方法 / 状态码…")
-                .w(260)
+                .w(filter_w)
                 .aria_label("站点树筛选");
 
             if is_root {
@@ -628,11 +650,7 @@ fn show_children_section(
                 {
                     *action = Some(SiteAction::ToggleGroupByApex(grouped));
                 }
-            }
 
-            ui.spacer();
-
-            if is_root {
                 if ui
                     .button("从 History 导入")
                     .icon(IconName::History)
@@ -661,6 +679,7 @@ fn show_children_section(
     if st.add_target_open {
         ui.row()
             .w_fill()
+            .min_w(0)
             .px(14)
             .pb(8)
             .gap(6)
@@ -688,7 +707,7 @@ fn show_children_section(
                 }
             });
         if let Some(err) = st.add_target_error.as_deref() {
-            ui.row().w_fill().px(14).pb(6).children(|ui| {
+            ui.row().w_fill().min_w(0).px(14).pb(6).children(|ui| {
                 ui.text(err).text_size(11.5).text_color(t.danger);
             });
         }
@@ -696,7 +715,7 @@ fn show_children_section(
     ui.separator();
 
     if snap.direct_children.is_empty() && snap.descendant_endpoints.is_empty() {
-        ui.column().fill().center().gap(10).children(|ui| {
+        ui.column().fill().min_w(0).center().gap(10).children(|ui| {
             show_quiet_empty(
                 ui,
                 IconName::Globe,
@@ -732,104 +751,172 @@ fn show_children_section(
         return;
     }
 
-    let q = st.filter_query.trim().to_ascii_lowercase();
-    let filtered_children: Vec<&SiteChildSummary> = snap
-        .direct_children
-        .iter()
-        .filter(|c| {
-            if q.is_empty() {
-                return true;
-            }
-            c.name.to_ascii_lowercase().contains(&q)
-                || c.apex_domain
+    // Memoized child/endpoint filtering & apex grouping (zero allocations on steady frames)
+    let filter_trimmed = st.filter_query.trim();
+    let filter_hash = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        filter_trimmed.hash(&mut h);
+        h.finish()
+    };
+    let filter_key = (
+        Arc::as_ptr(snap) as usize,
+        filter_hash,
+        filter_trimmed.len(),
+        st.group_by_apex,
+    );
+    if st.cached_children_filter_key != Some(filter_key) {
+        let q = filter_trimmed.to_ascii_lowercase();
+        let child_indices: Vec<usize> = snap
+            .direct_children
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                if q.is_empty() {
+                    return true;
+                }
+                c.name.to_ascii_lowercase().contains(&q)
+                    || c.apex_domain
+                        .as_deref()
+                        .is_some_and(|a| a.to_ascii_lowercase().contains(&q))
+                    || c.methods.iter().any(|m| m.to_ascii_lowercase().contains(&q))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let ep_indices: Vec<usize> = snap
+            .descendant_endpoints
+            .iter()
+            .enumerate()
+            .filter(|(_, ep)| {
+                if q.is_empty() {
+                    return true;
+                }
+                ep.host.to_ascii_lowercase().contains(&q)
+                    || ep.url_path.to_ascii_lowercase().contains(&q)
+                    || ep.port.to_string().contains(&q)
+                    || ep.status_code.to_string().contains(&q)
+                    || ep.methods.iter().any(|m| m.to_ascii_lowercase().contains(&q))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let apex_groups: Vec<(String, Vec<usize>)> = if is_root && st.group_by_apex {
+            let mut by_apex: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+            for &idx in &child_indices {
+                let child = &snap.direct_children[idx];
+                let key = child
+                    .apex_domain
                     .as_deref()
-                    .is_some_and(|a| a.to_ascii_lowercase().contains(&q))
-                || c.methods.iter().any(|m| m.to_ascii_lowercase().contains(&q))
-        })
-        .collect();
-    let filtered_endpoints: Vec<&SiteEndpointSummary> = snap
-        .descendant_endpoints
-        .iter()
-        .filter(|ep| {
-            if q.is_empty() {
-                return true;
+                    .unwrap_or(child.name.as_str())
+                    .to_owned();
+                by_apex.entry(key).or_default().push(idx);
             }
-            ep.host.to_ascii_lowercase().contains(&q)
-                || ep.url_path.to_ascii_lowercase().contains(&q)
-                || ep.port.to_string().contains(&q)
-                || ep.status_code.to_string().contains(&q)
-                || ep.methods.iter().any(|m| m.to_ascii_lowercase().contains(&q))
-        })
-        .collect();
+            by_apex.into_iter().collect()
+        } else {
+            Vec::new()
+        };
+        st.cached_filtered_child_indices = child_indices;
+        st.cached_filtered_endpoint_indices = ep_indices;
+        st.cached_apex_groups = apex_groups;
+        st.cached_children_filter_key = Some(filter_key);
+    }
 
-    ui.scroll().fill().px(14).py(10).children(|ui| {
-        ui.column().w_fill().gap(14).children(|ui| {
+    let child_len = st.cached_filtered_child_indices.len();
+    let ep_len = st.cached_filtered_endpoint_indices.len();
+
+    ui.column()
+        .fill()
+        .min_w(0)
+        .min_h(0)
+        .px(14)
+        .py(10)
+        .gap(12)
+        .children(|ui| {
             // Direct child folders section
-            if !filtered_children.is_empty() {
+            if child_len > 0 {
                 let heading = match snap.kind {
-                    SiteNodeKind::Root => format!("站点 / Host ({})", filtered_children.len()),
-                    SiteNodeKind::Host { .. } => format!("端口 ({})", filtered_children.len()),
+                    SiteNodeKind::Root => format!("站点 / Host ({child_len})"),
+                    SiteNodeKind::Host { .. } => format!("端口 ({child_len})"),
                     SiteNodeKind::Port { .. } | SiteNodeKind::Path { .. } => {
-                        format!("直接子路径 ({})", filtered_children.len())
+                        format!("直接子路径 ({child_len})")
                     }
                 };
-                ui.column().w_fill().gap(6).children(|ui| {
-                    ui.text(heading).text_size(11.5).font_semibold().muted();
-                    if is_root && st.group_by_apex {
-                        let mut by_apex: BTreeMap<&str, Vec<&SiteChildSummary>> = BTreeMap::new();
-                        for child in &filtered_children {
-                            let key = child.apex_domain.as_deref().unwrap_or(child.name.as_str());
-                            by_apex.entry(key).or_default().push(child);
-                        }
-                        for (apex, group) in by_apex {
-                            if group.len() > 1 {
-                                ui.row().w_fill().pt(4).gap(6).items_center().children(|ui| {
-                                    ui.text(apex).text_size(11.5).font_semibold();
-                                    ui.text(format_args!("· {} 个子域", group.len()))
-                                        .text_size(11.0)
-                                        .muted();
-                                });
+                ui.text(heading).text_size(11.5).font_semibold().muted();
+                let mut scroll = ui.scroll().w_fill().min_w(0);
+                if ep_len == 0 {
+                    scroll = scroll.h(Sizing::Grow(1.0)).min_h(0);
+                } else {
+                    scroll = scroll.max_h(240.0);
+                }
+                scroll.children(|ui| {
+                    ui.column().w_fill().min_w(0).gap(4).children(|ui| {
+                        if is_root && st.group_by_apex {
+                            for (apex, group) in &st.cached_apex_groups {
+                                if group.len() > 1 {
+                                    ui.row()
+                                        .w_fill()
+                                        .min_w(0)
+                                        .pt(4)
+                                        .gap(6)
+                                        .items_center()
+                                        .children(|ui| {
+                                            ui.text(apex.as_str()).text_size(11.5).font_semibold();
+                                            ui.text(format_args!("· {} 个子域", group.len()))
+                                                .text_size(11.0)
+                                                .muted();
+                                        });
+                                }
+                                for &idx in group {
+                                    let child = &snap.direct_children[idx];
+                                    render_child_folder_row(ui, child, &snap.kind, is_dark, action);
+                                }
                             }
-                            for child in group {
+                        } else {
+                            for &idx in &st.cached_filtered_child_indices {
+                                let child = &snap.direct_children[idx];
                                 render_child_folder_row(ui, child, &snap.kind, is_dark, action);
                             }
                         }
-                    } else {
-                        for child in filtered_children {
-                            render_child_folder_row(ui, child, &snap.kind, is_dark, action);
-                        }
-                    }
+                    });
                 });
             }
 
-            // Aggregated descendant endpoints table
-            if !filtered_endpoints.is_empty() {
-                ui.column().w_fill().gap(6).children(|ui| {
-                    ui.row().w_fill().items_center().gap(8).children(|ui| {
-                        ui.text(format_args!(
-                            "子层级全部端点 ({}{})",
-                            filtered_endpoints.len(),
-                            if snap.truncated_descendants { "+" } else { "" }
-                        ))
-                        .text_size(11.5)
-                        .font_semibold()
-                        .muted();
-                    });
-                    for ep in filtered_endpoints.iter().take(200) {
-                        render_endpoint_row(
-                            ui,
-                            ep,
-                            is_root,
-                            is_dark,
-                            row_plugin_actions,
-                            downstreams,
-                            action,
-                        );
-                    }
+            // Virtualized aggregated descendant endpoints list
+            if ep_len > 0 {
+                ui.row().w_fill().min_w(0).items_center().gap(8).children(|ui| {
+                    ui.text(format_args!(
+                        "子层级全部端点 ({}{})",
+                        ep_len,
+                        if snap.truncated_descendants { "+" } else { "" }
+                    ))
+                    .text_size(11.5)
+                    .font_semibold()
+                    .muted();
                 });
+                ui.column()
+                    .w_fill()
+                    .min_w(0)
+                    .h(Sizing::Grow(1.0))
+                    .min_h(90.0)
+                    .children(|ui| {
+                        ui.list(ep_len)
+                            .row_height(30.0)
+                            .fill()
+                            .show(|ui, row_i| {
+                                let ep_idx = st.cached_filtered_endpoint_indices[row_i];
+                                let ep = &snap.descendant_endpoints[ep_idx];
+                                render_endpoint_row(
+                                    ui,
+                                    ep,
+                                    is_root,
+                                    is_dark,
+                                    row_plugin_actions,
+                                    downstreams,
+                                    action,
+                                );
+                            });
+                    });
             }
         });
-    });
 }
 
 fn render_child_folder_row(
@@ -859,23 +946,37 @@ fn render_child_folder_row(
     ui.key(("site_child", &child.path), |ui| {
         ui.stack()
             .w_fill()
+            .min_w(0)
             .h(34)
             .rounded(7)
+            .overflow_hidden()
             .hover(|s| s.bg(t.muted))
             .children(|ui| {
                 ui.row()
                     .w_fill()
+                    .min_w(0)
                     .h_fill()
                     .px(10)
                     .gap(8)
                     .items_center()
+                    .overflow_hidden()
                     .children(|ui| {
                         ui.icon(icon).size(14).text_color(t.muted_foreground);
-                        ui.text(display_name.as_str()).text_size(12.5).mono();
+                        ui.row()
+                            .w(Sizing::Grow(1.0))
+                            .h_fill()
+                            .min_w(0)
+                            .items_center()
+                            .overflow_hidden()
+                            .children(|ui| {
+                                ui.text(display_name.as_str())
+                                    .text_size(12.5)
+                                    .mono()
+                                    .truncate();
+                            });
                         for m in child.methods.iter().take(4) {
                             render_method_chip(ui, m, is_dark);
                         }
-                        ui.spacer();
                         if child.issue_count > 0 {
                             ui.badge(format_args!("{} 发现", child.issue_count))
                                 .warning();
@@ -936,25 +1037,36 @@ fn render_endpoint_row(
     ui.key(("site_ep", &ep.dir_path), |ui| {
         ui.stack()
             .w_fill()
+            .min_w(0)
             .h(30)
             .rounded(6)
+            .overflow_hidden()
             .hover(|s| s.bg(t.muted))
             .children(|ui| {
                 ui.row()
                     .w_fill()
+                    .min_w(0)
                     .h_fill()
                     .px(8)
                     .gap(8)
                     .items_center()
+                    .overflow_hidden()
                     .children(|ui| {
                         for m in ep.methods.iter().take(3) {
                             render_method_chip(ui, m, is_dark);
                         }
-                        ui.text(display_target.as_str())
-                            .text_size(12.0)
-                            .mono()
-                            .w_fill()
-                            .truncate();
+                        ui.row()
+                            .w(Sizing::Grow(1.0))
+                            .h_fill()
+                            .min_w(0)
+                            .items_center()
+                            .overflow_hidden()
+                            .children(|ui| {
+                                ui.text(display_target.as_str())
+                                    .text_size(12.0)
+                                    .mono()
+                                    .truncate();
+                            });
                         if ep.issue_count > 0 {
                             ui.badge(format_args!("{} 发现", ep.issue_count))
                                 .warning();
@@ -1138,11 +1250,13 @@ fn show_endpoint_section(
         .unwrap_or(&snap.own_methods[0]);
 
     // Method selector + status + Repeater shortcut bar (pure `t.background`, no grey bar)
-    ui.row()
+    ui.flow()
         .w_fill()
+        .min_w(0)
         .px(14)
         .py(7)
-        .gap(6)
+        .gap_x(6)
+        .gap_y(5)
         .items_center()
         .children(|ui| {
             for m in &snap.own_methods {
@@ -1179,7 +1293,6 @@ fn show_endpoint_section(
                     .muted()
                     .tabular_nums(true);
             }
-            ui.spacer();
             if let Some(http_path) = sample.http_path.as_ref()
                 && ui
                     .button("在 Request 中打开")
@@ -1210,10 +1323,12 @@ fn show_endpoint_section(
                 ui.column().fill().min_w(0).children(|ui| {
                     ui.row()
                         .w_fill()
-                        .h(30)
+                        .min_w(0)
+                        .h(32)
                         .px(12)
                         .gap(6)
                         .items_center()
+                        .overflow_hidden()
                         .children(|ui| {
                             ui.text("Request").text_size(11.5).font_semibold().muted();
                             ui.spacer();
@@ -1298,43 +1413,69 @@ fn show_endpoint_section(
             .second(|ui| {
                 // Response pane
                 ui.column().fill().min_w(0).children(|ui| {
-                    ui.row()
-                        .w_fill()
-                        .h(30)
-                        .px(12)
-                        .gap(6)
-                        .items_center()
-                        .children(|ui| {
-                            ui.text("Response").text_size(11.5).font_semibold().muted();
+                    let resp_hdr_w = ui.available_width();
+                    let mut render_resp_hdr_body = |ui: &mut Ui<'_>, use_spacer: bool| {
+                        ui.text(if resp_hdr_w < 295.0 {
+                            "Resp"
+                        } else {
+                            "Response"
+                        })
+                        .text_size(11.5)
+                        .font_semibold()
+                        .muted();
+                        if use_spacer {
                             ui.spacer();
-                            let mut mode = st.resp_mode;
+                        }
+                        let mut mode = st.resp_mode;
+                        if ui
+                            .segmented(&mut mode)
+                            .small()
+                            .aria_label("Site Response 视图模式")
+                            .children(|g| {
+                                g.item(PayloadViewMode::Pretty, "Pretty");
+                                g.item(PayloadViewMode::Raw, "Raw");
+                                g.item(PayloadViewMode::Render, "Render");
+                            })
+                        {
+                            *action = Some(SiteAction::SetRespMode(mode));
+                        }
+                        with_chrome_icons(ui, |ui| {
                             if ui
-                                .segmented(&mut mode)
+                                .button("复制 Response")
+                                .icon(IconName::Copy)
+                                .icon_only()
                                 .small()
-                                .aria_label("Site Response 视图模式")
-                                .children(|g| {
-                                    g.item(PayloadViewMode::Pretty, "Pretty");
-                                    g.item(PayloadViewMode::Raw, "Raw");
-                                    g.item(PayloadViewMode::Render, "Render");
-                                })
+                                .ghost()
+                                .aria_label("复制端点 Response")
+                                .tooltip("复制 Response 全文")
+                                .clicked()
                             {
-                                *action = Some(SiteAction::SetRespMode(mode));
+                                *action = Some(SiteAction::CopyText(st.resp_view_text.clone()));
                             }
-                            with_chrome_icons(ui, |ui| {
-                                if ui
-                                    .button("复制 Response")
-                                    .icon(IconName::Copy)
-                                    .icon_only()
-                                    .small()
-                                    .ghost()
-                                    .aria_label("复制端点 Response")
-                                    .tooltip("复制 Response 全文")
-                                    .clicked()
-                                {
-                                    *action = Some(SiteAction::CopyText(st.resp_view_text.clone()));
-                                }
-                            });
                         });
+                    };
+                    if resp_hdr_w >= 295.0 {
+                        ui.row()
+                            .w_fill()
+                            .min_w(0)
+                            .h(32)
+                            .px(12)
+                            .gap(6)
+                            .items_center()
+                            .overflow_hidden()
+                            .children(|ui| render_resp_hdr_body(ui, true));
+                    } else {
+                        ui.flow()
+                            .w_fill()
+                            .min_w(0)
+                            .min_h(32)
+                            .px(10)
+                            .py(4)
+                            .gap_x(6)
+                            .gap_y(4)
+                            .items_center()
+                            .children(|ui| render_resp_hdr_body(ui, false));
+                    }
                     ui.separator();
 
                     if sample.response_raw.is_empty() {
@@ -1496,92 +1637,117 @@ fn show_history_section(
         });
         return;
     }
-    ui.scroll().fill().px(14).py(10).children(|ui| {
-        ui.column().w_fill().gap(4).children(|ui| {
-            for row in &snap.matching_history {
-                ui.key(("site_hist", row.id), |ui| {
-                    let (_, row_resp) = ui
-                        .row()
-                        .w_fill()
-                        .h(30)
-                        .px(8)
-                        .gap(8)
-                        .rounded(6)
-                        .items_center()
-                        .hover(|s| s.bg(t.muted))
-                        .children_with_response(|ui| {
-                            ui.text(format_args!("#{}", row.id))
-                                .text_size(11.0)
-                                .muted()
-                                .tabular_nums(true);
-                            ui.text(row.method.as_str())
-                                .text_size(11.5)
-                                .font_semibold()
-                                .mono();
-                            let path_q = if row.query.is_empty() {
-                                row.path.clone()
-                            } else {
-                                format!("{}?{}", row.path, row.query)
-                            };
-                            ui.text(path_q).text_size(12.0).mono().w_fill().truncate();
-                            ui.badge(format_args!("{}", row.status_code))
-                                .tone(status_tone(row.status_code));
-                            ui.text(format_byte_size(row.response_len))
-                                .text_size(11.0)
-                                .muted()
-                                .tabular_nums(true);
-                            ui.text(format_args!("{}ms", row.duration_ms))
-                                .text_size(11.0)
-                                .muted()
-                                .tabular_nums(true);
+    ui.column()
+        .fill()
+        .min_w(0)
+        .min_h(0)
+        .px(14)
+        .py(10)
+        .children(|ui| {
+            ui.list(snap.matching_history.len())
+                .row_height(34.0)
+                .fill()
+                .show(|ui, row_i| {
+                    let row = &snap.matching_history[row_i];
+                    ui.key(("site_hist", row.id), |ui| {
+                        let (_, row_resp) = ui
+                            .row()
+                            .w_fill()
+                            .min_w(0)
+                            .h(30)
+                            .px(8)
+                            .gap(8)
+                            .rounded(6)
+                            .overflow_hidden()
+                            .items_center()
+                            .hover(|s| s.bg(t.muted))
+                            .children_with_response(|ui| {
+                                ui.text(format_args!("#{}", row.id))
+                                    .text_size(11.0)
+                                    .muted()
+                                    .tabular_nums(true);
+                                ui.text(row.method.as_str())
+                                    .text_size(11.5)
+                                    .font_semibold()
+                                    .mono();
+                                let path_q = if row.query.is_empty() {
+                                    row.path.clone()
+                                } else {
+                                    format!("{}?{}", row.path, row.query)
+                                };
+                                ui.row()
+                                    .w(Sizing::Grow(1.0))
+                                    .h_fill()
+                                    .min_w(0)
+                                    .items_center()
+                                    .overflow_hidden()
+                                    .children(|ui| {
+                                        ui.text(path_q)
+                                            .text_size(12.0)
+                                            .mono()
+                                            .truncate();
+                                    });
+                                ui.badge(format_args!("{}", row.status_code))
+                                    .tone(status_tone(row.status_code));
+                                ui.text(format_byte_size(row.response_len))
+                                    .text_size(11.0)
+                                    .muted()
+                                    .tabular_nums(true);
+                                ui.text(format_args!("{}ms", row.duration_ms))
+                                    .text_size(11.0)
+                                    .muted()
+                                    .tabular_nums(true);
+                                if ui
+                                    .button("重放")
+                                    .icon(IconName::Send)
+                                    .small()
+                                    .ghost()
+                                    .aria_label(format_args!("将历史 #{} 保存为 Request", row.id))
+                                    .clicked()
+                                {
+                                    *action = Some(SiteAction::SendHistoryToRepeater(row.id));
+                                }
+                            });
+                        if row_resp.clicked() && action.is_none() {
+                            *action = Some(SiteAction::SendHistoryToRepeater(row.id));
+                        }
+                        ui.context_menu(&row_resp).children(|ui| {
                             if ui
-                                .button("重放")
+                                .menu_item("保存为 Request")
                                 .icon(IconName::Send)
-                                .small()
-                                .ghost()
-                                .aria_label(format_args!("将历史 #{} 保存为 Request", row.id))
                                 .clicked()
                             {
                                 *action = Some(SiteAction::SendHistoryToRepeater(row.id));
                             }
+                            if let Some(ds) = show_downstream_forward_menu(ui, downstreams) {
+                                *action =
+                                    Some(SiteAction::ForwardHistoryToDownstream(row.id, ds));
+                            }
+                            if ui.menu_item("复制为 curl").icon(IconName::Copy).clicked() {
+                                *action = Some(SiteAction::CopyHistoryCurl(row.id));
+                            }
+                            if ui.menu_item("复制 URL").icon(IconName::Link).clicked() {
+                                *action = Some(SiteAction::CopyText(format_history_url(row)));
+                            }
+                            if let Some(inv) = show_plugin_menu_items(
+                                ui,
+                                ActionTarget::History,
+                                row_plugin_actions,
+                                false,
+                                true,
+                            ) {
+                                *action = Some(SiteAction::RunHistoryPluginAction {
+                                    row_id: row.id,
+                                    inv,
+                                });
+                            }
+                            if let Some(ai) = show_ai_context_submenu(ui, true, None, None, true) {
+                                *action = Some(SiteAction::AiHistoryAction { row_id: row.id, ai });
+                            }
                         });
-                    ui.context_menu(&row_resp).children(|ui| {
-                        if ui
-                            .menu_item("保存为 Request")
-                            .icon(IconName::Send)
-                            .clicked()
-                        {
-                            *action = Some(SiteAction::SendHistoryToRepeater(row.id));
-                        }
-                        if let Some(ds) = show_downstream_forward_menu(ui, downstreams) {
-                            *action = Some(SiteAction::ForwardHistoryToDownstream(row.id, ds));
-                        }
-                        if ui.menu_item("复制为 curl").icon(IconName::Copy).clicked() {
-                            *action = Some(SiteAction::CopyHistoryCurl(row.id));
-                        }
-                        if ui.menu_item("复制 URL").icon(IconName::Link).clicked() {
-                            *action = Some(SiteAction::CopyText(format_history_url(row)));
-                        }
-                        if let Some(inv) = show_plugin_menu_items(
-                            ui,
-                            ActionTarget::History,
-                            row_plugin_actions,
-                            false,
-                            true,
-                        ) {
-                            *action = Some(SiteAction::RunHistoryPluginAction {
-                                row_id: row.id,
-                                inv,
-                            });
-                        }
-                        if let Some(ai) = show_ai_context_submenu(ui, true, None, None, true) {
-                            *action = Some(SiteAction::AiHistoryAction { row_id: row.id, ai });
-                        }
                     });
                 });
-            }
         });
-    });
 }
 
 fn show_notes_section(
@@ -1729,8 +1895,8 @@ fn show_issues_section(
             return;
         }
 
-        ui.scroll().fill().px(14).py(10).children(|ui| {
-            ui.column().w_fill().gap(8).children(|ui| {
+        ui.scroll().fill().min_w(0).px(14).py(10).children(|ui| {
+            ui.column().w_fill().min_w(0).gap(8).children(|ui| {
                 for (idx, issue) in snap.issues.iter().enumerate() {
                     let sev_tone = match issue.severity.to_ascii_lowercase().as_str() {
                         "critical" | "high" => Tone::Danger,
@@ -1793,8 +1959,8 @@ fn show_extra_files_section(
         });
         return;
     }
-    ui.scroll().fill().px(14).py(10).children(|ui| {
-        ui.column().w_fill().gap(4).children(|ui| {
+    ui.scroll().fill().min_w(0).px(14).py(10).children(|ui| {
+        ui.column().w_fill().min_w(0).gap(4).children(|ui| {
             for f in &snap.extra_files {
                 let mut clicked = false;
                 let icon = icon_for_file(&f.path, history_db);

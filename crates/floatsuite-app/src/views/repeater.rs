@@ -17,7 +17,7 @@ use crate::views::file_editor::{
 };
 use crate::views::fuzzer::show_repeater_fuzzer_view;
 use crate::views::plugin_menu::{PluginMenuInvocation, show_plugin_menu_items};
-use crate::views::proxy::{DownstreamMenuSnapshot, show_downstream_forward_menu};
+use crate::views::proxy::show_downstream_forward_menu;
 use crate::views::response_render::{
     RenderContextMenu, RenderViewAction, RenderViewConfig, show_rendered_response,
 };
@@ -132,22 +132,22 @@ pub(crate) fn show_bar_divider(ui: &mut Ui<'_>) {
     ui.row().w(1).h(16).bg(t.border).children(|_| {});
 }
 
-/// Read-only snapshot of connected browser tabs & preferences for Repeater/Fuzzer toolbars.
-pub(crate) struct BrowserPickerSnapshot {
+/// Read-only borrowed snapshot of connected browser tabs & preferences for Repeater/Fuzzer toolbars
+/// (zero `Vec<CdpTarget>` cloning per frame).
+pub(crate) struct BrowserPickerSnapshot<'a> {
     pub connected: bool,
     pub pre_enabled: bool,
-    pub targets: Vec<floatsuite_core::browser_cdp::CdpTarget>,
-    pub selected_console_target_id: Option<String>,
+    pub targets: &'a [floatsuite_core::browser_cdp::CdpTarget],
+    pub selected_console_target_id: Option<&'a str>,
 }
 
-impl BrowserPickerSnapshot {
-    pub fn capture(app: &FloatSuiteApp) -> Self {
+impl<'a> BrowserPickerSnapshot<'a> {
+    pub fn capture(bc: &'a crate::state::BrowserConsoleState) -> Self {
         Self {
-            connected: app.browser_console.connected
-                && !app.browser_console.cdp_http_url.is_empty(),
-            pre_enabled: app.browser_console.pre_request_enabled,
-            targets: app.browser_console.targets.clone(),
-            selected_console_target_id: app.browser_console.selected_target_id.clone(),
+            connected: bc.connected && !bc.cdp_http_url.is_empty(),
+            pre_enabled: bc.pre_request_enabled,
+            targets: &bc.targets,
+            selected_console_target_id: bc.selected_target_id.as_deref(),
         }
     }
 
@@ -158,8 +158,8 @@ impl BrowserPickerSnapshot {
     ) -> ResolvedBrowserTarget {
         resolve_browser_target_in_list(
             self.connected,
-            &self.targets,
-            self.selected_console_target_id.as_deref(),
+            self.targets,
+            self.selected_console_target_id,
             selection,
             req_origin,
         )
@@ -226,7 +226,7 @@ pub(crate) fn tinted_outline_theme(t: &cpui::Theme, tone: Option<Tone>) -> cpui:
 /// refresh) inside either Plan A's unified dropdown or Plan B's dedicated tab dropdown.
 pub(crate) fn show_browser_target_menu_items(
     ui: &mut Ui<'_>,
-    snap: &BrowserPickerSnapshot,
+    snap: &BrowserPickerSnapshot<'_>,
     selection: &BrowserTargetSelection,
     resolved: &ResolvedBrowserTarget,
 ) -> Option<BrowserPickerAction> {
@@ -370,10 +370,10 @@ pub fn show_repeater_view(
     let repeater_plugin_actions = app.plugin_actions_for_target(ActionTarget::Repeater);
     let repeater_resp_plugin_actions =
         app.plugin_actions_for_target(ActionTarget::RepeaterResponse);
-    let browser_snap = BrowserPickerSnapshot::capture(app);
-    let downstream_menu = DownstreamMenuSnapshot::from_rules(&app.proxy.rules);
+    let downstream_menu = app.proxy.downstream_menu_snapshot();
     let native_webview_available = app.preview_webview.is_available(ui);
     let allow_external = app.preview_allow_external;
+    let browser_snap = BrowserPickerSnapshot::capture(&app.browser_console);
     let mut webview_slot = None;
     let mut dropdown_open = false;
 
@@ -688,7 +688,19 @@ pub fn show_repeater_view(
                     action = Some(RepeaterAction::Send);
                 }
 
-                if bar_w >= 620.0 {
+                let est_bar_w = 640.0
+                    + if rep.send_mode.is_browser() {
+                        160.0
+                    } else {
+                        0.0
+                    }
+                    + if hist_len > 0 { 110.0 } else { 0.0 }
+                    + if !repeater_plugin_actions.is_empty() {
+                        80.0
+                    } else {
+                        0.0
+                    };
+                if bar_w >= est_bar_w {
                     ui.spacer();
                 }
 
@@ -935,45 +947,63 @@ pub fn show_repeater_view(
             .second(|ui| {
                 ui.column().fill().min_w(0).bg(t.background).children(|ui| {
                     let resp_w = ui.available_width();
-                    ui.flow()
-                        .w_fill()
-                        .min_w(0)
-                        .px(10)
-                        .py(4)
-                        .gap_x(6)
-                        .gap_y(4)
-                        .items_center()
-                        .bg(t.background)
-                        .children(|ui| {
-                            ui.text("Response").text_size(12.0);
-                            if let Some((status_code, duration_ms, response_len, _)) = active_meta
-                                && status_code > 0
-                            {
-                                ui.badge(format_args!("{status_code}"))
-                                    .tone(status_tone(status_code));
-                                if resp_w >= 340.0 {
-                                    ui.text(format_args!(
-                                        "{duration_ms}ms · {}",
-                                        format_response_bytes(response_len)
-                                    ))
-                                    .text_size(11.0)
-                                    .muted()
-                                    .tabular_nums(true);
-                                }
+                    let mut render_resp_hdr = |ui: &mut Ui<'_>, use_spacer: bool| {
+                        ui.text("Response").text_size(12.0);
+                        if let Some((status_code, duration_ms, response_len, _)) = active_meta
+                            && status_code > 0
+                        {
+                            ui.badge(format_args!("{status_code}"))
+                                .tone(status_tone(status_code));
+                            if resp_w >= 405.0 {
+                                ui.text(format_args!(
+                                    "{duration_ms}ms · {}",
+                                    format_response_bytes(response_len)
+                                ))
+                                .text_size(11.0)
+                                .muted()
+                                .tabular_nums(true);
                             }
-                            if ui
-                                .segmented(&mut rep.view_mode)
-                                .small()
-                                .aria_label("Request 响应视图模式")
-                                .children(|g| {
-                                    g.item(PayloadViewMode::Raw, "Raw");
-                                    g.item(PayloadViewMode::Pretty, "Pretty");
-                                    g.item(PayloadViewMode::Render, "Render");
-                                })
-                            {
-                                view_changed = true;
-                            }
-                        });
+                        }
+                        if use_spacer {
+                            ui.spacer();
+                        }
+                        if ui
+                            .segmented(&mut rep.view_mode)
+                            .small()
+                            .aria_label("Request 响应视图模式")
+                            .children(|g| {
+                                g.item(PayloadViewMode::Raw, "Raw");
+                                g.item(PayloadViewMode::Pretty, "Pretty");
+                                g.item(PayloadViewMode::Render, "Render");
+                            })
+                        {
+                            view_changed = true;
+                        }
+                    };
+                    if resp_w >= 300.0 {
+                        ui.row()
+                            .w_fill()
+                            .min_w(0)
+                            .h(32)
+                            .px(10)
+                            .gap(6)
+                            .items_center()
+                            .overflow_hidden()
+                            .bg(t.background)
+                            .children(|ui| render_resp_hdr(ui, true));
+                    } else {
+                        ui.flow()
+                            .w_fill()
+                            .min_w(0)
+                            .min_h(32)
+                            .px(10)
+                            .py(4)
+                            .gap_x(6)
+                            .gap_y(4)
+                            .items_center()
+                            .bg(t.background)
+                            .children(|ui| render_resp_hdr(ui, false));
+                    }
                     ui.separator();
 
                     if sending {

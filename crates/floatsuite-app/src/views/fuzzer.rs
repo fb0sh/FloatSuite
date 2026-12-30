@@ -5,8 +5,8 @@ use std::fmt::Write as _;
 
 use cpui::{Align, FileDialog, IconName, TableColumn, Tone, Ui};
 use floatsuite_core::fuzzer::{
-    AttackMode, BuiltInPreset, FuzzPlan, FuzzTemplate, PayloadSourceKind, auto_mark_http_params,
-    clear_markers, wrap_range_with_markers,
+    AttackMode, BuiltInPreset, FuzzPlan, PayloadSourceKind, auto_mark_http_params, clear_markers,
+    wrap_range_with_markers,
 };
 use floatsuite_plugin::ActionTarget;
 
@@ -19,7 +19,7 @@ use crate::views::file_editor::{
     AiContextAction, show_ai_context_submenu, show_http_pane_canvas,
     show_http_pane_canvas_with_menu,
 };
-use crate::views::proxy::{DownstreamMenuSnapshot, show_downstream_forward_menu};
+use crate::views::proxy::show_downstream_forward_menu;
 use crate::views::plugin_menu::{PluginMenuInvocation, show_plugin_menu_items};
 use crate::views::repeater::{
     BrowserPickerAction, BrowserPickerSnapshot, short_target_display_name, show_bar_divider,
@@ -187,8 +187,8 @@ pub fn show_repeater_fuzzer_view(
     let allow_external = app.preview_allow_external;
     let rep_plugin_actions = app.plugin_actions_for_target(ActionTarget::Repeater);
     let resp_plugin_actions = app.plugin_actions_for_target(ActionTarget::RepeaterResponse);
-    let downstream_menu = DownstreamMenuSnapshot::from_rules(&app.proxy.rules);
-    let browser_snap = BrowserPickerSnapshot::capture(app);
+    let downstream_menu = app.proxy.downstream_menu_snapshot();
+    let browser_snap = BrowserPickerSnapshot::capture(&app.browser_console);
     let mut webview_slot = None;
     let mut dropdown_open = false;
     let clipboard = &app.clipboard;
@@ -218,44 +218,22 @@ pub fn show_repeater_fuzzer_view(
         }
     }
 
+    let need_previews = rep.fuzz.stage == FuzzViewStage::Config;
     let template_ref = if inline_editable {
         rep.raw_editor.as_str()
     } else {
         rep.head_text.as_str()
     };
-    let parsed_template = FuzzTemplate::parse(template_ref);
-    let pos_count = parsed_template
-        .as_ref()
-        .map(|tpl| tpl.positions.len())
-        .unwrap_or(0);
-    let pos_previews: Vec<String> = parsed_template
-        .as_ref()
-        .map(|tpl| {
-            tpl.positions
-                .iter()
-                .map(|p| {
-                    let v = p.base_value.trim();
-                    if v.is_empty() {
-                        "(空)".to_owned()
-                    } else if v.chars().count() > 14 {
-                        let s: String = v.chars().take(14).collect();
-                        format!("{s}…")
-                    } else {
-                        v.to_owned()
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let template_err = parsed_template.as_ref().err().map(ToString::to_string);
+    rep.fuzz.ensure_template_cached(template_ref, need_previews);
+    let pos_count = rep.fuzz.cached_template.pos_count;
+    let pos_previews = if need_previews {
+        rep.fuzz.cached_template.pos_previews.clone()
+    } else {
+        Vec::new()
+    };
+    let template_err = rep.fuzz.cached_template.err.clone();
     let needed_sets = rep.fuzz.ensure_sets(pos_count);
-    let set_counts: Vec<Option<usize>> = rep
-        .fuzz
-        .payload_sets
-        .iter()
-        .take(needed_sets)
-        .map(|s| s.estimate_count())
-        .collect();
+    let set_counts = rep.fuzz.ensure_payload_set_counts_cached(needed_sets);
     let est_total = FuzzPlan::estimate_total(pos_count, rep.fuzz.attack_mode, &set_counts);
 
     let fuzz_status = rep.fuzz.status;
@@ -560,7 +538,18 @@ pub fn show_repeater_fuzzer_view(
                     target_edited = true;
                 }
 
-                if bar_w >= 680.0 {
+                let est_top_row_w = 760.0
+                    + if rep.fuzz.send_mode != crate::backend::FuzzerSendMode::Native {
+                        160.0
+                    } else {
+                        0.0
+                    }
+                    + if rep.fuzz.total_requests > 0 || !rep.fuzz.results.is_empty() {
+                        140.0
+                    } else {
+                        0.0
+                    };
+                if bar_w >= est_top_row_w {
                     ui.spacer();
                 }
 
@@ -661,6 +650,7 @@ pub fn show_repeater_fuzzer_view(
                             ui.flow()
                                 .w_fill()
                                 .min_w(0)
+                                .min_h(34)
                                 .px(12)
                                 .py(6)
                                 .gap_x(6)
@@ -795,12 +785,15 @@ pub fn show_repeater_fuzzer_view(
                     .second(|ui| {
                         // Right Pane: Clean 2-tab config (载荷 | 并发与匹配)
                         ui.column().fill().min_w(0).bg(t.background).children(|ui| {
-                            ui.row()
+                            let right_hdr_w = ui.available_width();
+                            ui.flow()
                                 .w_fill()
                                 .min_w(0)
+                                .min_h(34)
                                 .px(12)
                                 .py(6)
-                                .gap(8)
+                                .gap_x(8)
+                                .gap_y(4)
                                 .items_center()
                                 .bg(t.background)
                                 .children(|ui| {
@@ -821,7 +814,9 @@ pub fn show_repeater_fuzzer_view(
                                     } else {
                                         ui.badge("字典文件").tone(Tone::Neutral);
                                     }
-                                    ui.spacer();
+                                    if right_hdr_w >= 430.0 {
+                                        ui.spacer();
+                                    }
                                     if ui
                                         .button("AI 生成载荷")
                                         .icon(IconName::Sparkle)
@@ -938,7 +933,9 @@ pub fn show_repeater_fuzzer_view(
                                                         .w(124)
                                                         .disabled(is_active)
                                                         .aria_label("Fuzzer 载荷来源");
-                                                        if let Some(cnt) = set.estimate_count() {
+                                                        if let Some(cnt) =
+                                                            set_counts.get(set_idx).copied().flatten()
+                                                        {
                                                             ui.text(format_args!(
                                                                 "当前集 {cnt} 条"
                                                             ))
@@ -1471,8 +1468,7 @@ pub fn show_repeater_fuzzer_view(
                 // STAGE 2: RESULTS — Full-width Table + Bottom Side-by-Side Request/Response
                 // =========================================================================
                 let summary = rep.fuzz.cached_results_summary();
-                let filtered_indices: Vec<usize> =
-                    rep.fuzz.ensure_filtered_sorted_indices().to_vec();
+                let filtered_indices = rep.fuzz.ensure_filtered_sorted_indices_arc();
                 let total_results = rep.fuzz.results.len();
 
                 if total_results == 0 && !is_active {
@@ -1609,7 +1605,11 @@ pub fn show_repeater_fuzzer_view(
                                             }
                                         }
 
-                                        if bar_w >= 860.0 {
+                                        let est_filter_bar_w = 560.0
+                                            + (summary.status_counts.len().min(6) as f32) * 78.0
+                                            + if summary.error_count > 0 { 86.0 } else { 0.0 }
+                                            + if summary.grep_count > 0 { 100.0 } else { 0.0 };
+                                        if bar_w >= est_filter_bar_w.max(920.0) {
                                             ui.spacer();
                                         }
 
@@ -1728,12 +1728,7 @@ pub fn show_repeater_fuzzer_view(
                                         TableColumn::new("标记").w(84).sortable().resizable(),
                                         TableColumn::new("Note").w(156).sortable().resizable(),
                                     ];
-                                    let mut selected_table_row = rep
-                                        .fuzz
-                                        .selected_result_index
-                                        .and_then(|vec_idx| {
-                                            filtered_indices.iter().position(|&i| i == vec_idx)
-                                        });
+                                    let mut selected_table_row = rep.fuzz.selected_filtered_row();
                                     let baseline_len = summary.baseline_len;
                                     let fuzz = &mut rep.fuzz;
                                     let results_ref = &fuzz.results;
@@ -1933,6 +1928,12 @@ pub fn show_repeater_fuzzer_view(
                                             .min_w(0)
                                             .bg(t.background)
                                             .children(|ui| {
+                                                let req_hdr_w = ui.available_width();
+                                                let payload_cap =
+                                                    if req_hdr_w < 480.0 { 12 } else { 24 };
+                                                let note_w =
+                                                    if req_hdr_w < 480.0 { 110.0 } else { 156.0 };
+                                                let compact_save_btn = req_hdr_w < 400.0;
                                                 ui.row()
                                                     .w_fill()
                                                     .min_w(0)
@@ -1940,6 +1941,7 @@ pub fn show_repeater_fuzzer_view(
                                                     .px(12)
                                                     .gap(8)
                                                     .items_center()
+                                                    .overflow_hidden()
                                                     .bg(t.background)
                                                     .children(|ui| {
                                                         ui.text("Request").text_size(12.0);
@@ -1951,8 +1953,10 @@ pub fn show_repeater_fuzzer_view(
                                                                 .muted()
                                                                 .tabular_nums(true);
                                                             if !payload.is_empty() {
-                                                                let short: String =
-                                                                    payload.chars().take(24).collect();
+                                                                let short: String = payload
+                                                                    .chars()
+                                                                    .take(payload_cap)
+                                                                    .collect();
                                                                 ui.badge(short.as_str())
                                                                     .tone(Tone::Neutral);
                                                             }
@@ -1963,23 +1967,26 @@ pub fn show_repeater_fuzzer_view(
                                                                 .text_input(&mut item.note)
                                                                 .placeholder("添加 Note 备注…")
                                                                 .small()
-                                                                .w(156)
+                                                                .w(note_w)
                                                                 .aria_label("Fuzzer 结果 Note 备注")
                                                                 .changed()
                                                         {
                                                             note_edited = true;
                                                         }
                                                         ui.spacer();
-                                                        if ui
+                                                        let mut save_btn = ui
                                                             .button("保存为 Request")
                                                             .icon(IconName::Send)
                                                             .small()
                                                             .ghost()
+                                                            .aria_label("保存为 Request")
                                                             .tooltip(
                                                                 "以此结果新建 .http 请求标签页",
-                                                            )
-                                                            .clicked()
-                                                        {
+                                                            );
+                                                        if compact_save_btn {
+                                                            save_btn = save_btn.icon_only();
+                                                        }
+                                                        if save_btn.clicked() {
                                                             action = Some(
                                                                 FuzzViewAction::OpenResultInRepeater(
                                                                     vec_idx,
@@ -2072,6 +2079,7 @@ pub fn show_repeater_fuzzer_view(
                                             .min_w(0)
                                             .bg(t.background)
                                             .children(|ui| {
+                                                let resp_hdr_w = ui.available_width();
                                                 ui.row()
                                                     .w_fill()
                                                     .min_w(0)
@@ -2079,6 +2087,7 @@ pub fn show_repeater_fuzzer_view(
                                                     .px(12)
                                                     .gap(8)
                                                     .items_center()
+                                                    .overflow_hidden()
                                                     .bg(t.background)
                                                     .children(|ui| {
                                                         ui.text("Response").text_size(12.0);
@@ -2088,13 +2097,15 @@ pub fn show_repeater_fuzzer_view(
                                                         {
                                                             ui.badge(format_args!("{status}"))
                                                                 .tone(status_tone(status));
-                                                            ui.text(format_args!(
-                                                                "{dur}ms · {}",
-                                                                format_bytes(len)
-                                                            ))
-                                                            .text_size(11.0)
-                                                            .muted()
-                                                            .tabular_nums(true);
+                                                            if resp_hdr_w >= 390.0 {
+                                                                ui.text(format_args!(
+                                                                    "{dur}ms · {}",
+                                                                    format_bytes(len)
+                                                                ))
+                                                                .text_size(11.0)
+                                                                .muted()
+                                                                .tabular_nums(true);
+                                                            }
                                                         }
                                                         ui.spacer();
                                                         if ui

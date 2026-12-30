@@ -1,0 +1,509 @@
+//! Focused regression tests for Round 3 state, network, performance & layout fixes.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use base64::Engine as _;
+use cpui_test::{Harness, Role, Setup};
+use floatsuite_app::backend::{
+    BackendEvent, BrowserConsoleEntry, BrowserConsoleSource, build_cdp_fetch_request_from_wire,
+    cdp_fetch_result_to_repeater_outcome,
+};
+use floatsuite_app::state::{
+    FloatSuiteApp, MAX_REPEATER_HISTORY_BYTES, MAX_REPEATER_HISTORY_ITEMS, PayloadViewMode,
+    RepeaterHistoryItem, RepeaterTabState, TabKind,
+};
+use floatsuite_core::browser_cdp::{CdpHttpFetchResult, CdpHttpTransport, CdpTarget};
+use floatsuite_core::http_file::HttpFileDoc;
+use floatsuite_core::http_wire::{
+    RawHttpResponse, RequestBody, TargetEndpoint, parse_response_head,
+};
+use floatsuite_core::storage::{HistoryDetail, HistorySummary};
+
+fn sample_repeater_tab() -> RepeaterTabState {
+    RepeaterTabState::from_doc(
+        None,
+        HttpFileDoc {
+            target: TargetEndpoint {
+                scheme: "https".to_owned(),
+                host: "api.example.com".to_owned(),
+                port: 443,
+            },
+            head_text: "GET /v1/ping HTTP/1.1\nHost: api.example.com".to_owned(),
+            body: RequestBody::Utf8(String::new()),
+            auto_content_length: true,
+        },
+    )
+}
+
+#[test]
+fn deleting_dirty_repeater_http_file_never_resurrects_it_on_disk() {
+    let ws = tempfile::tempdir().expect("ws tempdir");
+    let mut app = FloatSuiteApp::new_headless_for_test(Some(ws.path().to_path_buf()));
+
+    let req_dir = ws.path().join(".floatsuite").join("requests");
+    fs::create_dir_all(&req_dir).expect("mkdir requests");
+    let http_path = req_dir.join("dirty_delete_test.http");
+    let initial = "### target: https://example.com:443\nGET /orig HTTP/1.1\nHost: example.com\n";
+    fs::write(&http_path, initial).expect("write .http");
+    app.refresh_file_tree();
+
+    app.open_path(http_path.clone());
+    let rep_id = app
+        .tabs
+        .iter()
+        .find_map(|t| match t.kind {
+            TabKind::Repeater(rid) => Some(rid),
+            _ => None,
+        })
+        .expect("repeater tab opened");
+
+    {
+        let rep = app.repeaters.get_mut(&rep_id).expect("repeater state");
+        rep.raw_editor = "GET /edited HTTP/1.1\nHost: example.com".to_owned();
+        rep.dirty = true;
+    }
+
+    app.sidebar_delete_many(std::slice::from_ref(&http_path))
+        .expect("sidebar_delete_many");
+    assert!(
+        !http_path.exists(),
+        "deleting a dirty .http Repeater file must NOT resurrect it on disk"
+    );
+    assert!(
+        !app.repeaters.contains_key(&rep_id),
+        "deleted .http Repeater tab must be closed"
+    );
+}
+
+#[test]
+fn cdp_fetch_wire_roundtrip_preserves_binary_bytes_ipv6_and_clean_raw_head() {
+    let binary_req_body: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x00, 0xFF, 0xFE, 0x01];
+    let mut raw_wire = b"POST /upload HTTP/1.1\r\nHost: [::1]:8080\r\nContent-Type: application/octet-stream\r\n\r\n".to_vec();
+    raw_wire.extend_from_slice(binary_req_body);
+
+    let ipv6_target = TargetEndpoint {
+        scheme: "http".to_owned(),
+        host: "::1".to_owned(),
+        port: 8080,
+    };
+    let spec = build_cdp_fetch_request_from_wire(&ipv6_target, &raw_wire)
+        .expect("build_cdp_fetch_request_from_wire");
+    assert_eq!(spec.url, "http://[::1]:8080/upload");
+    assert_eq!(spec.method, "POST");
+    assert!(
+        spec.body.is_none(),
+        "non-UTF-8 request body must use body_base64 instead of lossy UTF-8"
+    );
+    let req_b64 = spec.body_base64.as_deref().expect("body_base64 populated");
+    let decoded_req = base64::engine::general_purpose::STANDARD
+        .decode(req_b64)
+        .expect("valid base64");
+    assert_eq!(decoded_req.as_slice(), binary_req_body);
+
+    // Default port IPv6 (no :80 suffix, still bracketed)
+    let ipv6_default = TargetEndpoint {
+        scheme: "http".to_owned(),
+        host: "::1".to_owned(),
+        port: 80,
+    };
+    let spec_default =
+        build_cdp_fetch_request_from_wire(&ipv6_default, b"GET /ok HTTP/1.1\r\n\r\n")
+            .expect("default port ipv6");
+    assert_eq!(spec_default.url, "http://[::1]/ok");
+
+    // Binary response round-trip + raw_head without trailing `\r\n\r\n`
+    let binary_resp_body: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x00, 0xFF];
+    let resp_b64 = base64::engine::general_purpose::STANDARD.encode(binary_resp_body);
+    let outcome = cdp_fetch_result_to_repeater_outcome(
+        CdpHttpFetchResult {
+            ok: true,
+            status: 200,
+            status_text: "OK".to_owned(),
+            url: "http://[::1]:8080/upload".to_owned(),
+            headers: vec![("Content-Type".to_owned(), "image/png".to_owned())],
+            body: "\u{fffd}PNG\0\u{fffd}".to_owned(),
+            body_base64: Some(resp_b64),
+            skipped_headers: Vec::new(),
+            console_logs: Vec::new(),
+            elapsed_ms: 17,
+            error: None,
+        },
+        CdpHttpTransport::Fetch,
+    );
+    assert_eq!(outcome.response.body.as_slice(), binary_resp_body);
+    assert!(
+        !outcome.response.raw_head.ends_with(b"\r\n\r\n"),
+        "RawHttpResponse.raw_head must not include trailing blank line"
+    );
+    let parsed_head = parse_response_head(&outcome.response.raw_head, "POST")
+        .expect("raw_head must parse cleanly via parse_response_head");
+    assert_eq!(parsed_head.status_code, 200);
+}
+
+#[test]
+fn browser_console_stale_gen_events_never_resurrect_or_clobber_session() {
+    let mut app = FloatSuiteApp::new_headless_for_test(None);
+
+    // 1) Simulate disconnect bumping session_gen, then a stale Connect(Ok) from gen 1 arrives.
+    app.browser_console.connecting = true;
+    app.browser_console_disconnect();
+    let gen_after_disconnect = app.browser_console.session_gen;
+    assert!(gen_after_disconnect >= 1);
+
+    app.backend
+        .push_backend_event(BackendEvent::BrowserConsoleConnected {
+            session_gen: gen_after_disconnect - 1,
+            cdp_http_url: "http://127.0.0.1:9222".to_owned(),
+            engine_label: "Moli".to_owned(),
+            managed_moli: true,
+            browser_product: Ok("Moli/1.0".to_owned()),
+            targets: vec![CdpTarget {
+                id: "t1".to_owned(),
+                target_type: "page".to_owned(),
+                title: "Stale".to_owned(),
+                url: "https://stale.example/".to_owned(),
+                ws_debugger_url: "ws://127.0.0.1:9222/devtools/page/t1".to_owned(),
+            }],
+        });
+    app.process_backend_events();
+    assert!(
+        !app.browser_console.connected,
+        "stale BrowserConsoleConnected(Ok) must not resurrect disconnected session"
+    );
+    assert!(app.browser_console.targets.is_empty());
+
+    // 2) Connect on current gen, then stale Connect(Err) & NavFinished from older gen arrive.
+    let active_gen = gen_after_disconnect;
+    app.backend
+        .push_backend_event(BackendEvent::BrowserConsoleConnected {
+            session_gen: active_gen,
+            cdp_http_url: "http://127.0.0.1:9333".to_owned(),
+            engine_label: "Chrome".to_owned(),
+            managed_moli: false,
+            browser_product: Ok("Chrome/130".to_owned()),
+            targets: vec![CdpTarget {
+                id: "live-1".to_owned(),
+                target_type: "page".to_owned(),
+                title: "Live".to_owned(),
+                url: "https://live.example/app".to_owned(),
+                ws_debugger_url: "ws://127.0.0.1:9333/devtools/page/live-1".to_owned(),
+            }],
+        });
+    app.process_backend_events();
+    assert!(app.browser_console.connected);
+    assert_eq!(app.browser_console.nav_url_input, "https://live.example/app");
+
+    app.backend
+        .push_backend_event(BackendEvent::BrowserConsoleConnected {
+            session_gen: active_gen - 1,
+            cdp_http_url: "http://127.0.0.1:9222".to_owned(),
+            engine_label: "Old".to_owned(),
+            managed_moli: false,
+            browser_product: Err("stale timeout".to_owned()),
+            targets: Vec::new(),
+        });
+    app.backend
+        .push_backend_event(BackendEvent::BrowserConsoleNavFinished {
+            session_gen: active_gen - 1,
+            url: "https://stale.example/".to_owned(),
+            result: Ok("https://stale.example/".to_owned()),
+        });
+    app.process_backend_events();
+
+    assert!(
+        app.browser_console.connected,
+        "stale BrowserConsoleConnected(Err) must not clobber active connection"
+    );
+    assert!(app.browser_console.last_error.is_none());
+    assert_eq!(
+        app.browser_console.nav_url_input, "https://live.example/app",
+        "stale BrowserConsoleNavFinished must not overwrite active nav_url_input"
+    );
+}
+
+#[test]
+fn plugin_hot_reload_during_inflight_render_triggers_fresh_render() {
+    let ws = tempfile::tempdir().expect("ws tempdir");
+    let plugin_dir = ws.path().join(".floatsuite").join("plugins").join("demo.plugin");
+    fs::create_dir_all(&plugin_dir).expect("mkdir plugin");
+    let entry_js = plugin_dir.join("index.js");
+    fs::write(
+        &entry_js,
+        r#"
+export const manifest = {
+  id: "demo-hot-reload",
+  name: "Demo Hot Reload",
+  version: "1.0.0"
+};
+export function render(ctx) {
+  return { title: "v1", body: [{ type: "text", text: "hello" }] };
+}
+"#,
+    )
+    .expect("write plugin");
+
+    let mut app = FloatSuiteApp::new_headless_for_test(Some(ws.path().to_path_buf()));
+    app.trust_current_workspace();
+
+    // Wait briefly for initial plugin reload to populate `app.plugins.list`.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        app.process_backend_events();
+        if app
+            .plugins
+            .list
+            .iter()
+            .any(|p| p.manifest.id == "demo-hot-reload")
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        app.plugins
+            .list
+            .iter()
+            .any(|p| p.manifest.id == "demo-hot-reload"),
+        "demo plugin must load"
+    );
+
+    // Open the plugin bundle render tab so it becomes the active tab.
+    app.open_path(plugin_dir.clone());
+    app.process_backend_events();
+
+    // Simulate render dispatched at reload_id = 10, followed by hot-reload bumping last_reload_id = 11
+    // BEFORE the reload-10 render finishes.
+    app.plugins.last_reload_id = 10;
+    app.request_plugin_page_render("demo-hot-reload");
+    let old_render_id = app.plugin_pages["demo-hot-reload"].in_flight_render_id;
+    assert_eq!(app.plugin_pages["demo-hot-reload"].in_flight_reload_gen, 10);
+
+    // Hot-reload arrives while render is still in flight.
+    app.plugins.last_reload_id = 11;
+
+    // Drain any real background render so only our controlled event is processed next.
+    app.backend.drain_events();
+    let ws_gen = app.backend.workspace_gen();
+    app.backend
+        .push_backend_event(BackendEvent::PluginPageRendered {
+            workspace_gen: ws_gen,
+            render_id: old_render_id,
+            plugin_id: "demo-hot-reload".to_owned(),
+            state_rev: 0,
+            result: Ok(None),
+        });
+    app.process_backend_events();
+
+    let st = &app.plugin_pages["demo-hot-reload"];
+    assert_eq!(
+        st.rendered_reload_gen, 10,
+        "completing a reload-10 render must stamp rendered_reload_gen=10, not 11"
+    );
+    assert!(
+        st.loading && st.in_flight_render_id > old_render_id && st.in_flight_reload_gen == 11,
+        "ensure_active_plugin_page_fresh must immediately dispatch a fresh reload-11 render"
+    );
+}
+
+#[test]
+fn repeater_history_enforces_item_count_and_byte_caps_with_safe_preview_keys() {
+    let mut rep = sample_repeater_tab();
+    rep.view_mode = PayloadViewMode::Raw;
+
+    // 1) Item count cap (MAX_REPEATER_HISTORY_ITEMS = 50)
+    for i in 0..(MAX_REPEATER_HISTORY_ITEMS + 15) {
+        let body = format!("payload-{i}").into_bytes();
+        let head = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain".to_vec();
+        let len = head.len() + body.len();
+        rep.push_history_item(RepeaterHistoryItem {
+            status_code: 200,
+            duration_ms: 5,
+            response_len: len,
+            raw_response: Some(RawHttpResponse {
+                raw_head: head,
+                body,
+                status_code: 200,
+                reason: "OK".to_owned(),
+                content_type: Some("text/plain".to_owned()),
+                content_encoding: None,
+                is_chunked: false,
+                keep_alive: true,
+                is_upgrade_101: false,
+                truncated: false,
+            }),
+            error: None,
+        });
+        rep.sync_response_view();
+    }
+    assert_eq!(rep.history.len(), MAX_REPEATER_HISTORY_ITEMS);
+    assert_eq!(rep.history_index, Some(MAX_REPEATER_HISTORY_ITEMS - 1));
+    assert!(
+        rep.resp_view_text
+            .contains(&format!("payload-{}", MAX_REPEATER_HISTORY_ITEMS + 14)),
+        "latest response preview must match latest item, got: {}",
+        rep.resp_view_text
+    );
+    // Index 0 after eviction must render payload-15 (NOT stale cached payload-0!)
+    rep.history_index = Some(0);
+    rep.sync_response_view();
+    assert!(
+        rep.resp_view_text.contains("payload-15"),
+        "eviction must not reuse stale preview cache for index 0; got: {}",
+        rep.resp_view_text
+    );
+
+    // 2) Total body byte cap (MAX_REPEATER_HISTORY_BYTES = 64 MiB)
+    let mut big_rep = sample_repeater_tab();
+    let chunk = vec![b'A'; 10 * 1024 * 1024]; // 10 MiB each
+    for _ in 0..10 {
+        let head = b"HTTP/1.1 200 OK".to_vec();
+        let len = head.len() + chunk.len();
+        big_rep.push_history_item(RepeaterHistoryItem {
+            status_code: 200,
+            duration_ms: 10,
+            response_len: len,
+            raw_response: Some(RawHttpResponse {
+                raw_head: head,
+                body: chunk.clone(),
+                status_code: 200,
+                reason: "OK".to_owned(),
+                content_type: Some("application/octet-stream".to_owned()),
+                content_encoding: None,
+                is_chunked: false,
+                keep_alive: true,
+                is_upgrade_101: false,
+                truncated: false,
+            }),
+            error: None,
+        });
+    }
+    assert!(
+        big_rep.history_total_bytes() <= MAX_REPEATER_HISTORY_BYTES,
+        "history_total_bytes {} exceeded cap {}",
+        big_rep.history_total_bytes(),
+        MAX_REPEATER_HISTORY_BYTES
+    );
+    assert_eq!(big_rep.history_index, Some(big_rep.history.len() - 1));
+}
+
+#[test]
+fn browser_console_stream_cache_does_not_thrash_above_96_entries_and_renders_empty_string() {
+    let ws = tempfile::tempdir().expect("ws tempdir");
+    let mut app = FloatSuiteApp::new_headless_for_test(Some(ws.path().to_path_buf()));
+    app.open_browser_console_tab();
+
+    for i in 0..150u64 {
+        app.browser_console_push_entry(BrowserConsoleEntry {
+            id: 0,
+            timestamp_ms: 1_700_000_000_000 + i,
+            source: BrowserConsoleSource::Manual,
+            source_label: "手动".to_owned(),
+            target_title: "Example".to_owned(),
+            code_or_summary: format!("expr_{i}"),
+            result_text: if i == 149 {
+                String::new()
+            } else {
+                format!("val_{i}")
+            },
+            value_type: "string".to_owned(),
+            console_logs: Vec::new(),
+            dialogs: Vec::new(),
+            ok: true,
+            elapsed_ms: 1,
+            detail_text: None,
+            replay_js: None,
+            jump_target: None,
+        });
+    }
+
+    let mut h = Harness::with(Setup::new().size(1100.0, 720.0), app);
+    h.advance(std::time::Duration::from_millis(16));
+    let wrap_len_1 = h.app.browser_console.stream_wrap_cache.len();
+    let entry_len_1 = h.app.browser_console.stream_entry_cache.len();
+    assert!(
+        wrap_len_1 >= 149,
+        "stream_wrap_cache must hold all 150 entries without clearing at 96 (got {wrap_len_1})"
+    );
+    assert_eq!(entry_len_1, 150);
+    assert_eq!(h.app.browser_console.cached_filtered_indices.len(), 150);
+
+    // Steady frames must keep cache intact with zero thrashing.
+    h.advance(std::time::Duration::from_millis(16));
+    h.advance(std::time::Duration::from_millis(16));
+    assert_eq!(h.app.browser_console.stream_wrap_cache.len(), wrap_len_1);
+    assert_eq!(h.app.browser_console.stream_entry_cache.len(), entry_len_1);
+
+    // Empty string result renders muted `""` just like Chrome DevTools.
+    assert!(
+        h.find(Role::Label, "\"\"").is_some(),
+        "empty string console output must display muted \"\""
+    );
+}
+
+#[test]
+fn history_radio_button_order_and_site_arc_snapshot_stay_intact() {
+    let ws = tempfile::tempdir().expect("ws tempdir");
+    let mut app = FloatSuiteApp::new_headless_for_test(Some(ws.path().to_path_buf()));
+    app.open_history_tab();
+
+    let summary = HistorySummary {
+        id: 1,
+        timestamp_ms: 1_700_000_000_000,
+        scheme: "https".to_owned(),
+        host: "example.com".to_owned(),
+        port: 443,
+        method: "GET".to_owned(),
+        path: "/api/items".to_owned(),
+        query: "a=1".to_owned(),
+        status_code: 200,
+        response_len: 128,
+        mime_type: "application/json".to_owned(),
+        duration_ms: 12,
+        tls: true,
+        edited: false,
+        truncated: false,
+        note: String::new(),
+        tags: vec!["tag1".to_owned()],
+    };
+    app.history.rows = vec![summary.clone()];
+    app.history.total_count = 1;
+    app.history.selected_id = Some(1);
+    app.history.selected_detail = Some(HistoryDetail {
+        summary,
+        request_raw: b"GET /api/items?a=1 HTTP/1.1\r\nHost: example.com\r\n\r\n".to_vec(),
+        response_raw: b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}"
+            .to_vec(),
+        response_content_encoding: None,
+    });
+    app.sync_history_inspector();
+
+    let mut h = Harness::with(Setup::new().size(1100.0, 720.0), app);
+    h.advance(std::time::Duration::from_millis(16));
+
+    let radios = h.all(Role::RadioButton);
+    assert_eq!(radios.len(), 5, "History must expose 5 segmented radio buttons");
+    let names: Vec<String> = radios
+        .iter()
+        .map(|n| n.name().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["Raw", "Pretty", "Raw", "Pretty", "Render"],
+        "History RadioButton order [0..4] must strictly remain [Req Raw/Pretty, Resp Raw/Pretty/Render]"
+    );
+
+    // SiteNodeTabState.snapshot must be Arc<SiteNodeSnapshot> (O(1) clone).
+    let site_dir = ws.path().join(".floatsuite").join("site");
+    fs::create_dir_all(&site_dir).expect("mkdir site");
+    let mut st = floatsuite_app::state::SiteNodeTabState::new(PathBuf::from(&site_dir));
+    assert!(st.snapshot.is_none());
+    let snap = Arc::new(floatsuite_core::site::load_site_node_snapshot(
+        &site_dir,
+        &site_dir,
+        Vec::new(),
+    ));
+    st.snapshot = Some(Arc::clone(&snap));
+    assert_eq!(Arc::strong_count(&snap), 2);
+}

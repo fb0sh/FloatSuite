@@ -113,7 +113,7 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let proxy_row_plugin_actions = app.plugin_actions_for_target(ActionTarget::Proxy);
     let proxy_req_plugin_actions = app.plugin_actions_for_target(ActionTarget::ProxyRequest);
     let proxy_resp_plugin_actions = app.plugin_actions_for_target(ActionTarget::ProxyResponse);
-    let downstream_menu = DownstreamMenuSnapshot::from_rules(&app.proxy.rules);
+    let downstream_menu = app.proxy.downstream_menu_snapshot();
     let running = app.proxy.running;
     let queue_len = app.proxy.queue.len();
     let queue_empty = queue_len == 0;
@@ -764,21 +764,30 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 .max(520)
                 .min_rest(160)
                 .first(|ui| {
-                    ui.column().fill().bg(t.background).children(|ui| {
+                    ui.column().fill().min_w(0).bg(t.background).children(|ui| {
+                        let queue_w = ui.available_width();
+                        let show_time = queue_w >= 500.0;
+                        let show_type = queue_w >= 430.0;
                         ui.row()
                             .w_fill()
+                            .min_w(0)
                             .h(26)
                             .px(10)
                             .gap(8)
                             .items_center()
+                            .overflow_hidden()
                             .bg(t.background)
                             .children(|ui| {
-                                ui.row().w(74).children(|ui| {
-                                    ui.text("Time").text_size(11.5).muted();
-                                });
-                                ui.row().w(50).children(|ui| {
-                                    ui.text("Type").text_size(11.5).muted();
-                                });
+                                if show_time {
+                                    ui.row().w(74).children(|ui| {
+                                        ui.text("Time").text_size(11.5).muted();
+                                    });
+                                }
+                                if show_type {
+                                    ui.row().w(50).children(|ui| {
+                                        ui.text("Type").text_size(11.5).muted();
+                                    });
+                                }
                                 ui.row().w(92).children(|ui| {
                                     ui.text("Direction").text_size(11.5).muted();
                                 });
@@ -855,22 +864,28 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                     let (_, resp) = ui
                                         .row()
                                         .w_fill()
+                                        .min_w(0)
                                         .h(26)
                                         .px(10)
                                         .gap(8)
                                         .items_center()
+                                        .overflow_hidden()
                                         .bg(bg)
                                         .children_with_response(|ui| {
-                                            ui.row().w(74).children(|ui| {
-                                                ui.text(time_label)
-                                                    .text_size(11.5)
-                                                    .mono()
-                                                    .muted()
-                                                    .tabular_nums(true);
-                                            });
-                                            ui.row().w(50).children(|ui| {
-                                                ui.text(proto).text_size(11.5).muted();
-                                            });
+                                            if show_time {
+                                                ui.row().w(74).children(|ui| {
+                                                    ui.text(time_label)
+                                                        .text_size(11.5)
+                                                        .mono()
+                                                        .muted()
+                                                        .tabular_nums(true);
+                                                });
+                                            }
+                                            if show_type {
+                                                ui.row().w(50).children(|ui| {
+                                                    ui.text(proto).text_size(11.5).muted();
+                                                });
+                                            }
                                             ui.row().w(92).children(|ui| {
                                                 if is_response {
                                                     ui.text("← Response")
@@ -2754,55 +2769,92 @@ fn show_intercept_request_pane(
             .second(|ui| {
                 ui.column().fill().min_w(0).bg(t.background).children(|ui| {
                     let resp_w = ui.available_width();
-                    ui.flow()
-                        .w_fill()
-                        .min_w(0)
-                        .px(10)
-                        .py(4)
-                        .gap_x(6)
-                        .gap_y(4)
-                        .items_center()
-                        .bg(t.background)
-                        .children(|ui| {
-                            let code = status_code;
-                            ui.text("Response").text_size(12.0);
-                            if code > 0 {
-                                ui.badge(format_args!("{code}")).tone(status_tone(code));
-                            }
-                            if resp_w >= 440.0 {
-                                ui.text(format_wire_bytes(wire_len))
-                                    .text_size(11.0)
-                                    .muted()
-                                    .tabular_nums(true);
-                            }
-                            if was_chunked && resp_w >= 500.0 {
-                                ui.badge("chunked").tone(Tone::Neutral);
-                            }
-                            if body_decompressed && resp_w >= 430.0 {
-                                ui.badge("已解压").tone(Tone::Accent);
-                            }
-                            if proxy.editor_dirty && resp_w >= 390.0 {
-                                ui.badge("已修改").warning();
-                            }
-                            with_toolbar_controls(ui, |ui| {
-                                let cl_label = if resp_w < 365.0 { "CL" } else { "Auto CL" };
-                                ui.checkbox(&mut proxy.auto_content_length, cl_label)
-                                    .aria_label("Proxy Auto Content-Length")
-                                    .tooltip("自动重算 Content-Length");
-                            });
-                            if ui
-                                .segmented(&mut proxy.response_view)
-                                .small()
-                                .aria_label("拦截报文视图模式")
-                                .children(|g| {
-                                    g.item(PayloadViewMode::Raw, "Raw");
-                                    g.item(PayloadViewMode::Pretty, "Pretty");
-                                    g.item(PayloadViewMode::Render, "Render");
-                                })
-                            {
-                                resp_view_changed = true;
-                            }
+                    let code = status_code;
+                    // Cumulative remaining-width budget so optional badges never clip `Raw|Pretty|Render`.
+                    let base_fixed_w = 20.0 + 58.0 + if code > 0 { 40.0 } else { 0.0 } + 160.0 + 24.0;
+                    let mut budget = (resp_w - base_fixed_w).max(0.0);
+                    let use_full_cl = budget >= 78.0;
+                    budget = (budget - if use_full_cl { 78.0 } else { 48.0 }).max(0.0);
+                    let show_dirty = proxy.editor_dirty && budget >= 56.0;
+                    if show_dirty {
+                        budget -= 56.0;
+                    }
+                    let show_decompressed = body_decompressed && budget >= 56.0;
+                    if show_decompressed {
+                        budget -= 56.0;
+                    }
+                    let show_wire_len = budget >= 60.0;
+                    if show_wire_len {
+                        budget -= 60.0;
+                    }
+                    let show_chunked = was_chunked && budget >= 70.0;
+
+                    let mut render_resp_hdr = |ui: &mut Ui<'_>, use_spacer: bool| {
+                        ui.text("Response").text_size(12.0);
+                        if code > 0 {
+                            ui.badge(format_args!("{code}")).tone(status_tone(code));
+                        }
+                        if show_wire_len {
+                            ui.text(format_wire_bytes(wire_len))
+                                .text_size(11.0)
+                                .muted()
+                                .tabular_nums(true);
+                        }
+                        if show_chunked {
+                            ui.badge("chunked").tone(Tone::Neutral);
+                        }
+                        if show_decompressed {
+                            ui.badge("已解压").tone(Tone::Accent);
+                        }
+                        if show_dirty {
+                            ui.badge("已修改").warning();
+                        }
+                        if use_spacer {
+                            ui.spacer();
+                        }
+                        with_toolbar_controls(ui, |ui| {
+                            let cl_label = if use_full_cl { "Auto CL" } else { "CL" };
+                            ui.checkbox(&mut proxy.auto_content_length, cl_label)
+                                .aria_label("Proxy Auto Content-Length")
+                                .tooltip("自动重算 Content-Length");
                         });
+                        if ui
+                            .segmented(&mut proxy.response_view)
+                            .small()
+                            .aria_label("拦截报文视图模式")
+                            .children(|g| {
+                                g.item(PayloadViewMode::Raw, "Raw");
+                                g.item(PayloadViewMode::Pretty, "Pretty");
+                                g.item(PayloadViewMode::Render, "Render");
+                            })
+                        {
+                            resp_view_changed = true;
+                        }
+                    };
+                    if resp_w >= 300.0 {
+                        ui.row()
+                            .w_fill()
+                            .min_w(0)
+                            .h(32)
+                            .px(10)
+                            .gap(6)
+                            .items_center()
+                            .overflow_hidden()
+                            .bg(t.background)
+                            .children(|ui| render_resp_hdr(ui, true));
+                    } else {
+                        ui.flow()
+                            .w_fill()
+                            .min_w(0)
+                            .min_h(32)
+                            .px(10)
+                            .py(4)
+                            .gap_x(6)
+                            .gap_y(4)
+                            .items_center()
+                            .bg(t.background)
+                            .children(|ui| render_resp_hdr(ui, false));
+                    }
                     ui.separator();
 
                     match proxy.response_view {
