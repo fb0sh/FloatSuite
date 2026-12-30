@@ -1425,7 +1425,12 @@ fn show_ai_surface(
                 }
                 slash_selected = st.selected;
             });
-            let mut slash_popup_open = (slash_active_info.is_some() || slash_force_open)
+            let slash_has_trigger = slash_force_open
+                || (slash_active_info.is_some()
+                    && (slash_query_str.is_empty()
+                        || slash_query_str.to_ascii_lowercase().starts_with("skill:")
+                        || !slash_candidates.is_empty()));
+            let mut slash_popup_open = slash_has_trigger
                 && !slash_dismissed
                 && !mention_popup_open
                 && has_workspace
@@ -1839,112 +1844,176 @@ fn show_ai_surface(
                             });
                         }
 
-                        // Live recognition chip for leading `/skill:<name>` invocation
-                        let mut remove_leading_skill = false;
-                        if let Some((_, _, raw_skill_name, has_trailing)) =
-                            detect_leading_skill_token(ai_input)
-                        {
-                            let matched_skill = loaded_skills
-                                .iter()
-                                .find(|s| s.name.eq_ignore_ascii_case(raw_skill_name));
-                            if let Some(skill) = matched_skill {
-                                let scope_lbl = match skill.source {
-                                    floatsuite_core::agent_resources::SkillSource::User => "全局技能",
-                                    floatsuite_core::agent_resources::SkillSource::Project => {
-                                        "工作区技能"
-                                    }
-                                };
-                                ui.key("ai_active_skill_chip", |ui| {
-                                    ui.row()
-                                        .w_fill()
-                                        .px(7)
-                                        .py(3)
-                                        .gap(5)
-                                        .rounded(6)
-                                        .bg(t.accent.alpha(if is_dark { 0.18 } else { 0.09 }))
-                                        .items_center()
-                                        .children(|ui| {
-                                            ui.icon(IconName::Sparkle)
-                                                .size(12)
-                                                .text_color(t.accent);
-                                            ui.text(format_args!("技能 · {}", skill.name))
-                                                .text_size(11.0)
-                                                .mono()
-                                                .text_color(t.accent);
-                                            if !skill.description.is_empty() {
-                                                ui.text(skill.description.as_str())
-                                                    .text_size(10.5)
-                                                    .muted()
-                                                    .w_fill()
-                                                    .truncate();
+                        // Live recognition chips for ALL `/skill:<name>` invocations (single-line
+                        // or multi-line, supporting multiple skills simultaneously)
+                        let skill_tokens: Vec<(usize, usize, String, bool)> =
+                            detect_skill_tokens(ai_input)
+                                .into_iter()
+                                .map(|(s, e, name, trail)| (s, e, name.to_owned(), trail))
+                                .collect();
+                        let mut remove_skill_range: Option<(usize, usize)> = None;
+                        let visible_skill_chips: Vec<_> = skill_tokens
+                            .iter()
+                            .filter_map(|(start, end, raw_skill_name, has_trailing)| {
+                                let matched = loaded_skills
+                                    .iter()
+                                    .find(|s| s.name.eq_ignore_ascii_case(raw_skill_name));
+                                if let Some(skill) = matched {
+                                    Some((*start, *end, raw_skill_name.as_str(), Some(skill)))
+                                } else if *has_trailing {
+                                    Some((*start, *end, raw_skill_name.as_str(), None))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        if !visible_skill_chips.is_empty() {
+                            let single_chip = visible_skill_chips.len() == 1;
+                            ui.key("ai_active_skill_chips", |ui| {
+                                ui.flow()
+                                    .w_fill()
+                                    .gap_x(5)
+                                    .gap_y(4)
+                                    .children(|ui| {
+                                        for (start, end, raw_skill_name, matched_skill) in
+                                            &visible_skill_chips
+                                        {
+                                            if let Some(skill) = matched_skill {
+                                                let scope_lbl = match skill.source {
+                                                    floatsuite_core::agent_resources::SkillSource::User => "全局技能",
+                                                    floatsuite_core::agent_resources::SkillSource::Project => {
+                                                        "工作区技能"
+                                                    }
+                                                };
+                                                let tooltip_text = if skill.description.is_empty() {
+                                                    format!(
+                                                        "移除 /skill:{}（{} · {}）",
+                                                        skill.name,
+                                                        scope_lbl,
+                                                        skill.file_path.display()
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "{} — {}（{}）",
+                                                        skill.name, skill.description, scope_lbl
+                                                    )
+                                                };
+                                                ui.key(
+                                                    ("ai_active_skill_chip", skill.name.as_str()),
+                                                    |ui| {
+                                                        ui.row()
+                                                            .when(single_chip, |r| r.w_fill())
+                                                            .px(7)
+                                                            .py(3)
+                                                            .gap(5)
+                                                            .rounded(6)
+                                                            .bg(t.accent.alpha(if is_dark {
+                                                                0.18
+                                                            } else {
+                                                                0.09
+                                                            }))
+                                                            .items_center()
+                                                            .children(|ui| {
+                                                                ui.icon(IconName::Sparkle)
+                                                                    .size(12)
+                                                                    .text_color(t.accent);
+                                                                ui.text(format_args!(
+                                                                    "技能 · {}",
+                                                                    skill.name
+                                                                ))
+                                                                .text_size(11.0)
+                                                                .mono()
+                                                                .text_color(t.accent);
+                                                                if single_chip
+                                                                    && !skill.description.is_empty()
+                                                                {
+                                                                    ui.text(
+                                                                        skill.description.as_str(),
+                                                                    )
+                                                                    .text_size(10.5)
+                                                                    .muted()
+                                                                    .w_fill()
+                                                                    .truncate();
+                                                                } else if single_chip {
+                                                                    ui.spacer();
+                                                                }
+                                                                ui.text(scope_lbl)
+                                                                    .text_size(10.0)
+                                                                    .muted();
+                                                                if ui
+                                                                    .button("移除技能")
+                                                                    .icon(IconName::Close)
+                                                                    .icon_only()
+                                                                    .small()
+                                                                    .ghost()
+                                                                    .aria_label(format_args!(
+                                                                        "移除技能 {}",
+                                                                        skill.name
+                                                                    ))
+                                                                    .tooltip(tooltip_text.as_str())
+                                                                    .clicked()
+                                                                {
+                                                                    remove_skill_range =
+                                                                        Some((*start, *end));
+                                                                }
+                                                            });
+                                                    },
+                                                );
                                             } else {
-                                                ui.spacer();
+                                                ui.key(
+                                                    ("ai_unknown_skill_chip", *raw_skill_name),
+                                                    |ui| {
+                                                        ui.row()
+                                                            .when(single_chip, |r| r.w_fill())
+                                                            .px(7)
+                                                            .py(3)
+                                                            .gap(5)
+                                                            .rounded(6)
+                                                            .bg(t.warning.alpha(if is_dark {
+                                                                0.20
+                                                            } else {
+                                                                0.12
+                                                            }))
+                                                            .items_center()
+                                                            .children(|ui| {
+                                                                ui.icon(IconName::Info)
+                                                                    .size(12)
+                                                                    .text_color(t.warning);
+                                                                ui.text(format_args!(
+                                                                    "未找到技能 · {raw_skill_name}"
+                                                                ))
+                                                                .text_size(11.0)
+                                                                .text_color(t.warning)
+                                                                .when(single_chip, |txt| {
+                                                                    txt.w_fill().truncate()
+                                                                });
+                                                                if ui
+                                                                    .button("移除无效技能")
+                                                                    .icon(IconName::Close)
+                                                                    .icon_only()
+                                                                    .small()
+                                                                    .ghost()
+                                                                    .aria_label(format_args!(
+                                                                        "移除技能 {raw_skill_name}"
+                                                                    ))
+                                                                    .tooltip(format_args!(
+                                                                        "移除无效技能 /skill:{raw_skill_name}"
+                                                                    ))
+                                                                    .clicked()
+                                                                {
+                                                                    remove_skill_range =
+                                                                        Some((*start, *end));
+                                                                }
+                                                            });
+                                                    },
+                                                );
                                             }
-                                            ui.text(scope_lbl).text_size(10.0).muted();
-                                            if ui
-                                                .button("移除技能")
-                                                .icon(IconName::Close)
-                                                .icon_only()
-                                                .small()
-                                                .ghost()
-                                                .aria_label(format_args!(
-                                                    "移除技能 {}",
-                                                    skill.name
-                                                ))
-                                                .tooltip(format_args!(
-                                                    "移除 /skill:{}（{}）",
-                                                    skill.name,
-                                                    skill.file_path.display()
-                                                ))
-                                                .clicked()
-                                            {
-                                                remove_leading_skill = true;
-                                            }
-                                        });
-                                });
-                            } else if has_trailing {
-                                ui.key("ai_unknown_skill_chip", |ui| {
-                                    ui.row()
-                                        .w_fill()
-                                        .px(7)
-                                        .py(3)
-                                        .gap(5)
-                                        .rounded(6)
-                                        .bg(t.warning.alpha(if is_dark { 0.20 } else { 0.12 }))
-                                        .items_center()
-                                        .children(|ui| {
-                                            ui.icon(IconName::Info)
-                                                .size(12)
-                                                .text_color(t.warning);
-                                            ui.text(format_args!(
-                                                "未找到技能 · {raw_skill_name}（输入 / 查看可用技能）"
-                                            ))
-                                            .text_size(11.0)
-                                            .text_color(t.warning)
-                                            .w_fill()
-                                            .truncate();
-                                            if ui
-                                                .button("移除无效技能")
-                                                .icon(IconName::Close)
-                                                .icon_only()
-                                                .small()
-                                                .ghost()
-                                                .aria_label(format_args!(
-                                                    "移除技能 {raw_skill_name}"
-                                                ))
-                                                .tooltip(format_args!(
-                                                    "移除无效技能 /skill:{raw_skill_name}"
-                                                ))
-                                                .clicked()
-                                            {
-                                                remove_leading_skill = true;
-                                            }
-                                        });
-                                });
-                            }
+                                        }
+                                    });
+                            });
                         }
-                        if remove_leading_skill {
-                            strip_leading_skill_token(ai_input);
+                        if let Some((start, end)) = remove_skill_range {
+                            strip_skill_token_range(ai_input, start, end);
                             *ai_focus_input = true;
                         }
 
@@ -2147,13 +2216,7 @@ fn show_ai_surface(
                                     ai_input.push(' ');
                                 }
                             } else if is_skill {
-                                strip_leading_skill_token(ai_input);
-                                let rest = ai_input.trim_start().to_owned();
-                                if rest.is_empty() {
-                                    *ai_input = format!("{insert_text} ");
-                                } else {
-                                    *ai_input = format!("{insert_text}\n{rest}");
-                                }
+                                append_skill_token_dedup(ai_input, &insert_text);
                             } else {
                                 *ai_input = insert_text;
                             }
@@ -2864,12 +2927,17 @@ fn show_ai_surface(
                             }
                         }
                         if trigger_at_mention {
-                            if !ai_input.is_empty()
-                                && !ai_input.chars().next_back().is_some_and(char::is_whitespace)
-                            {
-                                ai_input.push(' ');
+                            if !ai_input.ends_with('@') {
+                                if !ai_input.is_empty()
+                                    && !ai_input
+                                        .chars()
+                                        .next_back()
+                                        .is_some_and(char::is_whitespace)
+                                {
+                                    ai_input.push(' ');
+                                }
+                                ai_input.push('@');
                             }
-                            ai_input.push('@');
                             let end = ai_input.len();
                             ui.focus(&input_resp);
                             ui.select_text(&input_resp, end..end);
@@ -4319,47 +4387,101 @@ struct SlashCandidate {
     is_skill: bool,
 }
 
-/// Detects an active leading `/<query>` token while the user is typing a slash command / skill
-/// (before any whitespace or newline completes the token).
+/// Detects an active trailing `/<query>` token at the start of input or after any whitespace
+/// (supporting multiple `/skill:<name>` tokens in one prompt while avoiding false triggers on
+/// paths/URLs containing a second `/`).
 fn active_slash_query(input: &str) -> Option<(usize, &str)> {
-    let trimmed_start = input.trim_start();
-    let after_slash = trimmed_start.strip_prefix('/')?;
-    if after_slash.chars().any(char::is_whitespace) {
+    if input.is_empty() || input.chars().next_back().is_some_and(char::is_whitespace) {
         return None;
     }
-    let slash_idx = input.len() - trimmed_start.len();
-    Some((slash_idx, after_slash))
-}
-
-/// Detects a leading `/skill:<name>` token at the start of the composer (whether single-line or
-/// multi-line). Returns `(start_byte, token_end_byte, skill_name, has_trailing_whitespace)`.
-fn detect_leading_skill_token(input: &str) -> Option<(usize, usize, &str, bool)> {
-    let trimmed_start = input.trim_start();
-    let start_byte = input.len() - trimmed_start.len();
-    let after_prefix = trimmed_start.strip_prefix("/skill:")?;
-    let (raw_name, has_trailing) = match after_prefix.find(char::is_whitespace) {
-        Some(ws_idx) => (&after_prefix[..ws_idx], true),
-        None => (after_prefix, false),
-    };
-    if raw_name.is_empty() {
+    let token_start = input
+        .rfind(char::is_whitespace)
+        .map_or(0, |idx| idx + input[idx..].chars().next().map_or(1, char::len_utf8));
+    let tail = &input[token_start..];
+    let after_slash = tail.strip_prefix('/')?;
+    if after_slash.contains('/') {
         return None;
     }
-    let token_end = start_byte + "/skill:".len() + raw_name.len();
-    Some((start_byte, token_end, raw_name, has_trailing))
+    Some((token_start, after_slash))
 }
 
-/// Removes a leading `/skill:<name>` line or prefix token cleanly while preserving the remaining
-/// prompt text.
-fn strip_leading_skill_token(input: &mut String) {
-    let Some((start, mut end, _, _)) = detect_leading_skill_token(input) else {
+/// Detects ALL `/skill:<name>` tokens in the composer (deduplicated by lowercase skill name),
+/// returning `(start_byte, token_end_byte, skill_name, has_trailing_whitespace)` in source order.
+fn detect_skill_tokens(input: &str) -> Vec<(usize, usize, &str, bool)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (start, end, raw_name) in floatsuite_core::agent_resources::find_skill_command_tokens(input)
+    {
+        if !seen.insert(raw_name.to_ascii_lowercase()) {
+            continue;
+        }
+        let has_trailing = input[end..]
+            .chars()
+            .next()
+            .is_some_and(char::is_whitespace);
+        out.push((start, end, raw_name, has_trailing));
+    }
+    out
+}
+
+/// Removes a specific `/skill:<name>` token byte range cleanly while preserving surrounding text.
+fn strip_skill_token_range(input: &mut String, start: usize, mut end: usize) {
+    if start >= end
+        || end > input.len()
+        || !input.is_char_boundary(start)
+        || !input.is_char_boundary(end)
+    {
         return;
-    };
+    }
     if input[end..].starts_with("\r\n") {
         end += 2;
     } else if input[end..].starts_with('\n') || input[end..].starts_with(' ') {
         end += 1;
     }
     input.replace_range(start..end, "");
+}
+
+/// Inserts a `/skill:<name>` token cleanly after any existing leading `/skill:...` tokens without
+/// overwriting previously selected skills (skips if the same skill is already present).
+fn append_skill_token_dedup(input: &mut String, insert_text: &str) {
+    let wanted_name = insert_text
+        .strip_prefix("/skill:")
+        .unwrap_or(insert_text)
+        .trim();
+    if detect_skill_tokens(input)
+        .iter()
+        .any(|(_, _, n, _)| n.eq_ignore_ascii_case(wanted_name))
+    {
+        return;
+    }
+    let trimmed = input.trim_start();
+    if trimmed.is_empty() {
+        *input = format!("{insert_text} ");
+        return;
+    }
+    // Find the end of the contiguous leading `/skill:...` prefix so new skills group together.
+    let mut insert_pos = input.len() - trimmed.len();
+    for (start, end, _, _) in detect_skill_tokens(input) {
+        if input[insert_pos..start].trim().is_empty() {
+            insert_pos = end;
+        } else {
+            break;
+        }
+    }
+    if insert_pos == input.len() - trimmed.len() {
+        input.insert_str(insert_pos, &format!("{insert_text}\n"));
+    } else {
+        input.insert_str(insert_pos, &format!(" {insert_text}"));
+        let after = insert_pos + 1 + insert_text.len();
+        if after == input.len()
+            || !input[after..]
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace)
+        {
+            input.insert(after, ' ');
+        }
+    }
 }
 
 /// Collects and fuzzy-ranks available Agent Skills (`/skill:<name>`) and built-in slash commands

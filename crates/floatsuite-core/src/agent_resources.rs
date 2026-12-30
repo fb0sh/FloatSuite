@@ -591,6 +591,113 @@ pub fn format_skills_for_prompt(
     lines.join("\n")
 }
 
+/// Extracts all `/skill:<name>` tokens preceded by start-of-string or whitespace, returning
+/// `(start_byte, end_byte, raw_name)` ranges in source order.
+pub fn find_skill_command_tokens(input: &str) -> Vec<(usize, usize, &str)> {
+    let mut out = Vec::new();
+    let bytes = input.as_bytes();
+    let prefix = b"/skill:";
+    let mut i = 0usize;
+    while i + prefix.len() <= bytes.len() {
+        if &bytes[i..i + prefix.len()] == prefix {
+            let prev_ok = i == 0
+                || input[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_whitespace);
+            if prev_ok {
+                let name_start = i + prefix.len();
+                let name_end = input[name_start..]
+                    .find(char::is_whitespace)
+                    .map_or(input.len(), |rel| name_start + rel);
+                let raw_name = &input[name_start..name_end];
+                if !raw_name.is_empty() {
+                    out.push((i, name_end, raw_name));
+                    i = name_end;
+                    continue;
+                }
+            }
+        }
+        i += input[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    out
+}
+
+/// Expands one or more Pi-style `/skill:<name>` tokens anywhere in a user message (single-line
+/// `/skill:a /skill:b ...` or multi-line `/skill:a\n/skill:b\n...`) into loaded `<skill>` blocks
+/// while preserving the remaining user prompt intact.
+pub fn expand_skill_commands(
+    input: &str,
+    skills: &[AgentSkill],
+    global_root: &Path,
+    workspace_root: Option<&Path>,
+) -> Option<(Vec<String>, String)> {
+    let tokens = find_skill_command_tokens(input);
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let mut seen = std::collections::BTreeSet::new();
+    let mut matched_names = Vec::new();
+    let mut blocks = Vec::new();
+    let mut remove_ranges: Vec<(usize, usize)> = Vec::new();
+
+    for (start, end, raw_name) in tokens {
+        let Some(skill) = skills
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(raw_name))
+        else {
+            continue;
+        };
+        remove_ranges.push((start, end));
+        let key = skill.name.to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        let Some(raw) = read_text_capped(&skill.file_path, MAX_SKILL_FILE_BYTES) else {
+            continue;
+        };
+        let (_, body) = parse_skill_frontmatter(&raw);
+        let loc = skill_read_location(skill, global_root, workspace_root);
+        matched_names.push(skill.name.clone());
+        blocks.push(format!(
+            "<skill name=\"{}\" location=\"{}\">\n{}\n</skill>",
+            escape_xml(&skill.name),
+            escape_xml(&loc),
+            body.trim()
+        ));
+    }
+
+    if matched_names.is_empty() {
+        return None;
+    }
+
+    // Strip matched `/skill:<name>` tokens while keeping all remaining prompt text intact.
+    let mut remaining = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    for (start, mut end) in remove_ranges {
+        if start < cursor {
+            continue;
+        }
+        remaining.push_str(&input[cursor..start]);
+        if input[end..].starts_with("\r\n") {
+            end += 2;
+        } else if input[end..].starts_with('\n') || input[end..].starts_with(' ') {
+            end += 1;
+        }
+        cursor = end;
+    }
+    remaining.push_str(&input[cursor..]);
+    let tail = remaining.trim();
+
+    let mut expanded = blocks.join("\n\n");
+    if !tail.is_empty() {
+        expanded.push_str("\n\n");
+        expanded.push_str(tail);
+    }
+    Some((matched_names, expanded))
+}
+
 /// Expands Pi-style `/skill:<name> [args]` user messages into the loaded skill instructions.
 pub fn expand_skill_command(
     input: &str,
@@ -598,32 +705,8 @@ pub fn expand_skill_command(
     global_root: &Path,
     workspace_root: Option<&Path>,
 ) -> Option<(String, String)> {
-    let trimmed = input.trim();
-    let rest = trimmed.strip_prefix("/skill:")?;
-    let (raw_name, tail) = match rest.split_once(char::is_whitespace) {
-        Some((n, t)) => (n.trim(), t.trim()),
-        None => (rest.trim(), ""),
-    };
-    if raw_name.is_empty() {
-        return None;
-    }
-    let skill = skills
-        .iter()
-        .find(|s| s.name.eq_ignore_ascii_case(raw_name))?;
-    let raw = read_text_capped(&skill.file_path, MAX_SKILL_FILE_BYTES)?;
-    let (_, body) = parse_skill_frontmatter(&raw);
-    let loc = skill_read_location(skill, global_root, workspace_root);
-    let mut expanded = format!(
-        "<skill name=\"{}\" location=\"{}\">\n{}\n</skill>",
-        escape_xml(&skill.name),
-        escape_xml(&loc),
-        body.trim()
-    );
-    if !tail.is_empty() {
-        expanded.push_str("\n\n");
-        expanded.push_str(tail);
-    }
-    Some((skill.name.clone(), expanded))
+    let (names, expanded) = expand_skill_commands(input, skills, global_root, workspace_root)?;
+    Some((names.into_iter().next()?, expanded))
 }
 
 fn escape_xml(input: &str) -> String {
@@ -984,6 +1067,19 @@ mod tests {
         assert_eq!(name, "manual-only");
         assert!(expanded.contains("Run manual check."));
         assert!(expanded.contains("check /login"));
+
+        // Multiple `/skill:` tokens on one line or across lines expand ALL matched skills
+        let (names, multi_expanded) = expand_skill_commands(
+            "/skill:manual-only /skill:proj-audit\n请结合两者分析 /api/v1",
+            &trusted.skills,
+            &global_root,
+            Some(&ws),
+        )
+        .expect("expand multiple skills");
+        assert_eq!(names, vec!["manual-only".to_owned(), "proj-audit".to_owned()]);
+        assert!(multi_expanded.contains("Run manual check."));
+        assert!(multi_expanded.contains("Audit body."));
+        assert!(multi_expanded.contains("请结合两者分析 /api/v1"));
     }
 
     #[test]

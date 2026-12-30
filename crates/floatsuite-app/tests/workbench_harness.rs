@@ -12811,6 +12811,70 @@ export function onEvent(eventId, payload) {
     });
 }
 
+#[test]
+fn ai_composer_displays_and_removes_multiple_skills_and_multiple_at_mentions() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("alpha.txt"), "alpha").expect("write alpha");
+    std::fs::write(dir.path().join("beta.txt"), "beta").expect("write beta");
+    let s1 = dir.path().join(".floatsuite/skills/skill-alpha");
+    let s2 = dir.path().join(".floatsuite/skills/skill-beta");
+    std::fs::create_dir_all(&s1).expect("mkdir s1");
+    std::fs::create_dir_all(&s2).expect("mkdir s2");
+    std::fs::write(
+        s1.join("SKILL.md"),
+        "---\nname: skill-alpha\ndescription: Alpha helper\n---\nAlpha body\n",
+    )
+    .expect("write s1");
+    std::fs::write(
+        s2.join("SKILL.md"),
+        "---\nname: skill-beta\ndescription: Beta helper\n---\nBeta body\n",
+    )
+    .expect("write s2");
+
+    let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+    app.refresh_loaded_skills();
+    app.ai_panel_visible = true;
+    app.ai.input =
+        "/skill:skill-alpha /skill:skill-beta 请对比 @alpha.txt 和 @beta.txt ".to_owned();
+
+    let mut h = Harness::with(Setup::new().size(1280, 820), app);
+    h.frame();
+
+    // Both skill chips AND both `@` mention chips must render simultaneously!
+    assert!(
+        h.find(Role::Button, "移除技能 skill-alpha").is_some(),
+        "first skill chip must render"
+    );
+    assert!(
+        h.find(Role::Button, "移除技能 skill-beta").is_some(),
+        "second skill chip must render"
+    );
+    assert!(
+        h.find(Role::Button, "移除引用文件 alpha.txt").is_some(),
+        "first @ mention chip must render"
+    );
+    assert!(
+        h.find(Role::Button, "移除引用文件 beta.txt").is_some(),
+        "second @ mention chip must render"
+    );
+
+    // Clicking remove on skill-alpha removes ONLY skill-alpha and preserves skill-beta!
+    h.click(Role::Button, "移除技能 skill-alpha");
+    h.frame();
+    assert!(h.find(Role::Button, "移除技能 skill-alpha").is_none());
+    assert!(h.find(Role::Button, "移除技能 skill-beta").is_some());
+    assert!(h.app.ai.input.contains("/skill:skill-beta"));
+    assert!(!h.app.ai.input.contains("/skill:skill-alpha"));
+
+    // Typing a trailing `/sk` after an existing `/skill:skill-beta ` opens the slash picker!
+    h.app.ai.input = "/skill:skill-beta /skill:skill-a".to_owned();
+    h.frame();
+    assert!(
+        h.find(Role::Button, "插入技能 /skill:skill-alpha").is_some(),
+        "slash autocomplete must trigger for a second /skill: token"
+    );
+}
+
 
 
 

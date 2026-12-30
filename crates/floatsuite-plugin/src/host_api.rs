@@ -113,6 +113,9 @@ pub enum PluginHostEvent {
     },
     OpenRepeater(NewRepeaterSpec),
     RunTerminal(SendToTerminalSpec),
+    OpenWorkspaceFile {
+        relative_path: String,
+    },
     HistoryChanged,
 }
 

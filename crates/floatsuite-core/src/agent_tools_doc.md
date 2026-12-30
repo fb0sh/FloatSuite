@@ -28,7 +28,7 @@
 - **Agent 上下文、Skills 与 MCP（对齐 Pi 约定）**：
   - 全局配置目录 `~/.floatsuite/agents/`：`AGENTS.md`（全局规则，旧版 `~/.floatsuite/AGENTS.md` 启动自动迁移）、`skills/<name>/SKILL.md`（全局技能）、`mcp.json`（全局 MCP 服务，支持 `stdio` 与 Streamable `http`）。
   - 已信任工作区自动加载项目级 `AGENTS.override.md` / `AGENTS.md` / `CLAUDE.md`（按 `.git` 根到当前目录合并，兼容 `.floatsuite/AGENTS.md`）、项目技能（`.floatsuite/skills/` 与 `.agents/skills/`）及可选项目 `.floatsuite/mcp.json` 覆盖。
-  - 对话输入 `/skill:<name> [参数]` 可显式展开技能正文；已连接的 MCP 工具自动以 `mcp__<server>__<tool>` 注册进 Function Calling。
+  - 对话输入一个或多个 `/skill:<name>`（支持同行或换行组合，如 `/skill:plugin-dev /skill:plugin-ui-design`）可同时展开多个技能正文；已连接的 MCP 工具自动以 `mcp__<server>__<tool>` 注册进 Function Calling。
 
 ---
 

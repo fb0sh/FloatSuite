@@ -393,6 +393,10 @@ pub fn check_plugin_source(
     if let Some(tmp) = _dry_data_tmp.as_ref() {
         state_store.attach_workspace_data_dir(Some(tmp.path().to_path_buf()));
     }
+    let _dry_ws_tmp = tempfile::tempdir().ok();
+    if let Some(ws_tmp) = _dry_ws_tmp.as_ref() {
+        state_store.set_workspace_root(Some(ws_tmp.path().to_path_buf()));
+    }
 
     let mut report = PluginCheckReport {
         ok: true,

@@ -10465,20 +10465,20 @@ impl FloatSuiteApp {
             return;
         }
         let cfg = self.build_ai_chat_config();
-        let (invoked_skill, prompt_after_skill) = if prompt.trim_start().starts_with("/skill:") {
+        let (invoked_skills, prompt_after_skill) = if prompt.contains("/skill:") {
             self.refresh_loaded_skills();
             let ws_root = self.workspace.as_ref().map(|w| w.root.as_path());
-            match floatsuite_core::agent_resources::expand_skill_command(
+            match floatsuite_core::agent_resources::expand_skill_commands(
                 &prompt,
                 &self.ai.loaded_skills,
                 &self.global_dir.root,
                 ws_root,
             ) {
-                Some((skill_name, expanded)) => (Some(skill_name), expanded),
-                None => (None, prompt.clone()),
+                Some((skill_names, expanded)) => (skill_names, expanded),
+                None => (Vec::new(), prompt.clone()),
             }
         } else {
-            (None, prompt.clone())
+            (Vec::new(), prompt.clone())
         };
         let prompt_for_wire = match self.workspace.as_ref() {
             Some(ws) if !attached_mentions.is_empty() || prompt_after_skill.contains('@') => {
@@ -10507,7 +10507,8 @@ impl FloatSuiteApp {
                 .collect::<Vec<_>>()
                 .join("  ")
         });
-        let skill_label = invoked_skill.map(|name| format!("技能: {name}"));
+        let skill_label = (!invoked_skills.is_empty())
+            .then(|| format!("技能: {}", invoked_skills.join(", ")));
         let (context_label, wire_content) = match attached {
             Some(ctx) => {
                 let wire = if prompt_for_wire.is_empty() {
@@ -12923,6 +12924,19 @@ impl FloatSuiteApp {
                     None,
                     ActionEffects {
                         send_to_terminal: Some(spec),
+                        ..Default::default()
+                    },
+                );
+            }
+            PluginHostEvent::OpenWorkspaceFile { relative_path } => {
+                self.refresh_file_tree();
+                self.apply_plugin_action_effects(
+                    "插件",
+                    "打开工作区文件",
+                    None,
+                    None,
+                    ActionEffects {
+                        open_file: Some(floatsuite_plugin::OpenFileSpec { relative_path }),
                         ..Default::default()
                     },
                 );

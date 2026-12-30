@@ -10,13 +10,14 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rquickjs::function::Opt;
 use rquickjs::{Array, Ctx, Function, Object, Result, Value};
 
 use crate::host_api::{
-    ActiveInvocationContext, PluginStateStore, bytes_to_js, throw_err, value_to_bytes,
+    ActiveInvocationContext, PluginHostEvent, PluginStateStore, bytes_to_js, throw_err,
+    value_to_bytes,
 };
 
 const DEFAULT_EXEC_TIMEOUT_MS: u64 = 30_000;
@@ -768,6 +769,768 @@ fn build_file_obj<'js>(
     Ok(file)
 }
 
+fn is_protected_workspace_internal_rel(rel: &str) -> bool {
+    let low = rel.trim_start_matches("./").replace('\\', "/").to_ascii_lowercase();
+    low == ".floatsuite/history.flow"
+        || low == ".floatsuite/history.flow-wal"
+        || low == ".floatsuite/history.flow-shm"
+        || low == ".floatsuite/stream.proxy"
+        || low == ".floatsuite/config"
+        || low.starts_with(".floatsuite/config/")
+        || low == ".floatsuite/ca"
+        || low.starts_with(".floatsuite/ca/")
+        || low == ".floatsuite/chat"
+        || low.starts_with(".floatsuite/chat/")
+}
+
+/// Resolves a workspace-jailed path (`floatsuite.workspace.*`), blocking `..` / external absolute
+/// paths / symlink escapes outside the workspace root, and blocking mutations to FloatSuite
+/// internal runtime databases/configs when `for_write` is `true`.
+fn resolve_workspace_path(
+    raw: &str,
+    state: &PluginStateStore,
+    allow_root: bool,
+    for_write: bool,
+) -> std::result::Result<(PathBuf, String), String> {
+    let ws_root = state
+        .workspace_root()
+        .ok_or_else(|| "当前未打开工作区，无法使用 floatsuite.workspace.*".to_owned())?;
+    let canon_root = fs::canonicalize(&ws_root).unwrap_or_else(|_| ws_root.clone());
+
+    let trimmed = raw.trim().replace('\\', "/");
+    let raw_path = PathBuf::from(&trimmed);
+    let rel_path = if raw_path.is_absolute() {
+        let stripped = raw_path
+            .strip_prefix(&ws_root)
+            .or_else(|_| raw_path.strip_prefix(&canon_root))
+            .map_err(|_| {
+                format!(
+                    "工作区路径越界：'{}' 不在当前工作区 '{}' 内",
+                    raw.trim(),
+                    ws_root.display()
+                )
+            })?;
+        stripped.to_path_buf()
+    } else {
+        raw_path
+    };
+
+    let mut clean_parts: Vec<String> = Vec::new();
+    for comp in rel_path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s.contains('\0') {
+                    return Err("工作区路径包含非法空字符".to_owned());
+                }
+                clean_parts.push(s.into_owned());
+            }
+            std::path::Component::ParentDir => {
+                return Err(format!(
+                    "工作区路径不允许使用 '..' 逃逸：'{}'",
+                    raw.trim()
+                ));
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return Err(format!("非法工作区相对路径：'{}'", raw.trim()));
+            }
+        }
+    }
+
+    if clean_parts.is_empty() && !allow_root {
+        return Err("工作区文件路径不能为空".to_owned());
+    }
+
+    let rel_str = clean_parts.join("/");
+    if for_write && !rel_str.is_empty() && is_protected_workspace_internal_rel(&rel_str) {
+        return Err(format!(
+            "禁止修改 FloatSuite 内部运行文件或敏感目录：'{rel_str}'"
+        ));
+    }
+
+    let mut full = canon_root.clone();
+    for part in &clean_parts {
+        full.push(part);
+    }
+
+    // Verify the deepest existing ancestor stays inside `canon_root` (blocks symlink escapes).
+    let mut probe = full.as_path();
+    while !probe.exists() {
+        match probe.parent() {
+            Some(p) if !p.as_os_str().is_empty() => probe = p,
+            _ => break,
+        }
+    }
+    if probe.exists() {
+        let canon_probe = fs::canonicalize(probe).map_err(|e| format!("无法解析工作区路径: {e}"))?;
+        if !canon_probe.starts_with(&canon_root) {
+            return Err(format!(
+                "工作区路径 '{}' 通过符号链接指向工作区外部，已拦截",
+                raw.trim()
+            ));
+        }
+    }
+
+    Ok((full, rel_str))
+}
+
+fn write_workspace_bytes_checked(
+    path: &PathBuf,
+    bytes: &[u8],
+    overwrite: bool,
+    create_dirs: bool,
+    state: &PluginStateStore,
+) -> std::result::Result<usize, String> {
+    if bytes.len() > 32 * 1024 * 1024 {
+        return Err(format!(
+            "floatsuite.workspace 单文件写入超出 32 MiB 上限 ({} bytes)",
+            bytes.len()
+        ));
+    }
+    if state.is_dry_run() {
+        let mut guard = state
+            .dry_run_file_overlay()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if !overwrite {
+            let exists_in_overlay = match guard.get(path) {
+                Some(Some(_)) => true,
+                Some(None) => false,
+                None => path.exists(),
+            };
+            if exists_in_overlay {
+                return Err(format!("文件已存在且 overwrite=false: {}", path.display()));
+            }
+        }
+        guard.insert(path.clone(), Some(bytes.to_vec()));
+        return Ok(bytes.len());
+    }
+    if !overwrite && path.exists() {
+        return Err(format!("文件已存在且 overwrite=false: {}", path.display()));
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        if create_dirs {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("创建目录 '{}' 失败: {e}", parent.display()))?;
+        } else if !parent.exists() {
+            return Err(format!("父目录不存在: {}", parent.display()));
+        }
+    }
+    // Atomic write via sibling temp file + rename to avoid half-written workspace files.
+    let tmp_name = format!(
+        ".floatsuite-tmp-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    fs::write(&tmp_path, bytes).map_err(|e| format!("写入工作区临时文件失败: {e}"))?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        fs::write(path, bytes)
+            .map_err(|e| format!("写入工作区文件 '{}' 失败: {err} / {e}", path.display()))?;
+    }
+    Ok(bytes.len())
+}
+
+fn build_workspace_obj<'js>(
+    ctx: &Ctx<'js>,
+    inv: ActiveInvocationContext,
+    state: PluginStateStore,
+) -> Result<Object<'js>> {
+    let ws = Object::new(ctx.clone())?;
+
+    {
+        let state = state.clone();
+        ws.set(
+            "root",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Value<'js>> {
+                match state.workspace_root() {
+                    Some(p) => Ok(rquickjs::String::from_str(ctx, &p.display().to_string())?
+                        .into_value()),
+                    None => Ok(Value::new_null(ctx)),
+                }
+            })?,
+        )?;
+    }
+    {
+        let state = state.clone();
+        ws.set(
+            "name",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Value<'js>> {
+                match state
+                    .workspace_root()
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                {
+                    Some(name) => Ok(rquickjs::String::from_str(ctx, &name)?.into_value()),
+                    None => Ok(Value::new_null(ctx)),
+                }
+            })?,
+        )?;
+    }
+    {
+        let state = state.clone();
+        ws.set(
+            "exists",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, raw: String| -> Result<bool> {
+                let (p, _) = resolve_workspace_path(&raw, &state, true, false)
+                    .map_err(|e| throw_err(&ctx, e))?;
+                if state.is_dry_run() {
+                    let guard = state
+                        .dry_run_file_overlay()
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(entry) = guard.get(&p) {
+                        return Ok(entry.is_some());
+                    }
+                }
+                Ok(p.exists())
+            })?,
+        )?;
+    }
+    {
+        let state = state.clone();
+        ws.set(
+            "stat",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, raw: Opt<String>| -> Result<Value<'js>> {
+                    let (p, rel) = resolve_workspace_path(
+                        raw.0.as_deref().unwrap_or(""),
+                        &state,
+                        true,
+                        false,
+                    )
+                    .map_err(|e| throw_err(&ctx, e))?;
+                    let out = Object::new(ctx.clone())?;
+                    out.set("relativePath", rel)?;
+                    if state.is_dry_run() {
+                        let guard = state
+                            .dry_run_file_overlay()
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if let Some(entry) = guard.get(&p) {
+                            match entry {
+                                Some(bytes) => {
+                                    out.set("exists", true)?;
+                                    out.set("isFile", true)?;
+                                    out.set("isDir", false)?;
+                                    out.set("size", bytes.len() as f64)?;
+                                    out.set("modifiedAt", 0.0)?;
+                                    return Ok(out.into_value());
+                                }
+                                None => {
+                                    return Ok(Value::new_null(ctx));
+                                }
+                            }
+                        }
+                    }
+                    match fs::metadata(&p) {
+                        Ok(meta) => {
+                            let mtime = meta
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                .map(|d| d.as_millis() as f64)
+                                .unwrap_or(0.0);
+                            out.set("exists", true)?;
+                            out.set("isFile", meta.is_file())?;
+                            out.set("isDir", meta.is_dir())?;
+                            out.set("size", meta.len() as f64)?;
+                            out.set("modifiedAt", mtime)?;
+                            Ok(out.into_value())
+                        }
+                        Err(_) => Ok(Value::new_null(ctx)),
+                    }
+                },
+            )?,
+        )?;
+    }
+
+    // readText / read
+    for alias in ["readText", "read"] {
+        let state = state.clone();
+        ws.set(
+            alias,
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, raw: String| -> Result<String> {
+                let (p, _) = resolve_workspace_path(&raw, &state, false, false)
+                    .map_err(|e| throw_err(&ctx, e))?;
+                let bytes = read_file_bytes_with_overlay(&p, &state)
+                    .map_err(|e| throw_err(&ctx, e))?;
+                Ok(String::from_utf8_lossy(&bytes).into_owned())
+            })?,
+        )?;
+    }
+    {
+        let state = state.clone();
+        ws.set(
+            "readBytes",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, raw: String| -> Result<Value<'js>> {
+                let (p, _) = resolve_workspace_path(&raw, &state, false, false)
+                    .map_err(|e| throw_err(&ctx, e))?;
+                let bytes = read_file_bytes_with_overlay(&p, &state)
+                    .map_err(|e| throw_err(&ctx, e))?;
+                bytes_to_js(&ctx, &bytes)
+            })?,
+        )?;
+    }
+    {
+        let state = state.clone();
+        ws.set(
+            "readJson",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, raw: String, default_val: Opt<Value<'js>>| -> Result<Value<'js>> {
+                    let (p, _) = resolve_workspace_path(&raw, &state, false, false)
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let exists = if state.is_dry_run() {
+                        let guard = state
+                            .dry_run_file_overlay()
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner());
+                        match guard.get(&p) {
+                            Some(Some(_)) => true,
+                            Some(None) => false,
+                            None => p.exists(),
+                        }
+                    } else {
+                        p.exists()
+                    };
+                    if !exists {
+                        if let Some(def) = default_val.0 {
+                            return Ok(def);
+                        }
+                        return Err(throw_err(
+                            &ctx,
+                            format!("工作区文件不存在: {}", raw.trim()),
+                        ));
+                    }
+                    let bytes = read_file_bytes_with_overlay(&p, &state)
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let text = String::from_utf8(bytes).map_err(|e| {
+                        throw_err(&ctx, format!("floatsuite.workspace.readJson invalid UTF-8: {e}"))
+                    })?;
+                    ctx.json_parse(text)
+                },
+            )?,
+        )?;
+    }
+
+    // writeText / write
+    for alias in ["writeText", "write"] {
+        let inv = inv.clone();
+        let state = state.clone();
+        ws.set(
+            alias,
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      raw: String,
+                      content: String,
+                      opts: Opt<Value<'js>>|
+                      -> Result<Value<'js>> {
+                    inv.ensure_not_render("floatsuite.workspace.writeText")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let (overwrite, create_dirs) = match opts.0 {
+                        Some(v) if v.is_object() => {
+                            let o = v.into_object().expect("checked object");
+                            (
+                                opt_bool(&o, "overwrite", true)?,
+                                opt_bool(&o, "createDirs", true)?,
+                            )
+                        }
+                        _ => (true, true),
+                    };
+                    let (p, rel) = resolve_workspace_path(&raw, &state, false, true)
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let n = write_workspace_bytes_checked(
+                        &p,
+                        content.as_bytes(),
+                        overwrite,
+                        create_dirs,
+                        &state,
+                    )
+                    .map_err(|e| throw_err(&ctx, e))?;
+                    let out = Object::new(ctx.clone())?;
+                    out.set("path", p.display().to_string())?;
+                    out.set("relativePath", rel)?;
+                    out.set("bytes", n as f64)?;
+                    Ok(out.into_value())
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let inv = inv.clone();
+        let state = state.clone();
+        ws.set(
+            "writeBytes",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      raw: String,
+                      data: Value<'js>,
+                      opts: Opt<Value<'js>>|
+                      -> Result<Value<'js>> {
+                    inv.ensure_not_render("floatsuite.workspace.writeBytes")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let (overwrite, create_dirs) = match opts.0 {
+                        Some(v) if v.is_object() => {
+                            let o = v.into_object().expect("checked object");
+                            (
+                                opt_bool(&o, "overwrite", true)?,
+                                opt_bool(&o, "createDirs", true)?,
+                            )
+                        }
+                        _ => (true, true),
+                    };
+                    let bytes = value_to_bytes(&ctx, data)?;
+                    let (p, rel) = resolve_workspace_path(&raw, &state, false, true)
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let n = write_workspace_bytes_checked(
+                        &p,
+                        &bytes,
+                        overwrite,
+                        create_dirs,
+                        &state,
+                    )
+                    .map_err(|e| throw_err(&ctx, e))?;
+                    let out = Object::new(ctx.clone())?;
+                    out.set("path", p.display().to_string())?;
+                    out.set("relativePath", rel)?;
+                    out.set("bytes", n as f64)?;
+                    Ok(out.into_value())
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let inv = inv.clone();
+        let state = state.clone();
+        ws.set(
+            "writeJson",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      raw: String,
+                      value: Value<'js>,
+                      opts: Opt<Value<'js>>|
+                      -> Result<Value<'js>> {
+                    inv.ensure_not_render("floatsuite.workspace.writeJson")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let (pretty, overwrite, create_dirs) = match opts.0 {
+                        Some(v) if v.is_object() => {
+                            let o = v.into_object().expect("checked object");
+                            (
+                                opt_bool(&o, "pretty", true)?,
+                                opt_bool(&o, "overwrite", true)?,
+                                opt_bool(&o, "createDirs", true)?,
+                            )
+                        }
+                        _ => (true, true, true),
+                    };
+                    let compact = ctx
+                        .json_stringify(value)?
+                        .and_then(|s| s.to_string().ok())
+                        .ok_or_else(|| throw_err(&ctx, "value 无法序列化为 JSON"))?;
+                    let serialized = if pretty {
+                        let parsed: serde_json::Value = serde_json::from_str(&compact)
+                            .map_err(|e| throw_err(&ctx, format!("JSON 解析失败: {e}")))?;
+                        serde_json::to_string_pretty(&parsed)
+                            .map_err(|e| throw_err(&ctx, format!("JSON 格式化失败: {e}")))?
+                    } else {
+                        compact
+                    };
+                    let (p, rel) = resolve_workspace_path(&raw, &state, false, true)
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let n = write_workspace_bytes_checked(
+                        &p,
+                        serialized.as_bytes(),
+                        overwrite,
+                        create_dirs,
+                        &state,
+                    )
+                    .map_err(|e| throw_err(&ctx, e))?;
+                    let out = Object::new(ctx.clone())?;
+                    out.set("path", p.display().to_string())?;
+                    out.set("relativePath", rel)?;
+                    out.set("bytes", n as f64)?;
+                    Ok(out.into_value())
+                },
+            )?,
+        )?;
+    }
+
+    for alias in ["appendText", "append"] {
+        let inv = inv.clone();
+        let state = state.clone();
+        ws.set(
+            alias,
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, raw: String, content: String| -> Result<f64> {
+                    inv.ensure_not_render("floatsuite.workspace.appendText")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let (p, _) = resolve_workspace_path(&raw, &state, false, true)
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let n = write_file_bytes_with_overlay(&p, content.as_bytes(), true, &state)
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    Ok(n as f64)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let inv = inv.clone();
+        let state = state.clone();
+        ws.set(
+            "mkdir",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, raw: String| -> Result<bool> {
+                inv.ensure_not_render("floatsuite.workspace.mkdir")
+                    .map_err(|e| throw_err(&ctx, e))?;
+                let (p, _) = resolve_workspace_path(&raw, &state, false, true)
+                    .map_err(|e| throw_err(&ctx, e))?;
+                if state.is_dry_run() {
+                    return Ok(true);
+                }
+                fs::create_dir_all(&p)
+                    .map_err(|e| throw_err(&ctx, format!("创建工作区目录失败: {e}")))?;
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    for alias in ["remove", "delete"] {
+        let inv = inv.clone();
+        let state = state.clone();
+        ws.set(
+            alias,
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, raw: String, opts: Opt<Value<'js>>| -> Result<bool> {
+                    inv.ensure_not_render("floatsuite.workspace.remove")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let recursive = match opts.0 {
+                        Some(v) if v.is_object() => {
+                            let o = v.into_object().expect("checked object");
+                            opt_bool(&o, "recursive", false)?
+                        }
+                        _ => false,
+                    };
+                    let (p, _) = resolve_workspace_path(&raw, &state, false, true)
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    if state.is_dry_run() {
+                        state
+                            .dry_run_file_overlay()
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(p, None);
+                        return Ok(true);
+                    }
+                    if !p.exists() {
+                        return Ok(false);
+                    }
+                    let res = if p.is_dir() {
+                        if recursive {
+                            fs::remove_dir_all(&p)
+                        } else {
+                            fs::remove_dir(&p)
+                        }
+                    } else {
+                        fs::remove_file(&p)
+                    };
+                    res.map_err(|e| throw_err(&ctx, format!("删除工作区路径失败: {e}")))?;
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        ws.set(
+            "list",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      raw: Opt<String>,
+                      opts: Opt<Value<'js>>|
+                      -> Result<Value<'js>> {
+                    let (recursive, max_depth, max_entries) = match opts.0 {
+                        Some(v) if v.is_object() => {
+                            let o = v.into_object().expect("checked object");
+                            (
+                                opt_bool(&o, "recursive", false)?,
+                                opt_u64(&o, "maxDepth", 6)?.clamp(1, 16) as usize,
+                                opt_u64(&o, "maxEntries", 500)?.clamp(1, 5000) as usize,
+                            )
+                        }
+                        _ => (false, 6, 500),
+                    };
+                    let (dir, base_rel) = resolve_workspace_path(
+                        raw.0.as_deref().unwrap_or(""),
+                        &state,
+                        true,
+                        false,
+                    )
+                    .map_err(|e| throw_err(&ctx, e))?;
+                    let ws_root = state
+                        .workspace_root()
+                        .map(|r| fs::canonicalize(&r).unwrap_or(r))
+                        .unwrap_or_else(|| dir.clone());
+                    let mut items: Vec<(String, String, String, bool, u64, f64)> = Vec::new();
+
+                    fn walk_dir(
+                        cur: &std::path::Path,
+                        ws_root: &std::path::Path,
+                        depth: usize,
+                        recursive: bool,
+                        max_depth: usize,
+                        max_entries: usize,
+                        items: &mut Vec<(String, String, String, bool, u64, f64)>,
+                    ) {
+                        let Ok(rd) = fs::read_dir(cur) else {
+                            return;
+                        };
+                        let mut children: Vec<_> = rd.flatten().collect();
+                        children.sort_by_key(|e| e.file_name());
+                        for entry in children {
+                            if items.len() >= max_entries {
+                                return;
+                            }
+                            let path = entry.path();
+                            let name = entry.file_name().to_string_lossy().into_owned();
+                            let meta = entry.metadata().ok();
+                            let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+                            if recursive
+                                && is_dir
+                                && matches!(
+                                    name.as_str(),
+                                    ".git" | "node_modules" | "target" | ".venv" | "__pycache__"
+                                )
+                            {
+                                continue;
+                            }
+                            let size = meta.as_ref().map_or(0, |m| m.len());
+                            let mtime = meta
+                                .as_ref()
+                                .and_then(|m| m.modified().ok())
+                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                .map(|d| d.as_millis() as f64)
+                                .unwrap_or(0.0);
+                            let rel = path
+                                .strip_prefix(ws_root)
+                                .unwrap_or(&path)
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            items.push((name, path.display().to_string(), rel, is_dir, size, mtime));
+                            if recursive && is_dir && depth < max_depth {
+                                walk_dir(
+                                    &path,
+                                    ws_root,
+                                    depth + 1,
+                                    recursive,
+                                    max_depth,
+                                    max_entries,
+                                    items,
+                                );
+                            }
+                        }
+                    }
+
+                    if dir.is_dir() {
+                        walk_dir(&dir, &ws_root, 1, recursive, max_depth, max_entries, &mut items);
+                    }
+                    // Include synthetic dry-run overlay files created under `dir`.
+                    if state.is_dry_run() {
+                        let guard = state
+                            .dry_run_file_overlay()
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner());
+                        for (p, content_opt) in guard.iter() {
+                            if items.len() >= max_entries {
+                                break;
+                            }
+                            let Some(bytes) = content_opt else {
+                                continue;
+                            };
+                            let Ok(rel_from_ws) = p.strip_prefix(&ws_root) else {
+                                continue;
+                            };
+                            let rel_str = rel_from_ws.to_string_lossy().replace('\\', "/");
+                            let in_dir = if base_rel.is_empty() {
+                                recursive || !rel_str.contains('/')
+                            } else {
+                                let prefix = format!("{base_rel}/");
+                                rel_str.strip_prefix(&prefix).is_some_and(|rest| {
+                                    recursive || !rest.contains('/')
+                                })
+                            };
+                            if in_dir && !items.iter().any(|it| it.2 == rel_str) {
+                                let name = p
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| rel_str.clone());
+                                items.push((
+                                    name,
+                                    p.display().to_string(),
+                                    rel_str,
+                                    false,
+                                    bytes.len() as u64,
+                                    0.0,
+                                ));
+                            }
+                        }
+                        items.sort_by(|a, b| a.2.cmp(&b.2));
+                    }
+
+                    let arr = Array::new(ctx.clone())?;
+                    for (i, (name, path, rel, is_dir, size, mtime)) in items.into_iter().enumerate() {
+                        let o = Object::new(ctx.clone())?;
+                        o.set("name", name)?;
+                        o.set("path", path)?;
+                        o.set("relativePath", rel)?;
+                        o.set("isFile", !is_dir)?;
+                        o.set("isDir", is_dir)?;
+                        o.set("size", size as f64)?;
+                        o.set("modifiedAt", mtime)?;
+                        arr.set(i, o)?;
+                    }
+                    Ok(arr.into_value())
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let inv = inv.clone();
+        let state = state.clone();
+        ws.set(
+            "open",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, raw: String| -> Result<bool> {
+                inv.ensure_not_render("floatsuite.workspace.open")
+                    .map_err(|e| throw_err(&ctx, e))?;
+                let (_, rel) = resolve_workspace_path(&raw, &state, false, false)
+                    .map_err(|e| throw_err(&ctx, e))?;
+                state.emit_host_event(PluginHostEvent::OpenWorkspaceFile {
+                    relative_path: rel,
+                });
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    Ok(ws)
+}
+
 fn build_env_obj<'js>(
     ctx: &Ctx<'js>,
     inv: ActiveInvocationContext,
@@ -912,6 +1675,7 @@ pub(crate) fn install_sys_api<'js>(
     }
 
     fs_obj.set("file", build_file_obj(ctx, inv.clone(), state.clone())?)?;
+    fs_obj.set("workspace", build_workspace_obj(ctx, inv.clone(), state.clone())?)?;
     fs_obj.set("env", build_env_obj(ctx, inv.clone(), state.clone())?)?;
 
     // fs.sleep(ms)
@@ -1154,5 +1918,92 @@ mod tests {
         let append_err = write_file_bytes_with_overlay(&big, b"x", true, &live)
             .expect_err("live append exceeding 64 MiB total must fail");
         assert!(append_err.contains("exceeds"), "unexpected err: {append_err}");
+    }
+
+    #[test]
+    fn workspace_fs_sdk_read_write_jail_protection_open_and_dry_run() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = PluginStateStore::new();
+        state.set_workspace_root(Some(dir.path().to_path_buf()));
+        let opened: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let opened_cb = Arc::clone(&opened);
+        state.set_host_event_sink(Some(Arc::new(move |ev| {
+            if let PluginHostEvent::OpenWorkspaceFile { relative_path } = ev {
+                opened_cb.lock().unwrap().push(relative_path);
+            }
+        })));
+
+        let ok: bool = eval_js(
+            state.clone(),
+            HookKind::Task,
+            5_000,
+            None,
+            r##"
+            if (!floatsuite.workspace.root() || !floatsuite.workspace.name()) throw new Error("missing root/name");
+            const wr = floatsuite.workspace.writeText("reports/api-map.md", "# API Map\n");
+            if (wr.relativePath !== "reports/api-map.md") throw new Error("bad rel: " + wr.relativePath);
+            floatsuite.workspace.appendText("reports/api-map.md", "- POST /v1/login\n");
+            const md = floatsuite.workspace.readText("reports/api-map.md");
+            if (!md.includes("POST /v1/login")) throw new Error("bad read: " + md);
+            floatsuite.workspace.writeJson("reports/endpoints.json", { count: 1, items: ["/v1/login"] });
+            const js = floatsuite.workspace.readJson("reports/endpoints.json");
+            if (js.count !== 1) throw new Error("bad json");
+            const def = floatsuite.workspace.readJson("reports/missing.json", { empty: true });
+            if (!def.empty) throw new Error("bad default json");
+            const entries = floatsuite.workspace.list("reports");
+            if (entries.length !== 2) throw new Error("bad list len: " + entries.length);
+            const st = floatsuite.workspace.stat("reports/api-map.md");
+            if (!st || !st.isFile || st.relativePath !== "reports/api-map.md") throw new Error("bad stat");
+            floatsuite.workspace.open("reports/api-map.md");
+            // Escape and protected internal files must be rejected:
+            let escaped = false;
+            try { floatsuite.workspace.writeText("../outside.txt", "bad"); } catch (_) { escaped = true; }
+            if (!escaped) throw new Error("must block .. escape");
+            let protectedBlocked = false;
+            try { floatsuite.workspace.writeText(".floatsuite/history.flow", "corrupt"); } catch (_) { protectedBlocked = true; }
+            if (!protectedBlocked) throw new Error("must block history.flow write");
+            let cfgBlocked = false;
+            try { floatsuite.workspace.writeText(".floatsuite/config/ai.toml", "bad"); } catch (_) { cfgBlocked = true; }
+            if (!cfgBlocked) throw new Error("must block config write");
+            floatsuite.workspace.remove("reports/endpoints.json");
+            if (floatsuite.workspace.exists("reports/endpoints.json")) throw new Error("must be removed");
+            true
+            "##,
+        )
+        .expect("workspace fs sdk live test must pass");
+        assert!(ok);
+        assert!(dir.path().join("reports/api-map.md").exists());
+        assert_eq!(opened.lock().unwrap().as_slice(), &["reports/api-map.md"]);
+
+        // Write inside render() must be blocked
+        let render_err = eval_js::<bool>(
+            state.clone(),
+            HookKind::Render,
+            1_000,
+            None,
+            r#"floatsuite.workspace.writeText("reports/x.txt", "hi"); true"#,
+        )
+        .expect_err("workspace write in render() must fail");
+        assert!(render_err.contains("render()"));
+
+        // DryRun writes stay strictly in memory overlay without touching disk
+        let dry = PluginStateStore::new();
+        dry.set_mode(PluginHostMode::DryRun);
+        dry.set_workspace_root(Some(dir.path().to_path_buf()));
+        let dry_ok: bool = eval_js(
+            dry,
+            HookKind::Task,
+            5_000,
+            None,
+            r#"
+            floatsuite.workspace.writeText("dry/out.txt", "ephemeral");
+            const txt = floatsuite.workspace.readText("dry/out.txt");
+            const listed = floatsuite.workspace.list("dry");
+            txt === "ephemeral" && listed.length === 1 && listed[0].relativePath === "dry/out.txt"
+            "#,
+        )
+        .expect("dry-run workspace overlay must work");
+        assert!(dry_ok);
+        assert!(!dir.path().join("dry/out.txt").exists());
     }
 }

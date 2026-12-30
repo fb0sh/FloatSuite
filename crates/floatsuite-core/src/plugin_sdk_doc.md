@@ -494,9 +494,19 @@ export function onSearch(query, ctx) {
         - `{ type: "event", actionId, payload?, openPage?: true }`：派发 `onEvent("notice:" + actionId, { noticeId, key, actionId, payload }, ctx)`（`openPage: true` 时先打开插件页）。
       - `actions` 按钮除默认触发 `onEvent("notice:" + id)` 外，也可直接传 `target` / `onClick` 一步跳转（如 `{ label: "查看流量", target: { type: "history", id: 42 } }`）。
   - `floatsuite.badge.set(count | text | { count?, text?, tone? }, tone?)`、`floatsuite.badge.clear()`、`floatsuite.clipboard.{read, write}`、`floatsuite.terminal.run(cmd, opts?)`
-- **本机命令、自由文件、环境与目录包资源**：
+- **本机命令、工作区文件 SDK（`floatsuite.workspace`）、自由文件、环境与目录包资源**：
+  - **`floatsuite.workspace.*`（SDK v2.9，工作区沙箱文件系统，推荐用于将测绘报告 / JSON / `.http` / 导出文件直接保存到当前工作区）**：
+    - 严格限制在当前打开的工作区目录内（拒绝 `..`、外部绝对路径与符号链接逃逸，禁止写入 `.floatsuite/history.flow*` / `stream.proxy` / `config/` / `ca/` / `chat/`；单文件上限 `32 MiB`；`render()` 中仅允许只读；`check_plugin` 沙箱自动挂载临时隔离工作区）。
+    - `floatsuite.workspace.root()` → `string | null` / `name()` → `string | null`
+    - `exists(relPath)` → `boolean` / `stat(relPath?)` → `{ exists, isFile, isDir, size, modifiedAt, relativePath } | null`
+    - `readText(relPath)`（别名 `read`） / `readBytes(relPath)` → `Uint8Array` / `readJson(relPath, defaultValue?)`
+    - `writeText(relPath, content, { overwrite?: true, createDirs?: true }?)`（别名 `write`，原子写）→ `{ path, relativePath, bytes }`
+    - `writeBytes(relPath, bytes, opts?)` / `writeJson(relPath, value, { pretty?: true, overwrite?: true, createDirs?: true }?)` → `{ path, relativePath, bytes }`
+    - `appendText(relPath, content)`（别名 `append`） / `mkdir(relDir)` / `remove(relPath, { recursive?: false }?)`（别名 `delete`）
+    - `list(relDir?, { recursive?: false, maxDepth?: 6, maxEntries?: 500 }?)` → `Array<{ name, path, relativePath, isFile, isDir, size, modifiedAt }>`（递归时自动跳过 `.git` / `node_modules` / `target`）
+    - `open(relPath)` → 刷新侧栏文件树并立即在 FloatSuite 编辑器标签页中打开该工作区文件（如写入 `reports/api-map.md` 后直接 `floatsuite.workspace.open("reports/api-map.md")`）。
   - `floatsuite.exec(program, args?, { cwd?, env?, stdin?, timeoutMs?, maxOutputBytes? })`、`floatsuite.shell(command, opts?)`
-  - `floatsuite.file.{readText, readBytes, readLines, readJson, writeText, writeBytes, appendText, exists, stat, list, mkdir, remove}`（单文件上限 `64 MiB`）
+  - `floatsuite.file.{readText, readBytes, readLines, readJson, writeText, writeBytes, appendText, exists, stat, list, mkdir, remove}`（自由本机文件 IO，单文件上限 `64 MiB`）
   - `floatsuite.env.{get, all, workspaceDir, pluginDir, proxyAddr, os, arch}`
   - `floatsuite.bundle.{readText, readBytes, readJson, exists, list, writeText, writeBytes}`（沙箱限当前 `.plugin/` 内，单文件上限 `16 MiB`，禁止覆写入口 `index.js`）
 - **加解密、编解码、压缩、HTTP 工具与日志**（输入均支持 `string | Uint8Array | ArrayBuffer`）：

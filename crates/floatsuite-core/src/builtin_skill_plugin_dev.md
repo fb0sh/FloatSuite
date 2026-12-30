@@ -26,8 +26,8 @@ description: Build, architect, debug, and verify production-grade FloatSuite Qui
 - FloatSuite 的 `render(ctx)` / `onSearch` 运行在 **Fast 池**，`onRequest` / `onResponse` / `onEvent` / `onTask` 运行在独立执行池——**严禁用 JS 模块级全局变量跨钩子/跨渲染传状态**。
 - 三层数据各司其职：
   1. **页面瞬态交互态**（搜索框、Tab、当前选中项 `sel`）：放在 `ctx.values`（通过 `onEvent` 返回 `{ setValues: { ... } }` 写回）或控件 `stateKey` 自动持久化；
-  2. **结构化记录 / 列表 / 检索**：使用工作区隔离的 `floatsuite.db`（SQLite）或 `floatsuite.records`；
-  3. **轻量配置与状态键值**：使用 `floatsuite.state.get` / `set`。
+  2. **结构化记录 / 列表 / 检索**：使用工作区隔离的 `floatsuite.data.sqlite("store.db")` 或 `floatsuite.data.writeJson`（存放在 `.floatsuite/data/<plugin-id>/`）；
+  3. **导出/保存到用户工作区文件**（如 Markdown 报告、JSON 清单、`.http` 请求）：优先使用工作区沙箱 SDK `floatsuite.workspace.{writeText, writeJson, readText, list, open}`（写完可调 `floatsuite.workspace.open(relPath)` 直接在工作台打开）。
 
 ## 4. 钩子职责、后台任务与通知联动
 - **`render(ctx)` / `onSearch` 必须纯只读、快返回**：禁止发起网络请求、调用 `sleep`/`exec` 或执行写盘操作。
