@@ -1990,8 +1990,124 @@ fn analyze_plugin_ui_layout(page: &PluginUiPage, manifest_name: &str) -> Vec<Str
                     }
                 }
             }
-            PluginUiNode::Dialog { body, footer, .. }
-            | PluginUiNode::Drawer { body, footer, .. } => {
+            PluginUiNode::Dialog {
+                width,
+                body,
+                footer,
+                ..
+            } => {
+                let dlg_w = width.unwrap_or(520.0);
+                fn inspect_dialog_body(node: &PluginUiNode, dlg_w: f32, out: &mut Vec<String>) {
+                    match node {
+                        PluginUiNode::StateBound { node, .. } => {
+                            inspect_dialog_body(node, dlg_w, out);
+                        }
+                        PluginUiNode::Scroll {
+                            height,
+                            max_height,
+                            children,
+                        } => {
+                            if height.is_some() && max_height.is_none() {
+                                let msg = "UI 布局提示: ui.dialog 内部正文区已自带最大 85vh 自动滚动，无需再包固定 height 的 ui.scroll（如需局部滚动请改用 { maxHeight }）".to_owned();
+                                if !out.contains(&msg) {
+                                    out.push(msg);
+                                }
+                            }
+                            for c in children {
+                                inspect_dialog_body(c, dlg_w, out);
+                            }
+                        }
+                        PluginUiNode::Grid { cols, children, .. } => {
+                            let c_num = (*cols).clamp(1, 6) as f32;
+                            if c_num >= 3.0 && dlg_w < 560.0 {
+                                let msg = format!(
+                                    "UI 布局警告: 宽度 {:.0}px 的 ui.dialog 内使用了 {}-列 ui.grid，单列过窄易挤压；建议放宽 dialog.width (>= 620) 或减少列数",
+                                    dlg_w, *cols
+                                );
+                                if !out.contains(&msg) {
+                                    out.push(msg);
+                                }
+                            }
+                            let col_budget = ((dlg_w - 48.0) / c_num).max(80.0);
+                            for ch in children {
+                                if let PluginUiNode::NumberInput {
+                                    width: Some(w), ..
+                                } = ch
+                                    && *w > col_budget + 8.0
+                                {
+                                    let msg = format!(
+                                        "UI 布局警告: ui.grid({}) 内 numberInput 指定了 width={:.0}px，超过单列预算约 {:.0}px，建议省略 width 让其自适应列宽",
+                                        *cols, w, col_budget
+                                    );
+                                    if !out.contains(&msg) {
+                                        out.push(msg);
+                                    }
+                                }
+                                inspect_dialog_body(ch, dlg_w, out);
+                            }
+                        }
+                        PluginUiNode::Collapse {
+                            subtitle, children, ..
+                        } => {
+                            if let Some(sub) = subtitle.as_deref()
+                                && sub.chars().count() > 40
+                            {
+                                let msg = "UI 布局提示: ui.collapse 的 subtitle 超过 40 字，窄弹窗下会自动省略号截断，建议保持简短".to_owned();
+                                if !out.contains(&msg) {
+                                    out.push(msg);
+                                }
+                            }
+                            for c in children {
+                                inspect_dialog_body(c, dlg_w, out);
+                            }
+                        }
+                        PluginUiNode::Row { children, .. }
+                        | PluginUiNode::Column { children, .. }
+                        | PluginUiNode::Flow { children, .. }
+                        | PluginUiNode::Card { children, .. }
+                        | PluginUiNode::Container { children, .. } => {
+                            for c in children {
+                                inspect_dialog_body(c, dlg_w, out);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for c in body {
+                    inspect_dialog_body(c, dlg_w, out);
+                }
+                if dlg_w < 420.0 {
+                    let footer_has_spacer = footer.iter().any(|n| match n {
+                        PluginUiNode::Spacer => true,
+                        PluginUiNode::Row { children, .. } => {
+                            children.iter().any(|c| matches!(c, PluginUiNode::Spacer))
+                        }
+                        _ => false,
+                    });
+                    if footer_has_spacer {
+                        let msg = "UI 布局提示: 窄弹窗 (width < 420) 的 footer 中使用 ui.spacer() 易导致按钮空间紧张，建议直接省略 spacer 使用默认右对齐".to_owned();
+                        if !out.contains(&msg) {
+                            out.push(msg);
+                        }
+                    }
+                }
+                for c in body.iter().chain(footer.iter()) {
+                    walk(
+                        c,
+                        is_centered,
+                        inside_card,
+                        stat_count,
+                        warned_split_centered,
+                        warned_nested_card,
+                        warned_row_wrap,
+                        warned_row_align,
+                        warned_row_equal_cols,
+                        warned_table_width,
+                        out,
+                    );
+                }
+            }
+            PluginUiNode::Drawer { body, footer, .. } => {
                 for c in body.iter().chain(footer.iter()) {
                     walk(
                         c,

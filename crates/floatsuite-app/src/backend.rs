@@ -4,11 +4,16 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use cpui::Waker;
 use crossbeam_channel::{Receiver, Sender, unbounded};
+use floatsuite_core::browser_cdp::{
+    CdpEvalResult, CdpHttpFetchResult, CdpHttpFetchSpec, CdpTarget, ManagedMoliServer,
+    cdp_create_target, cdp_dom_xss_probe, cdp_eval_js, cdp_fetch_in_page, cdp_get_version,
+    cdp_list_targets, cdp_navigate,
+};
 use floatsuite_core::ca::{CA_CERT_FILENAME, CaAuthority};
 use floatsuite_core::chat_store::{
     AiSessionSummary, ChatFileDocument, ChatFileMessage, ChatFileMeta, ChatFileSummary,
@@ -111,6 +116,190 @@ pub enum PluginSelectionTargetKind {
     RepeaterHead { tab_id: u64, rep_id: u64 },
     ProxyInline { req_id: u64 },
     ProxyHead { req_id: u64 },
+}
+
+/// Originator tag for an entry rendered in the `console.browser` live stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserConsoleSource {
+    Manual,
+    Repeater,
+    Fuzzer,
+    Proxy,
+    Agent,
+    Plugin,
+}
+
+impl BrowserConsoleSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Manual => "手动",
+            Self::Repeater => "Repeater",
+            Self::Fuzzer => "Fuzzer",
+            Self::Proxy => "Proxy",
+            Self::Agent => "AI Agent",
+            Self::Plugin => "插件",
+        }
+    }
+}
+
+/// One executed JavaScript / browser-fetch / navigation log item in `console.browser`.
+#[derive(Debug, Clone)]
+pub struct BrowserConsoleEntry {
+    pub id: u64,
+    pub timestamp_ms: u64,
+    pub source: BrowserConsoleSource,
+    pub source_label: String,
+    pub target_title: String,
+    pub code_or_summary: String,
+    pub result_text: String,
+    pub console_logs: Vec<String>,
+    pub dialogs: Vec<String>,
+    pub ok: bool,
+    pub elapsed_ms: u64,
+}
+
+/// Live CDP session snapshot shared across `console.browser`, Repeater, Fuzzer, Proxy, AI Agent,
+/// and QuickJS plugins (`floatsuite.browser.session()`).
+#[derive(Debug, Clone, Default)]
+pub struct ActiveCdpSession {
+    pub cdp_http_url: Option<String>,
+    pub selected_target_id: Option<String>,
+    pub selected_target_ws_url: Option<String>,
+    pub selected_target_title: String,
+    pub engine_label: String,
+}
+
+/// Execution transport used by Fuzzer runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FuzzerSendMode {
+    /// Native Rust HTTP/HTTPS wire client (highest throughput).
+    #[default]
+    Native,
+    /// Executes requests inside the active Browser Console tab via `fetch(..., { credentials: "include" })`.
+    BrowserFetch,
+    /// Navigates temporary CDP tabs per payload to catch DOM-XSS dialogs (`alert`/`confirm`/`prompt`)
+    /// and uncaught page JavaScript exceptions.
+    BrowserDomXss,
+}
+
+pub(crate) fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Converts a raw HTTP/1.1 wire request + [`TargetEndpoint`] into a [`CdpHttpFetchSpec`] suitable
+/// for in-page `fetch(..., { credentials: "include" })` execution via Browser Console.
+pub(crate) fn build_cdp_fetch_request_from_wire(
+    target: &TargetEndpoint,
+    raw_wire: &[u8],
+) -> Result<CdpHttpFetchSpec, String> {
+    let (head_bytes, body_bytes) = if let Some(idx) = raw_wire.windows(4).position(|w| w == b"\r\n\r\n") {
+        (&raw_wire[..idx], &raw_wire[idx + 4..])
+    } else if let Some(idx) = raw_wire.windows(2).position(|w| w == b"\n\n") {
+        (&raw_wire[..idx], &raw_wire[idx + 2..])
+    } else {
+        (raw_wire, &[][..])
+    };
+    let head_str = String::from_utf8_lossy(head_bytes);
+    let mut lines = head_str.lines();
+    let req_line = lines
+        .next()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .ok_or_else(|| "请求首行为空，无法通过 Browser Console 发送".to_owned())?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("GET")
+        .to_ascii_uppercase();
+    let raw_path = parts.next().unwrap_or("/");
+    let url = if raw_path.starts_with("http://") || raw_path.starts_with("https://") {
+        raw_path.to_owned()
+    } else {
+        let scheme = if target.scheme.eq_ignore_ascii_case("https") {
+            "https"
+        } else {
+            "http"
+        };
+        let default_port = if scheme == "https" { 443 } else { 80 };
+        let host_port = if target.port == default_port {
+            target.host.clone()
+        } else {
+            format!("{}:{}", target.host, target.port)
+        };
+        let path = if raw_path.starts_with('/') {
+            raw_path.to_owned()
+        } else {
+            format!("/{raw_path}")
+        };
+        format!("{scheme}://{host_port}{path}")
+    };
+
+    let mut headers = Vec::new();
+    for line in lines {
+        if let Some((name, val)) = line.split_once(':') {
+            let k = name.trim();
+            if !k.is_empty() {
+                headers.push((k.to_owned(), val.trim().to_owned()));
+            }
+        }
+    }
+
+    let body = if body_bytes.is_empty() || matches!(method.as_str(), "GET" | "HEAD") {
+        None
+    } else {
+        Some(String::from_utf8_lossy(body_bytes).into_owned())
+    };
+
+    Ok(CdpHttpFetchSpec {
+        method,
+        url,
+        headers,
+        body,
+        body_base64: None,
+    })
+}
+
+fn cdp_fetch_result_to_repeater_outcome(res: CdpHttpFetchResult) -> RepeaterOutcome {
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\n",
+        res.status,
+        if res.status_text.is_empty() {
+            "OK"
+        } else {
+            res.status_text.as_str()
+        }
+    );
+    let mut content_type: Option<String> = None;
+    for (k, v) in &res.headers {
+        if k.eq_ignore_ascii_case("content-type") {
+            content_type = Some(v.clone());
+        }
+        head.push_str(k);
+        head.push_str(": ");
+        head.push_str(v);
+        head.push_str("\r\n");
+    }
+    head.push_str("X-FloatSuite-Transport: browser-console-cdp\r\n\r\n");
+    let body = res.body.into_bytes();
+    RepeaterOutcome {
+        response: floatsuite_core::http_wire::RawHttpResponse {
+            raw_head: head.into_bytes(),
+            body,
+            status_code: res.status,
+            reason: res.status_text,
+            content_type,
+            content_encoding: None,
+            is_chunked: false,
+            keep_alive: true,
+            is_upgrade_101: false,
+            truncated: false,
+        },
+        duration_ms: res.elapsed_ms,
+    }
 }
 
 /// Events delivered asynchronously from background tasks to [`crate::FloatSuiteApp`].
@@ -334,6 +523,35 @@ pub enum BackendEvent {
     MoliDownloadFinished {
         result: Result<floatsuite_core::browser::MoliInstallResult, String>,
     },
+    /// Connecting `console.browser` to a Chromium or managed Moli CDP endpoint finished.
+    BrowserConsoleConnected {
+        cdp_http_url: String,
+        engine_label: String,
+        managed_moli: bool,
+        browser_product: Result<String, String>,
+        targets: Vec<CdpTarget>,
+    },
+    /// Refreshing the list of open browser pages/tabs via CDP `/json/list` finished.
+    BrowserConsoleTargetsLoaded {
+        cdp_http_url: String,
+        select_target_id: Option<String>,
+        result: Result<Vec<CdpTarget>, String>,
+    },
+    /// Evaluating JavaScript in the active browser tab finished.
+    BrowserConsoleEvalFinished {
+        source: BrowserConsoleSource,
+        source_label: String,
+        target_title: String,
+        code: String,
+        result: Result<CdpEvalResult, String>,
+    },
+    /// Navigating the active browser tab finished.
+    BrowserConsoleNavFinished {
+        url: String,
+        result: Result<String, String>,
+    },
+    /// Live mirrored entry pushed into `console.browser` from Repeater, Fuzzer, Proxy, AI Agent, or Plugins.
+    BrowserConsoleEntryAppended(BrowserConsoleEntry),
     PluginActionFinished {
         workspace_gen: u64,
         plugin_name: String,
@@ -3220,6 +3438,8 @@ pub struct BackendBridge {
     models_dev_cache: ModelsDevCache,
     ai_cancel_txs: Arc<Mutex<HashMap<u64, watch::Sender<bool>>>>,
     mcp_manager: Arc<McpManager>,
+    managed_moli: Arc<Mutex<Option<ManagedMoliServer>>>,
+    active_cdp: Arc<RwLock<ActiveCdpSession>>,
 }
 
 impl BackendBridge {
@@ -3334,6 +3554,8 @@ impl BackendBridge {
             models_dev_cache: Arc::new(Mutex::new(None)),
             ai_cancel_txs: Arc::new(Mutex::new(HashMap::new())),
             mcp_manager: Arc::new(McpManager::new()),
+            managed_moli: Arc::new(Mutex::new(None)),
+            active_cdp: Arc::new(RwLock::new(ActiveCdpSession::default())),
         };
         bridge.start_global_watch(&global_root);
         bridge
@@ -3536,6 +3758,397 @@ impl BackendBridge {
             let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::MoliDownloadFinished {
                 result,
             }));
+            wake();
+        });
+    }
+
+    /// Returns a snapshot of the currently active Browser Console CDP session.
+    pub fn active_cdp_session(&self) -> ActiveCdpSession {
+        self.active_cdp
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Returns the shared `Arc<RwLock<ActiveCdpSession>>` so background AI Agent tools can
+    /// read live CDP targets and mirror logs back to `console.browser`.
+    pub fn active_cdp_handle(&self) -> Arc<RwLock<ActiveCdpSession>> {
+        Arc::clone(&self.active_cdp)
+    }
+
+    /// Updates the shared active Browser Console CDP session snapshot.
+    pub fn set_active_cdp_session(&self, session: ActiveCdpSession) {
+        let mut guard = self
+            .active_cdp
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = session;
+    }
+
+    /// Returns a thread-safe sink callback that appends a [`BrowserConsoleEntry`] to the UI stream.
+    pub fn browser_console_log_sink(&self) -> Arc<dyn Fn(BrowserConsoleEntry) + Send + Sync> {
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        Arc::new(move |entry| {
+            let _ = event_tx.send(RawBackendEvent::Other(
+                BackendEvent::BrowserConsoleEntryAppended(entry),
+            ));
+            wake();
+        })
+    }
+
+    /// Probes a CDP HTTP endpoint (retrying briefly for freshly spawned Chrome/Edge processes)
+    /// and emits [`BackendEvent::BrowserConsoleConnected`].
+    pub fn connect_browser_console(
+        &self,
+        cdp_http_url: String,
+        engine_label: String,
+        managed_moli: bool,
+    ) {
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn(async move {
+            let mut last_err = String::new();
+            let mut product_ok: Option<String> = None;
+            // Poll briefly because freshly launched system Chrome/Edge needs ~300-1500ms to bind CDP.
+            for attempt in 0..25usize {
+                match cdp_get_version(&cdp_http_url, Duration::from_millis(1200)).await {
+                    Ok(v) => {
+                        let prod = v
+                            .get("Browser")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("CDP Browser")
+                            .to_owned();
+                        product_ok = Some(prod);
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = e;
+                        if attempt < 24 {
+                            tokio::time::sleep(Duration::from_millis(180)).await;
+                        }
+                    }
+                }
+            }
+            let (browser_product, targets) = match product_ok {
+                Some(prod) => {
+                    let targets = cdp_list_targets(&cdp_http_url, Duration::from_secs(4))
+                        .await
+                        .unwrap_or_default();
+                    (Ok(prod), targets)
+                }
+                None => (Err(last_err), Vec::new()),
+            };
+            let _ = event_tx.send(RawBackendEvent::Other(
+                BackendEvent::BrowserConsoleConnected {
+                    cdp_http_url,
+                    engine_label,
+                    managed_moli,
+                    browser_product,
+                    targets,
+                },
+            ));
+            wake();
+        });
+    }
+
+    /// Launches a FloatSuite-managed headless `moli serve` CDP daemon (stopping any previous one)
+    /// and emits [`BackendEvent::BrowserConsoleConnected`].
+    pub fn start_managed_moli_console(&self, moli_path: PathBuf, proxy_addr: Option<String>) {
+        let managed_slot = Arc::clone(&self.managed_moli);
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn(async move {
+            // Stop previous managed instance first.
+            {
+                let mut guard = managed_slot
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                *guard = None;
+            }
+            match ManagedMoliServer::start(
+                &moli_path,
+                proxy_addr.as_deref(),
+                false,
+                Duration::from_secs(12),
+            )
+            .await
+            {
+                Ok(server) => {
+                    let url = server.http_endpoint().to_owned();
+                    let browser_product = cdp_get_version(&url, Duration::from_secs(3))
+                        .await
+                        .map(|v| {
+                            v.get("Browser")
+                                .and_then(|s| s.as_str())
+                                .unwrap_or("Moli CDP")
+                                .to_owned()
+                        });
+                    let mut targets = cdp_list_targets(&url, Duration::from_secs(3))
+                        .await
+                        .unwrap_or_default();
+                    if targets.is_empty()
+                        && let Ok(created) =
+                            cdp_create_target(&url, "about:blank", Duration::from_secs(4))
+                                .await
+                    {
+                        targets.push(created);
+                    }
+                    {
+                        let mut guard = managed_slot
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        *guard = Some(server);
+                    }
+                    let _ = event_tx.send(RawBackendEvent::Other(
+                        BackendEvent::BrowserConsoleConnected {
+                            cdp_http_url: url,
+                            engine_label: "Moli 无头引擎 (CDP)".to_owned(),
+                            managed_moli: true,
+                            browser_product,
+                            targets,
+                        },
+                    ));
+                }
+                Err(err) => {
+                    let _ = event_tx.send(RawBackendEvent::Other(
+                        BackendEvent::BrowserConsoleConnected {
+                            cdp_http_url: String::new(),
+                            engine_label: "Moli 无头引擎 (CDP)".to_owned(),
+                            managed_moli: false,
+                            browser_product: Err(err),
+                            targets: Vec::new(),
+                        },
+                    ));
+                }
+            }
+            wake();
+        });
+    }
+
+    /// Terminates any FloatSuite-managed `moli serve` child process.
+    pub fn stop_managed_moli_console(&self) {
+        let mut guard = self
+            .managed_moli
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = None;
+    }
+
+    /// Refreshes the open page/tab list for `cdp_http_url`.
+    pub fn refresh_browser_console_targets(
+        &self,
+        cdp_http_url: String,
+        select_target_id: Option<String>,
+    ) {
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn(async move {
+            let result = cdp_list_targets(&cdp_http_url, Duration::from_secs(4)).await;
+            let _ = event_tx.send(RawBackendEvent::Other(
+                BackendEvent::BrowserConsoleTargetsLoaded {
+                    cdp_http_url,
+                    select_target_id,
+                    result,
+                },
+            ));
+            wake();
+        });
+    }
+
+    /// Opens a new browser tab on the connected CDP endpoint and refreshes the target list.
+    pub fn create_browser_console_tab(&self, cdp_http_url: String, url: Option<String>) {
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn(async move {
+            let created_id = cdp_create_target(
+                &cdp_http_url,
+                url.as_deref().unwrap_or("about:blank"),
+                Duration::from_secs(5),
+            )
+            .await
+            .ok()
+            .map(|t| t.id);
+            let result = cdp_list_targets(&cdp_http_url, Duration::from_secs(4)).await;
+            let _ = event_tx.send(RawBackendEvent::Other(
+                BackendEvent::BrowserConsoleTargetsLoaded {
+                    cdp_http_url,
+                    select_target_id: created_id,
+                    result,
+                },
+            ));
+            wake();
+        });
+    }
+
+    /// Evaluates JavaScript (supporting top-level `await`) inside the specified CDP page target.
+    pub fn eval_in_browser_console(
+        &self,
+        ws_url: String,
+        code: String,
+        source: BrowserConsoleSource,
+        source_label: String,
+        target_title: String,
+    ) {
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn(async move {
+            let eval = cdp_eval_js(&ws_url, &code, true, Duration::from_secs(20)).await;
+            let result = if !eval.ok && eval.exception.is_none() {
+                Err("CDP 执行失败".to_owned())
+            } else {
+                Ok(eval)
+            };
+            let _ = event_tx.send(RawBackendEvent::Other(
+                BackendEvent::BrowserConsoleEvalFinished {
+                    source,
+                    source_label,
+                    target_title,
+                    code,
+                    result,
+                },
+            ));
+            wake();
+        });
+    }
+
+    /// Navigates the active browser tab (creating one first if none exists) and refreshes targets.
+    pub fn navigate_browser_console(
+        &self,
+        cdp_http_url: String,
+        ws_url: Option<String>,
+        url: String,
+    ) {
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn(async move {
+            let normalized_url = if url.contains("://") || url == "about:blank" {
+                url.clone()
+            } else {
+                format!("https://{url}")
+            };
+            let (nav_res, select_id) = if let Some(ws) = ws_url {
+                let r = cdp_navigate(&ws, &normalized_url, Duration::from_secs(15)).await;
+                let mapped = if r.ok {
+                    Ok(r.url)
+                } else {
+                    Err(r.error.unwrap_or_else(|| "页面跳转失败".to_owned()))
+                };
+                (mapped, None)
+            } else {
+                match cdp_create_target(&cdp_http_url, &normalized_url, Duration::from_secs(8))
+                    .await
+                {
+                    Ok(t) => (Ok(t.url.clone()), Some(t.id)),
+                    Err(e) => (Err(e), None),
+                }
+            };
+            let _ = event_tx.send(RawBackendEvent::Other(
+                BackendEvent::BrowserConsoleNavFinished {
+                    url: normalized_url,
+                    result: nav_res,
+                },
+            ));
+            if let Ok(targets) = cdp_list_targets(&cdp_http_url, Duration::from_secs(4)).await {
+                let _ = event_tx.send(RawBackendEvent::Other(
+                    BackendEvent::BrowserConsoleTargetsLoaded {
+                        cdp_http_url,
+                        select_target_id: select_id,
+                        result: Ok(targets),
+                    },
+                ));
+            }
+            wake();
+        });
+    }
+
+    /// Replays a raw HTTP request (e.g. from Proxy queue) through the active Browser Console tab
+    /// and logs the live fetch summary directly into `console.browser`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn replay_wire_via_browser_console(
+        &self,
+        ws_url: String,
+        target_title: String,
+        target: TargetEndpoint,
+        raw_wire: Vec<u8>,
+        pre_script: Option<String>,
+        source: BrowserConsoleSource,
+        source_label: String,
+    ) {
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn(async move {
+            let req = match build_cdp_fetch_request_from_wire(&target, &raw_wire) {
+                Ok(r) => r,
+                Err(err) => {
+                    let _ = event_tx.send(RawBackendEvent::Other(
+                        BackendEvent::BrowserConsoleEntryAppended(BrowserConsoleEntry {
+                            id: 0,
+                            timestamp_ms: now_unix_ms(),
+                            source,
+                            source_label,
+                            target_title,
+                            code_or_summary: format!("{} {}", target.host, target.port),
+                            result_text: err,
+                            console_logs: Vec::new(),
+                            dialogs: Vec::new(),
+                            ok: false,
+                            elapsed_ms: 0,
+                        }),
+                    ));
+                    wake();
+                    return;
+                }
+            };
+            let summary = format!("fetch({} {})", req.method, req.url);
+            let res =
+                cdp_fetch_in_page(&ws_url, &req, pre_script.as_deref(), Duration::from_secs(25))
+                    .await;
+            if res.ok {
+                let preview: String = res.body.chars().take(600).collect();
+                let result_text = format!(
+                    "HTTP {} {} ({} B, {} ms)\n{}",
+                    res.status,
+                    res.status_text,
+                    res.body.len(),
+                    res.elapsed_ms,
+                    preview
+                );
+                let _ = event_tx.send(RawBackendEvent::Other(
+                    BackendEvent::BrowserConsoleEntryAppended(BrowserConsoleEntry {
+                        id: 0,
+                        timestamp_ms: now_unix_ms(),
+                        source,
+                        source_label,
+                        target_title,
+                        code_or_summary: summary,
+                        result_text,
+                        console_logs: Vec::new(),
+                        dialogs: Vec::new(),
+                        ok: res.status > 0 && res.status < 500,
+                        elapsed_ms: res.elapsed_ms,
+                    }),
+                ));
+            } else {
+                let err = res
+                    .error
+                    .unwrap_or_else(|| "浏览器 fetch 执行失败".to_owned());
+                let _ = event_tx.send(RawBackendEvent::Other(
+                    BackendEvent::BrowserConsoleEntryAppended(BrowserConsoleEntry {
+                        id: 0,
+                        timestamp_ms: now_unix_ms(),
+                        source,
+                        source_label,
+                        target_title,
+                        code_or_summary: summary,
+                        result_text: err,
+                        console_logs: Vec::new(),
+                        dialogs: Vec::new(),
+                        ok: false,
+                        elapsed_ms: res.elapsed_ms,
+                    }),
+                ));
+            }
             wake();
         });
     }
@@ -5287,6 +5900,513 @@ impl BackendBridge {
             wake();
         });
         send_id
+    }
+
+    /// Sends a Repeater request through the connected Browser Console tab via in-page
+    /// `fetch(..., { credentials: "include" })` + optional `pre_request_js`, returning a standard
+    /// [`BackendEvent::RepeaterFinished`] and mirroring a log entry to `console.browser`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_repeater_via_browser_console(
+        &mut self,
+        tab_id: u64,
+        tab_title: String,
+        ws_url: String,
+        target_title: String,
+        target: TargetEndpoint,
+        raw_wire: Vec<u8>,
+        pre_script: Option<String>,
+        timeout: Duration,
+    ) -> u64 {
+        self.cancel_repeater(tab_id);
+        let send_id = self.next_repeater_send_id;
+        self.next_repeater_send_id = self.next_repeater_send_id.saturating_add(1);
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        self.repeater_cancels.insert(tab_id, (send_id, cancel_tx));
+
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn(async move {
+            let fetch_req = match build_cdp_fetch_request_from_wire(&target, &raw_wire) {
+                Ok(r) => r,
+                Err(err) => {
+                    let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::RepeaterFinished {
+                        tab_id,
+                        send_id,
+                        result: Err(err),
+                    }));
+                    wake();
+                    return;
+                }
+            };
+            let summary = format!("fetch({} {})", fetch_req.method, fetch_req.url);
+            let res: Result<CdpHttpFetchResult, String> = tokio::select! {
+                _ = cancel_rx.changed() => Err("请求已取消".to_owned()),
+                r = cdp_fetch_in_page(&ws_url, &fetch_req, pre_script.as_deref(), timeout) => {
+                    if r.ok {
+                        Ok(r)
+                    } else {
+                        Err(r.error.unwrap_or_else(|| "Browser Console fetch 失败".to_owned()))
+                    }
+                }
+            };
+            match res {
+                Ok(cdp_res) => {
+                    let elapsed = cdp_res.elapsed_ms;
+                    let status = cdp_res.status;
+                    let status_text = cdp_res.status_text.clone();
+                    let body_len = cdp_res.body.len();
+                    let outcome = cdp_fetch_result_to_repeater_outcome(cdp_res);
+                    let _ = event_tx.send(RawBackendEvent::Other(
+                        BackendEvent::BrowserConsoleEntryAppended(BrowserConsoleEntry {
+                            id: 0,
+                            timestamp_ms: now_unix_ms(),
+                            source: BrowserConsoleSource::Repeater,
+                            source_label: format!("Repeater · {tab_title}"),
+                            target_title,
+                            code_or_summary: summary,
+                            result_text: format!(
+                                "HTTP {status} {status_text} ({body_len} B, {elapsed} ms)"
+                            ),
+                            console_logs: Vec::new(),
+                            dialogs: Vec::new(),
+                            ok: status > 0 && status < 500,
+                            elapsed_ms: elapsed,
+                        }),
+                    ));
+                    let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::RepeaterFinished {
+                        tab_id,
+                        send_id,
+                        result: Ok(outcome),
+                    }));
+                }
+                Err(err) => {
+                    let _ = event_tx.send(RawBackendEvent::Other(
+                        BackendEvent::BrowserConsoleEntryAppended(BrowserConsoleEntry {
+                            id: 0,
+                            timestamp_ms: now_unix_ms(),
+                            source: BrowserConsoleSource::Repeater,
+                            source_label: format!("Repeater · {tab_title}"),
+                            target_title,
+                            code_or_summary: summary,
+                            result_text: err.clone(),
+                            console_logs: Vec::new(),
+                            dialogs: Vec::new(),
+                            ok: false,
+                            elapsed_ms: 0,
+                        }),
+                    ));
+                    let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::RepeaterFinished {
+                        tab_id,
+                        send_id,
+                        result: Err(err),
+                    }));
+                }
+            }
+            wake();
+        });
+        send_id
+    }
+
+    /// Starts an asynchronous Fuzzer run executed through the active Browser Console CDP session
+    /// (`BrowserFetch`: in-page `fetch()`; `BrowserDomXss`: temporary tab navigation capturing
+    /// `alert`/`confirm`/`prompt` dialogs and uncaught page JavaScript exceptions).
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_fuzz_via_browser_console(
+        &mut self,
+        rep_id: u64,
+        tab_title: String,
+        send_mode: FuzzerSendMode,
+        cdp_http_url: String,
+        ws_url: String,
+        target_title: String,
+        pre_script: Option<String>,
+        template_text: String,
+        mode: AttackMode,
+        payload_sets: Vec<PayloadSetConfig>,
+        workspace_root: Option<PathBuf>,
+        config: FuzzRunConfig,
+    ) -> u64 {
+        self.set_fuzz_control(rep_id, FuzzControl::Stopped);
+        let run_id = self.next_fuzz_run_id;
+        self.next_fuzz_run_id = self.next_fuzz_run_id.saturating_add(1);
+        let (ctrl_tx, ctrl_rx) = watch::channel(FuzzControl::Running);
+        self.fuzz_controls.insert(rep_id, (run_id, ctrl_tx));
+
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn(async move {
+            let resolve_res = tokio::task::spawn_blocking(move || {
+                let mut resolved = Vec::with_capacity(payload_sets.len());
+                for set in payload_sets {
+                    resolved.push(set.resolve(workspace_root.as_deref())?);
+                }
+                FuzzPlan::build(&template_text, mode, resolved)
+            })
+            .await;
+
+            let plan = match resolve_res {
+                Ok(Ok(plan)) => Arc::new(plan),
+                Ok(Err(err)) => {
+                    let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::FuzzBatch {
+                        rep_id,
+                        run_id,
+                        items: Vec::new(),
+                        total: 0,
+                        completed: 0,
+                        finished: true,
+                        error: Some(err.to_string()),
+                    }));
+                    wake();
+                    return;
+                }
+                Err(err) => {
+                    let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::FuzzBatch {
+                        rep_id,
+                        run_id,
+                        items: Vec::new(),
+                        total: 0,
+                        completed: 0,
+                        finished: true,
+                        error: Some(format!("Browser Fuzzer 初始化失败: {err}")),
+                    }));
+                    wake();
+                    return;
+                }
+            };
+
+            let total = plan.total_requests;
+            let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::FuzzBatch {
+                rep_id,
+                run_id,
+                items: Vec::new(),
+                total,
+                completed: 0,
+                finished: false,
+                error: None,
+            }));
+            let mode_name = match send_mode {
+                FuzzerSendMode::BrowserDomXss => "Browser DOM-XSS",
+                _ => "Browser Fetch",
+            };
+            let _ = event_tx.send(RawBackendEvent::Other(
+                BackendEvent::BrowserConsoleEntryAppended(BrowserConsoleEntry {
+                    id: 0,
+                    timestamp_ms: now_unix_ms(),
+                    source: BrowserConsoleSource::Fuzzer,
+                    source_label: format!("Fuzzer · {tab_title}"),
+                    target_title: target_title.clone(),
+                    code_or_summary: format!("启动 {mode_name}（共 {total} 条请求）"),
+                    result_text: "正在执行...".to_owned(),
+                    console_logs: Vec::new(),
+                    dialogs: Vec::new(),
+                    ok: true,
+                    elapsed_ms: 0,
+                }),
+            ));
+            wake();
+
+            let max_conc = match send_mode {
+                FuzzerSendMode::BrowserDomXss => config.concurrency.clamp(1, 4),
+                _ => config.concurrency.clamp(1, 8),
+            };
+            let sem = Arc::new(tokio::sync::Semaphore::new(max_conc));
+            let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let dom_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut join_set = tokio::task::JoinSet::new();
+
+            for index in 0..total {
+                // Respect pause / stop controls cleanly.
+                let mut rx = ctrl_rx.clone();
+                loop {
+                    let cur = *rx.borrow();
+                    match cur {
+                        FuzzControl::Running => break,
+                        FuzzControl::Stopped => break,
+                        FuzzControl::Paused => {
+                            if rx.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if *ctrl_rx.borrow() == FuzzControl::Stopped {
+                    break;
+                }
+                let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+                    break;
+                };
+                if *ctrl_rx.borrow() == FuzzControl::Stopped {
+                    drop(permit);
+                    break;
+                }
+                if config.delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(config.delay_ms)).await;
+                }
+
+                let concrete = plan.build_request(index, config.auto_content_length);
+                let target_ep = config.target.clone();
+                let ws_c = ws_url.clone();
+                let cdp_c = cdp_http_url.clone();
+                let pre_c = pre_script.clone();
+                let grep_pat = config.grep_pattern.clone();
+                let timeout = Duration::from_millis(config.timeout_ms.max(1000));
+                let tx_item = event_tx.clone();
+                let wake_item = Arc::clone(&wake);
+                let comp_c = Arc::clone(&completed);
+                let hits_c = Arc::clone(&dom_hits);
+
+                join_set.spawn(async move {
+                    let _permit = permit;
+                    let started = Instant::now();
+                    let item = match send_mode {
+                        FuzzerSendMode::BrowserDomXss => {
+                            match build_cdp_fetch_request_from_wire(&target_ep, &concrete.wire_bytes)
+                            {
+                                Ok(req) => {
+                                    let probe = cdp_dom_xss_probe(
+                                        &cdp_c,
+                                        &req.url,
+                                        450,
+                                        timeout.min(Duration::from_secs(12)),
+                                    )
+                                    .await;
+                                    if probe.ok {
+                                        let mut notes = Vec::new();
+                                        let dialog_strs: Vec<String> = probe
+                                            .dialogs
+                                            .iter()
+                                            .map(|d| format!("[{}] {}", d.dialog_type, d.message))
+                                            .collect();
+                                        if !dialog_strs.is_empty() {
+                                            hits_c.fetch_add(1, Ordering::Relaxed);
+                                            notes.push(format!(
+                                                "DOM-XSS Dialog: {}",
+                                                dialog_strs.join("; ")
+                                            ));
+                                        }
+                                        if !probe.exceptions.is_empty() {
+                                            notes.push(format!(
+                                                "JS 异常: {}",
+                                                probe.exceptions.join("; ")
+                                            ));
+                                        }
+                                        let note = notes.join(" | ");
+                                        let summary_body = format!(
+                                            "URL: {}\nTitle: {}\nDialogs: {:?}\nExceptions: {:?}\n",
+                                            probe.final_url,
+                                            probe.title,
+                                            dialog_strs,
+                                            probe.exceptions
+                                        );
+                                        let grep_matched = (!grep_pat.is_empty()
+                                            && summary_body.contains(grep_pat.as_str()))
+                                            || !dialog_strs.is_empty();
+                                        let body_bytes = summary_body.as_bytes().to_vec();
+                                        let words = summary_body.split_whitespace().count();
+                                        let lines = summary_body.lines().count();
+                                        let raw_head = format!(
+                                            "HTTP/1.1 200 DOM-PROBE\r\nX-Browser-Title: {}\r\n\r\n",
+                                            probe.title
+                                        )
+                                        .into_bytes();
+                                        let resp_len = raw_head.len() + body_bytes.len();
+                                        let status_code =
+                                            if !dialog_strs.is_empty() { 200 } else { 204 };
+                                        FuzzResultItem {
+                                            index: concrete.index,
+                                            position_index: concrete.position_index,
+                                            payloads: concrete.payloads,
+                                            status_code,
+                                            response_len: resp_len,
+                                            word_count: words,
+                                            line_count: lines,
+                                            duration_ms: probe.elapsed_ms,
+                                            grep_matched,
+                                            error: None,
+                                            note,
+                                            request_raw: concrete.wire_bytes,
+                                            response: Some(
+                                                floatsuite_core::http_wire::RawHttpResponse {
+                                                    raw_head,
+                                                    body: body_bytes,
+                                                    status_code,
+                                                    reason: "DOM-PROBE".to_owned(),
+                                                    content_type: Some(
+                                                        "text/plain; charset=utf-8".to_owned(),
+                                                    ),
+                                                    content_encoding: None,
+                                                    is_chunked: false,
+                                                    keep_alive: true,
+                                                    is_upgrade_101: false,
+                                                    truncated: false,
+                                                },
+                                            ),
+                                        }
+                                    } else {
+                                        FuzzResultItem {
+                                            index: concrete.index,
+                                            position_index: concrete.position_index,
+                                            payloads: concrete.payloads,
+                                            status_code: 0,
+                                            response_len: 0,
+                                            word_count: 0,
+                                            line_count: 0,
+                                            duration_ms: probe.elapsed_ms,
+                                            grep_matched: false,
+                                            error: Some(
+                                                probe
+                                                    .error
+                                                    .unwrap_or_else(|| "DOM 探测失败".to_owned()),
+                                            ),
+                                            note: String::new(),
+                                            request_raw: concrete.wire_bytes,
+                                            response: None,
+                                        }
+                                    }
+                                }
+                                Err(err) => FuzzResultItem {
+                                    index: concrete.index,
+                                    position_index: concrete.position_index,
+                                    payloads: concrete.payloads,
+                                    status_code: 0,
+                                    response_len: 0,
+                                    word_count: 0,
+                                    line_count: 0,
+                                    duration_ms: started.elapsed().as_millis() as u64,
+                                    grep_matched: false,
+                                    error: Some(err),
+                                    note: String::new(),
+                                    request_raw: concrete.wire_bytes,
+                                    response: None,
+                                },
+                            }
+                        }
+                        _ => match build_cdp_fetch_request_from_wire(
+                            &target_ep,
+                            &concrete.wire_bytes,
+                        ) {
+                            Ok(req) => {
+                                let res = cdp_fetch_in_page(
+                                    &ws_c,
+                                    &req,
+                                    pre_c.as_deref(),
+                                    timeout,
+                                )
+                                .await;
+                                if res.ok {
+                                    let outcome = cdp_fetch_result_to_repeater_outcome(res);
+                                    let resp = outcome.response;
+                                    let decoded = String::from_utf8_lossy(&resp.body);
+                                    let head_str = String::from_utf8_lossy(&resp.raw_head);
+                                    let grep_matched = !grep_pat.is_empty()
+                                        && (head_str.contains(grep_pat.as_str())
+                                            || decoded.contains(grep_pat.as_str()));
+                                    let words = decoded.split_whitespace().count();
+                                    let lines = decoded.lines().count();
+                                    let resp_len = resp.raw_head.len() + resp.body.len();
+                                    FuzzResultItem {
+                                        index: concrete.index,
+                                        position_index: concrete.position_index,
+                                        payloads: concrete.payloads,
+                                        status_code: resp.status_code,
+                                        response_len: resp_len,
+                                        word_count: words,
+                                        line_count: lines,
+                                        duration_ms: outcome.duration_ms,
+                                        grep_matched,
+                                        error: None,
+                                        note: "Browser Fetch".to_owned(),
+                                        request_raw: concrete.wire_bytes,
+                                        response: Some(resp),
+                                    }
+                                } else {
+                                    FuzzResultItem {
+                                        index: concrete.index,
+                                        position_index: concrete.position_index,
+                                        payloads: concrete.payloads,
+                                        status_code: 0,
+                                        response_len: 0,
+                                        word_count: 0,
+                                        line_count: 0,
+                                        duration_ms: res.elapsed_ms,
+                                        grep_matched: false,
+                                        error: Some(
+                                            res.error
+                                                .unwrap_or_else(|| "Browser Fetch 失败".to_owned()),
+                                        ),
+                                        note: String::new(),
+                                        request_raw: concrete.wire_bytes,
+                                        response: None,
+                                    }
+                                }
+                            }
+                            Err(err) => FuzzResultItem {
+                                index: concrete.index,
+                                position_index: concrete.position_index,
+                                payloads: concrete.payloads,
+                                status_code: 0,
+                                response_len: 0,
+                                word_count: 0,
+                                line_count: 0,
+                                duration_ms: started.elapsed().as_millis() as u64,
+                                grep_matched: false,
+                                error: Some(err),
+                                note: String::new(),
+                                request_raw: concrete.wire_bytes,
+                                response: None,
+                            },
+                        },
+                    };
+                    let comp = comp_c.fetch_add(1, Ordering::Relaxed) + 1;
+                    let _ = tx_item.send(RawBackendEvent::Other(BackendEvent::FuzzBatch {
+                        rep_id,
+                        run_id,
+                        items: vec![item],
+                        total,
+                        completed: comp,
+                        finished: false,
+                        error: None,
+                    }));
+                    wake_item();
+                });
+            }
+
+            while join_set.join_next().await.is_some() {}
+
+            let final_comp = completed.load(Ordering::Relaxed);
+            let hits = dom_hits.load(Ordering::Relaxed);
+            let summary_res = if send_mode == FuzzerSendMode::BrowserDomXss {
+                format!("完成 {final_comp}/{total} 条，捕获 {hits} 个 DOM-XSS 弹窗")
+            } else {
+                format!("完成 {final_comp}/{total} 条 Browser Fetch 请求")
+            };
+            let _ = event_tx.send(RawBackendEvent::Other(
+                BackendEvent::BrowserConsoleEntryAppended(BrowserConsoleEntry {
+                    id: 0,
+                    timestamp_ms: now_unix_ms(),
+                    source: BrowserConsoleSource::Fuzzer,
+                    source_label: format!("Fuzzer · {tab_title}"),
+                    target_title,
+                    code_or_summary: format!("结束 {mode_name}"),
+                    result_text: summary_res,
+                    console_logs: Vec::new(),
+                    dialogs: Vec::new(),
+                    ok: true,
+                    elapsed_ms: 0,
+                }),
+            ));
+            let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::FuzzBatch {
+                rep_id,
+                run_id,
+                items: Vec::new(),
+                total,
+                completed: final_comp,
+                finished: true,
+                error: None,
+            }));
+            wake();
+        });
+        run_id
     }
 
     /// Cancels an in-flight Repeater request for `tab_id`, if any.

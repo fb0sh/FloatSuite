@@ -419,6 +419,9 @@ pub struct GuiBrowserLaunchOptions {
     pub proxy_addr: Option<String>,
     pub ignore_cert_errors: bool,
     pub remote_debugging_port: Option<u16>,
+    /// When `true` and `remote_debugging_port` is `None`, automatically allocates a free
+    /// `127.0.0.1` loopback port so `console.browser` / AI Agent / plugins can attach via CDP.
+    pub auto_cdp: bool,
 }
 
 /// Metadata about a newly spawned GUI browser window.
@@ -429,6 +432,7 @@ pub struct GuiBrowserLaunchInfo {
     pub browser_path: PathBuf,
     pub profile_dir: PathBuf,
     pub proxy_url: Option<String>,
+    pub cdp_http_url: Option<String>,
     pub pid: u32,
 }
 
@@ -460,6 +464,7 @@ pub fn build_chromium_launch_args(
     if let Some(port) = opts.remote_debugging_port
         && port > 0
     {
+        args.push("--remote-debugging-address=127.0.0.1".to_owned());
         args.push(format!("--remote-debugging-port={port}"));
     }
     let url = opts
@@ -496,8 +501,17 @@ pub fn launch_gui_browser(
     fs::create_dir_all(&profile_dir)
         .map_err(|e| format!("创建临时浏览器配置目录失败: {e}"))?;
 
-    let args = build_chromium_launch_args(&profile_dir, opts);
-    let proxy_url = opts
+    let mut effective_opts = opts.clone();
+    if effective_opts.remote_debugging_port.is_none() && effective_opts.auto_cdp {
+        effective_opts.remote_debugging_port = crate::browser_cdp::pick_free_loopback_port().ok();
+    }
+    let cdp_http_url = effective_opts
+        .remote_debugging_port
+        .filter(|&p| p > 0)
+        .map(|p| format!("http://127.0.0.1:{p}"));
+
+    let args = build_chromium_launch_args(&profile_dir, &effective_opts);
+    let proxy_url = effective_opts
         .proxy_addr
         .as_deref()
         .and_then(normalize_proxy_url_for_browser);
@@ -516,6 +530,7 @@ pub fn launch_gui_browser(
         browser_path: browser.path.clone(),
         profile_dir,
         proxy_url,
+        cdp_http_url,
         pid: child.id(),
     })
 }
@@ -1561,6 +1576,7 @@ mod tests {
                 proxy_addr: Some("127.0.0.1:8080".to_owned()),
                 ignore_cert_errors: true,
                 remote_debugging_port: Some(9222),
+                auto_cdp: false,
             },
         );
         assert!(args.iter().any(|a| a == "--proxy-server=http://127.0.0.1:8080"));

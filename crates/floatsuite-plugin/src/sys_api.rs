@@ -775,6 +775,7 @@ fn is_protected_workspace_internal_rel(rel: &str) -> bool {
         || low == ".floatsuite/history.flow-wal"
         || low == ".floatsuite/history.flow-shm"
         || low == ".floatsuite/stream.proxy"
+        || low == ".floatsuite/console.browser"
         || low == ".floatsuite/config"
         || low.starts_with(".floatsuite/config/")
         || low == ".floatsuite/ca"

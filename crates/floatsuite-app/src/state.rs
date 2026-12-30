@@ -420,6 +420,7 @@ pub enum ProxyRequestViewMode {
 pub enum TabKind {
     History,
     Proxy,
+    BrowserConsole,
     Plugins,
     Settings,
     ReleaseNotes,
@@ -1295,6 +1296,7 @@ pub struct RepeaterFuzzState {
     pub stage: FuzzViewStage,
     pub config_tab: FuzzConfigTab,
     pub attack_mode: AttackMode,
+    pub send_mode: crate::backend::FuzzerSendMode,
     pub payload_sets: Vec<PayloadSetConfig>,
     pub active_set_index: usize,
     pub concurrency_text: String,
@@ -1350,6 +1352,7 @@ impl Default for RepeaterFuzzState {
             stage: FuzzViewStage::Config,
             config_tab: FuzzConfigTab::Payloads,
             attack_mode: AttackMode::Sniper,
+            send_mode: crate::backend::FuzzerSendMode::Native,
             payload_sets: vec![PayloadSetConfig::default()],
             active_set_index: 0,
             concurrency_text: "10".to_owned(),
@@ -1711,11 +1714,23 @@ impl RepeaterFuzzState {
     }
 }
 
+/// Execution transport for Repeater requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RepeaterSendMode {
+    /// Native Rust raw HTTP/1.1 wire client.
+    #[default]
+    Native,
+    /// Sends inside the active Browser Console tab via `fetch(..., { credentials: "include" })`
+    /// plus optional workspace `pre_request_js` signing hook.
+    BrowserConsole,
+}
+
 /// State for an open `.http` Repeater tab.
 #[derive(Debug, Clone)]
 pub struct RepeaterTabState {
     pub path: Option<PathBuf>,
     pub mode: RepeaterMode,
+    pub send_mode: RepeaterSendMode,
     pub fuzz: RepeaterFuzzState,
     pub scheme: String,
     pub host: String,
@@ -1775,6 +1790,7 @@ impl RepeaterTabState {
         Self {
             path,
             mode: RepeaterMode::Repeater,
+            send_mode: RepeaterSendMode::Native,
             fuzz: RepeaterFuzzState::default(),
             scheme: doc.target.scheme.clone(),
             host: doc.target.host.clone(),
@@ -1823,6 +1839,7 @@ impl RepeaterTabState {
         Self {
             path: Some(path),
             mode: RepeaterMode::Repeater,
+            send_mode: RepeaterSendMode::Native,
             fuzz: RepeaterFuzzState::default(),
             scheme: String::new(),
             host: String::new(),
@@ -3484,6 +3501,76 @@ pub struct BrowserState {
     pub last_error: Option<String>,
 }
 
+/// Live state for the interactive `.floatsuite/console.browser` CDP Browser Console tab.
+pub struct BrowserConsoleState {
+    pub connected: bool,
+    pub connecting: bool,
+    pub managed_moli: bool,
+    pub engine_label: String,
+    pub browser_product: String,
+    pub cdp_http_url: String,
+    pub cdp_url_input: String,
+    pub targets: Vec<floatsuite_core::browser_cdp::CdpTarget>,
+    pub selected_target_id: Option<String>,
+    pub nav_url_input: String,
+    pub js_input: String,
+    pub js_history: Vec<String>,
+    pub js_history_idx: Option<usize>,
+    pub pre_request_enabled: bool,
+    pub pre_request_js: String,
+    pub pre_request_expanded: bool,
+    pub snippets: Vec<floatsuite_core::workspace::BrowserConsoleSnippet>,
+    pub entries: Vec<crate::backend::BrowserConsoleEntry>,
+    pub next_entry_id: u64,
+    pub source_filter: Option<crate::backend::BrowserConsoleSource>,
+    pub eval_busy: bool,
+    pub nav_busy: bool,
+    pub last_error: Option<String>,
+}
+
+impl Default for BrowserConsoleState {
+    fn default() -> Self {
+        let cfg = floatsuite_core::workspace::BrowserConsoleWorkspaceFile::default();
+        Self {
+            connected: false,
+            connecting: false,
+            managed_moli: false,
+            engine_label: String::new(),
+            browser_product: String::new(),
+            cdp_http_url: String::new(),
+            cdp_url_input: "http://127.0.0.1:9222".to_owned(),
+            targets: Vec::new(),
+            selected_target_id: None,
+            nav_url_input: String::new(),
+            js_input: String::new(),
+            js_history: Vec::new(),
+            js_history_idx: None,
+            pre_request_enabled: cfg.pre_request_enabled,
+            pre_request_js: cfg.pre_request_js,
+            pre_request_expanded: false,
+            snippets: cfg.snippets,
+            entries: Vec::new(),
+            next_entry_id: 1,
+            source_filter: None,
+            eval_busy: false,
+            nav_busy: false,
+            last_error: None,
+        }
+    }
+}
+
+impl BrowserConsoleState {
+    pub fn selected_target(&self) -> Option<&floatsuite_core::browser_cdp::CdpTarget> {
+        let id = self.selected_target_id.as_deref();
+        if let Some(id) = id
+            && let Some(t) = self.targets.iter().find(|t| t.id == id)
+        {
+            return Some(t);
+        }
+        self.targets.first()
+    }
+}
+
 pub struct FloatSuiteApp {
     pub workspace: Option<Workspace>,
     /// Whether the currently open workspace has been explicitly trusted by the user.
@@ -3566,6 +3653,7 @@ pub struct FloatSuiteApp {
     pub active_rendered_plugin_id: Option<String>,
     pub ai: AiState,
     pub browser: BrowserState,
+    pub browser_console: BrowserConsoleState,
     ai_request_seq: u64,
     ai_session_gen_seq: u64,
     ai_sessions_load_seq: u64,
@@ -3857,6 +3945,7 @@ impl FloatSuiteApp {
             active_rendered_plugin_id: None,
             ai: AiState::default(),
             browser: initial_browser,
+            browser_console: BrowserConsoleState::default(),
             ai_request_seq: 0,
             ai_session_gen_seq: 0,
             ai_sessions_load_seq: 0,
@@ -4295,6 +4384,7 @@ impl FloatSuiteApp {
             match tab.kind {
                 TabKind::History => 1u8.hash(&mut h),
                 TabKind::Proxy => 2u8.hash(&mut h),
+                TabKind::BrowserConsole => 13u8.hash(&mut h),
                 TabKind::Plugins => 3u8.hash(&mut h),
                 TabKind::Settings => {
                     4u8.hash(&mut h);
@@ -4437,6 +4527,7 @@ impl FloatSuiteApp {
             let kind = match tab.kind {
                 TabKind::History => Some(PersistedTabKind::History),
                 TabKind::Proxy => Some(PersistedTabKind::Proxy),
+                TabKind::BrowserConsole => Some(PersistedTabKind::BrowserConsole),
                 TabKind::Plugins => Some(PersistedTabKind::Plugins),
                 TabKind::Settings => Some(PersistedTabKind::Settings {
                     section: match self.settings_section {
@@ -4853,6 +4944,10 @@ impl FloatSuiteApp {
                 }
                 PersistedTabKind::Proxy => {
                     self.open_proxy_tab();
+                    self.active_tab_id
+                }
+                PersistedTabKind::BrowserConsole => {
+                    self.open_browser_console_tab();
                     self.active_tab_id
                 }
                 PersistedTabKind::Plugins => {
@@ -5457,6 +5552,7 @@ impl FloatSuiteApp {
             }
         }
         self.refresh_stream_proxy_template();
+        self.refresh_browser_console_file();
         self.refresh_sidebar_pins_meta();
     }
 
@@ -5869,6 +5965,7 @@ impl FloatSuiteApp {
                     || src == ws.history_db_path()
                     || src == ws.data_dir()
                     || src == ws.stream_proxy_path()
+                    || src == ws.console_browser_path()
             })
         {
             return Err("粘贴失败: 不能复制受保护的核心项目".to_owned());
@@ -6499,6 +6596,264 @@ impl FloatSuiteApp {
         self.active_tab_id = Some(id);
     }
 
+    /// Focuses or creates the singleton `console.browser` interactive CDP Browser Console tab.
+    pub fn open_browser_console_tab(&mut self) {
+        self.refresh_browser_console_file();
+        if let Some(tab) = self.tabs.iter().find(|t| t.kind == TabKind::BrowserConsole) {
+            self.active_tab_id = Some(tab.id);
+            return;
+        }
+        let id = self.alloc_tab_id();
+        self.tabs.push(TabEntry::new(
+            id,
+            TabKind::BrowserConsole,
+            "console.browser".to_owned(),
+            false,
+        ));
+        self.active_tab_id = Some(id);
+    }
+
+    /// Reloads `.floatsuite/console.browser` snippets & `pre_request_js` into `self.browser_console`.
+    pub fn refresh_browser_console_file(&mut self) {
+        let Some(ws) = self.workspace.as_ref() else {
+            return;
+        };
+        let cfg = ws.read_console_browser_config();
+        if !cfg.cdp_url.trim().is_empty() {
+            self.browser_console.cdp_url_input = cfg.cdp_url;
+        }
+        self.browser_console.pre_request_enabled = cfg.pre_request_enabled;
+        if !cfg.pre_request_js.trim().is_empty() {
+            self.browser_console.pre_request_js = cfg.pre_request_js;
+        }
+        if !cfg.snippets.is_empty() {
+            self.browser_console.snippets = cfg.snippets;
+        }
+    }
+
+    /// Persists current `console.browser` settings (`cdp_url`, `pre_request_js`, `snippets`) back
+    /// to `<workspace>/.floatsuite/console.browser`.
+    pub fn save_browser_console_file(&mut self) {
+        let Some(ws) = self.workspace.as_ref() else {
+            return;
+        };
+        let cfg = floatsuite_core::workspace::BrowserConsoleWorkspaceFile {
+            cdp_url: self.browser_console.cdp_url_input.trim().to_owned(),
+            pre_request_enabled: self.browser_console.pre_request_enabled,
+            pre_request_js: self.browser_console.pre_request_js.clone(),
+            snippets: self.browser_console.snippets.clone(),
+        };
+        if let Err(err) = ws.save_console_browser_config(&cfg) {
+            self.browser_console.last_error = Some(format!("保存 console.browser 失败: {err}"));
+        }
+    }
+
+    /// Connects `console.browser` to an explicit or auto-launched CDP HTTP endpoint.
+    pub fn browser_console_connect_cdp(
+        &mut self,
+        cdp_http_url: String,
+        engine_label: String,
+        managed_moli: bool,
+    ) {
+        let trimmed = cdp_http_url.trim().trim_end_matches('/').to_owned();
+        if trimmed.is_empty() {
+            self.browser_console.last_error = Some("请输入有效的 CDP 地址（如 http://127.0.0.1:9222）".to_owned());
+            return;
+        }
+        self.browser_console.connecting = true;
+        self.browser_console.last_error = None;
+        self.browser_console.engine_label = engine_label.clone();
+        self.browser_console.cdp_url_input = trimmed.clone();
+        self.backend
+            .connect_browser_console(trimmed, engine_label, managed_moli);
+    }
+
+    /// Launches a FloatSuite-managed headless `moli serve` CDP daemon wired to the local proxy.
+    pub fn browser_console_start_moli(&mut self) {
+        let eff = self.effective_config();
+        if self.browser.detected.is_empty() && !self.browser.scanning {
+            self.browser.detected = floatsuite_core::browser::detect_installed_browsers(
+                &eff.browser,
+                &self.global_dir.root,
+            );
+            self.sync_plugin_browser_config();
+        }
+        let Some(moli) = self
+            .browser
+            .detected
+            .iter()
+            .find(|b| b.kind == floatsuite_core::browser::BrowserKind::Moli)
+            .cloned()
+        else {
+            self.browser_console.last_error = Some(
+                "尚未安装 Moli 无头引擎；请直接点击「启动 Chrome」进行可视化抓包，或前往「设置 → 工作台与快捷键 → 浏览器」按需下载 Moli".to_owned(),
+            );
+            return;
+        };
+        let proxy_addr = if self.proxy.running || self.backend.is_proxy_active() {
+            self.proxy
+                .bound_addr
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    let s = self.proxy.listen_addr_input.trim();
+                    (!s.is_empty()).then(|| s.to_owned())
+                })
+        } else {
+            None
+        };
+        self.browser_console.connecting = true;
+        self.browser_console.last_error = None;
+        self.browser_console.engine_label = "Moli 无头引擎 (CDP)".to_owned();
+        self.backend
+            .start_managed_moli_console(moli.path, proxy_addr);
+    }
+
+    /// Disconnects the active `console.browser` session (and stops managed `moli serve` if running).
+    pub fn browser_console_disconnect(&mut self) {
+        if self.browser_console.managed_moli {
+            self.backend.stop_managed_moli_console();
+        }
+        self.browser_console.connected = false;
+        self.browser_console.connecting = false;
+        self.browser_console.managed_moli = false;
+        self.browser_console.cdp_http_url.clear();
+        self.browser_console.browser_product.clear();
+        self.browser_console.targets.clear();
+        self.browser_console.selected_target_id = None;
+        self.browser_console.last_error = None;
+        self.sync_plugin_browser_config();
+    }
+
+    /// Refreshes the open browser tabs from the connected CDP endpoint.
+    pub fn browser_console_refresh_targets(&mut self) {
+        if !self.browser_console.connected || self.browser_console.cdp_http_url.is_empty() {
+            return;
+        }
+        self.backend.refresh_browser_console_targets(
+            self.browser_console.cdp_http_url.clone(),
+            self.browser_console.selected_target_id.clone(),
+        );
+    }
+
+    /// Selects a browser page/tab target as the active execution context for Console/Repeater/Fuzzer/Agent.
+    pub fn browser_console_select_target(&mut self, target_id: String) {
+        if let Some(t) = self.browser_console.targets.iter().find(|t| t.id == target_id) {
+            self.browser_console.selected_target_id = Some(t.id.clone());
+            self.browser_console.nav_url_input = t.url.clone();
+            self.sync_plugin_browser_config();
+        }
+    }
+
+    /// Opens a new browser tab on the connected CDP endpoint.
+    pub fn browser_console_new_tab(&mut self, url: Option<String>) {
+        if !self.browser_console.connected || self.browser_console.cdp_http_url.is_empty() {
+            self.browser_console.last_error = Some("请先启动本机浏览器或连接 CDP".to_owned());
+            return;
+        }
+        self.backend
+            .create_browser_console_tab(self.browser_console.cdp_http_url.clone(), url);
+    }
+
+    /// Navigates the active browser tab (or opens a new tab if none exists) to `url`.
+    pub fn browser_console_navigate(&mut self, url: String) {
+        let trimmed = url.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !self.browser_console.connected || self.browser_console.cdp_http_url.is_empty() {
+            self.browser_console.last_error = Some("请先启动本机浏览器或连接 CDP".to_owned());
+            return;
+        }
+        let ws = self
+            .browser_console
+            .selected_target()
+            .filter(|t| !t.ws_debugger_url.trim().is_empty())
+            .map(|t| t.ws_debugger_url.clone());
+        self.browser_console.nav_busy = true;
+        self.browser_console.last_error = None;
+        self.backend.navigate_browser_console(
+            self.browser_console.cdp_http_url.clone(),
+            ws,
+            trimmed,
+        );
+    }
+
+    /// Evaluates JavaScript in the currently selected browser tab.
+    pub fn browser_console_eval(
+        &mut self,
+        code: String,
+        source: crate::backend::BrowserConsoleSource,
+        source_label: String,
+    ) {
+        let trimmed = code.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some((_cdp, ws_url, target_title)) = self.browser_console_active_ws_and_title() else {
+            self.browser_console.last_error = Some(
+                "尚未连接可用浏览器标签页：请先在顶部点击「启动浏览器」或连接 CDP 端口".to_owned(),
+            );
+            return;
+        };
+        if source == crate::backend::BrowserConsoleSource::Manual {
+            if self.browser_console.js_history.last().map(String::as_str) != Some(trimmed.as_str())
+            {
+                self.browser_console.js_history.push(trimmed.clone());
+                if self.browser_console.js_history.len() > 100 {
+                    self.browser_console.js_history.remove(0);
+                }
+            }
+            self.browser_console.js_history_idx = None;
+            self.browser_console.eval_busy = true;
+        }
+        self.browser_console.last_error = None;
+        self.backend
+            .eval_in_browser_console(ws_url, trimmed, source, source_label, target_title);
+    }
+
+    /// Appends one entry to the `console.browser` live stream (capped at 400 recent items).
+    pub fn browser_console_push_entry(&mut self, mut entry: crate::backend::BrowserConsoleEntry) {
+        entry.id = self.browser_console.next_entry_id;
+        self.browser_console.next_entry_id = self.browser_console.next_entry_id.saturating_add(1);
+        self.browser_console.entries.push(entry);
+        if self.browser_console.entries.len() > 400 {
+            let drain = self.browser_console.entries.len() - 400;
+            self.browser_console.entries.drain(0..drain);
+        }
+    }
+
+    /// Returns the active `(cdp_http_url, ws_debugger_url, target_title)` if connected.
+    pub fn browser_console_active_ws_and_title(&self) -> Option<(String, String, String)> {
+        if !self.browser_console.connected || self.browser_console.cdp_http_url.is_empty() {
+            return None;
+        }
+        let target = self.browser_console.selected_target()?;
+        if target.ws_debugger_url.trim().is_empty() {
+            return None;
+        }
+        let ws = target.ws_debugger_url.clone();
+        let title = if !target.title.trim().is_empty() {
+            target.title.clone()
+        } else if !target.url.trim().is_empty() {
+            target.url.clone()
+        } else {
+            target.id.clone()
+        };
+        Some((self.browser_console.cdp_http_url.clone(), ws, title))
+    }
+
+    /// Returns the workspace `pre_request_js` when enabled and non-empty.
+    pub fn browser_console_effective_pre_script(&self) -> Option<String> {
+        if self.browser_console.pre_request_enabled
+            && !self.browser_console.pre_request_js.trim().is_empty()
+        {
+            Some(self.browser_console.pre_request_js.clone())
+        } else {
+            None
+        }
+    }
+
     /// Classifies `path` if it belongs to the renderable directory registry
     /// (`~/.floatsuite/config`, workspace/global `plugins`, or any `*.plugin/` bundle).
     pub fn renderable_dir_kind(&self, path: &Path) -> Option<RenderableDirKind> {
@@ -6606,6 +6961,19 @@ impl FloatSuiteApp {
         if is_proxy {
             self.tree_selected = Some(path);
             self.open_proxy_tab();
+            return;
+        }
+        let is_browser_console = self
+            .workspace
+            .as_ref()
+            .is_some_and(|ws| ws.console_browser_path() == path)
+            || path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("browser"));
+        if is_browser_console {
+            self.tree_selected = Some(path);
+            self.open_browser_console_tab();
             return;
         }
         if Self::is_sqlite_file_path(&path) {
@@ -8803,13 +9171,35 @@ impl FloatSuiteApp {
             ));
     }
 
-    /// Pushes the detected GUI browsers & Moli snapshot into `PluginManager` for `floatsuite.browser.*`.
+    /// Pushes the detected GUI browsers, Moli snapshot, and active Browser Console CDP session
+    /// into `PluginManager` and `BackendBridge` for `floatsuite.browser.*` & AI Agent tools.
     pub fn sync_plugin_browser_config(&self) {
         let eff = self.effective_config();
+        let active = self.browser_console_active_ws_and_title();
+        let selected_id = self
+            .browser_console
+            .selected_target()
+            .map(|t| t.id.clone());
+        let (cdp_url, ws_url, target_title) = match active {
+            Some((c, w, t)) => (Some(c), Some(w), t),
+            None => (None, None, String::new()),
+        };
+        self.backend
+            .set_active_cdp_session(crate::backend::ActiveCdpSession {
+                cdp_http_url: cdp_url.clone(),
+                selected_target_id: selected_id.clone(),
+                selected_target_ws_url: ws_url.clone(),
+                selected_target_title: target_title.clone(),
+                engine_label: self.browser_console.engine_label.clone(),
+            });
         self.backend
             .set_plugin_browser_config(floatsuite_plugin::PluginBrowserHostConfig {
                 browsers: self.browser.detected.clone(),
                 preferred_browser: eff.browser.preferred_browser,
+                active_cdp_url: cdp_url,
+                active_cdp_target_id: selected_id,
+                active_cdp_ws_url: ws_url,
+                active_cdp_target_title: target_title,
             });
     }
 
@@ -8933,12 +9323,21 @@ impl FloatSuiteApp {
                 proxy_addr,
                 ignore_cert_errors: use_proxy,
                 remote_debugging_port: None,
+                auto_cdp: true,
             },
         )?;
-        let msg = match info.proxy_url.as_deref() {
-            Some(p) => format!("已启动 {}（已挂载代理 {p}）", info.browser_name),
-            None => format!("已启动 {}", info.browser_name),
+        let msg = match (info.proxy_url.as_deref(), info.cdp_http_url.as_deref()) {
+            (Some(p), Some(cdp)) => format!(
+                "已启动 {}（代理 {p} · CDP 自动附着 {cdp}）",
+                info.browser_name
+            ),
+            (Some(p), None) => format!("已启动 {}（已挂载代理 {p}）", info.browser_name),
+            (None, Some(cdp)) => format!("已启动 {}（CDP 自动附着 {cdp}）", info.browser_name),
+            (None, None) => format!("已启动 {}", info.browser_name),
         };
+        if let Some(cdp_url) = info.cdp_http_url.clone() {
+            self.browser_console_connect_cdp(cdp_url, info.browser_name.clone(), false);
+        }
         self.browser.status_notice = Some(msg.clone());
         self.browser.last_error = None;
         self.set_status_message(msg.clone());
@@ -9985,6 +10384,7 @@ impl FloatSuiteApp {
                 }
                 TabKind::History => lines.push("active_tab: history.flow".to_owned()),
                 TabKind::Proxy => lines.push("active_tab: stream.proxy".to_owned()),
+                TabKind::BrowserConsole => lines.push("active_tab: console.browser".to_owned()),
                 TabKind::Plugins => lines.push("active_tab: plugins".to_owned()),
                 TabKind::Settings => lines.push("active_tab: settings".to_owned()),
                 TabKind::ReleaseNotes => lines.push("active_tab: release_notes".to_owned()),
@@ -13125,6 +13525,33 @@ impl FloatSuiteApp {
                     self.set_status_message(err);
                 }
             }
+            PluginHostEvent::BrowserConsoleLog {
+                source_label,
+                target_title,
+                code,
+                result_text,
+                ok,
+                elapsed_ms,
+            } => {
+                let source = if source_label.starts_with("AI Agent") {
+                    crate::backend::BrowserConsoleSource::Agent
+                } else {
+                    crate::backend::BrowserConsoleSource::Plugin
+                };
+                self.browser_console_push_entry(crate::backend::BrowserConsoleEntry {
+                    id: 0,
+                    timestamp_ms: crate::backend::now_unix_ms(),
+                    source,
+                    source_label,
+                    target_title,
+                    code_or_summary: code,
+                    result_text,
+                    console_logs: Vec::new(),
+                    dialogs: Vec::new(),
+                    ok,
+                    elapsed_ms,
+                });
+            }
             PluginHostEvent::HistoryChanged => {
                 self.refresh_history_query();
             }
@@ -14732,6 +15159,7 @@ impl FloatSuiteApp {
             }
             TabKind::History
             | TabKind::Proxy
+            | TabKind::BrowserConsole
             | TabKind::Plugins
             | TabKind::Plugin(_)
             | TabKind::Settings
@@ -14912,6 +15340,7 @@ impl FloatSuiteApp {
             }
             TabKind::History
             | TabKind::Proxy
+            | TabKind::BrowserConsole
             | TabKind::Plugins
             | TabKind::Settings
             | TabKind::ReleaseNotes => {}
@@ -16272,6 +16701,92 @@ impl FloatSuiteApp {
         self.send_intercept_id_to_repeater(id);
     }
 
+    /// Replays a queued intercepted request immediately through the active Browser Console tab
+    /// via in-page `fetch(..., { credentials: "include" })` and logs the response in `console.browser`.
+    pub fn replay_intercept_via_browser_console(&mut self, id: u64) {
+        let Some((target, head_text, body)) = self.intercept_request_for_repeater(id) else {
+            return;
+        };
+        let Some((_cdp, ws_url, target_title)) = self.browser_console_active_ws_and_title() else {
+            self.open_browser_console_tab();
+            self.browser_console.last_error = Some(
+                "尚未连接 Browser Console：请先点击顶部「启动浏览器 ▾」或连接 CDP，再重试重放".to_owned(),
+            );
+            return;
+        };
+        let doc = HttpFileDoc {
+            target: target.clone(),
+            auto_content_length: self.proxy.auto_content_length,
+            head_text,
+            body,
+        };
+        let raw_wire = doc.to_wire_bytes();
+        let pre_script = self.browser_console_effective_pre_script();
+        self.backend.replay_wire_via_browser_console(
+            ws_url,
+            target_title,
+            target,
+            raw_wire,
+            pre_script,
+            crate::backend::BrowserConsoleSource::Proxy,
+            format!("Proxy #{id}"),
+        );
+        self.set_status_message(format!("已通过 Browser Console 重放请求 #{id}，结果见 console.browser"));
+    }
+
+    /// Generates an editable in-page `await fetch(...)` snippet for intercepted request `id`
+    /// inside `console.browser` and focuses that tab.
+    pub fn send_intercept_to_browser_console(&mut self, id: u64) {
+        let Some((target, head_text, body)) = self.intercept_request_for_repeater(id) else {
+            return;
+        };
+        let doc = HttpFileDoc {
+            target: target.clone(),
+            auto_content_length: self.proxy.auto_content_length,
+            head_text,
+            body,
+        };
+        let raw_wire = doc.to_wire_bytes();
+        let req = match crate::backend::build_cdp_fetch_request_from_wire(&target, &raw_wire) {
+            Ok(r) => r,
+            Err(err) => {
+                self.set_status_message(err);
+                return;
+            }
+        };
+        let mut hdr_map = serde_json::Map::new();
+        for (k, v) in &req.headers {
+            let low = k.to_ascii_lowercase();
+            if matches!(
+                low.as_str(),
+                "host" | "content-length" | "connection" | "cookie" | "origin" | "referer"
+                    | "accept-encoding" | "user-agent"
+            ) || low.starts_with("sec-")
+                || low.starts_with("proxy-")
+            {
+                continue;
+            }
+            hdr_map.insert(k.clone(), serde_json::Value::String(v.clone()));
+        }
+        let url_json = serde_json::to_string(&req.url).unwrap_or_else(|_| "\"/\"".to_owned());
+        let method_json =
+            serde_json::to_string(&req.method).unwrap_or_else(|_| "\"GET\"".to_owned());
+        let headers_json = serde_json::to_string_pretty(&serde_json::Value::Object(hdr_map))
+            .unwrap_or_else(|_| "{}".to_owned());
+        let body_part = match &req.body {
+            Some(b) => format!(
+                ",\n  body: {}",
+                serde_json::to_string(b).unwrap_or_else(|_| "\"\"".to_owned())
+            ),
+            None => String::new(),
+        };
+        self.browser_console.js_input = format!(
+            "await (async () => {{\n  const res = await fetch({url_json}, {{\n    method: {method_json},\n    credentials: \"include\",\n    headers: {headers_json}{body_part}\n  }});\n  return {{ status: res.status, text: await res.text() }};\n}})()"
+        );
+        self.open_browser_console_tab();
+        self.set_status_message(format!("已将 Proxy 请求 #{id} 转为 fetch 片段写入 console.browser"));
+    }
+
     /// Builds a `curl` command for a queued intercepted request (or response's associated request) by ID.
     pub fn build_intercept_curl(&self, id: u64) -> Option<String> {
         let (target, head_text, body) = self.intercept_request_for_repeater(id)?;
@@ -16722,7 +17237,7 @@ impl FloatSuiteApp {
             self.auto_save_repeater_tab(tab_id, rep_id, false);
         }
         let strict_tls = self.proxy.strict_upstream_tls;
-        let (target, raw_wire, method) = {
+        let (target, raw_wire, method, send_mode, tab_title) = {
             let Some(rep) = self.repeaters.get_mut(&rep_id) else {
                 return;
             };
@@ -16748,19 +17263,50 @@ impl FloatSuiteApp {
             let raw_wire = doc.to_wire_bytes();
             rep.error = None;
             rep.error_is_send = false;
-            (target, raw_wire, method)
+            let title = rep
+                .path
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| format!("request-{rep_id}.http"));
+            (target, raw_wire, method, rep.send_mode, title)
         };
-        let send_id = self.backend.send_repeater(
-            rep_id,
-            target,
-            raw_wire,
-            method,
-            SendOptions {
-                timeout: Duration::from_secs(30),
-                strict_tls,
-                upstream_rules: Some(self.proxy.rules.clone()),
-            },
-        );
+        let send_id = match send_mode {
+            RepeaterSendMode::Native => self.backend.send_repeater(
+                rep_id,
+                target,
+                raw_wire,
+                method,
+                SendOptions {
+                    timeout: Duration::from_secs(30),
+                    strict_tls,
+                    upstream_rules: Some(self.proxy.rules.clone()),
+                },
+            ),
+            RepeaterSendMode::BrowserConsole => {
+                let Some((_cdp, ws_url, target_title)) = self.browser_console_active_ws_and_title()
+                else {
+                    if let Some(rep) = self.repeaters.get_mut(&rep_id) {
+                        rep.error = Some(
+                            "尚未连接 Browser Console：请先打开左侧 console.browser 启动本机浏览器或连接 CDP".to_owned(),
+                        );
+                        rep.error_is_send = true;
+                    }
+                    return;
+                };
+                let pre_script = self.browser_console_effective_pre_script();
+                self.backend.send_repeater_via_browser_console(
+                    rep_id,
+                    tab_title,
+                    ws_url,
+                    target_title,
+                    target,
+                    raw_wire,
+                    pre_script,
+                    Duration::from_secs(30),
+                )
+            }
+        };
         if let Some(rep) = self.repeaters.get_mut(&rep_id) {
             rep.sending = true;
             rep.active_send_id = send_id;
@@ -16911,13 +17457,51 @@ impl FloatSuiteApp {
             rep.fuzz.elapsed_secs = 0.0;
             rep.fuzz.status = FuzzRunStatus::Running;
             rep.fuzz.stage = FuzzViewStage::Results;
-            (template_text, mode, sets, config)
+            let send_mode = rep.fuzz.send_mode;
+            let tab_title = rep
+                .path
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| format!("request-{rep_id}.http"));
+            (template_text, mode, sets, config, send_mode, tab_title)
         };
 
-        let (template_text, mode, sets, config) = prepared;
-        let run_id =
-            self.backend
-                .start_fuzz(rep_id, template_text, mode, sets, ws_root, config);
+        let (template_text, mode, sets, config, send_mode, tab_title) = prepared;
+        let run_id = match send_mode {
+            crate::backend::FuzzerSendMode::Native => self
+                .backend
+                .start_fuzz(rep_id, template_text, mode, sets, ws_root, config),
+            crate::backend::FuzzerSendMode::BrowserFetch
+            | crate::backend::FuzzerSendMode::BrowserDomXss => {
+                let Some((cdp_http_url, ws_url, target_title)) =
+                    self.browser_console_active_ws_and_title()
+                else {
+                    if let Some(rep) = self.repeaters.get_mut(&rep_id) {
+                        rep.fuzz.status = FuzzRunStatus::Idle;
+                        rep.fuzz.error = Some(
+                            "尚未连接 Browser Console：请先打开左侧 console.browser 启动浏览器或连接 CDP".to_owned(),
+                        );
+                    }
+                    return;
+                };
+                let pre_script = self.browser_console_effective_pre_script();
+                self.backend.start_fuzz_via_browser_console(
+                    rep_id,
+                    tab_title,
+                    send_mode,
+                    cdp_http_url,
+                    ws_url,
+                    target_title,
+                    pre_script,
+                    template_text,
+                    mode,
+                    sets,
+                    ws_root,
+                    config,
+                )
+            }
+        };
         if let Some(rep) = self.repeaters.get_mut(&rep_id) {
             rep.fuzz.active_run_id = run_id;
         }
@@ -19978,6 +20562,167 @@ impl FloatSuiteApp {
                             self.browser.last_error = Some(err);
                         }
                     }
+                }
+                BackendEvent::BrowserConsoleConnected {
+                    cdp_http_url,
+                    engine_label,
+                    managed_moli,
+                    browser_product,
+                    targets,
+                } => {
+                    self.browser_console.connecting = false;
+                    match browser_product {
+                        Ok(prod) => {
+                            self.browser_console.connected = true;
+                            self.browser_console.managed_moli = managed_moli;
+                            self.browser_console.cdp_http_url = cdp_http_url.clone();
+                            self.browser_console.cdp_url_input = cdp_http_url;
+                            self.browser_console.engine_label = engine_label;
+                            self.browser_console.browser_product = prod;
+                            self.browser_console.targets = targets;
+                            if let Some(first) = self.browser_console.targets.first() {
+                                self.browser_console.selected_target_id = Some(first.id.clone());
+                                self.browser_console.nav_url_input = first.url.clone();
+                            } else {
+                                self.browser_console.selected_target_id = None;
+                            }
+                            self.browser_console.last_error = None;
+                            self.sync_plugin_browser_config();
+                        }
+                        Err(err) => {
+                            self.browser_console.connected = false;
+                            self.browser_console.managed_moli = false;
+                            self.browser_console.last_error = Some(err);
+                            self.sync_plugin_browser_config();
+                        }
+                    }
+                }
+                BackendEvent::BrowserConsoleTargetsLoaded {
+                    cdp_http_url,
+                    select_target_id,
+                    result,
+                } => {
+                    if cdp_http_url == self.browser_console.cdp_http_url {
+                        match result {
+                            Ok(targets) => {
+                                self.browser_console.targets = targets;
+                                if let Some(wanted) = select_target_id
+                                    && self
+                                        .browser_console
+                                        .targets
+                                        .iter()
+                                        .any(|t| t.id == wanted)
+                                {
+                                    self.browser_console.selected_target_id = Some(wanted);
+                                } else if !self
+                                    .browser_console
+                                    .selected_target_id
+                                    .as_deref()
+                                    .is_some_and(|id| {
+                                        self.browser_console.targets.iter().any(|t| t.id == id)
+                                    })
+                                {
+                                    self.browser_console.selected_target_id =
+                                        self.browser_console.targets.first().map(|t| t.id.clone());
+                                }
+                                if let Some(sel) = self.browser_console.selected_target() {
+                                    self.browser_console.nav_url_input = sel.url.clone();
+                                }
+                                self.browser_console.last_error = None;
+                                self.sync_plugin_browser_config();
+                            }
+                            Err(err) => {
+                                self.browser_console.last_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                BackendEvent::BrowserConsoleEvalFinished {
+                    source,
+                    source_label,
+                    target_title,
+                    code,
+                    result,
+                } => {
+                    if source == crate::backend::BrowserConsoleSource::Manual {
+                        self.browser_console.eval_busy = false;
+                    }
+                    match result {
+                        Ok(eval) => {
+                            let ok = eval.ok && eval.exception.is_none();
+                            let result_text = if let Some(exc) = eval.exception {
+                                format!("异常: {exc}")
+                            } else {
+                                eval.value_text
+                            };
+                            let console_logs = eval
+                                .console_logs
+                                .into_iter()
+                                .map(|c| format!("[{}] {}", c.level, c.text))
+                                .collect();
+                            let dialogs = eval
+                                .dialogs
+                                .into_iter()
+                                .map(|d| format!("[{}] {}", d.dialog_type, d.message))
+                                .collect();
+                            self.browser_console_push_entry(crate::backend::BrowserConsoleEntry {
+                                id: 0,
+                                timestamp_ms: crate::backend::now_unix_ms(),
+                                source,
+                                source_label,
+                                target_title,
+                                code_or_summary: code,
+                                result_text,
+                                console_logs,
+                                dialogs,
+                                ok,
+                                elapsed_ms: eval.elapsed_ms,
+                            });
+                        }
+                        Err(err) => {
+                            self.browser_console.last_error = Some(err.clone());
+                            self.browser_console_push_entry(crate::backend::BrowserConsoleEntry {
+                                id: 0,
+                                timestamp_ms: crate::backend::now_unix_ms(),
+                                source,
+                                source_label,
+                                target_title,
+                                code_or_summary: code,
+                                result_text: err,
+                                console_logs: Vec::new(),
+                                dialogs: Vec::new(),
+                                ok: false,
+                                elapsed_ms: 0,
+                            });
+                        }
+                    }
+                }
+                BackendEvent::BrowserConsoleNavFinished { url, result } => {
+                    self.browser_console.nav_busy = false;
+                    match result {
+                        Ok(final_url) => {
+                            self.browser_console.nav_url_input = final_url.clone();
+                            self.browser_console_push_entry(crate::backend::BrowserConsoleEntry {
+                                id: 0,
+                                timestamp_ms: crate::backend::now_unix_ms(),
+                                source: crate::backend::BrowserConsoleSource::Manual,
+                                source_label: "导航".to_owned(),
+                                target_title: final_url.clone(),
+                                code_or_summary: format!("goto({url})"),
+                                result_text: format!("已跳转 → {final_url}"),
+                                console_logs: Vec::new(),
+                                dialogs: Vec::new(),
+                                ok: true,
+                                elapsed_ms: 0,
+                            });
+                        }
+                        Err(err) => {
+                            self.browser_console.last_error = Some(err);
+                        }
+                    }
+                }
+                BackendEvent::BrowserConsoleEntryAppended(entry) => {
+                    self.browser_console_push_entry(entry);
                 }
                 BackendEvent::WorkspaceFilesChanged {
                     workspace_gen,

@@ -507,7 +507,79 @@ const HISTORY_DB_FILENAME: &str = "history.flow";
 const LEGACY_HISTORY_DB_FILENAME: &str = "history.db";
 const DATA_DIR: &str = "data";
 const STREAM_PROXY_FILENAME: &str = "stream.proxy";
+const CONSOLE_BROWSER_FILENAME: &str = "console.browser";
 const LEGACY_STREAM_PROXY_CONTENT: &str = "# FloatSuite Proxy Intercept Stream\n";
+
+/// A reusable JavaScript snippet stored inside `.floatsuite/console.browser`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrowserConsoleSnippet {
+    pub name: String,
+    pub code: String,
+}
+
+/// Persisted workspace configuration for `.floatsuite/console.browser` (Browser Console).
+///
+/// Stores the workspace's reusable JS snippets, optional manual CDP endpoint override, and the
+/// shared `pre_request_js` signing/auth hook executed before Repeater or Fuzzer browser requests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrowserConsoleWorkspaceFile {
+    /// Optional manual CDP HTTP endpoint (e.g. `http://127.0.0.1:9222`). Empty = auto-attach.
+    pub cdp_url: String,
+    /// When `true`, Repeater and Fuzzer browser requests execute `pre_request_js` before `fetch()`.
+    pub pre_request_enabled: bool,
+    /// JavaScript body executed inside the browser page context as `async (req) => { ... }`.
+    pub pre_request_js: String,
+    /// Quick-run JavaScript snippets displayed inside the `console.browser` toolbar.
+    pub snippets: Vec<BrowserConsoleSnippet>,
+}
+
+impl Default for BrowserConsoleWorkspaceFile {
+    fn default() -> Self {
+        Self {
+            cdp_url: String::new(),
+            pre_request_enabled: false,
+            pre_request_js: DEFAULT_BROWSER_PRE_REQUEST_JS.to_owned(),
+            snippets: vec![
+                BrowserConsoleSnippet {
+                    name: "Cookie".to_owned(),
+                    code: "document.cookie".to_owned(),
+                },
+                BrowserConsoleSnippet {
+                    name: "Storage".to_owned(),
+                    code: "({ local: { ...localStorage }, session: { ...sessionStorage } })"
+                        .to_owned(),
+                },
+                BrowserConsoleSnippet {
+                    name: "页面信息".to_owned(),
+                    code: "({ title: document.title, href: location.href, origin: location.origin })"
+                        .to_owned(),
+                },
+                BrowserConsoleSnippet {
+                    name: "脚本列表".to_owned(),
+                    code: "Array.from(document.scripts).map(s => s.src).filter(Boolean)".to_owned(),
+                },
+            ],
+        }
+    }
+}
+
+/// Default `pre_request_js` template seeded into `.floatsuite/console.browser`.
+pub const DEFAULT_BROWSER_PRE_REQUEST_JS: &str = "\
+// 可选前置签名钩子（在 Repeater / Fuzzer 经 Browser Console 发包前于页面上下文执行）
+// 参数 req = { method, url, headers: { ... }, body: string | null }
+// 返回修改后的 req（支持 async / await），例如调用前端签名函数注入 X-Sign / Authorization：
+return req;
+";
+
+/// Serializes [`BrowserConsoleWorkspaceFile`] to clean human-readable TOML.
+pub fn serialize_browser_console_file(cfg: &BrowserConsoleWorkspaceFile) -> String {
+    let header = "# FloatSuite Browser Console（CDP 实时浏览器控制台）\n\
+# 连接本机 Chrome / Edge（自动开启回环 CDP）或按需启动无头 Moli，共享页面登录态、JS 函数与前置签名钩子。\n\n";
+    let body = toml::to_string_pretty(cfg).unwrap_or_default();
+    format!("{header}{body}")
+}
 /// Placeholder in `.floatsuite/stream.proxy` substituted with the live
 /// `HTTPS_PROXY`/`HTTP_PROXY` export command when rendered in the idle Proxy view.
 pub const STREAM_PROXY_CMD_PLACEHOLDER: &str = "{{HTTPS_PROXY_CMD}}";
@@ -1919,6 +1991,13 @@ impl Workspace {
             let _ = atomic_write(&stream_proxy_path, DEFAULT_STREAM_PROXY_CONTENT.as_bytes());
         }
 
+        let console_browser_path = meta_dir.join(CONSOLE_BROWSER_FILENAME);
+        if !console_browser_path.exists() {
+            let default_console =
+                serialize_browser_console_file(&BrowserConsoleWorkspaceFile::default());
+            let _ = atomic_write(&console_browser_path, default_console.as_bytes());
+        }
+
         let name = root
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -2006,6 +2085,31 @@ impl Workspace {
     /// Returns the path to `<root>/.floatsuite/stream.proxy`.
     pub fn stream_proxy_path(&self) -> PathBuf {
         self.floatsuite_dir().join(STREAM_PROXY_FILENAME)
+    }
+
+    /// Returns the path to `<root>/.floatsuite/console.browser`.
+    pub fn console_browser_path(&self) -> PathBuf {
+        self.floatsuite_dir().join(CONSOLE_BROWSER_FILENAME)
+    }
+
+    /// Reads `<root>/.floatsuite/console.browser`, falling back to defaults on missing/invalid TOML.
+    pub fn read_console_browser_config(&self) -> BrowserConsoleWorkspaceFile {
+        match fs::read_to_string(self.console_browser_path()) {
+            Ok(raw) if !raw.trim().is_empty() => {
+                toml::from_str(&raw).unwrap_or_default()
+            }
+            _ => BrowserConsoleWorkspaceFile::default(),
+        }
+    }
+
+    /// Persists `<root>/.floatsuite/console.browser` atomically.
+    pub fn save_console_browser_config(
+        &self,
+        cfg: &BrowserConsoleWorkspaceFile,
+    ) -> Result<(), WorkspaceError> {
+        let serialized = serialize_browser_console_file(cfg);
+        atomic_write(&self.console_browser_path(), serialized.as_bytes())?;
+        Ok(())
     }
 
     /// Returns the raw text of `<root>/.floatsuite/stream.proxy`, falling back to the default
@@ -2463,6 +2567,7 @@ impl Workspace {
             self.data_dir(),
             self.history_db_path(),
             self.stream_proxy_path(),
+            self.console_browser_path(),
         ]
         .into_iter()
         .any(|p| paths_equal_protected(&canon_src, &canonicalize_for_containment(&p, false)))
@@ -2656,6 +2761,7 @@ impl Workspace {
             self.site_scope_path(),
             self.history_db_path(),
             self.stream_proxy_path(),
+            self.console_browser_path(),
         ]
         .into_iter()
         .any(|p| paths_equal_protected(&resolved, &canonicalize_for_containment(&p, false)))
@@ -3471,11 +3577,12 @@ impl TrustedWorkspaces {
 
 impl SidebarPins {
     /// Returns the default pinned entries for a workspace in order:
-    /// `chat`, `stream.proxy`, `requests`, `site`, `history.flow`.
+    /// `chat`, `stream.proxy`, `console.browser`, `requests`, `site`, `history.flow`.
     pub fn default_paths_for(ws: &Workspace) -> Vec<PathBuf> {
         vec![
             ws.chat_dir(),
             ws.stream_proxy_path(),
+            ws.console_browser_path(),
             ws.repeater_dir(),
             ws.site_dir(),
             ws.history_db_path(),
@@ -3953,7 +4060,16 @@ mod tests {
             .collect();
         assert_eq!(
             meta_names,
-            vec!["chat", "conf", "data", "plugins", "requests", "site", "stream.proxy"]
+            vec![
+                "chat",
+                "conf",
+                "data",
+                "plugins",
+                "requests",
+                "site",
+                "console.browser",
+                "stream.proxy",
+            ]
         );
         assert_eq!(fs_tree[0].children[4].children.len(), 2);
 
@@ -4008,6 +4124,7 @@ mod tests {
             vec![
                 CHAT_DIR.to_string(),
                 CONF_DIR.to_string(),
+                CONSOLE_BROWSER_FILENAME.to_string(),
                 DATA_DIR.to_string(),
                 PLUGINS_DIR.to_string(),
                 REPEATER_DIR.to_string(),
@@ -4830,6 +4947,7 @@ default = 40
             vec![
                 ws.chat_dir(),
                 ws.stream_proxy_path(),
+                ws.console_browser_path(),
                 ws.repeater_dir(),
                 ws.site_dir(),
                 ws.history_db_path(),

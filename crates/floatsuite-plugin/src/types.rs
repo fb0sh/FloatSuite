@@ -1697,6 +1697,8 @@ pub enum PluginUiNode {
     Scroll {
         #[serde(default)]
         height: Option<f32>,
+        #[serde(default, rename = "maxHeight", alias = "max_height")]
+        max_height: Option<f32>,
         #[serde(default)]
         children: Vec<PluginUiNode>,
     },
@@ -2628,6 +2630,8 @@ impl<'de> Deserialize<'de> for PluginUiNode {
             Scroll {
                 #[serde(default)]
                 height: Option<f32>,
+                #[serde(default, rename = "maxHeight", alias = "max_height")]
+                max_height: Option<f32>,
                 #[serde(default)]
                 children: Vec<PluginUiNode>,
             },
@@ -3512,7 +3516,15 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 items,
                 state_key: state_key.filter(|s| !s.trim().is_empty()),
             },
-            RawNode::Scroll { height, children } => Self::Scroll { height, children },
+            RawNode::Scroll {
+                height,
+                max_height,
+                children,
+            } => Self::Scroll {
+                height,
+                max_height,
+                children,
+            },
             RawNode::Container {
                 id,
                 direction,

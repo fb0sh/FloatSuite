@@ -1,6 +1,7 @@
 //! Workbench shell, Winc-style floating cards, tab bar, shortcut welcome launcher, and status bar.
 
 pub mod ai_sidebar;
+pub mod browser_console;
 pub mod file_editor;
 pub mod find_bar;
 pub mod fuzzer;
@@ -1411,6 +1412,7 @@ fn show_tab_bar(
                             let tab_icon = match kind {
                                 TabKind::History => IconName::History,
                                 TabKind::Proxy => IconName::Zap,
+                                TabKind::BrowserConsole => IconName::FileCode,
                                 TabKind::Plugins => IconName::Plug,
                                 TabKind::Settings => IconName::Settings,
                                 TabKind::ReleaseNotes => IconName::FileText,
@@ -1440,6 +1442,10 @@ fn show_tab_bar(
                             };
                             let label_text = if matches!(kind, TabKind::Proxy) && queue_len > 0 {
                                 format!("{title} •{queue_len}")
+                            } else if matches!(kind, TabKind::BrowserConsole)
+                                && app.browser_console.connected
+                            {
+                                format!("{title} ●")
                             } else if let TabKind::AiChat(cid) = kind
                                 && app.is_ai_chat_tab_busy(cid)
                             {
@@ -2306,6 +2312,9 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         }
         TabKind::Proxy => {
             proxy::show_proxy_view(app, ui);
+        }
+        TabKind::BrowserConsole => {
+            browser_console::show_browser_console_view(app, ui);
         }
         TabKind::Plugins => {
             plugins::show_plugins_view(app, ui);

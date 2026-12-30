@@ -36,6 +36,8 @@ enum QueueRowAction {
     DontInterceptExt(u64),
     ToggleMethod(u64),
     SendToRepeater(u64),
+    ReplayViaBrowserConsole(u64),
+    SendToBrowserConsole(u64),
     ForwardToDownstream(u64, Option<String>),
     SendToAi(u64),
     AiAction {
@@ -359,6 +361,20 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                 .clicked()
                             {
                                 row_action = Some(QueueRowAction::SendToRepeater(sel_id));
+                            }
+                            if ui
+                                .menu_item("经 Browser Console 重放")
+                                .icon(IconName::FileCode)
+                                .clicked()
+                            {
+                                row_action = Some(QueueRowAction::ReplayViaBrowserConsole(sel_id));
+                            }
+                            if ui
+                                .menu_item("发送到 console.browser")
+                                .icon(IconName::Globe)
+                                .clicked()
+                            {
+                                row_action = Some(QueueRowAction::SendToBrowserConsole(sel_id));
                             }
                             if ui
                                 .menu_item("复制 URL")
@@ -921,6 +937,12 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             QueueRowAction::DontInterceptExt(id) => app.dont_intercept_extension(id),
             QueueRowAction::ToggleMethod(id) => app.toggle_intercept_request_method(id),
             QueueRowAction::SendToRepeater(id) => app.send_intercept_id_to_repeater(id),
+            QueueRowAction::ReplayViaBrowserConsole(id) => {
+                app.replay_intercept_via_browser_console(id);
+            }
+            QueueRowAction::SendToBrowserConsole(id) => {
+                app.send_intercept_to_browser_console(id);
+            }
             QueueRowAction::ForwardToDownstream(id, ds) => {
                 app.forward_proxy_item_to_downstream(id, ds.as_deref());
             }
@@ -2496,6 +2518,20 @@ fn render_proxy_item_menu_items(
     ui.menu_separator();
     if ui.menu_item("保存为 Request").icon(IconName::Send).clicked() {
         *row_action = Some(QueueRowAction::SendToRepeater(req_id));
+    }
+    if ui
+        .menu_item("经 Browser Console 重放")
+        .icon(IconName::FileCode)
+        .clicked()
+    {
+        *row_action = Some(QueueRowAction::ReplayViaBrowserConsole(req_id));
+    }
+    if ui
+        .menu_item("发送到 console.browser")
+        .icon(IconName::Globe)
+        .clicked()
+    {
+        *row_action = Some(QueueRowAction::SendToBrowserConsole(req_id));
     }
     if let Some(ds) = show_downstream_forward_menu(ui, meta.downstreams) {
         *row_action = Some(QueueRowAction::ForwardToDownstream(req_id, ds));

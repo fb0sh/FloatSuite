@@ -2,9 +2,9 @@
 
 # FloatSuite AI 助手工具与插件开发闭环指南
 
-## 1. 工作区内置工具（11 个）
+## 1. 工作区内置工具（14 个）
 
-所有工具均受工作区沙箱保护，严禁逃逸工作区或覆写 `history.flow` / `stream.proxy` / `chat/` / `config/`：
+所有工具均受工作区沙箱保护，严禁逃逸工作区或覆写 `history.flow` / `stream.proxy` / `console.browser` / `chat/` / `config/`：
 
 1. **`get_active_context()`**：获取当前打开的标签页/文件/插件路径、报错摘要及选中流量。用户提到「当前插件 / 这个脚本 / 这个文件」时，**先调用此工具定位路径，不要向用户索要源码**。
 2. **`list_files(path?, max_depth?)`**：列出工作区目录、`~/.floatsuite/plugins`、`~/.floatsuite/docs` 或 `~/.floatsuite/agents/skills` 下的文件树。
@@ -16,7 +16,10 @@
 8. **`get_plugin_diagnostics(plugin?)`**：读取工作台已加载插件的实时状态、命中次数、编译/渲染错误及最近 `floatsuite.log` 日志。
 9. **`notify_user(message, title?, tone?)`**：向工作台右下角通知中心发送一条提示/进展/告警消息（所有权限模式下均可用）；用户点击该通知卡片后会直接跳回发起此通知的 AI 对话标签页。
 10. **`browser_fetch(url, format?, wait?, wait_selector?, eval?, trace_network?, use_proxy?, timeout_ms?)`**：使用按需安装的 Moli 无头浏览器动态渲染 SPA/JS 页面，输出 Markdown / `semantic_tree_text` / HTML / 含网络追踪的 JSON（未安装 Moli 时提示去设置页一键下载）。
-11. **`browser_open(url?, browser?, use_proxy?)`**：复用用户本机已安装的 Chrome / Edge / Brave / Chromium，以独立临时 Profile 拉起有界面浏览器窗口并自动挂载 FloatSuite 代理。
+11. **`browser_open(url?, browser?, use_proxy?)`**：复用用户本机已安装的 Chrome / Edge / Brave / Chromium，以独立临时 Profile 拉起有界面浏览器窗口，自动挂载 FloatSuite 代理并开启本机回环 CDP 附着到 `console.browser`。
+12. **`browser_console_targets(cdp_url?)`**：列出 `console.browser` 当前所连真实浏览器（可见 Chrome/Edge 或无头 Moli）中已打开的全部页面标签页（`id` / `title` / `url` / `isActive`）。
+13. **`browser_console_eval(code, target_id?, cdp_url?, await_promise?, timeout_ms?)`**：像 Chrome DevTools Console 一样在真实页面上下文中执行任意 JavaScript（支持顶层 `await`、调用页面签名函数、读取运行时状态或发送复用登录态的 `fetch`），结果实时同步到 `console.browser`。
+14. **`browser_console_navigate(url, target_id?, new_tab?, cdp_url?, timeout_ms?)`**：控制已连接的浏览器标签页导航到目标 URL（或 `new_tab: true` 新建标签页），结果实时同步到 `console.browser`。
 
 ---
 

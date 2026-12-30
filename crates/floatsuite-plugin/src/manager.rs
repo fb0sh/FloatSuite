@@ -291,6 +291,27 @@ impl PluginManager {
             });
     }
 
+    /// Mirrors an AI Agent or plugin Browser Console action into the workbench `console.browser` stream.
+    pub fn emit_browser_console_log(
+        &self,
+        source_label: String,
+        target_title: String,
+        code: String,
+        result_text: String,
+        ok: bool,
+        elapsed_ms: u64,
+    ) {
+        self.state_store
+            .emit_host_event(PluginHostEvent::BrowserConsoleLog {
+                source_label,
+                target_title,
+                code,
+                result_text,
+                ok,
+                elapsed_ms,
+            });
+    }
+
     /// Updates live plugin worker-pool thread counts, task concurrency caps, hook timeouts,
     /// batch concurrency, and QuickJS VM memory ceiling without requiring a restart.
     pub fn apply_runtime_config(&self, config: floatsuite_core::workspace::PluginRuntimeConfig) {

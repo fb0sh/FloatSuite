@@ -9,10 +9,15 @@
 //! - In `DryRun` mode (`check_plugin`), real subprocesses are never spawned; queued `test_browser`
 //!   mocks (`PluginStateStore::pop_dry_run_browser_mock`) are consumed deterministically.
 
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use floatsuite_core::browser::{
     BrowserKind, MoliFetchRequest, MoliFetchResult, normalize_proxy_url_for_browser, run_moli_fetch,
+};
+use floatsuite_core::browser_cdp::{
+    CdpHttpFetchSpec, ManagedMoliServer, cdp_create_target, cdp_eval_js, cdp_fetch_in_page,
+    cdp_list_targets, cdp_navigate, cdp_send_raw_command,
 };
 use floatsuite_core::proxy_rules::UpstreamProxyKind;
 use rquickjs::function::Opt;
@@ -71,9 +76,596 @@ fn build_status_json(state: &PluginStateStore) -> JsonValue {
         "moliPath": moli.map(|b| b.path.display().to_string()),
         "moliVersion": moli.and_then(|b| b.version.clone()),
         "preferredBrowser": cfg.preferred_browser,
+        "consoleConnected": cfg.active_cdp_url.is_some(),
+        "activeCdpUrl": cfg.active_cdp_url,
+        "activeTargetId": cfg.active_cdp_target_id,
+        "activeTargetTitle": (!cfg.active_cdp_target_title.is_empty()).then_some(cfg.active_cdp_target_title),
         "guiBrowsers": gui_browsers,
         "all": all,
     })
+}
+
+fn block_on_cdp_val<F, T>(fut: F) -> std::result::Result<T, String>
+where
+    F: std::future::Future<Output = T>,
+{
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        return Ok(handle.block_on(fut));
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("初始化 CDP 异步运行时失败: {e}"))?;
+    Ok(rt.block_on(fut))
+}
+
+fn block_on_cdp<F, T>(fut: F) -> std::result::Result<T, String>
+where
+    F: std::future::Future<Output = std::result::Result<T, String>>,
+{
+    block_on_cdp_val(fut)?
+}
+
+struct PluginCdpSessionInner {
+    cdp_http_url: String,
+    target_id: Option<String>,
+    ws_url: Option<String>,
+    target_title: String,
+    managed_moli: Option<ManagedMoliServer>,
+    closed: bool,
+    dry_run: bool,
+    dry_run_url: String,
+    mirror_to_console: bool,
+}
+
+impl PluginCdpSessionInner {
+    fn resolve_ws_url(&mut self) -> std::result::Result<(String, String), String> {
+        if self.closed {
+            return Err("floatsuite.browser.session 已关闭".to_owned());
+        }
+        if let Some(ws) = self.ws_url.clone() {
+            return Ok((ws, self.target_title.clone()));
+        }
+        let targets = block_on_cdp(cdp_list_targets(&self.cdp_http_url, Duration::from_secs(4)))?;
+        let chosen = if let Some(tid) = self.target_id.as_deref() {
+            targets.into_iter().find(|t| t.id == tid)
+        } else {
+            targets.into_iter().next()
+        };
+        let target = match chosen {
+            Some(t) => t,
+            None => block_on_cdp(cdp_create_target(
+                &self.cdp_http_url,
+                "about:blank",
+                Duration::from_secs(5),
+            ))?,
+        };
+        if target.ws_debugger_url.trim().is_empty() {
+            return Err("浏览器标签页缺少 webSocketDebuggerUrl".to_owned());
+        }
+        let ws = target.ws_debugger_url.clone();
+        let title = if !target.title.is_empty() {
+            target.title.clone()
+        } else {
+            target.url.clone()
+        };
+        self.target_id = Some(target.id);
+        self.ws_url = Some(ws.clone());
+        self.target_title = title.clone();
+        Ok((ws, title))
+    }
+}
+
+fn build_plugin_session_object<'js>(
+    ctx: &Ctx<'js>,
+    inv: ActiveInvocationContext,
+    st: PluginStateStore,
+    inner: Arc<Mutex<PluginCdpSessionInner>>,
+) -> Result<Object<'js>> {
+    let sess_obj = Object::new(ctx.clone())?;
+
+    // session.targets()
+    {
+        let inner = Arc::clone(&inner);
+        let inv = inv.clone();
+        sess_obj.set(
+            "targets",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Value<'js>> {
+                inv.ensure_not_render("browser.session.targets")
+                    .map_err(|e| throw_err(&ctx, e))?;
+                let (dry_run, dry_url, cdp_url, cur_id) = {
+                    let g = inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.closed {
+                        return Err(throw_err(&ctx, "browser.session 已关闭"));
+                    }
+                    (
+                        g.dry_run,
+                        g.dry_run_url.clone(),
+                        g.cdp_http_url.clone(),
+                        g.target_id.clone(),
+                    )
+                };
+                let arr: Vec<JsonValue> = if dry_run {
+                    vec![json!({
+                        "id": cur_id.unwrap_or_else(|| "dry-run-tab-1".to_owned()),
+                        "title": "DryRun Page",
+                        "url": dry_url,
+                        "isActive": true,
+                    })]
+                } else {
+                    let list = block_on_cdp(cdp_list_targets(&cdp_url, Duration::from_secs(4)))
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    list.into_iter()
+                        .map(|t| {
+                            let is_active = cur_id.as_deref() == Some(t.id.as_str());
+                            json!({
+                                "id": t.id,
+                                "title": t.title,
+                                "url": t.url,
+                                "isActive": is_active,
+                            })
+                        })
+                        .collect()
+                };
+                let text = serde_json::to_string(&arr)
+                    .map_err(|e| throw_err(&ctx, e.to_string()))?;
+                ctx.json_parse(text)
+            })?,
+        )?;
+    }
+
+    // session.useTarget(targetId)
+    {
+        let inner = Arc::clone(&inner);
+        let inv = inv.clone();
+        sess_obj.set(
+            "useTarget",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, target_id: String| -> Result<bool> {
+                    inv.ensure_not_render("browser.session.useTarget")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.closed {
+                        return Err(throw_err(&ctx, "browser.session 已关闭"));
+                    }
+                    if g.dry_run {
+                        g.target_id = Some(target_id);
+                        return Ok(true);
+                    }
+                    let list = block_on_cdp(cdp_list_targets(
+                        &g.cdp_http_url,
+                        Duration::from_secs(4),
+                    ))
+                    .map_err(|e| throw_err(&ctx, e))?;
+                    if let Some(found) = list.into_iter().find(|t| t.id == target_id) {
+                        g.target_id = Some(found.id);
+                        g.ws_url = (!found.ws_debugger_url.trim().is_empty())
+                            .then_some(found.ws_debugger_url);
+                        g.target_title = if !found.title.is_empty() {
+                            found.title
+                        } else {
+                            found.url
+                        };
+                        Ok(true)
+                    } else {
+                        Ok(false)
+                    }
+                },
+            )?,
+        )?;
+    }
+
+    // session.newTab(url?)
+    {
+        let inner = Arc::clone(&inner);
+        let inv = inv.clone();
+        sess_obj.set(
+            "newTab",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, url_opt: Opt<String>| -> Result<Value<'js>> {
+                    inv.ensure_not_render("browser.session.newTab")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.closed {
+                        return Err(throw_err(&ctx, "browser.session 已关闭"));
+                    }
+                    let url = url_opt.0.filter(|s| !s.trim().is_empty());
+                    let out = if g.dry_run {
+                        let u = url.unwrap_or_else(|| "about:blank".to_owned());
+                        g.dry_run_url = u.clone();
+                        g.target_id = Some("dry-run-tab-new".to_owned());
+                        json!({ "id": "dry-run-tab-new", "title": "DryRun Page", "url": u })
+                    } else {
+                        let created = block_on_cdp(cdp_create_target(
+                            &g.cdp_http_url,
+                            url.as_deref().unwrap_or("about:blank"),
+                            Duration::from_secs(6),
+                        ))
+                        .map_err(|e| throw_err(&ctx, e))?;
+                        g.target_id = Some(created.id.clone());
+                        g.ws_url = (!created.ws_debugger_url.trim().is_empty())
+                            .then_some(created.ws_debugger_url.clone());
+                        g.target_title = if !created.title.is_empty() {
+                            created.title.clone()
+                        } else {
+                            created.url.clone()
+                        };
+                        json!({
+                            "id": created.id,
+                            "title": created.title,
+                            "url": created.url,
+                        })
+                    };
+                    let text = serde_json::to_string(&out)
+                        .map_err(|e| throw_err(&ctx, e.to_string()))?;
+                    ctx.json_parse(text)
+                },
+            )?,
+        )?;
+    }
+
+    // session.goto(url, opts?)
+    {
+        let inner = Arc::clone(&inner);
+        let inv = inv.clone();
+        let st = st.clone();
+        sess_obj.set(
+            "goto",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      url: String,
+                      opts_val: Opt<Value<'js>>|
+                      -> Result<Value<'js>> {
+                    inv.ensure_not_render("browser.session.goto")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let mut timeout_ms = 15_000u64;
+                    if let Some(v) = opts_val.0
+                        && v.is_object()
+                        && let Ok(ms) = v.into_object().expect("obj").get::<_, u64>("timeoutMs")
+                    {
+                        timeout_ms = ms.clamp(1_000, 120_000);
+                    }
+                    let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.closed {
+                        return Err(throw_err(&ctx, "browser.session 已关闭"));
+                    }
+                    let out = if g.dry_run {
+                        g.dry_run_url = url.clone();
+                        json!({ "ok": true, "url": url })
+                    } else {
+                        let (ws, title) = g.resolve_ws_url().map_err(|e| throw_err(&ctx, e))?;
+                        let mirror = g.mirror_to_console;
+                        drop(g);
+                        let nav = block_on_cdp_val(cdp_navigate(
+                            &ws,
+                            &url,
+                            Duration::from_millis(timeout_ms),
+                        ))
+                        .map_err(|e| throw_err(&ctx, e))?;
+                        if !nav.ok {
+                            return Err(throw_err(
+                                &ctx,
+                                nav.error.unwrap_or_else(|| "页面导航失败".to_owned()),
+                            ));
+                        }
+                        if mirror {
+                            let pid = inv.get();
+                            st.emit_host_event(PluginHostEvent::BrowserConsoleLog {
+                                source_label: format!("插件 · {pid}"),
+                                target_title: title,
+                                code: format!("session.goto({url})"),
+                                result_text: format!("已跳转 → {}", nav.url),
+                                ok: true,
+                                elapsed_ms: nav.elapsed_ms,
+                            });
+                        }
+                        json!({ "ok": true, "url": nav.url, "title": nav.title })
+                    };
+                    let text = serde_json::to_string(&out)
+                        .map_err(|e| throw_err(&ctx, e.to_string()))?;
+                    ctx.json_parse(text)
+                },
+            )?,
+        )?;
+    }
+
+    // session.eval(js, opts?)
+    {
+        let inner = Arc::clone(&inner);
+        let inv = inv.clone();
+        let st = st.clone();
+        sess_obj.set(
+            "eval",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      code: String,
+                      opts_val: Opt<Value<'js>>|
+                      -> Result<Value<'js>> {
+                    inv.ensure_not_render("browser.session.eval")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let mut await_promise = true;
+                    let mut timeout_ms = 20_000u64;
+                    if let Some(v) = opts_val.0
+                        && v.is_object()
+                    {
+                        let obj = v.into_object().expect("obj");
+                        if let Ok(ap) = obj.get::<_, bool>("awaitPromise") {
+                            await_promise = ap;
+                        }
+                        if let Ok(ms) = obj.get::<_, u64>("timeoutMs") {
+                            timeout_ms = ms.clamp(1_000, 120_000);
+                        }
+                    }
+                    let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.closed {
+                        return Err(throw_err(&ctx, "browser.session 已关闭"));
+                    }
+                    let out = if g.dry_run {
+                        json!({
+                            "ok": true,
+                            "value": "dry-run",
+                            "valueType": "string",
+                            "exception": null,
+                            "consoleLogs": [],
+                            "dialogs": [],
+                            "elapsedMs": 1,
+                        })
+                    } else {
+                        let (ws, title) = g.resolve_ws_url().map_err(|e| throw_err(&ctx, e))?;
+                        let mirror = g.mirror_to_console;
+                        drop(g);
+                        let res = block_on_cdp_val(cdp_eval_js(
+                            &ws,
+                            &code,
+                            await_promise,
+                            Duration::from_millis(timeout_ms),
+                        ))
+                        .map_err(|e| throw_err(&ctx, e))?;
+                        let ok = res.ok && res.exception.is_none();
+                        if mirror {
+                            let pid = inv.get();
+                            st.emit_host_event(PluginHostEvent::BrowserConsoleLog {
+                                source_label: format!("插件 · {pid}"),
+                                target_title: title,
+                                code,
+                                result_text: res
+                                    .exception
+                                    .clone()
+                                    .unwrap_or_else(|| res.value_text.clone()),
+                                ok,
+                                elapsed_ms: res.elapsed_ms,
+                            });
+                        }
+                        let console_logs: Vec<String> = res
+                            .console_logs
+                            .iter()
+                            .map(|c| format!("[{}] {}", c.level, c.text))
+                            .collect();
+                        let dialogs: Vec<String> = res
+                            .dialogs
+                            .iter()
+                            .map(|d| format!("[{}] {}", d.dialog_type, d.message))
+                            .collect();
+                        json!({
+                            "ok": ok,
+                            "value": res.value_text,
+                            "valueJson": res.value_json,
+                            "valueType": res.value_type,
+                            "exception": res.exception,
+                            "consoleLogs": console_logs,
+                            "dialogs": dialogs,
+                            "elapsedMs": res.elapsed_ms,
+                        })
+                    };
+                    let text = serde_json::to_string(&out)
+                        .map_err(|e| throw_err(&ctx, e.to_string()))?;
+                    ctx.json_parse(text)
+                },
+            )?,
+        )?;
+    }
+
+    // session.fetch(url, opts?)
+    {
+        let inner = Arc::clone(&inner);
+        let inv = inv.clone();
+        let st = st.clone();
+        sess_obj.set(
+            "fetch",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      url: String,
+                      opts_val: Opt<Value<'js>>|
+                      -> Result<Value<'js>> {
+                    inv.ensure_not_render("browser.session.fetch")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let mut method = "GET".to_owned();
+                    let mut headers: Vec<(String, String)> = Vec::new();
+                    let mut body: Option<String> = None;
+                    let mut pre_script: Option<String> = None;
+                    let mut timeout_ms = 25_000u64;
+                    if let Some(v) = opts_val.0
+                        && v.is_object()
+                    {
+                        let obj = v.into_object().expect("obj");
+                        if let Ok(m) = obj.get::<_, String>("method")
+                            && !m.trim().is_empty()
+                        {
+                            method = m.trim().to_ascii_uppercase();
+                        }
+                        if let Ok(b) = obj.get::<_, String>("body") {
+                            body = Some(b);
+                        }
+                        if let Ok(p) = obj.get::<_, String>("preScript")
+                            && !p.trim().is_empty()
+                        {
+                            pre_script = Some(p);
+                        }
+                        if let Ok(ms) = obj.get::<_, u64>("timeoutMs") {
+                            timeout_ms = ms.clamp(1_000, 120_000);
+                        }
+                        if let Ok(hval) = obj.get::<_, Value<'js>>("headers")
+                            && hval.is_object()
+                        {
+                            let hobj = hval.into_object().expect("obj");
+                            for key in hobj.keys::<String>().flatten() {
+                                if let Ok(val) = hobj.get::<_, String>(&key) {
+                                    headers.push((key, val));
+                                }
+                            }
+                        }
+                    }
+                    let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.closed {
+                        return Err(throw_err(&ctx, "browser.session 已关闭"));
+                    }
+                    let out = if g.dry_run {
+                        let mock = st.pop_dry_run_browser_mock(&url);
+                        match mock {
+                            Some(m) => json!({
+                                "status": m.status.unwrap_or(200),
+                                "statusText": "OK",
+                                "headers": {},
+                                "body": m.content.or(m.html).unwrap_or_default(),
+                                "elapsedMs": 1,
+                            }),
+                            None => json!({
+                                "status": 200,
+                                "statusText": "OK",
+                                "headers": {},
+                                "body": "",
+                                "elapsedMs": 1,
+                            }),
+                        }
+                    } else {
+                        let (ws, title) = g.resolve_ws_url().map_err(|e| throw_err(&ctx, e))?;
+                        let mirror = g.mirror_to_console;
+                        drop(g);
+                        let req = CdpHttpFetchSpec {
+                            method: method.clone(),
+                            url: url.clone(),
+                            headers,
+                            body,
+                            body_base64: None,
+                        };
+                        let res = block_on_cdp_val(cdp_fetch_in_page(
+                            &ws,
+                            &req,
+                            pre_script.as_deref(),
+                            Duration::from_millis(timeout_ms),
+                        ))
+                        .map_err(|e| throw_err(&ctx, e))?;
+                        if !res.ok {
+                            return Err(throw_err(
+                                &ctx,
+                                res.error.unwrap_or_else(|| "浏览器 fetch 失败".to_owned()),
+                            ));
+                        }
+                        if mirror {
+                            let pid = inv.get();
+                            st.emit_host_event(PluginHostEvent::BrowserConsoleLog {
+                                source_label: format!("插件 · {pid}"),
+                                target_title: title,
+                                code: format!("session.fetch({method} {url})"),
+                                result_text: format!(
+                                    "HTTP {} {} ({} B, {} ms)",
+                                    res.status,
+                                    res.status_text,
+                                    res.body.len(),
+                                    res.elapsed_ms
+                                ),
+                                ok: res.status > 0 && res.status < 500,
+                                elapsed_ms: res.elapsed_ms,
+                            });
+                        }
+                        let mut hdr_map = serde_json::Map::new();
+                        for (k, v) in res.headers {
+                            hdr_map.insert(k, JsonValue::String(v));
+                        }
+                        json!({
+                            "status": res.status,
+                            "statusText": res.status_text,
+                            "headers": JsonValue::Object(hdr_map),
+                            "body": res.body,
+                            "elapsedMs": res.elapsed_ms,
+                        })
+                    };
+                    let text = serde_json::to_string(&out)
+                        .map_err(|e| throw_err(&ctx, e.to_string()))?;
+                    ctx.json_parse(text)
+                },
+            )?,
+        )?;
+    }
+
+    // session.cdp(method, params?)
+    {
+        let inner = Arc::clone(&inner);
+        let inv = inv.clone();
+        sess_obj.set(
+            "cdp",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      method: String,
+                      params_val: Opt<Value<'js>>|
+                      -> Result<Value<'js>> {
+                    inv.ensure_not_render("browser.session.cdp")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let params = if let Some(v) = params_val.0 {
+                        let s = ctx
+                            .json_stringify(v)?
+                            .and_then(|js| js.to_string().ok())
+                            .unwrap_or_else(|| "{}".to_owned());
+                        serde_json::from_str::<JsonValue>(&s).unwrap_or_else(|_| json!({}))
+                    } else {
+                        json!({})
+                    };
+                    let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.closed {
+                        return Err(throw_err(&ctx, "browser.session 已关闭"));
+                    }
+                    let out = if g.dry_run {
+                        json!({ "dryRun": true, "method": method })
+                    } else {
+                        let (ws, _title) = g.resolve_ws_url().map_err(|e| throw_err(&ctx, e))?;
+                        drop(g);
+                        block_on_cdp(cdp_send_raw_command(
+                            &ws,
+                            &method,
+                            params,
+                            Duration::from_secs(15),
+                        ))
+                        .map_err(|e| throw_err(&ctx, e))?
+                    };
+                    let text = serde_json::to_string(&out)
+                        .map_err(|e| throw_err(&ctx, e.to_string()))?;
+                    ctx.json_parse(text)
+                },
+            )?,
+        )?;
+    }
+
+    // session.close()
+    {
+        let inner = Arc::clone(&inner);
+        sess_obj.set(
+            "close",
+            Function::new(ctx.clone(), move || -> Result<bool> {
+                let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
+                g.closed = true;
+                g.managed_moli = None;
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    Ok(sess_obj)
 }
 
 fn result_to_json(res: MoliFetchResult) -> JsonValue {
@@ -465,6 +1057,154 @@ pub(crate) fn install_browser_api<'js>(
         )?;
     }
 
+    {
+        let inv = active_plugin.clone();
+        let st = state_store.clone();
+        browser_obj.set(
+            "session",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, opts_val: Opt<Value<'js>>| -> Result<Object<'js>> {
+                    inv.ensure_not_render("floatsuite.browser.session")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let mut mode = "active".to_owned();
+                    let mut cdp_url_opt: Option<String> = None;
+                    let mut target_id_opt: Option<String> = None;
+                    let mut proxy_opt: Option<String> = None;
+                    if let Some(v) = opts_val.0
+                        && v.is_object()
+                    {
+                        let obj = v.into_object().expect("obj");
+                        if let Ok(m) = obj.get::<_, String>("mode")
+                            && !m.trim().is_empty()
+                        {
+                            mode = m.trim().to_ascii_lowercase();
+                        }
+                        if let Ok(u) = obj.get::<_, String>("cdpUrl")
+                            && !u.trim().is_empty()
+                        {
+                            cdp_url_opt = Some(u.trim().to_owned());
+                        }
+                        if let Ok(tid) = obj.get::<_, String>("targetId")
+                            && !tid.trim().is_empty()
+                        {
+                            target_id_opt = Some(tid.trim().to_owned());
+                        }
+                        if let Ok(p) = obj.get::<_, String>("proxy")
+                            && !p.trim().is_empty()
+                        {
+                            proxy_opt = Some(p.trim().to_owned());
+                        }
+                    }
+
+                    if st.is_dry_run() {
+                        let inner = Arc::new(Mutex::new(PluginCdpSessionInner {
+                            cdp_http_url: "http://127.0.0.1:0".to_owned(),
+                            target_id: target_id_opt.or_else(|| Some("dry-run-tab-1".to_owned())),
+                            ws_url: Some("ws://127.0.0.1:0/dry-run".to_owned()),
+                            target_title: "DryRun Page".to_owned(),
+                            managed_moli: None,
+                            closed: false,
+                            dry_run: true,
+                            dry_run_url: "about:blank".to_owned(),
+                            mirror_to_console: false,
+                        }));
+                        return build_plugin_session_object(&ctx, inv.clone(), st.clone(), inner);
+                    }
+
+                    let cfg = effective_browser_config(&st);
+                    let inner = match mode.as_str() {
+                        "moli" => {
+                            let Some(moli) =
+                                cfg.browsers.iter().find(|b| b.kind == BrowserKind::Moli)
+                            else {
+                                return Err(throw_err(
+                                    &ctx,
+                                    "未安装 Moli 无头引擎：请改用 mode: 'active' 复用已打开的 Chrome，或在「设置 → 工作台与快捷键 → 浏览器」按需下载 Moli",
+                                ));
+                            };
+                            let proxy_addr = match proxy_opt.as_deref() {
+                                Some("self") => st.proxy_addr(),
+                                Some("none") | None => None,
+                                Some(other) => normalize_proxy_url_for_browser(other),
+                            };
+                            let server = block_on_cdp(ManagedMoliServer::start(
+                                &moli.path,
+                                proxy_addr.as_deref(),
+                                false,
+                                Duration::from_secs(12),
+                            ))
+                            .map_err(|e| throw_err(&ctx, e))?;
+                            let url = server.http_endpoint().to_owned();
+                            PluginCdpSessionInner {
+                                cdp_http_url: url,
+                                target_id: target_id_opt,
+                                ws_url: None,
+                                target_title: "Moli Session".to_owned(),
+                                managed_moli: Some(server),
+                                closed: false,
+                                dry_run: false,
+                                dry_run_url: String::new(),
+                                mirror_to_console: false,
+                            }
+                        }
+                        "cdp" => {
+                            let cdp_url = cdp_url_opt.ok_or_else(|| {
+                                throw_err(
+                                    &ctx,
+                                    "floatsuite.browser.session({ mode: 'cdp' }) 需要 cdpUrl 参数",
+                                )
+                            })?;
+                            PluginCdpSessionInner {
+                                cdp_http_url: cdp_url,
+                                target_id: target_id_opt,
+                                ws_url: None,
+                                target_title: String::new(),
+                                managed_moli: None,
+                                closed: false,
+                                dry_run: false,
+                                dry_run_url: String::new(),
+                                mirror_to_console: false,
+                            }
+                        }
+                        _ => {
+                            let cdp_url = cdp_url_opt
+                                .or(cfg.active_cdp_url.clone())
+                                .ok_or_else(|| {
+                                    throw_err(
+                                        &ctx,
+                                        "当前工作台未连接 Browser Console：请先在 console.browser 中启动浏览器或连接 CDP，或传入 mode: 'moli' / mode: 'cdp'",
+                                    )
+                                })?;
+                            let ws_url = if target_id_opt.is_none() {
+                                cfg.active_cdp_ws_url.clone()
+                            } else {
+                                None
+                            };
+                            PluginCdpSessionInner {
+                                cdp_http_url: cdp_url,
+                                target_id: target_id_opt.or(cfg.active_cdp_target_id.clone()),
+                                ws_url,
+                                target_title: cfg.active_cdp_target_title.clone(),
+                                managed_moli: None,
+                                closed: false,
+                                dry_run: false,
+                                dry_run_url: String::new(),
+                                mirror_to_console: true,
+                            }
+                        }
+                    };
+                    build_plugin_session_object(
+                        &ctx,
+                        inv.clone(),
+                        st.clone(),
+                        Arc::new(Mutex::new(inner)),
+                    )
+                },
+            )?,
+        )?;
+    }
+
     api_obj.set("browser", browser_obj)?;
     Ok(())
 }
@@ -521,6 +1261,7 @@ mod tests {
                 managed: false,
             }],
             preferred_browser: "chrome".to_owned(),
+            ..Default::default()
         });
 
         let status_str: String = run_js_with_state(
@@ -570,5 +1311,62 @@ mod tests {
             fetched["network"]["requests"][0]["url"],
             "https://spa.test/api/me"
         );
+    }
+
+    #[test]
+    fn browser_session_exposes_cdp_status_and_runs_cleanly_in_dry_run_mode() {
+        let state = PluginStateStore::new();
+        state.set_browser_config(PluginBrowserHostConfig {
+            browsers: Vec::new(),
+            preferred_browser: String::new(),
+            active_cdp_url: Some("http://127.0.0.1:49152".to_owned()),
+            active_cdp_target_id: Some("tab-1".to_owned()),
+            active_cdp_ws_url: Some("ws://127.0.0.1:49152/devtools/page/tab-1".to_owned()),
+            active_cdp_target_title: "Admin Portal".to_owned(),
+        });
+
+        let status_str: String = run_js_with_state(
+            state.clone(),
+            HookKind::Render,
+            5_000,
+            r#"JSON.stringify(floatsuite.browser.status())"#,
+        )
+        .expect("status in render()");
+        let status: JsonValue = serde_json::from_str(&status_str).unwrap();
+        assert_eq!(status["consoleConnected"], true);
+        assert_eq!(status["activeCdpUrl"], "http://127.0.0.1:49152");
+        assert_eq!(status["activeTargetTitle"], "Admin Portal");
+
+        state.set_mode(PluginHostMode::DryRun);
+        state.set_dry_run_browser_mocks(vec![DryRunBrowserMock {
+            url_pattern: Some("/api/profile".to_owned()),
+            status: Some(200),
+            content: Some("{\"user\":\"admin\"}".to_owned()),
+            ..Default::default()
+        }]);
+        let sess_str: String = run_js_with_state(
+            state,
+            HookKind::Task,
+            5_000,
+            r#"
+                const s = floatsuite.browser.session({ mode: "active" });
+                const t = s.targets();
+                const nav = s.goto("https://app.test/dashboard");
+                const ev = s.eval("document.title");
+                const f = s.fetch("https://app.test/api/profile", { method: "GET" });
+                const raw = s.cdp("Network.getCookies", {});
+                const closed = s.close();
+                JSON.stringify({ t, nav, ev, f, raw, closed });
+            "#,
+        )
+        .expect("dry-run browser.session()");
+        let out: JsonValue = serde_json::from_str(&sess_str).unwrap();
+        assert_eq!(out["t"][0]["isActive"], true);
+        assert_eq!(out["nav"]["ok"], true);
+        assert_eq!(out["ev"]["ok"], true);
+        assert_eq!(out["f"]["status"], 200);
+        assert!(out["f"]["body"].as_str().unwrap().contains("admin"));
+        assert_eq!(out["raw"]["dryRun"], true);
+        assert_eq!(out["closed"], true);
     }
 }

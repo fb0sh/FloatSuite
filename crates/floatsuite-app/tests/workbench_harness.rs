@@ -2974,7 +2974,7 @@ fn tab_bar_winc_style_hides_inactive_close_reveals_active_tab_and_overflow_menu(
         .expect("write markdown file");
     }
     let mut h = Harness::with(
-        Setup::new().size(1280, 800),
+        Setup::new().size(1280, 900),
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
 
@@ -5200,7 +5200,7 @@ fn ai_sessions_persist_auto_resume_and_agent_tools_read_edit_write_hot_reload() 
     // Verify wire requests included `tools` and the `tool` role outputs from read_file & edit_file
     let cap = captured.lock().expect("lock");
     assert_eq!(cap.len(), 4);
-    assert!(cap[0]["tools"].as_array().is_some_and(|t| t.len() == 11));
+    assert!(cap[0]["tools"].as_array().is_some_and(|t| t.len() == 14));
     assert!(
         cap[1]["messages"]
             .as_array()
@@ -6533,7 +6533,7 @@ label = "最大重试次数"
     .expect("write probe.toml");
 
     let mut h = Harness::with(
-        Setup::new().size(1280, 900),
+        Setup::new().size(1280, 800),
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
 
@@ -7691,27 +7691,30 @@ fn sidebar_pins_default_items_toggles_custom_pin_and_responsive_split_with_ai_pa
     );
     h.frame();
 
-    // 1) Default sidebar pins (`chat`, `stream.proxy`, `repeater`, `site`, `history.flow`)
+    // 1) Default sidebar pins (`chat`, `stream.proxy`, `console.browser`, `requests`, `site`, `history.flow`)
     //    render via `ui.tree` above `.floatsuite` in that exact order.
     let fs_y = h.get(Role::TreeItem, ".floatsuite").center().1;
     let chat_pts = tree_item_centers(&h, "chat");
     let stream_pts = tree_item_centers(&h, "stream.proxy");
+    let console_pts = tree_item_centers(&h, "console.browser");
     let repeater_pts = tree_item_centers(&h, "requests");
     let site_pts = tree_item_centers(&h, "site");
     let hist_pts = tree_item_centers(&h, "history.flow");
     assert_eq!(chat_pts.len(), 2, "chat should appear in both pinned and .floatsuite trees");
     assert_eq!(stream_pts.len(), 2, "stream.proxy should appear in both pinned and .floatsuite trees");
+    assert_eq!(console_pts.len(), 2, "console.browser should appear in both pinned and .floatsuite trees");
     assert_eq!(repeater_pts.len(), 2, "repeater should appear in both pinned and .floatsuite trees");
     assert_eq!(site_pts.len(), 2, "site should appear in both pinned and .floatsuite trees");
     assert_eq!(hist_pts.len(), 2, "history.flow should appear in both pinned and .floatsuite trees");
     assert!(tree_item_centers(&h, "data.db").is_empty(), "data.db must no longer exist");
     assert!(
         chat_pts[0].1 < stream_pts[0].1
-            && stream_pts[0].1 < repeater_pts[0].1
+            && stream_pts[0].1 < console_pts[0].1
+            && console_pts[0].1 < repeater_pts[0].1
             && repeater_pts[0].1 < site_pts[0].1
             && site_pts[0].1 < hist_pts[0].1
             && hist_pts[0].1 < fs_y,
-        "default pinned order must be chat -> stream.proxy -> repeater -> site -> history.flow above .floatsuite"
+        "default pinned order must be chat -> stream.proxy -> console.browser -> requests -> site -> history.flow above .floatsuite"
     );
 
     // Clicking pinned stream.proxy opens the Proxy tab directly.
@@ -7943,11 +7946,18 @@ fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
             .rect()
     };
 
-    // Default order: [chat, stream.proxy, repeater, site, history.flow]; pin `notes.md` to test
+    // Default order: [chat, stream.proxy, console.browser, requests, site, history.flow]; pin `notes.md` to test
     // drag & context-menu reordering.
     assert_eq!(
         pinned_names(&h.app),
-        vec!["chat", "stream.proxy", "requests", "site", "history.flow"]
+        vec![
+            "chat",
+            "stream.proxy",
+            "console.browser",
+            "requests",
+            "site",
+            "history.flow",
+        ]
     );
     fs::write(dir.path().join("notes.md"), "# notes").expect("write notes.md");
     h.app.refresh_file_tree();
@@ -7961,6 +7971,7 @@ fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
         vec![
             "chat",
             "stream.proxy",
+            "console.browser",
             "requests",
             "site",
             "history.flow",
@@ -7985,6 +7996,7 @@ fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
             "notes.md",
             "chat",
             "stream.proxy",
+            "console.browser",
             "requests",
             "site",
             "history.flow"
@@ -8010,6 +8022,7 @@ fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
         vec![
             "chat",
             "stream.proxy",
+            "console.browser",
             "requests",
             "site",
             "history.flow",
@@ -8031,6 +8044,7 @@ fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
         vec![
             "stream.proxy",
             "chat",
+            "console.browser",
             "requests",
             "site",
             "history.flow",
@@ -8060,6 +8074,7 @@ fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
         vec![
             "stream.proxy",
             "chat",
+            "console.browser",
             "requests",
             "site",
             "history.flow",
@@ -8653,7 +8668,7 @@ fn sidebar_pinned_and_global_sections_push_dividers_past_legacy_fixed_caps() {
     }
 
     let mut h = Harness::with(
-        Setup::new().size(1280, 900),
+        Setup::new().size(1280, 840),
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
     // 1) Pin & expand `big-pinned` (14 children -> ~450pt total). The pinned section must grow
@@ -12925,6 +12940,227 @@ fn proxy_browser_picker_and_settings_moli_manager_render_and_select_preferred_br
     h.frame();
     assert_eq!(h.app.global_dir.config.browser.preferred_browser, "edge");
 }
+
+#[test]
+fn console_browser_file_opens_interactive_tab_and_repeater_fuzzer_expose_browser_transport() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let req_path = dir.path().join("probe.http");
+    fs::write(
+        &req_path,
+        "### target: https://app.example.com:443\nGET /api/me HTTP/1.1\nHost: app.example.com\n\n",
+    )
+    .expect("write probe.http");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 820),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.frame();
+
+    // 1) `.floatsuite/console.browser` is auto-created and clicking it opens `console.browser`.
+    assert!(dir.path().join(".floatsuite/console.browser").is_file());
+    click_first_tree_item(&mut h, "console.browser");
+    h.frame();
+    assert!(h.find(Role::Button, "console.browser").is_some());
+    assert!(h.find(Role::Button, "启动或切换浏览器引擎").is_some());
+    assert!(h.find(Role::Button, "连接到 CDP 端点").is_some());
+    assert!(h.find(Role::Button, "前置签名脚本").is_some());
+    assert!(h.find(Role::Button, "Cookie").is_some());
+
+    // 2) Toggling `前置签名脚本` reveals the workspace signing hook editor.
+    h.click(Role::Button, "前置签名脚本");
+    h.frame();
+    assert!(h.app.browser_console.pre_request_expanded);
+    assert!(h.find(Role::Button, "保存到 console.browser").is_some());
+
+    // 3) Clicking a snippet chip while disconnected fills the JS input cleanly.
+    h.click(Role::Button, "Cookie");
+    h.frame();
+    assert_eq!(h.app.browser_console.js_input, "document.cookie");
+
+    // 4) Repeater tab exposes the Browser Console transport switcher and switches mode cleanly.
+    h.app.open_repeater_file(req_path);
+    h.frame();
+    assert!(h.find(Role::Button, "切换 Repeater 发包通道").is_some());
+    h.click(Role::Button, "切换 Repeater 发包通道");
+    h.frame();
+    h.click(
+        Role::MenuItem,
+        "经 Browser Console（复用页面 Cookie / JS 签名）",
+    );
+    h.frame();
+    let rep_id = h
+        .app
+        .tabs
+        .iter()
+        .find_map(|t| match t.kind {
+            floatsuite_app::TabKind::Repeater(id) => Some(id),
+            _ => None,
+        })
+        .expect("repeater tab");
+    assert_eq!(
+        h.app.repeaters[&rep_id].send_mode,
+        floatsuite_app::RepeaterSendMode::BrowserConsole
+    );
+
+    // 5) Fuzzer mode exposes Browser Fetch & Browser DOM-XSS transport switcher.
+    h.app.repeaters.get_mut(&rep_id).unwrap().mode = floatsuite_app::RepeaterMode::Fuzzer;
+    h.frame();
+    assert!(h.find(Role::Button, "切换 Fuzzer 发包模式").is_some());
+    h.click(Role::Button, "切换 Fuzzer 发包模式");
+    h.frame();
+    h.click(
+        Role::MenuItem,
+        "Browser DOM-XSS（临时页导航捕获 alert/JS 异常）",
+    );
+    h.frame();
+    assert_eq!(
+        h.app.repeaters[&rep_id].fuzz.send_mode,
+        floatsuite_app::FuzzerSendMode::BrowserDomXss
+    );
+}
+
+#[test]
+fn plugin_wide_dialog_honors_700px_width_grid_columns_and_footer_spacer_without_clipping() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bundle_dir = dir.path().join(".floatsuite/plugins/wide-dialog.plugin");
+    fs::create_dir_all(&bundle_dir).expect("mkdir bundle");
+    fs::write(
+        bundle_dir.join("package.json"),
+        r#"{
+  "name": "wide-dialog",
+  "version": "1.0.0",
+  "main": "index.js",
+  "floatsuite": {
+    "id": "wide-dialog",
+    "name": "Wide Dialog Test",
+    "page": { "title": "Wide Dialog Test" }
+  }
+}"#,
+    )
+    .expect("write package.json");
+    let plugin_src = r#"
+const ui = floatsuite.ui;
+export function render(ctx) {
+  const isOpen = ctx.values.closed !== true;
+  return ui.page({
+    layout: "full",
+    body: [
+      ui.text("Main page"),
+      ui.dialog("new_job", {
+        title: "新建测绘任务",
+        open: isOpen,
+        width: 700,
+        closeEvent: "close_dlg",
+        body: [
+          ui.grid(2, [
+            ui.input("url", { label: "目标 URL", placeholder: "https://app.test" }),
+            ui.input("name", { label: "任务名称", placeholder: "demo" })
+          ], { gap: 12 }),
+          ui.grid(3, [
+            ui.numberInput("steps", { label: "步数", value: 12, min: 1, max: 50, width: 150 }),
+            ui.numberInput("js_max", { label: "JS 上限", value: 40, min: 1, max: 200, width: 150 }),
+            ui.numberInput("kb_max", { label: "大小 KB", value: 2048, min: 64, max: 8192, width: 150 })
+          ], { gap: 12 }),
+          ui.collapse("adv", "高级配置", [
+            ui.switch("ro_verify", "允许只读验活（GET / HEAD / OPTIONS）", { checked: true })
+          ], { subtitle: "附加到阶段一抓取、补抓与验活请求（已登录态测绘）" })
+        ],
+        footer: [
+          ui.row([
+            ui.button("cancel", "取消", { variant: "ghost" }),
+            ui.spacer(),
+            ui.button("ok", "创建并开始测绘", { variant: "primary" })
+          ], { gap: 8 })
+        ]
+      })
+    ]
+  });
+}
+export function onEvent(ev, payload) {
+  if (ev === "close_dlg") {
+    return { setValues: { closed: true } };
+  }
+}
+"#;
+    fs::write(bundle_dir.join("index.js"), plugin_src).expect("write index.js");
+
+    // 1) Verify `check_plugin` detects fixed-height scroll inside dialog & long collapse subtitle.
+    let check_src = plugin_src.replace(
+        "ui.grid(2, [",
+        "ui.scroll([ui.text('x')], { height: 380 }), ui.grid(2, [",
+    );
+    let check_rep = floatsuite_plugin::check_plugin_source(
+        bundle_dir.join("index.js"),
+        check_src,
+        floatsuite_plugin::PluginCheckOptions::default(),
+    );
+    assert!(check_rep.ok, "check_plugin errors: {:?}", check_rep.errors);
+    assert!(
+        check_rep
+            .warnings
+            .iter()
+            .any(|w| w.contains("ui.dialog") && w.contains("maxHeight")),
+        "expected fixed-height scroll inside dialog warning, got: {:?}",
+        check_rep.warnings
+    );
+
+    // 2) Render inside 1280x820 Harness and verify the 700px dialog does NOT clip footer or col 2.
+    let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+    app.trust_current_workspace();
+    let mut h = Harness::with(Setup::new().size(1280, 820), app);
+    pump_until(&mut h, Duration::from_secs(4), |h| {
+        h.app
+            .plugins
+            .list
+            .iter()
+            .any(|p| p.manifest.id == "wide-dialog")
+    });
+    h.app.open_path(bundle_dir.clone());
+    pump_until(&mut h, Duration::from_secs(4), |h| {
+        h.app
+            .plugin_pages
+            .get("wide-dialog")
+            .and_then(|st| st.page.as_ref())
+            .is_some()
+    });
+    h.frame();
+
+    let cancel_rect = h.get(Role::Button, "取消").rect();
+    let create_rect = h.get(Role::Button, "创建并开始测绘").rect();
+    // 700px dialog centered in 1280px window spans x ≈ 290..990 (width 700px > old 512px limit!).
+    assert!(
+        create_rect.w > 60.0 && create_rect.h > 20.0,
+        "primary footer button must remain visible with non-zero size: {create_rect:?}"
+    );
+    let footer_span = (create_rect.x + create_rect.w) - cancel_rect.x;
+    assert!(
+        footer_span > 580.0 && (create_rect.x + create_rect.w) <= 1010.0,
+        "700px dialog footer spacer must span ~668px (not clipped at 512px): cancel={cancel_rect:?}, create={create_rect:?}, span={footer_span}"
+    );
+
+    let url_rect = h.get(Role::TextInput, "目标 URL").rect();
+    let name_rect = h.get(Role::TextInput, "任务名称").rect();
+    assert!(
+        name_rect.x > url_rect.x + 200.0 && (name_rect.x + name_rect.w) <= 1010.0,
+        "2-col grid inputs must sit side-by-side cleanly inside 700px dialog: url={url_rect:?}, name={name_rect:?}"
+    );
+
+    // 3) Clicking close button dispatches closeEvent and closes the dialog cleanly.
+    h.click(Role::Button, "关闭弹窗 新建测绘任务");
+    pump_until(&mut h, Duration::from_secs(4), |h| {
+        h.app
+            .plugin_pages
+            .get("wide-dialog")
+            .and_then(|st| st.values.get("closed"))
+            .and_then(|v| v.as_bool())
+            == Some(true)
+    });
+    h.frame();
+    assert!(h.find(Role::Button, "创建并开始测绘").is_none());
+}
+
+
 
 
 

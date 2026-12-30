@@ -121,6 +121,14 @@ pub enum PluginHostEvent {
         browser: Option<String>,
         use_proxy: bool,
     },
+    BrowserConsoleLog {
+        source_label: String,
+        target_title: String,
+        code: String,
+        result_text: String,
+        ok: bool,
+        elapsed_ms: u64,
+    },
     HistoryChanged,
 }
 
@@ -304,6 +312,14 @@ pub struct DryRunAiMock {
 pub struct PluginBrowserHostConfig {
     pub browsers: Vec<floatsuite_core::browser::DetectedBrowser>,
     pub preferred_browser: String,
+    /// Active CDP HTTP endpoint currently connected in `console.browser`.
+    pub active_cdp_url: Option<String>,
+    /// Active browser Tab target ID selected in `console.browser`.
+    pub active_cdp_target_id: Option<String>,
+    /// Active browser Tab WebSocket debugger URL selected in `console.browser`.
+    pub active_cdp_ws_url: Option<String>,
+    /// Active browser Tab title selected in `console.browser`.
+    pub active_cdp_target_title: String,
 }
 
 /// Synthetic Moli headless render stub injected during `check_plugin` dry-runs (`test_browser`).

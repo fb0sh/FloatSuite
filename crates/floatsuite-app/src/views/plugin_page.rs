@@ -1927,15 +1927,19 @@ fn render_node_with_state_key(
                     for (i, child) in children.iter().enumerate() {
                         let sub = mix_node_hash(path_hash, TAG_GRID, i);
                         ui.key(("pgrid", sub), |ui| {
-                            render_node(
-                                rctx,
-                                sub,
-                                in_centered_scroll,
-                                child,
-                                page_state,
-                                ui,
-                                out_action,
-                            );
+                            // Enforce CSS `minmax(0, 1fr)` behavior so wide inputs/labels inside a
+                            // grid cell shrink cleanly to their column instead of overflowing.
+                            ui.column().w_fill().min_w(0).children(|ui| {
+                                render_node(
+                                    rctx,
+                                    sub,
+                                    in_centered_scroll,
+                                    child,
+                                    page_state,
+                                    ui,
+                                    out_action,
+                                );
+                            });
                         });
                     }
                 });
@@ -2317,11 +2321,25 @@ fn render_node_with_state_key(
                 });
             }
         }
-        PluginUiNode::Scroll { height, children } => {
+        PluginUiNode::Scroll {
+            height,
+            max_height,
+            children,
+        } => {
             let mut sc = ui.scroll().w_fill().min_w(0).scrollbar_gutter();
-            let child_in_centered = if let Some(h) = *height {
-                sc = sc.h(h.clamp(60.0, 1200.0));
-                false
+            let child_in_centered = if let Some(mh) = *max_height {
+                sc = sc.max_h(mh.clamp(60.0, 1200.0));
+                true
+            } else if let Some(h) = *height {
+                if in_centered_scroll {
+                    // Inside dialogs/centered views, treat `height` as `maxHeight` so short
+                    // content never leaves a huge empty gap and tall content never pushes footers out.
+                    sc = sc.max_h(h.clamp(60.0, 1200.0));
+                    true
+                } else {
+                    sc = sc.h(h.clamp(60.0, 1200.0));
+                    false
+                }
             } else if in_centered_scroll {
                 sc = sc.max_h(480.0);
                 true
@@ -2594,10 +2612,7 @@ fn render_node_with_state_key(
                 .collapse_open
                 .entry(id.clone())
                 .or_insert(*default_open);
-            let title_label = match subtitle.as_deref().filter(|s| !s.trim().is_empty()) {
-                Some(sub) => format!("{title} · {sub}"),
-                None => title.clone(),
-            };
+            let sub_trimmed = subtitle.as_deref().map(str::trim).filter(|s| !s.is_empty());
             ui.column()
                 .w_fill()
                 .min_w(0)
@@ -2607,32 +2622,58 @@ fn render_node_with_state_key(
                 .bg(t.background)
                 .border(1, t.border)
                 .children(|ui| {
-                    ui.collapsible(title_label.as_str())
-                        .open(&mut open)
-                        .children(|ui| {
-                            ui.column()
-                                .w_fill()
-                                .min_w(0)
-                                .pt(6)
-                                .pb(4)
-                                .gap(8)
-                                .children(|ui| {
-                                    for (i, child) in children.iter().enumerate() {
-                                        let sub = mix_node_hash(path_hash, TAG_COLLAPSE, i);
-                                        ui.key(("pcoll", id.as_str(), sub), |ui| {
-                                            render_node(
-                                                rctx,
-                                                sub,
-                                                in_centered_scroll,
-                                                child,
-                                                page_state,
-                                                ui,
-                                                out_action,
-                                            );
-                                        });
-                                    }
-                                });
+                    let (_, hdr_resp) = ui
+                        .row()
+                        .w_fill()
+                        .min_w(0)
+                        .gap(6)
+                        .py(2)
+                        .items_center()
+                        .children_with_response(|ui| {
+                            ui.icon(if open {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .size(13)
+                            .text_color(t.muted_foreground);
+                            ui.text(title.as_str()).text_size(12.5).font_semibold();
+                            if let Some(sub) = sub_trimmed {
+                                ui.text(format_args!("· {sub}"))
+                                    .text_size(11.5)
+                                    .muted()
+                                    .truncate()
+                                    .w(cpui::Sizing::Grow(1.0))
+                                    .tooltip(sub);
+                            }
                         });
+                    if hdr_resp.clicked() {
+                        open = !open;
+                    }
+                    if open {
+                        ui.column()
+                            .w_fill()
+                            .min_w(0)
+                            .pt(6)
+                            .pb(4)
+                            .gap(8)
+                            .children(|ui| {
+                                for (i, child) in children.iter().enumerate() {
+                                    let sub = mix_node_hash(path_hash, TAG_COLLAPSE, i);
+                                    ui.key(("pcoll", id.as_str(), sub), |ui| {
+                                        render_node(
+                                            rctx,
+                                            sub,
+                                            in_centered_scroll,
+                                            child,
+                                            page_state,
+                                            ui,
+                                            out_action,
+                                        );
+                                    });
+                                }
+                            });
+                    }
                 });
             page_state.collapse_open.insert(id.clone(), open);
         }
@@ -2701,6 +2742,8 @@ fn render_node_with_state_key(
                 }
                 if let Some(tip) = tooltip.as_deref().filter(|s| !s.trim().is_empty()) {
                     el = el.tooltip(tip);
+                } else if *truncate {
+                    el = el.tooltip(text.as_str());
                 }
                 drop(el);
             };
@@ -3892,7 +3935,7 @@ fn render_node_with_state_key(
                 .and_then(|v| v.as_str())
                 .map(str::to_owned)
                 .unwrap_or_else(|| value.clone().unwrap_or_default());
-            ui.column().w_fill().gap(4).children(|ui| {
+            ui.column().w_fill().min_w(0).gap(4).children(|ui| {
                 if let Some(lbl) = label.as_deref() {
                     ui.text(lbl).text_size(12.0).muted();
                 }
@@ -3989,11 +4032,18 @@ fn render_node_with_state_key(
                 .get(id)
                 .and_then(|v| v.as_bool())
                 .unwrap_or(*checked);
-            if ui
-                .switch(&mut val, label.as_str())
-                .aria_label(label.as_str())
-                .changed()
-            {
+            let mut changed = false;
+            ui.row().w_fill().min_w(0).items_center().children(|ui| {
+                if ui
+                    .switch(&mut val, label.as_str())
+                    .aria_label(label.as_str())
+                    .tooltip(label.as_str())
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+            if changed {
                 page_state
                     .values
                     .insert(id.clone(), serde_json::Value::Bool(val));
@@ -4304,10 +4354,9 @@ fn render_node_with_state_key(
             body,
             footer,
         } => {
-            let dlg_key = format!("plugin_dlg_{plugin_id}_{id}");
             let track_key = format!("dialog:{id}");
             let cur_seq = page_state.page_render_seq;
-            {
+            let should_show = {
                 let track = page_state
                     .overlays
                     .entry(track_key.clone())
@@ -4321,30 +4370,63 @@ fn render_node_with_state_key(
                 track.close_event.clone_from(close_event);
                 if *open {
                     if !track.host_open && track.dismissed_at_seq != Some(cur_seq) {
-                        ui.open_dialog(dlg_key.as_str());
                         track.host_open = true;
                         track.dismissed_at_seq = None;
                     }
+                    track.host_open
                 } else {
-                    if track.host_open || ui.is_dialog_open(dlg_key.as_str()) {
-                        ui.close_dialog(dlg_key.as_str());
-                    }
                     track.host_open = false;
                     track.dismissed_at_seq = None;
+                    false
                 }
+            };
+            if !should_show {
+                return;
             }
-            let dlg_w = width.unwrap_or(520.0).clamp(280.0, 960.0);
+            let (win_w, win_h) = ui.window_size();
+            let eff_win_w = if win_w > 100.0 { win_w } else { 1280.0 };
+            let eff_win_h = if win_h > 100.0 { win_h } else { 800.0 };
+            // Honor the plugin's requested `width` up to `(viewport - 48px)` instead of cpui's
+            // hardcoded `512px` `Ui::dialog` panel width, and cap height at 85vh so footer stays visible.
+            let max_dlg_w = (eff_win_w - 48.0).max(280.0);
+            let dlg_w = width.unwrap_or(520.0).clamp(280.0, max_dlg_w);
+            let max_dlg_h = (eff_win_h * 0.85).clamp(260.0, 860.0);
+            let body_max_h = (max_dlg_h - 128.0).max(120.0);
+
+            let mut scrim_clicked = false;
+            ui.overlay(cpui::Place::At(0.0, 0.0))
+                .w(eff_win_w)
+                .h(eff_win_h)
+                .bg(t.scrim)
+                .children(|ui| {
+                    let hit = ui
+                        .canvas(cpui::Sizing::FILL, cpui::Sizing::FILL)
+                        .aria_role(cpui::accesskit::Role::Button)
+                        .aria_label(format_args!("关闭弹窗遮罩 {id}"))
+                        .paint(|_| {});
+                    if hit.clicked() {
+                        scrim_clicked = true;
+                    }
+                });
+
             let mut close_clicked = false;
-            ui.dialog(dlg_key.as_str()).children(|ui| {
-                ui.column()
-                    .w(dlg_w)
-                    .max_h(680)
-                    .p(16)
-                    .gap(12)
-                    .bg(t.background)
-                    .rounded(10)
-                    .children(|ui| {
-                        ui.row().w_fill().items_center().justify_between().gap(8).children(|ui| {
+            ui.overlay(cpui::Place::Center)
+                .w(dlg_w)
+                .max_h(max_dlg_h)
+                .p(16)
+                .gap(12)
+                .bg(t.background)
+                .border(1.0, crate::views::card_border(is_dark))
+                .rounded(10)
+                .shadow(24.0, 6.0, crate::views::card_shadow(is_dark))
+                .children(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .min_w(0)
+                        .items_center()
+                        .justify_between()
+                        .gap(8)
+                        .children(|ui| {
                             ui.column().w_fill().min_w(0).gap(2).children(|ui| {
                                 ui.text(title.as_str()).text_size(14.5).font_semibold();
                                 if let Some(sub) = subtitle.as_deref() {
@@ -4366,49 +4448,63 @@ fn render_node_with_state_key(
                                 }
                             });
                         });
-                        ui.separator();
-                        ui.scroll()
-                            .w_fill()
-                            .max_h(480)
-                            .scrollbar_gutter()
-                            .children(|ui| {
-                                ui.column().w_fill().min_w(0).gap(10).children(|ui| {
-                                    for (i, child) in body.iter().enumerate() {
-                                        let sub = mix_node_hash(path_hash, TAG_DIALOG_BODY, i);
-                                        ui.key(("pdlg_b", id.as_str(), sub), |ui| {
-                                            render_node(
-                                                rctx, sub, true, child, page_state, ui, out_action,
-                                            );
-                                        });
-                                    }
-                                });
+                    ui.separator();
+                    ui.scroll()
+                        .w_fill()
+                        .min_w(0)
+                        .max_h(body_max_h)
+                        .scrollbar_gutter()
+                        .children(|ui| {
+                            ui.column().w_fill().min_w(0).gap(10).children(|ui| {
+                                for (i, child) in body.iter().enumerate() {
+                                    let sub = mix_node_hash(path_hash, TAG_DIALOG_BODY, i);
+                                    ui.key(("pdlg_b", id.as_str(), sub), |ui| {
+                                        render_node(
+                                            rctx, sub, true, child, page_state, ui, out_action,
+                                        );
+                                    });
+                                }
                             });
-                        if !footer.is_empty() {
-                            ui.separator();
-                            ui.row()
-                                .w_fill()
-                                .justify_end()
-                                .gap(8)
-                                .items_center()
-                                .children(|ui| {
-                                    for (i, child) in footer.iter().enumerate() {
-                                        let sub = mix_node_hash(path_hash, TAG_DIALOG_FOOTER, i);
-                                        ui.key(("pdlg_f", id.as_str(), sub), |ui| {
-                                            render_node(
-                                                rctx, sub, true, child, page_state, ui, out_action,
-                                            );
-                                        });
-                                    }
-                                });
-                        }
-                    });
-            });
-            // Check dismissal AFTER `ui.dialog(...).children(...)` per cpui contract.
-            let dismissed_now = close_clicked || ui.dialog_dismissed(dlg_key.as_str());
-            if dismissed_now {
-                if close_clicked {
-                    ui.close_dialog(dlg_key.as_str());
-                }
+                        });
+                    if !footer.is_empty() {
+                        ui.separator();
+                        let footer_nodes: &[PluginUiNode] = match footer.as_slice() {
+                            [PluginUiNode::Row { children, .. }] => children.as_slice(),
+                            other => other,
+                        };
+                        let has_spacer = footer_nodes
+                            .iter()
+                            .any(|n| matches!(n, PluginUiNode::Spacer));
+                        ui.row()
+                            .w_fill()
+                            .min_w(0)
+                            .when(!has_spacer, |r| r.justify_end())
+                            .gap(8)
+                            .items_center()
+                            .children(|ui| {
+                                for (i, child) in footer_nodes.iter().enumerate() {
+                                    let sub = mix_node_hash(path_hash, TAG_DIALOG_FOOTER, i);
+                                    ui.key(("pdlg_f", id.as_str(), sub), |ui| {
+                                        render_node(
+                                            rctx, sub, true, child, page_state, ui, out_action,
+                                        );
+                                    });
+                                }
+                            });
+                    }
+                });
+
+            let esc_pressed = ui.key_pressed(cpui::Key::Escape);
+            let dismiss_reason = if close_clicked {
+                Some("dismiss")
+            } else if esc_pressed {
+                Some("escape")
+            } else if scrim_clicked {
+                Some("outside")
+            } else {
+                None
+            };
+            if let Some(reason) = dismiss_reason {
                 if let Some(track) = page_state.overlays.get_mut(&track_key) {
                     track.host_open = false;
                     track.dismissed_at_seq = Some(cur_seq);
@@ -4422,7 +4518,7 @@ fn render_node_with_state_key(
                         payload: serde_json::json!({
                             "id": id,
                             "open": false,
-                            "reason": "dismiss",
+                            "reason": reason,
                         }),
                     });
                 }
@@ -5036,30 +5132,37 @@ fn render_node_with_state_key(
                 .clamp(lo, hi);
             let before = cur;
             let mut changed = false;
-            ui.column().w_fill().min_w(0).gap(4).children(|ui| {
-                if let Some(lbl) = label.as_deref().filter(|s| !s.trim().is_empty()) {
-                    ui.text(lbl).text_size(12.0).muted();
-                }
-                let mut ni = ui.number_input(&mut cur, lo..=hi).small();
-                if let Some(st) = *step
-                    && st.is_finite()
-                    && st > 0.0
-                {
-                    ni = ni.step(st);
-                }
-                if let Some(dec) = *decimals {
-                    ni = ni.decimals(dec.min(8));
-                }
-                if *no_steppers {
-                    ni = ni.no_steppers();
-                }
-                if let Some(w) = *width {
-                    ni = ni.w(w.clamp(60.0, 600.0));
-                }
-                if ni.changed() {
-                    changed = true;
-                }
-            });
+            ui.column()
+                .w_fill()
+                .min_w(0)
+                .when(width.is_some(), |c| c.items_start())
+                .gap(4)
+                .children(|ui| {
+                    if let Some(lbl) = label.as_deref().filter(|s| !s.trim().is_empty()) {
+                        ui.text(lbl).text_size(12.0).muted();
+                    }
+                    let mut ni = ui.number_input(&mut cur, lo..=hi).small();
+                    if let Some(st) = *step
+                        && st.is_finite()
+                        && st > 0.0
+                    {
+                        ni = ni.step(st);
+                    }
+                    if let Some(dec) = *decimals {
+                        ni = ni.decimals(dec.min(8));
+                    }
+                    if *no_steppers {
+                        ni = ni.no_steppers();
+                    }
+                    if let Some(w) = *width {
+                        ni = ni.w(w.clamp(60.0, 600.0));
+                    } else {
+                        ni = ni.w_fill();
+                    }
+                    if ni.changed() {
+                        changed = true;
+                    }
+                });
             if changed && (cur - before).abs() > f64::EPSILON {
                 let val = serde_json::json!(cur);
                 page_state.values.insert(id.clone(), val.clone());

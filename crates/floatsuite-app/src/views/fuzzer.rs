@@ -53,6 +53,7 @@ enum FuzzViewAction {
     Pause,
     Resume,
     Stop,
+    OpenBrowserConsole,
     ClearResults,
     CopyCsv,
     AskAiGeneratePayloads,
@@ -184,6 +185,7 @@ pub fn show_repeater_fuzzer_view(
     let rep_plugin_actions = app.plugin_actions_for_target(ActionTarget::Repeater);
     let resp_plugin_actions = app.plugin_actions_for_target(ActionTarget::RepeaterResponse);
     let downstream_menu = DownstreamMenuSnapshot::from_rules(&app.proxy.rules);
+    let browser_console_connected = app.browser_console.connected;
     let mut webview_slot = None;
     let mut dropdown_open = false;
     let clipboard = &app.clipboard;
@@ -340,6 +342,74 @@ pub fn show_repeater_fuzzer_view(
                         }
                     }
                 }
+
+                // Compact Fuzzer execution transport switcher
+                let fuzz_mode_label = match rep.fuzz.send_mode {
+                    crate::backend::FuzzerSendMode::Native => "原生 ▾",
+                    crate::backend::FuzzerSendMode::BrowserFetch if browser_console_connected => {
+                        "Browser Fetch ● ▾"
+                    }
+                    crate::backend::FuzzerSendMode::BrowserFetch => "Browser Fetch ○ ▾",
+                    crate::backend::FuzzerSendMode::BrowserDomXss if browser_console_connected => {
+                        "Browser DOM-XSS ● ▾"
+                    }
+                    crate::backend::FuzzerSendMode::BrowserDomXss => "Browser DOM-XSS ○ ▾",
+                };
+                let fuzz_mode_btn = ui
+                    .button(fuzz_mode_label)
+                    .small()
+                    .outline()
+                    .disabled(is_active)
+                    .aria_label("切换 Fuzzer 发包模式")
+                    .response();
+                ui.dropdown_menu(&fuzz_mode_btn).children(|ui| {
+                    dropdown_open = true;
+                    let is_native = rep.fuzz.send_mode == crate::backend::FuzzerSendMode::Native;
+                    if ui
+                        .menu_item(if is_native {
+                            "✓ 原生并发发包（最高性能）"
+                        } else {
+                            "原生并发发包（最高性能）"
+                        })
+                        .icon(IconName::Zap)
+                        .clicked()
+                    {
+                        rep.fuzz.send_mode = crate::backend::FuzzerSendMode::Native;
+                    }
+                    let is_bf = rep.fuzz.send_mode == crate::backend::FuzzerSendMode::BrowserFetch;
+                    if ui
+                        .menu_item(if is_bf {
+                            "✓ Browser Fetch（页面内 fetch + 前置签名脚本）"
+                        } else {
+                            "Browser Fetch（页面内 fetch + 前置签名脚本）"
+                        })
+                        .icon(IconName::FileCode)
+                        .clicked()
+                    {
+                        rep.fuzz.send_mode = crate::backend::FuzzerSendMode::BrowserFetch;
+                    }
+                    let is_dom =
+                        rep.fuzz.send_mode == crate::backend::FuzzerSendMode::BrowserDomXss;
+                    if ui
+                        .menu_item(if is_dom {
+                            "✓ Browser DOM-XSS（临时页导航捕获 alert/JS 异常）"
+                        } else {
+                            "Browser DOM-XSS（临时页导航捕获 alert/JS 异常）"
+                        })
+                        .icon(IconName::Globe)
+                        .clicked()
+                    {
+                        rep.fuzz.send_mode = crate::backend::FuzzerSendMode::BrowserDomXss;
+                    }
+                    ui.menu_separator();
+                    if ui
+                        .menu_item("打开 console.browser…")
+                        .icon(IconName::Terminal)
+                        .clicked()
+                    {
+                        action = Some(FuzzViewAction::OpenBrowserConsole);
+                    }
+                });
 
                 show_bar_divider(ui);
 
@@ -2189,6 +2259,7 @@ pub fn show_repeater_fuzzer_view(
             FuzzViewAction::Pause => app.pause_repeater_fuzz(rep_id),
             FuzzViewAction::Resume => app.resume_repeater_fuzz(rep_id),
             FuzzViewAction::Stop => app.stop_repeater_fuzz(rep_id),
+            FuzzViewAction::OpenBrowserConsole => app.open_browser_console_tab(),
             FuzzViewAction::ClearResults => app.clear_repeater_fuzz_results(rep_id),
             FuzzViewAction::CopyCsv => {
                 if let Some(csv) = csv_to_copy {

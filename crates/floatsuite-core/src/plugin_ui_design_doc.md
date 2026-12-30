@@ -43,12 +43,12 @@
 | `ui.row` | `ui.row(children, opts?)` | `{ gap, align: "start"\|"center"\|"end"\|"stretch", justify: "start"\|"between"\|"end", wrap: true, fill }` |
 | `ui.col` | `ui.col(children, opts?)` | `{ gap, align, padding, fill }` |
 | `ui.flow` | `ui.flow(children, opts?)` | `{ gap }`（自动换行流式布局，徽标组/多标签首选） |
-| `ui.grid` | `ui.grid(cols, children, opts?)` | `cols: 1..6`，`{ gap }` |
+| `ui.grid` | `ui.grid(cols, children, opts?)` | `cols: 1..6`，`{ gap }`（每列按 `minmax(0, 1fr)` 强制约束不溢界；子项未设 `width` 时撑满列宽，显式传 `width` 时保持自身宽度不拉伸） |
 | `ui.split` | `ui.split(first, second, opts?)` | `{ id, direction: "horizontal"\|"vertical", size, min, max }`（`full` 模式下各栏自动独立滚动） |
 | `ui.box` | `ui.box(children, opts?)` | `{ direction, width, minWidth, maxWidth, height, padding, gap, align, bordered, surface, radius, selected, hoverable, event, payload, tooltip }` |
 | `ui.card` | `ui.card(children, opts?)` | `{ title, subtitle, tone, selected, hoverable, event, payload, tooltip }`（不要嵌套） |
-| `ui.scroll` | `ui.scroll(children, opts?)` | `{ height? }` |
-| `ui.collapse` | `ui.collapse(id, title, children, opts?)` | `{ subtitle?, defaultOpen? }`（原生平滑折叠） |
+| `ui.scroll` | `ui.scroll(children, opts?)` | `{ maxHeight?, height? }`（优先用 `maxHeight`：内容少时收缩不留大空白、超出时自动滚动；`dialog` 内部正文区自带 85vh 自动滚动，通常无需再包 `ui.scroll`） |
+| `ui.collapse` | `ui.collapse(id, title, children, opts?)` | `{ subtitle?, defaultOpen? }`（原生折叠；过长 `subtitle` 自动省略号截断并附 hover tooltip） |
 | `ui.accordion` | `ui.accordion(id, items, opts?)` | `items: [{ id, title, badge?, children }]`，`{ multiple?, active?, event?, stateKey? }` |
 | `ui.spacer` / `ui.divider` | `ui.spacer()` / `ui.divider()` | 推开左右空间 / 1px 细分隔线 |
 
@@ -57,7 +57,7 @@
 | --- | --- | --- |
 | `ui.tabs` | `ui.tabs(id, items, opts?)` | `items: [{ id, label, badge?, children }]`，`{ active?, event?, stateKey? }` |
 | `ui.drawer` / `ui.sheet` | `ui.drawer(id, opts)` | `{ title, subtitle?, open, side?: "right"\|"left"\|"top"\|"bottom", size?: 420, mask?: true, attach?: "edge"\|"floating", belowTabs?: false, topOffset?, inset?: { top?, right?, bottom?, left? }, closeOnOutsideClick?: false, closeEvent?, body, footer }`（`mask: false` 默认 `attach: "edge"` 贴边无外缝、不遮黑、背景表与顶部 Tab 可直接点击；`belowTabs: true` 动态按页面顶部 `ui.tabs` 下边界测量避让，有 `subtitle` 也无需手试像素；`topOffset` 基准为插件页视口顶边；`inset.bottom` 可控制抽屉底边高度；`closeEvent` 载荷 `{ id, open: false, reason: "dismiss"\|"escape"\|"outside"\|"page_leave" }`） |
-| `ui.dialog` | `ui.dialog(id, opts)` | `{ title, subtitle?, open, width?, closeEvent?, body, footer }`（关闭与切页同样自动派发 `closeEvent`） |
+| `ui.dialog` | `ui.dialog(id, opts)` | `{ title, subtitle?, open, width?, closeEvent?, body, footer }`（**严格按 `width`（默认 520，上限视口宽 - 48px）渲染，不再被 512px 裁剪**；高度自动上限 **85vh**、正文 `body` 自动纵向滚动、头部与 `footer` 常驻可见；`footer` 传 `ui.row([..., ui.spacer(), ...])` 或按钮数组均在真实弹窗宽度内对齐；点 ✕ / 遮罩 / Esc / 切页均派发 `closeEvent`，载荷 `{ id, open: false, reason: "dismiss"\|"escape"\|"outside"\|"page_leave" }`） |
 | `ui.dropdown` | `ui.dropdown(id, label, items, opts?)` | `items: [{ id, label, icon?, danger?, separator?, children?, payload? }]`，`{ variant?, icon?, iconOnly?, tooltip? }` |
 | `ui.popover` | `ui.popover(id, label, children, opts?)` | `{ variant?, icon?, iconOnly?, width?, side?, tooltip? }`（筛选面板/快捷配置气泡） |
 | `ui.hoverCard` | `ui.hoverCard(trigger, children, opts?)` | `{ width?, side? }`（悬停预览卡片） |

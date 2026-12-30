@@ -1,0 +1,1662 @@
+//! Pure-Rust Chrome DevTools Protocol (CDP) WebSocket client & managed `moli serve` runtime
+//! powering FloatSuite's **Browser Console** (`console.browser`), Repeater/Fuzzer browser-context
+//! sending, AI Agent `browser_console_*` tools, and Plugin SDK `floatsuite.browser.session()`.
+//!
+//! Design invariants:
+//! - Strictly loopback-oriented (`127.0.0.1` / `localhost`) for local Chrome/Edge & `moli serve`
+//!   debugging endpoints.
+//! - Zero external WebSocket crate dependencies: implements clean RFC 6455 framing over
+//!   `tokio::net::TcpStream`.
+//! - Safe JS value serialization & output capping (`256 KiB`) so evaluating `window` or circular
+//!   DOM trees never crashes CDP or blows LLM context limits.
+
+use std::collections::HashMap;
+use std::fs;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64_STD;
+use rand::RngCore as _;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value as JsonValue, json};
+use sha1::{Digest as _, Sha1};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+
+use crate::browser::normalize_proxy_url_for_browser;
+
+const MAX_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const MAX_EVAL_OUTPUT_CHARS: usize = 256 * 1024;
+static MOLI_SERVE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Allocates an ephemeral free TCP port on `127.0.0.1`.
+pub fn pick_free_loopback_port() -> Result<u16, String> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .map_err(|e| format!("分配本地 CDP 端口失败: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("获取本地 CDP 端口失败: {e}"))?
+        .port();
+    Ok(port)
+}
+
+/// One discoverable browser page/tab returned by CDP `/json/list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CdpTarget {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    #[serde(default)]
+    pub target_type: String,
+    pub ws_debugger_url: String,
+}
+
+/// Captured `console.log` / `warn` / `error` line emitted during CDP execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CdpConsoleLog {
+    pub level: String,
+    pub text: String,
+}
+
+/// Captured browser dialog (`alert` / `confirm` / `prompt` / `beforeunload`) during navigation/eval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CdpDialogEvent {
+    pub dialog_type: String,
+    pub message: String,
+}
+
+/// Result of executing JavaScript in a browser page context via CDP `Runtime.evaluate`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CdpEvalResult {
+    pub ok: bool,
+    pub value_json: Option<JsonValue>,
+    pub value_text: String,
+    pub value_type: String,
+    pub console_logs: Vec<CdpConsoleLog>,
+    pub dialogs: Vec<CdpDialogEvent>,
+    pub exception: Option<String>,
+    pub elapsed_ms: u64,
+}
+
+/// Result of navigating a browser target via CDP `Page.navigate`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CdpNavigateResult {
+    pub ok: bool,
+    pub url: String,
+    pub title: String,
+    pub console_logs: Vec<CdpConsoleLog>,
+    pub dialogs: Vec<CdpDialogEvent>,
+    pub elapsed_ms: u64,
+    pub error: Option<String>,
+}
+
+/// HTTP request translated into an in-page `fetch(..., { credentials: "include" })` call.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CdpHttpFetchSpec {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<String>,
+    pub body_base64: Option<String>,
+}
+
+/// Result of executing an HTTP request inside the browser page context via `fetch()`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CdpHttpFetchResult {
+    pub ok: bool,
+    pub status: u16,
+    pub status_text: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+    pub body_base64: Option<String>,
+    pub skipped_headers: Vec<String>,
+    pub console_logs: Vec<CdpConsoleLog>,
+    pub elapsed_ms: u64,
+    pub error: Option<String>,
+}
+
+/// Result of probing one URL in a temporary CDP page for DOM-XSS dialogs & runtime exceptions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CdpDomProbeResult {
+    pub ok: bool,
+    pub final_url: String,
+    pub title: String,
+    pub dialogs: Vec<CdpDialogEvent>,
+    pub exceptions: Vec<String>,
+    pub console_logs: Vec<CdpConsoleLog>,
+    pub html_len: usize,
+    pub text_preview: String,
+    pub elapsed_ms: u64,
+    pub error: Option<String>,
+}
+
+/// Managed `moli serve` child process bound strictly to `127.0.0.1:<port>`.
+pub struct ManagedMoliServer {
+    child: Child,
+    http_endpoint: String,
+    profile_dir: PathBuf,
+}
+
+impl ManagedMoliServer {
+    /// Spawns `moli serve --host 127.0.0.1 --port <port>` and waits until CDP responds.
+    pub async fn start(
+        moli_path: &Path,
+        proxy_addr: Option<&str>,
+        layout: bool,
+        startup_timeout: Duration,
+    ) -> Result<Self, String> {
+        let port = pick_free_loopback_port()?;
+        let seq = MOLI_SERVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let profile_dir = std::env::temp_dir().join(format!(
+            "floatsuite-moli-serve-{}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&profile_dir)
+            .map_err(|e| format!("创建 Moli 服务临时目录失败: {e}"))?;
+
+        let mut cmd = Command::new(moli_path);
+        cmd.arg("serve")
+            .arg("--host")
+            .arg("127.0.0.1")
+            .arg("--port")
+            .arg(port.to_string())
+            .arg("--profile-dir")
+            .arg(&profile_dir);
+        if layout {
+            cmd.arg("--layout");
+        }
+        if let Some(proxy_url) = proxy_addr.and_then(normalize_proxy_url_for_browser) {
+            cmd.arg("--http-proxy")
+                .arg(proxy_url)
+                .arg("--insecure-disable-tls-host-verification");
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("启动 moli serve 失败: {e}"))?;
+        let http_endpoint = format!("http://127.0.0.1:{port}");
+        let deadline = Instant::now() + startup_timeout;
+
+        loop {
+            if let Ok(Some(status)) = child.try_wait() {
+                let _ = fs::remove_dir_all(&profile_dir);
+                return Err(format!("moli serve 提前退出 (exit={:?})", status.code()));
+            }
+            if cdp_get_version(&http_endpoint, Duration::from_millis(600))
+                .await
+                .is_ok()
+            {
+                // Ensure at least one page target exists so Console can immediately attach.
+                if let Ok(targets) = cdp_list_targets(&http_endpoint, Duration::from_secs(2)).await
+                    && targets.is_empty()
+                {
+                    let _ =
+                        cdp_create_target(&http_endpoint, "about:blank", Duration::from_secs(2))
+                            .await;
+                }
+                return Ok(Self {
+                    child,
+                    http_endpoint,
+                    profile_dir,
+                });
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_dir_all(&profile_dir);
+                return Err("等待 moli serve 启动 CDP 端口超时".to_owned());
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    }
+
+    pub fn http_endpoint(&self) -> &str {
+        &self.http_endpoint
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    pub fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_dir_all(&self.profile_dir);
+    }
+}
+
+impl Drop for ManagedMoliServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn parse_local_http_or_ws_url(raw: &str) -> Result<(String, u16, String), String> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("ws://"))
+        .ok_or_else(|| format!("CDP 端点仅支持本地 http:// 或 ws:// 地址: {trimmed}"))?;
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = if authority.starts_with('[') {
+        let end = authority
+            .find(']')
+            .ok_or_else(|| format!("无效 IPv6 地址: {authority}"))?;
+        let h = &authority[1..end];
+        let p = authority[end + 1..]
+            .strip_prefix(':')
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(9222);
+        (h.to_owned(), p)
+    } else if let Some((h, p_str)) = authority.rsplit_once(':')
+        && let Ok(p) = p_str.parse::<u16>()
+    {
+        (h.to_owned(), p)
+    } else {
+        (authority.to_owned(), 9222)
+    };
+    if host.is_empty() {
+        return Err(format!("CDP 端点缺少主机名: {trimmed}"));
+    }
+    Ok((host, port, path.to_owned()))
+}
+
+async fn cdp_http_request(
+    method: &str,
+    http_endpoint: &str,
+    path: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    let base = http_endpoint.trim().trim_end_matches('/');
+    let full = format!("{base}{path}");
+    let (host, port, req_path) = parse_local_http_or_ws_url(&full)?;
+    let fut = async {
+        let mut stream = TcpStream::connect((host.as_str(), port))
+            .await
+            .map_err(|e| format!("无法连接 CDP 端点 {host}:{port}: {e}"))?;
+        let _ = stream.set_nodelay(true);
+        let req = format!(
+            "{method} {req_path} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+        );
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|e| format!("发送 CDP HTTP 请求失败: {e}"))?;
+        stream
+            .flush()
+            .await
+            .map_err(|e| format!("刷新 CDP HTTP 请求失败: {e}"))?;
+
+        let mut buf = Vec::with_capacity(4096);
+        stream
+            .read_to_end(&mut buf)
+            .await
+            .map_err(|e| format!("读取 CDP HTTP 响应失败: {e}"))?;
+        let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+            return Err("CDP HTTP 响应格式无效".to_owned());
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]);
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body_raw = &buf[head_end + 4..];
+        let is_chunked = head.lines().any(|l| {
+            l.to_ascii_lowercase().starts_with("transfer-encoding:")
+                && l.to_ascii_lowercase().contains("chunked")
+        });
+        let body = if is_chunked {
+            decode_chunked_bytes(body_raw)
+        } else {
+            body_raw.to_vec()
+        };
+        let body_text = String::from_utf8_lossy(&body).into_owned();
+        if !(200..300).contains(&status) {
+            return Err(format!("CDP HTTP {status}: {}", body_text.trim()));
+        }
+        Ok(body_text)
+    };
+    tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| format!("CDP 请求超时 ({}ms)", timeout.as_millis()))?
+}
+
+fn decode_chunked_bytes(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_line = String::from_utf8_lossy(&raw[pos..pos + rel_end]);
+        let hex = size_line.trim().split(';').next().unwrap_or("").trim();
+        let Ok(len) = usize::from_str_radix(hex, 16) else {
+            break;
+        };
+        pos += rel_end + 2;
+        if len == 0 || pos + len > raw.len() {
+            break;
+        }
+        out.extend_from_slice(&raw[pos..pos + len]);
+        pos += len + 2;
+    }
+    out
+}
+
+/// Fetches `/json/version` metadata from a CDP HTTP endpoint (e.g. `http://127.0.0.1:9222`).
+pub async fn cdp_get_version(
+    http_endpoint: &str,
+    timeout: Duration,
+) -> Result<JsonValue, String> {
+    let text = cdp_http_request("GET", http_endpoint, "/json/version", timeout).await?;
+    serde_json::from_str(&text).map_err(|e| format!("解析 /json/version 失败: {e}"))
+}
+
+/// Lists all open `page` targets (tabs) on a CDP HTTP endpoint.
+pub async fn cdp_list_targets(
+    http_endpoint: &str,
+    timeout: Duration,
+) -> Result<Vec<CdpTarget>, String> {
+    let text = cdp_http_request("GET", http_endpoint, "/json/list", timeout).await?;
+    let arr: Vec<JsonValue> =
+        serde_json::from_str(&text).map_err(|e| format!("解析 /json/list 失败: {e}"))?;
+    let mut out = Vec::new();
+    for item in arr {
+        let target_type = item
+            .get("type")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("page")
+            .to_owned();
+        if target_type != "page" {
+            continue;
+        }
+        let Some(ws) = item
+            .get("webSocketDebuggerUrl")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            continue;
+        };
+        let id = item
+            .get("id")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let title = item
+            .get("title")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let url = item
+            .get("url")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_owned();
+        out.push(CdpTarget {
+            id,
+            title,
+            url,
+            target_type,
+            ws_debugger_url: ws.to_owned(),
+        });
+    }
+    Ok(out)
+}
+
+/// Opens a new browser tab via CDP `/json/new` (tries `PUT` first per modern Chrome, falls back to `GET`).
+pub async fn cdp_create_target(
+    http_endpoint: &str,
+    url: &str,
+    timeout: Duration,
+) -> Result<CdpTarget, String> {
+    let encoded: String = url
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b':' | b'/' => {
+                (b as char).to_string()
+            }
+            other => format!("%{other:02X}"),
+        })
+        .collect();
+    let path = format!("/json/new?{encoded}");
+    let text = match cdp_http_request("PUT", http_endpoint, &path, timeout).await {
+        Ok(t) => t,
+        Err(_) => cdp_http_request("GET", http_endpoint, &path, timeout).await?,
+    };
+    let item: JsonValue =
+        serde_json::from_str(&text).map_err(|e| format!("解析 /json/new 失败: {e}"))?;
+    let ws = item
+        .get("webSocketDebuggerUrl")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "CDP /json/new 未返回 webSocketDebuggerUrl".to_owned())?
+        .to_owned();
+    Ok(CdpTarget {
+        id: item
+            .get("id")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        title: item
+            .get("title")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        url: item
+            .get("url")
+            .and_then(JsonValue::as_str)
+            .unwrap_or(url)
+            .to_owned(),
+        target_type: "page".to_owned(),
+        ws_debugger_url: ws,
+    })
+}
+
+/// Closes a browser target via CDP `/json/close/<id>`.
+pub async fn cdp_close_target(http_endpoint: &str, target_id: &str, timeout: Duration) {
+    let path = format!("/json/close/{target_id}");
+    let _ = cdp_http_request("GET", http_endpoint, &path, timeout).await;
+}
+
+/// Minimal pure-Rust RFC 6455 WebSocket client for loopback CDP JSON-RPC sessions.
+struct CdpWsConn {
+    reader: BufReader<tokio::io::ReadHalf<TcpStream>>,
+    writer: tokio::io::WriteHalf<TcpStream>,
+    next_id: u64,
+}
+
+impl CdpWsConn {
+    async fn connect(ws_url: &str, timeout: Duration) -> Result<Self, String> {
+        let (host, port, path) = parse_local_http_or_ws_url(ws_url)?;
+        let fut = async {
+            let stream = TcpStream::connect((host.as_str(), port))
+                .await
+                .map_err(|e| format!("连接 CDP WebSocket {host}:{port} 失败: {e}"))?;
+            let _ = stream.set_nodelay(true);
+            let (rh, mut wh) = tokio::io::split(stream);
+            let mut reader = BufReader::new(rh);
+
+            let mut key_raw = [0u8; 16];
+            rand::rng().fill_bytes(&mut key_raw);
+            let ws_key = B64_STD.encode(key_raw);
+
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            );
+            wh.write_all(req.as_bytes())
+                .await
+                .map_err(|e| format!("发送 WebSocket 握手失败: {e}"))?;
+            wh.flush()
+                .await
+                .map_err(|e| format!("刷新 WebSocket 握手失败: {e}"))?;
+
+            let mut head_lines = Vec::new();
+            loop {
+                let mut line = String::new();
+                let n = reader
+                    .read_line(&mut line)
+                    .await
+                    .map_err(|e| format!("读取 WebSocket 握手响应失败: {e}"))?;
+                if n == 0 {
+                    return Err("CDP WebSocket 握手时连接意外关闭".to_owned());
+                }
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                head_lines.push(line);
+                if head_lines.len() > 128 {
+                    return Err("WebSocket 握手响应头过多".to_owned());
+                }
+            }
+            let status_line = head_lines.first().map(String::as_str).unwrap_or("");
+            if !status_line.contains(" 101 ") {
+                return Err(format!("CDP WebSocket 握手失败: {}", status_line.trim()));
+            }
+            let mut expected_hasher = Sha1::new();
+            expected_hasher.update(ws_key.as_bytes());
+            expected_hasher.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+            let expected_accept = B64_STD.encode(expected_hasher.finalize());
+            let got_accept = head_lines.iter().find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("sec-websocket-accept")
+                    .then(|| v.trim().to_owned())
+            });
+            if got_accept.as_deref() != Some(expected_accept.as_str()) {
+                return Err("CDP WebSocket Sec-WebSocket-Accept 校验不匹配".to_owned());
+            }
+
+            Ok(Self {
+                reader,
+                writer: wh,
+                next_id: 1,
+            })
+        };
+        tokio::time::timeout(timeout, fut)
+            .await
+            .map_err(|_| "连接 CDP WebSocket 超时".to_owned())?
+    }
+
+    async fn write_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), String> {
+        let mut frame = Vec::with_capacity(payload.len() + 14);
+        frame.push(0x80 | (opcode & 0x0F)); // FIN=1
+        let len = payload.len();
+        if len < 126 {
+            frame.push(0x80 | (len as u8));
+        } else if len <= 65_535 {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(len as u16).to_be_bytes());
+        } else {
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&(len as u64).to_be_bytes());
+        }
+        let mut mask = [0u8; 4];
+        rand::rng().fill_bytes(&mut mask);
+        frame.extend_from_slice(&mask);
+        for (i, &b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i & 3]);
+        }
+        self.writer
+            .write_all(&frame)
+            .await
+            .map_err(|e| format!("写入 CDP WebSocket 帧失败: {e}"))?;
+        self.writer
+            .flush()
+            .await
+            .map_err(|e| format!("刷新 CDP WebSocket 帧失败: {e}"))?;
+        Ok(())
+    }
+
+    async fn read_text_message(&mut self, deadline: Instant) -> Result<String, String> {
+        let mut assembled = Vec::new();
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err("CDP 命令执行超时".to_owned());
+            }
+            let mut hdr = [0u8; 2];
+            tokio::time::timeout(rem, self.reader.read_exact(&mut hdr))
+                .await
+                .map_err(|_| "CDP 命令执行超时".to_owned())?
+                .map_err(|e| format!("读取 CDP 帧头失败: {e}"))?;
+
+            let fin = (hdr[0] & 0x80) != 0;
+            let opcode = hdr[0] & 0x0F;
+            let masked = (hdr[1] & 0x80) != 0;
+            let mut len = (hdr[1] & 0x7F) as usize;
+            if len == 126 {
+                let mut ext = [0u8; 2];
+                tokio::time::timeout(rem, self.reader.read_exact(&mut ext))
+                    .await
+                    .map_err(|_| "CDP 帧长度读取超时".to_owned())?
+                    .map_err(|e| format!("读取 CDP 扩展长度失败: {e}"))?;
+                len = u16::from_be_bytes(ext) as usize;
+            } else if len == 127 {
+                let mut ext = [0u8; 8];
+                tokio::time::timeout(rem, self.reader.read_exact(&mut ext))
+                    .await
+                    .map_err(|_| "CDP 帧长度读取超时".to_owned())?
+                    .map_err(|e| format!("读取 CDP 64 位长度失败: {e}"))?;
+                len = u64::from_be_bytes(ext) as usize;
+            }
+            if assembled.len().saturating_add(len) > MAX_WS_FRAME_BYTES {
+                return Err("CDP 响应帧超过 16 MiB 限制".to_owned());
+            }
+            let mut mask = [0u8; 4];
+            if masked {
+                tokio::time::timeout(rem, self.reader.read_exact(&mut mask))
+                    .await
+                    .map_err(|_| "CDP 掩码读取超时".to_owned())?
+                    .map_err(|e| format!("读取 CDP 掩码失败: {e}"))?;
+            }
+            let mut payload = vec![0u8; len];
+            if len > 0 {
+                tokio::time::timeout(rem, self.reader.read_exact(&mut payload))
+                    .await
+                    .map_err(|_| "CDP 数据读取超时".to_owned())?
+                    .map_err(|e| format!("读取 CDP 载荷失败: {e}"))?;
+            }
+            if masked {
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b ^= mask[i & 3];
+                }
+            }
+
+            match opcode {
+                0x8 => return Err("CDP 连接已被浏览器关闭".to_owned()),
+                0x9 => {
+                    // Ping -> Pong
+                    let _ = self.write_frame(0xA, &payload).await;
+                }
+                0xA => {} // Pong
+                0x0..=0x2 => {
+                    assembled.extend_from_slice(&payload);
+                    if fin {
+                        return Ok(String::from_utf8_lossy(&assembled).into_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn send_command_with_events<F>(
+        &mut self,
+        method: &str,
+        params: JsonValue,
+        deadline: Instant,
+        mut on_event: F,
+    ) -> Result<JsonValue, String>
+    where
+        F: FnMut(&str, &JsonValue),
+    {
+        let id = self.next_id;
+        self.next_id += 1;
+        let msg = json!({
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        let raw = serde_json::to_vec(&msg).map_err(|e| format!("序列化 CDP 命令失败: {e}"))?;
+        self.write_frame(0x1, &raw).await?;
+
+        loop {
+            let text = self.read_text_message(deadline).await?;
+            let Ok(doc) = serde_json::from_str::<JsonValue>(&text) else {
+                continue;
+            };
+            if let Some(resp_id) = doc.get("id").and_then(JsonValue::as_u64) {
+                if resp_id == id {
+                    if let Some(err) = doc.get("error") {
+                        let emsg = err
+                            .get("message")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("CDP error");
+                        return Err(format!("CDP {method}: {emsg}"));
+                    }
+                    return Ok(doc.get("result").cloned().unwrap_or(JsonValue::Null));
+                }
+                continue;
+            }
+            if let Some(ev_method) = doc.get("method").and_then(JsonValue::as_str) {
+                let ev_params = doc.get("params").unwrap_or(&JsonValue::Null);
+                if ev_method == "Page.javascriptDialogOpening" {
+                    // Auto-dismiss modal alert/confirm/prompt so headless/Fuzz sessions never hang.
+                    let dismiss_id = self.next_id;
+                    self.next_id += 1;
+                    let dismiss_msg = json!({
+                        "id": dismiss_id,
+                        "method": "Page.handleJavaScriptDialog",
+                        "params": { "accept": false },
+                    });
+                    if let Ok(bytes) = serde_json::to_vec(&dismiss_msg) {
+                        let _ = self.write_frame(0x1, &bytes).await;
+                    }
+                }
+                on_event(ev_method, ev_params);
+            }
+        }
+    }
+}
+
+fn format_cdp_remote_object(obj: &JsonValue) -> String {
+    if let Some(v) = obj.get("value") {
+        if let Some(s) = v.as_str() {
+            return s.to_owned();
+        }
+        return v.to_string();
+    }
+    if let Some(desc) = obj.get("description").and_then(JsonValue::as_str) {
+        return desc.to_owned();
+    }
+    if let Some(unser) = obj.get("unserializableValue").and_then(JsonValue::as_str) {
+        return unser.to_owned();
+    }
+    obj.get("type")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("undefined")
+        .to_owned()
+}
+
+fn collect_cdp_event(
+    method: &str,
+    params: &JsonValue,
+    console_logs: &mut Vec<CdpConsoleLog>,
+    dialogs: &mut Vec<CdpDialogEvent>,
+    exceptions: Option<&mut Vec<String>>,
+) {
+    match method {
+        "Runtime.consoleAPICalled" => {
+            let level = params
+                .get("type")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("log")
+                .to_owned();
+            let text = params
+                .get("args")
+                .and_then(JsonValue::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .map(format_cdp_remote_object)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default();
+            if console_logs.len() < 100 {
+                console_logs.push(CdpConsoleLog { level, text });
+            }
+        }
+        "Page.javascriptDialogOpening" => {
+            let dialog_type = params
+                .get("type")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("alert")
+                .to_owned();
+            let message = params
+                .get("message")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if dialogs.len() < 32 {
+                dialogs.push(CdpDialogEvent {
+                    dialog_type,
+                    message,
+                });
+            }
+        }
+        "Runtime.exceptionThrown" => {
+            if let Some(ex_list) = exceptions {
+                let msg = params
+                    .get("exceptionDetails")
+                    .map(format_exception_details)
+                    .unwrap_or_else(|| "Uncaught JS exception".to_owned());
+                if ex_list.len() < 32 {
+                    ex_list.push(msg);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn format_exception_details(details: &JsonValue) -> String {
+    if let Some(desc) = details
+        .get("exception")
+        .and_then(|e| e.get("description").and_then(JsonValue::as_str))
+        .filter(|s| !s.is_empty())
+    {
+        return desc.to_owned();
+    }
+    details
+        .get("text")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("JavaScript execution error")
+        .to_owned()
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_owned();
+    }
+    let prefix: String = s.chars().take(max_chars).collect();
+    format!("{prefix}\n...[truncated]")
+}
+
+/// Evaluates arbitrary JavaScript (supporting top-level `await`) inside a browser page target.
+pub async fn cdp_eval_js(
+    ws_url: &str,
+    expression: &str,
+    await_promise: bool,
+    timeout: Duration,
+) -> CdpEvalResult {
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let mut console_logs = Vec::new();
+    let mut dialogs = Vec::new();
+
+    let mut conn = match CdpWsConn::connect(ws_url, timeout.min(Duration::from_secs(5))).await {
+        Ok(c) => c,
+        Err(err) => {
+            return CdpEvalResult {
+                ok: false,
+                value_json: None,
+                value_text: String::new(),
+                value_type: "error".to_owned(),
+                console_logs,
+                dialogs,
+                exception: Some(err),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            };
+        }
+    };
+
+    let _ = conn
+        .send_command_with_events("Runtime.enable", json!({}), deadline, |m, p| {
+            collect_cdp_event(m, p, &mut console_logs, &mut dialogs, None);
+        })
+        .await;
+    let _ = conn
+        .send_command_with_events("Page.enable", json!({}), deadline, |m, p| {
+            collect_cdp_event(m, p, &mut console_logs, &mut dialogs, None);
+        })
+        .await;
+
+    let res = conn
+        .send_command_with_events(
+            "Runtime.evaluate",
+            json!({
+                "expression": expression,
+                "awaitPromise": await_promise,
+                "returnByValue": true,
+                "replMode": true,
+                "userGesture": true,
+            }),
+            deadline,
+            |m, p| {
+                collect_cdp_event(m, p, &mut console_logs, &mut dialogs, None);
+            },
+        )
+        .await;
+
+    // Fallback: if `returnByValue: true` fails on cyclic/DOM objects (e.g. `window` or `document`),
+    // re-run with `returnByValue: false` to return the object's DevTools preview/description cleanly.
+    let eval_res = match res {
+        Ok(val) => Ok(val),
+        Err(ref err)
+            if err.contains("circular")
+                || err.contains("reference chain")
+                || err.contains("serialize") =>
+        {
+            conn.send_command_with_events(
+                "Runtime.evaluate",
+                json!({
+                    "expression": expression,
+                    "awaitPromise": await_promise,
+                    "returnByValue": false,
+                    "replMode": true,
+                    "userGesture": true,
+                }),
+                deadline,
+                |m, p| {
+                    collect_cdp_event(m, p, &mut console_logs, &mut dialogs, None);
+                },
+            )
+            .await
+        }
+        Err(err) => Err(err),
+    };
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    match eval_res {
+        Ok(doc) => {
+            if let Some(ex) = doc.get("exceptionDetails") {
+                return CdpEvalResult {
+                    ok: false,
+                    value_json: None,
+                    value_text: String::new(),
+                    value_type: "error".to_owned(),
+                    console_logs,
+                    dialogs,
+                    exception: Some(truncate_chars(&format_exception_details(ex), 8192)),
+                    elapsed_ms,
+                };
+            }
+            let remote = doc.get("result").unwrap_or(&JsonValue::Null);
+            let value_type = remote
+                .get("type")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("undefined")
+                .to_owned();
+            let value_json = remote.get("value").cloned();
+            let raw_text = match value_json.as_ref() {
+                Some(JsonValue::String(s)) => s.clone(),
+                Some(other) => {
+                    serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string())
+                }
+                None => format_cdp_remote_object(remote),
+            };
+            CdpEvalResult {
+                ok: true,
+                value_json,
+                value_text: truncate_chars(&raw_text, MAX_EVAL_OUTPUT_CHARS),
+                value_type,
+                console_logs,
+                dialogs,
+                exception: None,
+                elapsed_ms,
+            }
+        }
+        Err(err) => CdpEvalResult {
+            ok: false,
+            value_json: None,
+            value_text: String::new(),
+            value_type: "error".to_owned(),
+            console_logs,
+            dialogs,
+            exception: Some(err),
+            elapsed_ms,
+        },
+    }
+}
+
+/// Navigates a CDP target to `url` and waits briefly for page load completion.
+pub async fn cdp_navigate(ws_url: &str, url: &str, timeout: Duration) -> CdpNavigateResult {
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let mut console_logs = Vec::new();
+    let mut dialogs = Vec::new();
+
+    let mut conn = match CdpWsConn::connect(ws_url, timeout.min(Duration::from_secs(5))).await {
+        Ok(c) => c,
+        Err(err) => {
+            return CdpNavigateResult {
+                ok: false,
+                url: url.to_owned(),
+                title: String::new(),
+                console_logs,
+                dialogs,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                error: Some(err),
+            };
+        }
+    };
+
+    let _ = conn
+        .send_command_with_events("Page.enable", json!({}), deadline, |m, p| {
+            collect_cdp_event(m, p, &mut console_logs, &mut dialogs, None);
+        })
+        .await;
+    let _ = conn
+        .send_command_with_events("Runtime.enable", json!({}), deadline, |m, p| {
+            collect_cdp_event(m, p, &mut console_logs, &mut dialogs, None);
+        })
+        .await;
+
+    let mut load_fired = false;
+    match conn
+        .send_command_with_events("Page.navigate", json!({ "url": url }), deadline, |m, p| {
+            if m == "Page.loadEventFired" {
+                load_fired = true;
+            }
+            collect_cdp_event(m, p, &mut console_logs, &mut dialogs, None);
+        })
+        .await
+    {
+        Ok(res) => {
+            if let Some(err_text) = res.get("errorText").and_then(JsonValue::as_str)
+                && !err_text.is_empty()
+            {
+                return CdpNavigateResult {
+                    ok: false,
+                    url: url.to_owned(),
+                    title: String::new(),
+                    console_logs,
+                    dialogs,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    error: Some(err_text.to_owned()),
+                };
+            }
+        }
+        Err(err) => {
+            return CdpNavigateResult {
+                ok: false,
+                url: url.to_owned(),
+                title: String::new(),
+                console_logs,
+                dialogs,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                error: Some(err),
+            };
+        }
+    }
+
+    if !load_fired {
+        let wait_deadline = (Instant::now() + Duration::from_secs(6)).min(deadline);
+        while Instant::now() < wait_deadline {
+            match conn.read_text_message(wait_deadline).await {
+                Ok(text) => {
+                    if let Ok(doc) = serde_json::from_str::<JsonValue>(&text)
+                        && let Some(m) = doc.get("method").and_then(JsonValue::as_str)
+                    {
+                        let p = doc.get("params").unwrap_or(&JsonValue::Null);
+                        collect_cdp_event(m, p, &mut console_logs, &mut dialogs, None);
+                        if m == "Page.loadEventFired" {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    let meta = conn
+        .send_command_with_events(
+            "Runtime.evaluate",
+            json!({
+                "expression": "({ url: String(location.href || ''), title: String(document.title || '') })",
+                "returnByValue": true,
+            }),
+            deadline,
+            |m, p| {
+                collect_cdp_event(m, p, &mut console_logs, &mut dialogs, None);
+            },
+        )
+        .await
+        .ok();
+    let final_url = meta
+        .as_ref()
+        .and_then(|d| d.pointer("/result/value/url").and_then(JsonValue::as_str))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(url)
+        .to_owned();
+    let title = meta
+        .as_ref()
+        .and_then(|d| d.pointer("/result/value/title").and_then(JsonValue::as_str))
+        .unwrap_or("")
+        .to_owned();
+
+    CdpNavigateResult {
+        ok: true,
+        url: final_url,
+        title,
+        console_logs,
+        dialogs,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        error: None,
+    }
+}
+
+/// Sends a raw CDP command to a target WebSocket (escape hatch for advanced plugins).
+pub async fn cdp_send_raw_command(
+    ws_url: &str,
+    method: &str,
+    params: JsonValue,
+    timeout: Duration,
+) -> Result<JsonValue, String> {
+    let deadline = Instant::now() + timeout;
+    let mut conn = CdpWsConn::connect(ws_url, timeout.min(Duration::from_secs(5))).await?;
+    conn.send_command_with_events(method, params, deadline, |_, _| {})
+        .await
+}
+
+fn is_forbidden_fetch_header(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    low.starts_with("sec-")
+        || low.starts_with("proxy-")
+        || matches!(
+            low.as_str(),
+            "host"
+                | "connection"
+                | "content-length"
+                | "cookie"
+                | "cookie2"
+                | "origin"
+                | "referer"
+                | "accept-encoding"
+                | "keep-alive"
+                | "te"
+                | "trailer"
+                | "transfer-encoding"
+                | "upgrade"
+                | "via"
+                | "dnt"
+                | "date"
+                | "expect"
+        )
+}
+
+/// Executes an HTTP request inside the browser page context via `fetch(..., { credentials: "include" })`,
+/// optionally running a user-supplied `pre_script` (e.g. computing frontend dynamic signatures)
+/// against `{ method, url, headers, body }` before sending.
+pub async fn cdp_fetch_in_page(
+    ws_url: &str,
+    spec: &CdpHttpFetchSpec,
+    pre_script: Option<&str>,
+    timeout: Duration,
+) -> CdpHttpFetchResult {
+    let started = Instant::now();
+    let method = if spec.method.trim().is_empty() {
+        "GET".to_owned()
+    } else {
+        spec.method.trim().to_ascii_uppercase()
+    };
+
+    let mut clean_headers: HashMap<String, String> = HashMap::new();
+    let mut skipped_headers: Vec<String> = Vec::new();
+    for (k, v) in &spec.headers {
+        let key = k.trim();
+        if key.is_empty() {
+            continue;
+        }
+        if is_forbidden_fetch_header(key) {
+            if !skipped_headers.iter().any(|s| s.eq_ignore_ascii_case(key)) {
+                skipped_headers.push(key.to_owned());
+            }
+            continue;
+        }
+        clean_headers.insert(key.to_owned(), v.clone());
+    }
+
+    let req_json = serde_json::to_string(&json!({
+        "method": method,
+        "url": spec.url,
+        "headers": clean_headers,
+        "body": spec.body,
+        "bodyBase64": spec.body_base64,
+    }))
+    .unwrap_or_else(|_| "{}".to_owned());
+
+    let pre_block = pre_script
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+
+    let expr = format!(
+        r#"(async () => {{
+  const req = {req_json};
+  if (req.bodyBase64 && !req.body) {{
+    const bin = atob(req.bodyBase64);
+    const arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    req.body = arr;
+  }}
+  {pre_block}
+  const init = {{
+    method: req.method || "GET",
+    headers: req.headers || {{}},
+    credentials: "include",
+  }};
+  const mUp = String(init.method).toUpperCase();
+  if (mUp !== "GET" && mUp !== "HEAD" && req.body !== null && req.body !== undefined) {{
+    init.body = req.body;
+  }}
+  const t0 = performance.now();
+  const resp = await fetch(req.url, init);
+  const headers = [];
+  resp.headers.forEach((v, k) => headers.push([k, v]));
+  const buf = await resp.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  let body = "";
+  let bodyBase64 = null;
+  try {{
+    body = new TextDecoder("utf-8", {{ fatal: true }}).decode(bytes);
+  }} catch (_) {{
+    let bin = "";
+    const step = 8192;
+    for (let i = 0; i < bytes.length; i += step) {{
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+    }}
+    bodyBase64 = btoa(bin);
+    body = new TextDecoder("utf-8", {{ fatal: false }}).decode(bytes.subarray(0, 65536));
+  }}
+  return {{
+    status: resp.status,
+    statusText: resp.statusText || "",
+    url: resp.url || req.url,
+    headers,
+    body,
+    bodyBase64,
+    elapsedMs: Math.round(performance.now() - t0),
+  }};
+}})()"#
+    );
+
+    let eval_res = cdp_eval_js(ws_url, &expr, true, timeout).await;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    if !eval_res.ok {
+        return CdpHttpFetchResult {
+            ok: false,
+            status: 0,
+            status_text: String::new(),
+            url: spec.url.clone(),
+            headers: Vec::new(),
+            body: String::new(),
+            body_base64: None,
+            skipped_headers,
+            console_logs: eval_res.console_logs,
+            elapsed_ms,
+            error: eval_res
+                .exception
+                .or_else(|| Some("Browser Console fetch 执行失败".to_owned())),
+        };
+    }
+
+    let Some(val) = eval_res.value_json else {
+        return CdpHttpFetchResult {
+            ok: false,
+            status: 0,
+            status_text: String::new(),
+            url: spec.url.clone(),
+            headers: Vec::new(),
+            body: String::new(),
+            body_base64: None,
+            skipped_headers,
+            console_logs: eval_res.console_logs,
+            elapsed_ms,
+            error: Some("Browser Console fetch 返回空结果".to_owned()),
+        };
+    };
+
+    let status = val
+        .get("status")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0) as u16;
+    let status_text = val
+        .get("statusText")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let final_url = val
+        .get("url")
+        .and_then(JsonValue::as_str)
+        .unwrap_or(&spec.url)
+        .to_owned();
+    let mut headers = Vec::new();
+    if let Some(arr) = val.get("headers").and_then(JsonValue::as_array) {
+        for pair in arr {
+            if let Some(p) = pair.as_array()
+                && p.len() >= 2
+                && let (Some(k), Some(v)) = (p[0].as_str(), p[1].as_str())
+            {
+                headers.push((k.to_owned(), v.to_owned()));
+            }
+        }
+    }
+    let body = val
+        .get("body")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let body_base64 = val
+        .get("bodyBase64")
+        .and_then(JsonValue::as_str)
+        .map(ToOwned::to_owned);
+
+    CdpHttpFetchResult {
+        ok: true,
+        status,
+        status_text,
+        url: final_url,
+        headers,
+        body,
+        body_base64,
+        skipped_headers,
+        console_logs: eval_res.console_logs,
+        elapsed_ms,
+        error: None,
+    }
+}
+
+/// Probes `url` inside a fresh temporary CDP tab to detect DOM-XSS dialogs (`alert`/`confirm`/`prompt`),
+/// uncaught runtime exceptions, and rendered document text, then closes the temporary tab.
+pub async fn cdp_dom_xss_probe(
+    http_endpoint: &str,
+    url: &str,
+    settle_ms: u64,
+    timeout: Duration,
+) -> CdpDomProbeResult {
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let target = match cdp_create_target(http_endpoint, "about:blank", timeout.min(Duration::from_secs(5))).await {
+        Ok(t) => t,
+        Err(err) => {
+            return CdpDomProbeResult {
+                ok: false,
+                final_url: url.to_owned(),
+                title: String::new(),
+                dialogs: Vec::new(),
+                exceptions: Vec::new(),
+                console_logs: Vec::new(),
+                html_len: 0,
+                text_preview: String::new(),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                error: Some(err),
+            };
+        }
+    };
+
+    let mut console_logs = Vec::new();
+    let mut dialogs = Vec::new();
+    let mut exceptions = Vec::new();
+
+    let probe_res = async {
+        let mut conn =
+            CdpWsConn::connect(&target.ws_debugger_url, timeout.min(Duration::from_secs(5)))
+                .await?;
+        let _ = conn
+            .send_command_with_events("Page.enable", json!({}), deadline, |m, p| {
+                collect_cdp_event(m, p, &mut console_logs, &mut dialogs, Some(&mut exceptions));
+            })
+            .await;
+        let _ = conn
+            .send_command_with_events("Runtime.enable", json!({}), deadline, |m, p| {
+                collect_cdp_event(m, p, &mut console_logs, &mut dialogs, Some(&mut exceptions));
+            })
+            .await;
+        let _ = conn
+            .send_command_with_events(
+                "Page.navigate",
+                json!({ "url": url }),
+                deadline,
+                |m, p| {
+                    collect_cdp_event(m, p, &mut console_logs, &mut dialogs, Some(&mut exceptions));
+                },
+            )
+            .await?;
+
+        let settle_deadline =
+            (Instant::now() + Duration::from_millis(settle_ms.clamp(150, 5_000))).min(deadline);
+        while Instant::now() < settle_deadline {
+            match conn.read_text_message(settle_deadline).await {
+                Ok(text) => {
+                    if let Ok(doc) = serde_json::from_str::<JsonValue>(&text)
+                        && let Some(m) = doc.get("method").and_then(JsonValue::as_str)
+                    {
+                        let p = doc.get("params").unwrap_or(&JsonValue::Null);
+                        if m == "Page.javascriptDialogOpening" {
+                            let dismiss_id = conn.next_id;
+                            conn.next_id += 1;
+                            let dismiss_msg = json!({
+                                "id": dismiss_id,
+                                "method": "Page.handleJavaScriptDialog",
+                                "params": { "accept": false },
+                            });
+                            if let Ok(bytes) = serde_json::to_vec(&dismiss_msg) {
+                                let _ = conn.write_frame(0x1, &bytes).await;
+                            }
+                        }
+                        collect_cdp_event(
+                            m,
+                            p,
+                            &mut console_logs,
+                            &mut dialogs,
+                            Some(&mut exceptions),
+                        );
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        let snap = conn
+            .send_command_with_events(
+                "Runtime.evaluate",
+                json!({
+                    "expression": "({ url: String(location.href || ''), title: String(document.title || ''), htmlLen: (document.documentElement ? document.documentElement.outerHTML.length : 0), preview: String((document.body && document.body.innerText) || '').slice(0, 600) })",
+                    "returnByValue": true,
+                }),
+                deadline,
+                |m, p| {
+                    collect_cdp_event(m, p, &mut console_logs, &mut dialogs, Some(&mut exceptions));
+                },
+            )
+            .await
+            .ok();
+
+        Ok::<Option<JsonValue>, String>(snap)
+    }
+    .await;
+
+    cdp_close_target(http_endpoint, &target.id, Duration::from_secs(2)).await;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+
+    match probe_res {
+        Ok(snap) => {
+            let final_url = snap
+                .as_ref()
+                .and_then(|d| d.pointer("/result/value/url").and_then(JsonValue::as_str))
+                .filter(|s| !s.is_empty())
+                .unwrap_or(url)
+                .to_owned();
+            let title = snap
+                .as_ref()
+                .and_then(|d| d.pointer("/result/value/title").and_then(JsonValue::as_str))
+                .unwrap_or("")
+                .to_owned();
+            let html_len = snap
+                .as_ref()
+                .and_then(|d| d.pointer("/result/value/htmlLen").and_then(JsonValue::as_u64))
+                .unwrap_or(0) as usize;
+            let text_preview = snap
+                .as_ref()
+                .and_then(|d| d.pointer("/result/value/preview").and_then(JsonValue::as_str))
+                .unwrap_or("")
+                .to_owned();
+            CdpDomProbeResult {
+                ok: true,
+                final_url,
+                title,
+                dialogs,
+                exceptions,
+                console_logs,
+                html_len,
+                text_preview,
+                elapsed_ms,
+                error: None,
+            }
+        }
+        Err(err) => CdpDomProbeResult {
+            ok: false,
+            final_url: url.to_owned(),
+            title: String::new(),
+            dialogs,
+            exceptions,
+            console_logs,
+            html_len: 0,
+            text_preview: String::new(),
+            elapsed_ms,
+            error: Some(err),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener as AsyncTcpListener;
+
+    async fn write_server_ws_text(stream: &mut TcpStream, text: &str) {
+        let bytes = text.as_bytes();
+        let mut frame = Vec::with_capacity(bytes.len() + 10);
+        frame.push(0x81); // FIN + Text
+        if bytes.len() < 126 {
+            frame.push(bytes.len() as u8);
+        } else {
+            frame.push(126);
+            frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+        }
+        frame.extend_from_slice(bytes);
+        stream.write_all(&frame).await.unwrap();
+        stream.flush().await.unwrap();
+    }
+
+    async fn read_client_ws_text(stream: &mut TcpStream) -> Option<String> {
+        let mut hdr = [0u8; 2];
+        if stream.read_exact(&mut hdr).await.is_err() {
+            return None;
+        }
+        let mut len = (hdr[1] & 0x7F) as usize;
+        if len == 126 {
+            let mut ext = [0u8; 2];
+            stream.read_exact(&mut ext).await.ok()?;
+            len = u16::from_be_bytes(ext) as usize;
+        } else if len == 127 {
+            let mut ext = [0u8; 8];
+            stream.read_exact(&mut ext).await.ok()?;
+            len = u64::from_be_bytes(ext) as usize;
+        }
+        let mut mask = [0u8; 4];
+        stream.read_exact(&mut mask).await.ok()?;
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload).await.ok()?;
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i & 3];
+        }
+        Some(String::from_utf8_lossy(&payload).into_owned())
+    }
+
+    #[tokio::test]
+    async fn cdp_client_discovers_targets_evaluates_js_and_runs_in_page_fetch() {
+        let listener = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_url = format!("ws://{addr}/devtools/page/T1");
+        let ws_url_srv = ws_url.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let ws_url_clone = ws_url_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    if first.contains(" /json/list ") {
+                        let body = json!([{
+                            "id": "T1",
+                            "type": "page",
+                            "title": "Admin Portal",
+                            "url": "https://admin.test/home",
+                            "webSocketDebuggerUrl": ws_url_clone,
+                        }])
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    if first.contains(" /devtools/page/T1 ") {
+                        let key = req
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("sec-websocket-key")
+                                    .then(|| v.trim().to_owned())
+                            })
+                            .unwrap_or_default();
+                        let mut h = Sha1::new();
+                        h.update(key.as_bytes());
+                        h.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+                        let accept = B64_STD.encode(h.finalize());
+                        let hs = format!(
+                            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                        );
+                        let _ = stream.write_all(hs.as_bytes()).await;
+                        while let Some(txt) = read_client_ws_text(&mut stream).await {
+                            let Ok(cmd) = serde_json::from_str::<JsonValue>(&txt) else {
+                                break;
+                            };
+                            let id = cmd["id"].as_u64().unwrap_or(0);
+                            let method = cmd["method"].as_str().unwrap_or("");
+                            if method == "Runtime.evaluate" {
+                                let expr = cmd["params"]["expression"].as_str().unwrap_or("");
+                                // Emit a console log event before the eval response
+                                write_server_ws_text(
+                                    &mut stream,
+                                    &json!({
+                                        "method": "Runtime.consoleAPICalled",
+                                        "params": { "type": "log", "args": [{ "type": "string", "value": "console-hello" }] }
+                                    })
+                                    .to_string(),
+                                )
+                                .await;
+                                let result_val = if expr.contains("fetch(req.url") {
+                                    json!({
+                                        "status": 200,
+                                        "statusText": "OK",
+                                        "url": "https://admin.test/api/secret",
+                                        "headers": [["content-type", "application/json"]],
+                                        "body": "{\"role\":\"superadmin\"}",
+                                        "bodyBase64": null,
+                                        "elapsedMs": 12
+                                    })
+                                } else {
+                                    json!({ "sum": 42 })
+                                };
+                                write_server_ws_text(
+                                    &mut stream,
+                                    &json!({
+                                        "id": id,
+                                        "result": { "result": { "type": "object", "value": result_val } }
+                                    })
+                                    .to_string(),
+                                )
+                                .await;
+                            } else {
+                                write_server_ws_text(
+                                    &mut stream,
+                                    &json!({ "id": id, "result": {} }).to_string(),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let endpoint = format!("http://{addr}");
+        let targets = cdp_list_targets(&endpoint, Duration::from_secs(3))
+            .await
+            .expect("list targets");
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].title, "Admin Portal");
+
+        let eval = cdp_eval_js(&targets[0].ws_debugger_url, "({sum: 42})", true, Duration::from_secs(3))
+            .await;
+        assert!(eval.ok, "eval must succeed: {eval:?}");
+        assert_eq!(eval.value_json.unwrap()["sum"], 42);
+        assert_eq!(eval.console_logs.len(), 1);
+        assert_eq!(eval.console_logs[0].text, "console-hello");
+
+        let fetched = cdp_fetch_in_page(
+            &targets[0].ws_debugger_url,
+            &CdpHttpFetchSpec {
+                method: "POST".to_owned(),
+                url: "https://admin.test/api/secret".to_owned(),
+                headers: vec![
+                    ("Host".to_owned(), "admin.test".to_owned()),
+                    ("Cookie".to_owned(), "sid=1".to_owned()),
+                    ("X-Custom".to_owned(), "ok".to_owned()),
+                ],
+                body: Some("{\"x\":1}".to_owned()),
+                body_base64: None,
+            },
+            Some("req.headers['X-Sign'] = 'signed';"),
+            Duration::from_secs(3),
+        )
+        .await;
+        assert!(fetched.ok, "fetch must succeed: {fetched:?}");
+        assert_eq!(fetched.status, 200);
+        assert!(fetched.body.contains("superadmin"));
+        assert!(fetched.skipped_headers.iter().any(|h| h == "Host"));
+        assert!(fetched.skipped_headers.iter().any(|h| h == "Cookie"));
+    }
+}

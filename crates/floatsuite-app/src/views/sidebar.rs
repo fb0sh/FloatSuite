@@ -35,6 +35,7 @@ struct SidebarPathsCache {
     ws_site_dir: Option<PathBuf>,
     ws_history_db: Option<PathBuf>,
     ws_stream_proxy: Option<PathBuf>,
+    ws_console_browser: Option<PathBuf>,
     global_root: PathBuf,
     global_config_dir: PathBuf,
     global_plugins_dir: PathBuf,
@@ -56,6 +57,7 @@ impl SidebarPathsCache {
             ws_site_dir,
             ws_history_db,
             ws_stream_proxy,
+            ws_console_browser,
         ) = if let Some(ws) = app.workspace.as_ref() {
             let fs_dir = ws.floatsuite_dir();
             let plugins_dir = ws.plugins_dir();
@@ -67,6 +69,7 @@ impl SidebarPathsCache {
             let site_scope = ws.site_scope_path();
             let history_db = ws.history_db_path();
             let stream_proxy = ws.stream_proxy_path();
+            let console_browser = ws.console_browser_path();
             protected_paths.extend([
                 ws.root.clone(),
                 fs_dir.clone(),
@@ -79,6 +82,7 @@ impl SidebarPathsCache {
                 site_dir.clone(),
                 site_scope,
                 stream_proxy.clone(),
+                console_browser.clone(),
             ]);
             (
                 Some(ws.root.clone()),
@@ -91,9 +95,12 @@ impl SidebarPathsCache {
                 Some(site_dir),
                 Some(history_db),
                 Some(stream_proxy),
+                Some(console_browser),
             )
         } else {
-            (None, None, None, None, None, None, None, None, None, None)
+            (
+                None, None, None, None, None, None, None, None, None, None, None,
+            )
         };
         Self {
             ws_root,
@@ -106,6 +113,7 @@ impl SidebarPathsCache {
             ws_site_dir,
             ws_history_db,
             ws_stream_proxy,
+            ws_console_browser,
             global_root: app.global_dir.root.clone(),
             global_config_dir: app.global_dir.config_dir(),
             global_plugins_dir: app.global_dir.plugins_dir(),
@@ -678,6 +686,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                     let open_folder_key = cmd_shortcut_label(ui, Cmd::OpenFolder);
                     let sidebar_badges = collect_sidebar_badges(
                         app.proxy.queue.len(),
+                        app.browser_console.connected,
                         app.history.total_count,
                         &app.floatsuite_tree,
                         &app.plugins.list,
@@ -2021,6 +2030,7 @@ fn count_http_files_in_node(node: &FileTreeNode) -> usize {
 
 struct SidebarBadges<'a> {
     stream_proxy: Option<(&'a Path, usize)>,
+    console_browser: Option<&'a Path>,
     history_db: Option<(&'a Path, usize)>,
     repeater_dir: Option<(&'a Path, usize)>,
     site_dir: Option<(&'a Path, usize)>,
@@ -2031,6 +2041,7 @@ impl<'a> SidebarBadges<'a> {
     fn empty() -> Self {
         Self {
             stream_proxy: None,
+            console_browser: None,
             history_db: None,
             repeater_dir: None,
             site_dir: None,
@@ -2043,6 +2054,11 @@ impl<'a> SidebarBadges<'a> {
             && p == path
         {
             return Some((BadgeText::Count(n), NoticeTone::Info));
+        }
+        if let Some(p) = self.console_browser
+            && p == path
+        {
+            return Some((BadgeText::Text("CDP"), NoticeTone::Success));
         }
         if let Some((p, n)) = self.history_db
             && p == path
@@ -2075,6 +2091,7 @@ impl<'a> SidebarBadges<'a> {
 /// - `*.plugin/`: plugin-controlled badge via `floatsuite.badge.set/clear`
 fn collect_sidebar_badges<'a>(
     proxy_queue_len: usize,
+    browser_console_connected: bool,
     history_total_count: usize,
     floatsuite_tree: &'a [FileTreeNode],
     plugins_list: &'a [floatsuite_plugin::PluginInfo],
@@ -2088,6 +2105,9 @@ fn collect_sidebar_badges<'a>(
         .then_some(paths.ws_stream_proxy.as_deref())
         .flatten()
         .map(|p| (p, proxy_queue_len));
+    let console_browser = browser_console_connected
+        .then_some(paths.ws_console_browser.as_deref())
+        .flatten();
     let history_db = (history_total_count > 0)
         .then_some(paths.ws_history_db.as_deref())
         .flatten()
@@ -2124,6 +2144,7 @@ fn collect_sidebar_badges<'a>(
     }
     SidebarBadges {
         stream_proxy,
+        console_browser,
         history_db,
         repeater_dir,
         site_dir,
@@ -3635,6 +3656,7 @@ pub(crate) fn icon_for_file(path: &Path, history_db: Option<&Path>) -> IconName 
         Some("flow") => IconName::History,
         Some("db" | "sqlite" | "sqlite3") => IconName::Database,
         Some("proxy") => IconName::Zap,
+        Some("browser") => IconName::FileCode,
         Some("plugin") => IconName::Plug,
         Some("lock" | "crt" | "pem" | "der" | "key") => IconName::FileLock,
         Some("md" | "markdown") => IconName::FileMarkdown,

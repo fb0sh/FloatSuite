@@ -657,6 +657,96 @@ pub fn tool_definitions_json() -> serde_json::Value {
     if let (Some(arr), Some(extra)) = (base.as_array_mut(), browser_tools.as_array()) {
         arr.extend(extra.iter().cloned());
     }
+    let browser_console_tools = serde_json::json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "browser_console_targets",
+                "description": "列出当前 FloatSuite Browser Console（console.browser）所连接的真实浏览器（可见 Chrome/Edge 或无头 Moli）中已打开的所有页面标签页，包含 id、title、url 与当前选中状态。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "cdp_url": {
+                            "type": "string",
+                            "description": "可选，显式指定 CDP HTTP 地址（如 http://127.0.0.1:9222）；留空复用 console.browser 当前已连接的浏览器"
+                        }
+                    },
+                    "additionalProperties": false
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "browser_console_eval",
+                "description": "像操作 Chrome DevTools Console 一样，直接在当前已连接浏览器页面上下文中执行任意 JavaScript（支持顶层 await、调用页面前端签名函数、读取运行时状态或发送复用 Cookie/登录态的 fetch 请求），结果会实时同步显示到 console.browser。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "code": {
+                            "type": "string",
+                            "description": "要执行的 JavaScript 表达式或语句（支持顶层 await）"
+                        },
+                        "target_id": {
+                            "type": "string",
+                            "description": "可选，指定在哪个标签页 ID 中执行；留空使用 console.browser 当前选中的标签页"
+                        },
+                        "cdp_url": {
+                            "type": "string",
+                            "description": "可选，显式指定 CDP HTTP 地址；留空复用 console.browser 当前连接"
+                        },
+                        "await_promise": {
+                            "type": "boolean",
+                            "description": "是否等待 Promise 结果（默认 true）"
+                        },
+                        "timeout_ms": {
+                            "type": "integer",
+                            "description": "执行超时毫秒数（默认 20000，上限 120000）"
+                        }
+                    },
+                    "required": ["code"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "browser_console_navigate",
+                "description": "控制当前已连接的浏览器标签页导航到指定 URL（或 new_tab=true 时新建标签页打开），便于在真实登录态或代理环境下切换页面后再用 browser_console_eval 提取运行时数据。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": {
+                            "type": "string",
+                            "description": "目标 HTTP/HTTPS URL"
+                        },
+                        "target_id": {
+                            "type": "string",
+                            "description": "可选，指定导航的标签页 ID；留空使用当前选中标签页"
+                        },
+                        "new_tab": {
+                            "type": "boolean",
+                            "description": "是否新开一个浏览器标签页（默认 false）"
+                        },
+                        "cdp_url": {
+                            "type": "string",
+                            "description": "可选，显式指定 CDP HTTP 地址；留空复用 console.browser 当前连接"
+                        },
+                        "timeout_ms": {
+                            "type": "integer",
+                            "description": "超时毫秒数（默认 15000，上限 120000）"
+                        }
+                    },
+                    "required": ["url"],
+                    "additionalProperties": false
+                }
+            }
+        }
+    ]);
+    if let (Some(arr), Some(extra)) = (base.as_array_mut(), browser_console_tools.as_array()) {
+        arr.extend(extra.iter().cloned());
+    }
     base
 }
 
@@ -750,6 +840,28 @@ pub fn summarize_tool_call(name: &str, args_json: &str) -> String {
                 Some(name) => format!("打开本机浏览器 {name}"),
                 None => "打开代理浏览器".to_owned(),
             }
+        }
+        "browser_console_targets" => "列出 Browser Console 标签页".to_owned(),
+        "browser_console_eval" => {
+            let code = args
+                .get("code")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let short: String = code.lines().next().unwrap_or("").chars().take(42).collect();
+            if short.is_empty() {
+                "Browser Console 执行 JS".to_owned()
+            } else {
+                format!("Browser Console 执行: {short}")
+            }
+        }
+        "browser_console_navigate" => {
+            let url = args
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            format!("Browser Console 跳转 {}", url.chars().take(44).collect::<String>())
         }
         other => {
             if let Some(rest) = other.strip_prefix("mcp__")
@@ -879,6 +991,9 @@ pub fn execute_tool(
         "notify_user" => tool_notify_user(ctx, &args, summary),
         "browser_fetch" => tool_browser_fetch(ctx, &args, summary),
         "browser_open" => tool_browser_open(ctx, &args, summary),
+        "browser_console_targets" => tool_browser_console_targets(ctx, &args, summary),
+        "browser_console_eval" => tool_browser_console_eval(ctx, &args, summary),
+        "browser_console_navigate" => tool_browser_console_navigate(ctx, &args, summary),
         other => AiToolOutcome {
             ok: false,
             summary,
@@ -3633,6 +3748,479 @@ fn tool_browser_open(
         })
         .to_string(),
         mutated_path: None,
+    }
+}
+
+fn block_on_cdp_val_tool<F, T>(fut: F) -> Result<T, String>
+where
+    F: std::future::Future<Output = T>,
+{
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        return Ok(handle.block_on(fut));
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("初始化 CDP 异步运行时失败: {e}"))?;
+    Ok(rt.block_on(fut))
+}
+
+fn block_on_cdp_tool<F, T>(fut: F) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
+    block_on_cdp_val_tool(fut)?
+}
+
+fn resolve_agent_cdp_endpoint(
+    ctx: &AiWorkspaceContext,
+    args: &serde_json::Value,
+) -> Result<(String, Option<String>, Option<String>, String), String> {
+    let explicit_cdp = args
+        .get("cdp_url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let cfg = ctx
+        .plugin_manager
+        .as_ref()
+        .map(|pm| pm.browser_config())
+        .unwrap_or_default();
+    let cdp_url = explicit_cdp.or(cfg.active_cdp_url).ok_or_else(|| {
+        "当前未连接 Browser Console：请先调用 browser_open 启动本机浏览器（会自动开启 CDP 并附着到 console.browser），或在 console.browser 顶部连接 CDP 端口"
+            .to_owned()
+    })?;
+    Ok((
+        cdp_url,
+        cfg.active_cdp_target_id,
+        cfg.active_cdp_ws_url,
+        cfg.active_cdp_target_title,
+    ))
+}
+
+fn tool_browser_console_targets(
+    ctx: &AiWorkspaceContext,
+    args: &serde_json::Value,
+    summary: String,
+) -> AiToolOutcome {
+    let (cdp_url, active_id, _, _) = match resolve_agent_cdp_endpoint(ctx, args) {
+        Ok(v) => v,
+        Err(err) => {
+            return AiToolOutcome {
+                ok: false,
+                summary,
+                output_preview: "未连接 Browser Console".to_owned(),
+                tool_result: format!("Error: {err}"),
+                mutated_path: None,
+            };
+        }
+    };
+    match block_on_cdp_tool(floatsuite_core::browser_cdp::cdp_list_targets(
+        &cdp_url,
+        std::time::Duration::from_secs(5),
+    )) {
+        Ok(targets) => {
+            let items: Vec<serde_json::Value> = targets
+                .iter()
+                .map(|t| {
+                    serde_json::json!({
+                        "id": t.id,
+                        "title": t.title,
+                        "url": t.url,
+                        "isActive": active_id.as_deref() == Some(t.id.as_str()),
+                    })
+                })
+                .collect();
+            let count = items.len();
+            AiToolOutcome {
+                ok: true,
+                summary,
+                output_preview: format!("{count} 个标签页"),
+                tool_result: serde_json::json!({
+                    "ok": true,
+                    "cdpUrl": cdp_url,
+                    "targets": items,
+                })
+                .to_string(),
+                mutated_path: None,
+            }
+        }
+        Err(err) => AiToolOutcome {
+            ok: false,
+            summary,
+            output_preview: err.chars().take(60).collect(),
+            tool_result: format!("Error: {err}"),
+            mutated_path: None,
+        },
+    }
+}
+
+fn tool_browser_console_eval(
+    ctx: &AiWorkspaceContext,
+    args: &serde_json::Value,
+    summary: String,
+) -> AiToolOutcome {
+    let code = args
+        .get("code")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if code.is_empty() {
+        let err = "browser_console_eval 需要非空 code 参数".to_owned();
+        return AiToolOutcome {
+            ok: false,
+            summary,
+            output_preview: err.clone(),
+            tool_result: format!("Error: {err}"),
+            mutated_path: None,
+        };
+    }
+    let await_promise = args
+        .get("await_promise")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let timeout_ms = args
+        .get("timeout_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(20_000)
+        .clamp(1_000, 120_000);
+    let requested_target_id = args
+        .get("target_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let (cdp_url, active_id, active_ws, active_title) = match resolve_agent_cdp_endpoint(ctx, args)
+    {
+        Ok(v) => v,
+        Err(err) => {
+            return AiToolOutcome {
+                ok: false,
+                summary,
+                output_preview: "未连接 Browser Console".to_owned(),
+                tool_result: format!("Error: {err}"),
+                mutated_path: None,
+            };
+        }
+    };
+
+    let (ws_url, target_title) = if requested_target_id.is_none()
+        && let Some(ws) = active_ws
+    {
+        (ws, active_title)
+    } else {
+        match block_on_cdp_tool(floatsuite_core::browser_cdp::cdp_list_targets(
+            &cdp_url,
+            std::time::Duration::from_secs(5),
+        )) {
+            Ok(targets) => {
+                let wanted = requested_target_id.as_deref().or(active_id.as_deref());
+                let chosen = wanted
+                    .and_then(|id| targets.iter().find(|t| t.id == id))
+                    .or_else(|| targets.first());
+                let Some(t) = chosen else {
+                    let err = "当前浏览器没有任何已打开的页面标签页".to_owned();
+                    return AiToolOutcome {
+                        ok: false,
+                        summary,
+                        output_preview: err.clone(),
+                        tool_result: format!("Error: {err}"),
+                        mutated_path: None,
+                    };
+                };
+                if t.ws_debugger_url.trim().is_empty() {
+                    let err = "选中的浏览器标签页缺少 webSocketDebuggerUrl".to_owned();
+                    return AiToolOutcome {
+                        ok: false,
+                        summary,
+                        output_preview: err.clone(),
+                        tool_result: format!("Error: {err}"),
+                        mutated_path: None,
+                    };
+                }
+                let ws = t.ws_debugger_url.clone();
+                let title = if !t.title.is_empty() {
+                    t.title.clone()
+                } else {
+                    t.url.clone()
+                };
+                (ws, title)
+            }
+            Err(err) => {
+                return AiToolOutcome {
+                    ok: false,
+                    summary,
+                    output_preview: err.chars().take(60).collect(),
+                    tool_result: format!("Error: {err}"),
+                    mutated_path: None,
+                };
+            }
+        }
+    };
+
+    match block_on_cdp_val_tool(floatsuite_core::browser_cdp::cdp_eval_js(
+        &ws_url,
+        code,
+        await_promise,
+        std::time::Duration::from_millis(timeout_ms),
+    )) {
+        Ok(res) => {
+            let ok = res.ok && res.exception.is_none();
+            let result_text = res
+                .exception
+                .clone()
+                .unwrap_or_else(|| res.value_text.clone());
+            if let Some(pm) = ctx.plugin_manager.as_ref() {
+                pm.emit_browser_console_log(
+                    "AI Agent".to_owned(),
+                    target_title.clone(),
+                    code.to_owned(),
+                    result_text.clone(),
+                    ok,
+                    res.elapsed_ms,
+                );
+            }
+            let preview: String = result_text.chars().take(64).collect();
+            let console_logs: Vec<String> = res
+                .console_logs
+                .iter()
+                .map(|c| format!("[{}] {}", c.level, c.text))
+                .collect();
+            let dialogs: Vec<String> = res
+                .dialogs
+                .iter()
+                .map(|d| format!("[{}] {}", d.dialog_type, d.message))
+                .collect();
+            AiToolOutcome {
+                ok,
+                summary,
+                output_preview: format!("{preview} ({}ms)", res.elapsed_ms),
+                tool_result: serde_json::json!({
+                    "ok": ok,
+                    "target": target_title,
+                    "value": res.value_text,
+                    "valueType": res.value_type,
+                    "exception": res.exception,
+                    "consoleLogs": console_logs,
+                    "dialogs": dialogs,
+                    "elapsedMs": res.elapsed_ms,
+                })
+                .to_string(),
+                mutated_path: None,
+            }
+        }
+        Err(err) => {
+            if let Some(pm) = ctx.plugin_manager.as_ref() {
+                pm.emit_browser_console_log(
+                    "AI Agent".to_owned(),
+                    target_title,
+                    code.to_owned(),
+                    err.clone(),
+                    false,
+                    0,
+                );
+            }
+            AiToolOutcome {
+                ok: false,
+                summary,
+                output_preview: err.chars().take(60).collect(),
+                tool_result: format!("Error: {err}"),
+                mutated_path: None,
+            }
+        }
+    }
+}
+
+fn tool_browser_console_navigate(
+    ctx: &AiWorkspaceContext,
+    args: &serde_json::Value,
+    summary: String,
+) -> AiToolOutcome {
+    let url = args
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if url.is_empty() {
+        let err = "browser_console_navigate 需要非空 url 参数".to_owned();
+        return AiToolOutcome {
+            ok: false,
+            summary,
+            output_preview: err.clone(),
+            tool_result: format!("Error: {err}"),
+            mutated_path: None,
+        };
+    }
+    let new_tab = args
+        .get("new_tab")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let timeout_ms = args
+        .get("timeout_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(15_000)
+        .clamp(1_000, 120_000);
+    let requested_target_id = args
+        .get("target_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let (cdp_url, active_id, active_ws, active_title) = match resolve_agent_cdp_endpoint(ctx, args)
+    {
+        Ok(v) => v,
+        Err(err) => {
+            return AiToolOutcome {
+                ok: false,
+                summary,
+                output_preview: "未连接 Browser Console".to_owned(),
+                tool_result: format!("Error: {err}"),
+                mutated_path: None,
+            };
+        }
+    };
+
+    let started = std::time::Instant::now();
+    if new_tab {
+        match block_on_cdp_tool(floatsuite_core::browser_cdp::cdp_create_target(
+            &cdp_url,
+            url,
+            std::time::Duration::from_millis(timeout_ms),
+        )) {
+            Ok(created) => {
+                let elapsed = started.elapsed().as_millis() as u64;
+                if let Some(pm) = ctx.plugin_manager.as_ref() {
+                    pm.emit_browser_console_log(
+                        "AI Agent".to_owned(),
+                        created.url.clone(),
+                        format!("newTab({url})"),
+                        format!("已新建标签页 → {}", created.url),
+                        true,
+                        elapsed,
+                    );
+                }
+                return AiToolOutcome {
+                    ok: true,
+                    summary,
+                    output_preview: format!("已新建标签页 {}", created.id),
+                    tool_result: serde_json::json!({
+                        "ok": true,
+                        "targetId": created.id,
+                        "url": created.url,
+                        "title": created.title,
+                    })
+                    .to_string(),
+                    mutated_path: None,
+                };
+            }
+            Err(err) => {
+                return AiToolOutcome {
+                    ok: false,
+                    summary,
+                    output_preview: err.chars().take(60).collect(),
+                    tool_result: format!("Error: {err}"),
+                    mutated_path: None,
+                };
+            }
+        }
+    }
+
+    let ws_url = if requested_target_id.is_none()
+        && let Some(ws) = active_ws
+    {
+        ws
+    } else {
+        match block_on_cdp_tool(floatsuite_core::browser_cdp::cdp_list_targets(
+            &cdp_url,
+            std::time::Duration::from_secs(5),
+        )) {
+            Ok(targets) => {
+                let wanted = requested_target_id.as_deref().or(active_id.as_deref());
+                match wanted
+                    .and_then(|id| targets.iter().find(|t| t.id == id))
+                    .or_else(|| targets.first())
+                    .filter(|t| !t.ws_debugger_url.trim().is_empty())
+                    .map(|t| t.ws_debugger_url.clone())
+                {
+                    Some(ws) => ws,
+                    None => {
+                        let err = "未找到可导航的浏览器标签页，请传入 new_tab: true".to_owned();
+                        return AiToolOutcome {
+                            ok: false,
+                            summary,
+                            output_preview: err.clone(),
+                            tool_result: format!("Error: {err}"),
+                            mutated_path: None,
+                        };
+                    }
+                }
+            }
+            Err(err) => {
+                return AiToolOutcome {
+                    ok: false,
+                    summary,
+                    output_preview: err.chars().take(60).collect(),
+                    tool_result: format!("Error: {err}"),
+                    mutated_path: None,
+                };
+            }
+        }
+    };
+
+    match block_on_cdp_val_tool(floatsuite_core::browser_cdp::cdp_navigate(
+        &ws_url,
+        url,
+        std::time::Duration::from_millis(timeout_ms),
+    )) {
+        Ok(nav) if nav.ok => {
+            let final_url = nav.url;
+            if let Some(pm) = ctx.plugin_manager.as_ref() {
+                pm.emit_browser_console_log(
+                    "AI Agent".to_owned(),
+                    if active_title.is_empty() {
+                        final_url.clone()
+                    } else {
+                        active_title
+                    },
+                    format!("goto({url})"),
+                    format!("已跳转 → {final_url}"),
+                    true,
+                    nav.elapsed_ms,
+                );
+            }
+            AiToolOutcome {
+                ok: true,
+                summary,
+                output_preview: format!("已跳转 → {final_url}"),
+                tool_result: serde_json::json!({
+                    "ok": true,
+                    "url": final_url,
+                    "title": nav.title,
+                })
+                .to_string(),
+                mutated_path: None,
+            }
+        }
+        Ok(nav) => {
+            let err = nav.error.unwrap_or_else(|| "页面跳转失败".to_owned());
+            AiToolOutcome {
+                ok: false,
+                summary,
+                output_preview: err.chars().take(60).collect(),
+                tool_result: format!("Error: {err}"),
+                mutated_path: None,
+            }
+        }
+        Err(err) => AiToolOutcome {
+            ok: false,
+            summary,
+            output_preview: err.chars().take(60).collect(),
+            tool_result: format!("Error: {err}"),
+            mutated_path: None,
+        },
     }
 }
 

@@ -206,6 +206,7 @@ pub struct PersistedRepeaterFuzz {
 pub enum PersistedTabKind {
     History,
     Proxy,
+    BrowserConsole,
     Plugins,
     Settings {
         #[serde(default)]

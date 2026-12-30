@@ -594,18 +594,32 @@ export function onSearch(query, ctx) {
   - **`floatsuite.ai.extractJson(text)`**：纯工具函数，从任意文本/代码块中提取并解析首个合法 JSON，返回 `{ ok, data, error }`。
 - **离线校验（`check_plugin`）**：在 `DryRun` 沙箱中 `floatsuite.ai.*` 不会发真实请求；配合 `check_plugin` 的 `test_ai: [{ model?, match?, content?, json?, reasoning?, toolCalls?, error? }]`（按 FIFO 顺序消费）与 `test_http`，可完整离线回归 `ai.json` 与多步 `ai.agent` 工具循环。
 
-### 6.6 浏览器引擎与 Moli 无头动态渲染（`floatsuite.browser.*`，SDK v2.9）
+### 6.6 浏览器引擎、Browser Console (CDP) 与 Moli 无头动态渲染（`floatsuite.browser.*`，SDK v2.10）
 
-> **默认零体积、按需下载**：Moli 无头引擎（`https://github.com/lexmount/moli`）默认不包含在 FloatSuite 安装包中；用户可在「设置 → 工作台与快捷键 → 浏览器与 Moli 无头引擎」一键按需下载至 `~/.floatsuite/bin/moli`，也可复用本机已安装的 Chrome / Edge / Brave / Chromium 进行有界面代理抓包。
+> **可见浏览器与无头引擎互补**：交互式抓包 / 登录态调试优先启动本机可见 Chrome / Edge / Brave（自动开启回环 CDP 端口并附着到 `.floatsuite/console.browser`）；后台无人值守批量渲染则可按需在「设置 → 工作台与快捷键 → 浏览器与 Moli 无头引擎」一键下载 Moli（`https://github.com/lexmount/moli`）至 `~/.floatsuite/bin/moli`。
 
 - **状态查询（只读内存查询，允许在 `render(ctx)` 中直接调用）**：
   - `floatsuite.browser.isAvailable()` → `boolean`（Moli 是否已就绪）
-  - `floatsuite.browser.status()` → `{ moliAvailable, moliPath, moliVersion, preferredBrowser, guiBrowsers: [{ id, name, path, isDefault }], all: [...] }`
+  - `floatsuite.browser.status()` → `{ moliAvailable, moliPath, moliVersion, preferredBrowser, consoleConnected, activeCdpUrl, activeTargetId, activeTargetTitle, guiBrowsers: [{ id, name, path, isDefault }], all: [...] }`
   - `floatsuite.browser.list()` → 全部检测到的浏览器与 Moli 列表
+- **可编程 CDP 会话（`floatsuite.browser.session(opts?)`，禁止在 `render` 中调用，推荐在 `onTask` / `onEvent` / `onAction` 中使用）**：
+  - 参数：`{ mode?: "active" | "moli" | "cdp", cdpUrl?, targetId?, proxy?: "self" | "none" | string }`
+    - `mode: "active"`（默认）：直接复用工作台 `console.browser` 当前已连接的可见 Chrome/Edge 或 Moli 实例，且执行记录实时镜像到 `console.browser`；
+    - `mode: "moli"`：为此会话拉起一个隔离托管的 `moli serve` CDP 后台实例（调用 `session.close()` 或会话释放时自动退出，传 `proxy: "self"` 自动走 FloatSuite 代理）；
+    - `mode: "cdp"`：连接任意显式 `cdpUrl`（如 `http://127.0.0.1:9222`）。
+  - 返回会话句柄：
+    - `session.targets()` → `[{ id, title, url, isActive }]`
+    - `session.useTarget(targetId)` → `boolean`
+    - `session.newTab(url?)` → `{ id, title, url }`
+    - `session.goto(url, { timeoutMs? }?)` → `{ ok, url }`
+    - `session.eval(js, { awaitPromise?, timeoutMs? }?)` → `{ ok, value, valueType, exception, consoleLogs, dialogs, elapsedMs }`（支持顶层 `await`、调用页面前端签名函数、读取运行时状态）
+    - `session.fetch(url, { method?, headers?, body?, credentials?, preScript?, timeoutMs? }?)` → `{ status, statusText, headers, body, elapsedMs }`（在页面上下文中执行 `fetch(..., { credentials: "include" })` 复用真实 Cookie / 登录态）
+    - `session.cdp(method, params?)` → 任意原生 CDP 命令（如 `Network.getCookies`、`Page.captureScreenshot`）
+    - `session.close()` → 关闭托管 Moli 并释放会话
 - **无头动态渲染抓取（`floatsuite.browser.fetch(url, opts?)` / 别名 `render`，禁止在 `render` / `onRequest` / `onResponse` 中调用，推荐在 `onTask` 中执行）**：
   - 参数：`{ format?: "markdown" | "semantic_tree_text" | "json" | "html" | "screenshot" | "screenshot_full", wait?: "done" | "networkidle" | "domstable", waitSelector?, eval?, traceNetwork?, headers?, proxy?: "self" | "upstream" | "direct" | string, useProxy?: boolean, insecure?, timeoutMs?, delayMs?, withFrames?, disableJs?, resources?, throwOnError? }`
   - 传入 `proxy: "self"` 或 `useProxy: true` 时，自动挂载 FloatSuite 本机代理并忽略 MITM 证书校验，浏览器执行 SPA 触发的全部 XHR/Fetch 自动落入 `history.flow`；`format: "json", traceNetwork: true` 可同时拿到 `network` 请求轨迹。
   - 返回：`{ ok, engine: "moli", format, status, finalUrl, title, content, html, headers, network, screenshotBase64, elapsedMs, error }`
 - **拉起本机可视化代理浏览器（`floatsuite.browser.openGui(url?, { browser?, useProxy? }?)` / 别名 `open`）**：
-  - 以独立临时 Profile 拉起用户指定（或默认）的本机 Chrome / Edge / Brave / Chromium 窗口并挂载 FloatSuite 代理。
-- **离线校验（`check_plugin`）**：配合 `test_browser: [{ url?, status?, finalUrl?, title?, content?, html?, network?, screenshotBase64?, error? }]` 可离线回归 `floatsuite.browser.fetch`。
+  - 以独立临时 Profile 拉起用户指定（或默认）的本机 Chrome / Edge / Brave / Chromium 窗口，自动挂载 FloatSuite 代理并自动开启回环 CDP 附着到 `console.browser`。
+- **离线校验（`check_plugin`）**：在 `DryRun` 沙箱中 `floatsuite.browser.session()` 返回确定性离线桩会话，配合 `test_browser: [{ url?, status?, finalUrl?, title?, content?, html?, network?, screenshotBase64?, error? }]` 可离线回归 `browser.fetch` 与 `browser.session`。

@@ -7,7 +7,9 @@ use cpui::{IconName, Ui};
 use floatsuite_plugin::ActionTarget;
 
 use crate::actions::{Cmd, cmd_shortcut_label};
-use crate::state::{FloatSuiteApp, FuzzRunStatus, PayloadViewMode, RepeaterMode};
+use crate::state::{
+    FloatSuiteApp, FuzzRunStatus, PayloadViewMode, RepeaterMode, RepeaterSendMode,
+};
 use crate::views::file_editor::{
     AiContextAction, show_ai_context_submenu, show_http_pane_canvas_with_menu,
 };
@@ -141,6 +143,8 @@ fn format_response_bytes(bytes: usize) -> String {
 enum RepeaterAction {
     Send,
     Cancel,
+    SetSendMode(RepeaterSendMode),
+    OpenBrowserConsole,
     SendToNewRepeater,
     OpenAsSource(PathBuf),
     StepPrev,
@@ -173,6 +177,7 @@ pub fn show_repeater_view(
     let repeater_plugin_actions = app.plugin_actions_for_target(ActionTarget::Repeater);
     let repeater_resp_plugin_actions =
         app.plugin_actions_for_target(ActionTarget::RepeaterResponse);
+    let browser_console_connected = app.browser_console.connected;
     let downstream_menu = DownstreamMenuSnapshot::from_rules(&app.proxy.rules);
     let native_webview_available = app.preview_webview.is_available(ui);
     let allow_external = app.preview_allow_external;
@@ -277,6 +282,50 @@ pub fn show_repeater_view(
                 {
                     action = Some(RepeaterAction::Send);
                 }
+
+                // Compact transport switcher: Native Rust HTTP vs Browser Console (CDP in-page fetch)
+                let send_mode_label = match rep.send_mode {
+                    RepeaterSendMode::Native => "原生 ▾",
+                    RepeaterSendMode::BrowserConsole if browser_console_connected => "浏览器 ● ▾",
+                    RepeaterSendMode::BrowserConsole => "浏览器 ○ ▾",
+                };
+                let mode_btn = ui
+                    .button(send_mode_label)
+                    .small()
+                    .outline()
+                    .disabled(sending)
+                    .aria_label("切换 Repeater 发包通道")
+                    .tooltip("切换发包通道：原生 HTTP 或经 Browser Console 页面 fetch()")
+                    .response();
+                ui.dropdown_menu(&mode_btn).children(|ui| {
+                    dropdown_open = true;
+                    let native_label = if rep.send_mode == RepeaterSendMode::Native {
+                        "✓ 原生发包（Rust HTTP）"
+                    } else {
+                        "原生发包（Rust HTTP）"
+                    };
+                    if ui.menu_item(native_label).icon(IconName::Send).clicked() {
+                        action = Some(RepeaterAction::SetSendMode(RepeaterSendMode::Native));
+                    }
+                    let bc_label = if rep.send_mode == RepeaterSendMode::BrowserConsole {
+                        "✓ 经 Browser Console（复用页面 Cookie / JS 签名）"
+                    } else {
+                        "经 Browser Console（复用页面 Cookie / JS 签名）"
+                    };
+                    if ui.menu_item(bc_label).icon(IconName::FileCode).clicked() {
+                        action = Some(RepeaterAction::SetSendMode(
+                            RepeaterSendMode::BrowserConsole,
+                        ));
+                    }
+                    ui.menu_separator();
+                    if ui
+                        .menu_item("打开 console.browser…")
+                        .icon(IconName::Globe)
+                        .clicked()
+                    {
+                        action = Some(RepeaterAction::OpenBrowserConsole);
+                    }
+                });
 
                 // Session history stepper — shown only once responses exist to keep idle view quiet
                 if hist_len > 0 {
@@ -783,8 +832,12 @@ pub fn show_repeater_view(
         match act {
             RepeaterAction::StepPrev => rep.step_history(-1),
             RepeaterAction::StepNext => rep.step_history(1),
+            RepeaterAction::SetSendMode(m) => {
+                rep.send_mode = *m;
+            }
             RepeaterAction::Send
             | RepeaterAction::Cancel
+            | RepeaterAction::OpenBrowserConsole
             | RepeaterAction::SendToNewRepeater
             | RepeaterAction::OpenAsSource(_)
             | RepeaterAction::OpenInBrowser
@@ -810,6 +863,8 @@ pub fn show_repeater_view(
         match act {
             RepeaterAction::Send => app.send_repeater_tab(rep_id),
             RepeaterAction::Cancel => app.cancel_repeater_tab(rep_id),
+            RepeaterAction::OpenBrowserConsole => app.open_browser_console_tab(),
+            RepeaterAction::SetSendMode(_) => {}
             RepeaterAction::SendToNewRepeater => app.duplicate_repeater_tab(rep_id),
             RepeaterAction::OpenAsSource(path) => {
                 app.open_file_tab(path);
