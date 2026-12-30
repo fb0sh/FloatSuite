@@ -142,6 +142,24 @@ impl BrowserConsoleSource {
     }
 }
 
+/// One-click navigation destination attached to a `console.browser` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowserConsoleJumpTarget {
+    /// Jump to a specific Repeater/Fuzzer tab (switching to Fuzzer mode if requested).
+    RepeaterTab {
+        tab_id: u64,
+        switch_to_fuzzer: bool,
+    },
+    /// Jump to `stream.proxy`.
+    Proxy,
+    /// Jump to `history.flow`.
+    History,
+    /// Focus or open the active AI Chat session.
+    AiChat,
+    /// Navigate the active browser tab to this URL.
+    BrowserUrl(String),
+}
+
 /// One executed JavaScript / browser-fetch / navigation log item in `console.browser`.
 #[derive(Debug, Clone)]
 pub struct BrowserConsoleEntry {
@@ -157,6 +175,112 @@ pub struct BrowserConsoleEntry {
     pub dialogs: Vec<String>,
     pub ok: bool,
     pub elapsed_ms: u64,
+    /// Optional structured detail block (HTTP request/response headers, body preview, transport,
+    /// target page, or Fuzzer summary) shown when expanding an entry or viewing Output detail.
+    pub detail_text: Option<String>,
+    /// Optional runnable JS snippet (e.g. `await fetch(...)`) loaded into the console prompt on
+    /// "在控制台复现" / "载入".
+    pub replay_js: Option<String>,
+    /// Optional one-click jump destination (Repeater/Fuzzer tab, Proxy, AI Chat, etc.).
+    pub jump_target: Option<BrowserConsoleJumpTarget>,
+}
+
+/// Formats a scannable HTTP request + response detail block for `console.browser` inspection.
+pub fn format_cdp_http_detail(
+    req: &floatsuite_core::browser_cdp::CdpHttpFetchSpec,
+    target_title: &str,
+    res: Option<&floatsuite_core::browser_cdp::CdpHttpFetchResult>,
+    err: Option<&str>,
+) -> String {
+    let mut out = String::new();
+    let transport_label = match req.transport {
+        CdpHttpTransport::Xhr => "Browser XHR (XMLHttpRequest)",
+        CdpHttpTransport::Fetch => "Browser Fetch (fetch())",
+    };
+    if target_title.trim().is_empty() {
+        out.push_str(&format!("通道: {transport_label}\n"));
+    } else {
+        out.push_str(&format!("通道: {transport_label}  ·  页面: {target_title}\n"));
+    }
+    out.push_str(&format!("请求: {} {}\n", req.method, req.url));
+    if !req.headers.is_empty() {
+        out.push_str("请求头:\n");
+        for (k, v) in req.headers.iter().take(24) {
+            out.push_str(&format!("  {k}: {v}\n"));
+        }
+        if req.headers.len() > 24 {
+            out.push_str(&format!("  … 其余 {} 条请求头\n", req.headers.len() - 24));
+        }
+    }
+    if let Some(body) = &req.body
+        && !body.is_empty()
+    {
+        let preview: String = body.chars().take(1024).collect();
+        out.push_str(&format!("请求体 ({} B):\n{preview}\n", body.len()));
+    }
+    if let Some(r) = res {
+        out.push_str(&format!(
+            "\n── 响应: HTTP {} {} ({} B · {} ms) ──\n",
+            r.status,
+            r.status_text,
+            r.body.len(),
+            r.elapsed_ms
+        ));
+        for (k, v) in r.headers.iter().take(32) {
+            out.push_str(&format!("{k}: {v}\n"));
+        }
+        if r.headers.len() > 32 {
+            out.push_str(&format!("… 其余 {} 条响应头\n", r.headers.len() - 32));
+        }
+        if !r.body.is_empty() {
+            out.push('\n');
+            let preview: String = r.body.chars().take(8192).collect();
+            out.push_str(&preview);
+            if r.body.chars().count() > 8192 {
+                out.push_str("\n…（响应体超过 8 KB，点击「跳转」可在 Repeater 中查看完整响应）");
+            }
+        }
+    } else if let Some(e) = err {
+        out.push_str(&format!("\n── 错误 ──\n{e}"));
+    }
+    out
+}
+
+/// Generates a clean, ready-to-run JavaScript snippet to replay `req` directly inside `console.browser`.
+pub fn build_cdp_replay_js(req: &floatsuite_core::browser_cdp::CdpHttpFetchSpec) -> String {
+    let url_json = serde_json::to_string(&req.url).unwrap_or_else(|_| "\"\"".to_owned());
+    let method_json = serde_json::to_string(&req.method).unwrap_or_else(|_| "\"GET\"".to_owned());
+    let mut hdr_map = serde_json::Map::new();
+    for (k, v) in &req.headers {
+        hdr_map.insert(k.clone(), serde_json::Value::String(v.clone()));
+    }
+    let headers_json = serde_json::to_string_pretty(&serde_json::Value::Object(hdr_map))
+        .unwrap_or_else(|_| "{}".to_owned());
+    let body_line = match &req.body {
+        Some(b) if !b.is_empty() => {
+            let b_json = serde_json::to_string(b).unwrap_or_else(|_| "\"\"".to_owned());
+            format!(",\n  body: {b_json}")
+        }
+        _ => String::new(),
+    };
+    match req.transport {
+        CdpHttpTransport::Xhr => {
+            let send_arg = match &req.body {
+                Some(b) if !b.is_empty() => {
+                    serde_json::to_string(b).unwrap_or_else(|_| "null".to_owned())
+                }
+                _ => "null".to_owned(),
+            };
+            format!(
+                "await new Promise((resolve, reject) => {{\n  const xhr = new XMLHttpRequest();\n  xhr.open({method_json}, {url_json}, true);\n  xhr.withCredentials = true;\n  for (const [k, v] of Object.entries({headers_json})) {{ try {{ xhr.setRequestHeader(k, v); }} catch (_) {{}} }}\n  xhr.onload = () => resolve({{ status: xhr.status, text: xhr.responseText.slice(0, 2000) }});\n  xhr.onerror = () => reject(new Error('XHR network error'));\n  xhr.send({send_arg});\n}})"
+            )
+        }
+        CdpHttpTransport::Fetch => {
+            format!(
+                "const r = await fetch({url_json}, {{\n  method: {method_json},\n  credentials: \"include\",\n  headers: {headers_json}{body_line}\n}});\n({{ status: r.status, text: (await r.text()).slice(0, 2000) }})"
+            )
+        }
+    }
 }
 
 /// Live CDP session snapshot shared across `console.browser`, Repeater, Fuzzer, Proxy, AI Agent,
@@ -4141,6 +4265,11 @@ impl BackendBridge {
             let req = match build_cdp_fetch_request_from_wire(&target, &raw_wire) {
                 Ok(r) => r,
                 Err(err) => {
+                    let jump_target = match source {
+                        BrowserConsoleSource::Proxy => Some(BrowserConsoleJumpTarget::Proxy),
+                        BrowserConsoleSource::Agent => Some(BrowserConsoleJumpTarget::AiChat),
+                        _ => None,
+                    };
                     let _ = event_tx.send(RawBackendEvent::Other(
                         BackendEvent::BrowserConsoleEntryAppended(BrowserConsoleEntry {
                             id: 0,
@@ -4155,6 +4284,9 @@ impl BackendBridge {
                             dialogs: Vec::new(),
                             ok: false,
                             elapsed_ms: 0,
+                            detail_text: None,
+                            replay_js: None,
+                            jump_target,
                         }),
                     ));
                     wake();
@@ -4162,6 +4294,12 @@ impl BackendBridge {
                 }
             };
             let summary = format!("fetch({} {})", req.method, req.url);
+            let replay_js = Some(build_cdp_replay_js(&req));
+            let jump_target = match source {
+                BrowserConsoleSource::Proxy => Some(BrowserConsoleJumpTarget::Proxy),
+                BrowserConsoleSource::Agent => Some(BrowserConsoleJumpTarget::AiChat),
+                _ => None,
+            };
             let res =
                 cdp_fetch_in_page(&ws_url, &req, pre_script.as_deref(), Duration::from_secs(25))
                     .await;
@@ -4175,6 +4313,7 @@ impl BackendBridge {
                     res.elapsed_ms,
                     preview
                 );
+                let detail_text = Some(format_cdp_http_detail(&req, &target_title, Some(&res), None));
                 let _ = event_tx.send(RawBackendEvent::Other(
                     BackendEvent::BrowserConsoleEntryAppended(BrowserConsoleEntry {
                         id: 0,
@@ -4189,12 +4328,16 @@ impl BackendBridge {
                         dialogs: Vec::new(),
                         ok: res.status > 0 && res.status < 500,
                         elapsed_ms: res.elapsed_ms,
+                        detail_text,
+                        replay_js,
+                        jump_target,
                     }),
                 ));
             } else {
                 let err = res
                     .error
                     .unwrap_or_else(|| "浏览器 fetch 执行失败".to_owned());
+                let detail_text = Some(format_cdp_http_detail(&req, &target_title, None, Some(&err)));
                 let _ = event_tx.send(RawBackendEvent::Other(
                     BackendEvent::BrowserConsoleEntryAppended(BrowserConsoleEntry {
                         id: 0,
@@ -4209,6 +4352,9 @@ impl BackendBridge {
                         dialogs: Vec::new(),
                         ok: false,
                         elapsed_ms: res.elapsed_ms,
+                        detail_text,
+                        replay_js,
+                        jump_target,
                     }),
                 ));
             }
@@ -6056,6 +6202,9 @@ impl BackendBridge {
                     let status = cdp_res.status;
                     let status_text = cdp_res.status_text.clone();
                     let body_len = cdp_res.body.len();
+                    let detail_text =
+                        Some(format_cdp_http_detail(&fetch_req, &target_title, Some(&cdp_res), None));
+                    let replay_js = Some(build_cdp_replay_js(&fetch_req));
                     let outcome = cdp_fetch_result_to_repeater_outcome(cdp_res, transport);
                     let _ = event_tx.send(RawBackendEvent::Other(
                         BackendEvent::BrowserConsoleEntryAppended(BrowserConsoleEntry {
@@ -6073,6 +6222,12 @@ impl BackendBridge {
                             dialogs: Vec::new(),
                             ok: status > 0 && status < 500,
                             elapsed_ms: elapsed,
+                            detail_text,
+                            replay_js,
+                            jump_target: Some(BrowserConsoleJumpTarget::RepeaterTab {
+                                tab_id,
+                                switch_to_fuzzer: false,
+                            }),
                         }),
                     ));
                     let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::RepeaterFinished {
@@ -6082,6 +6237,9 @@ impl BackendBridge {
                     }));
                 }
                 Err(err) => {
+                    let detail_text =
+                        Some(format_cdp_http_detail(&fetch_req, &target_title, None, Some(&err)));
+                    let replay_js = Some(build_cdp_replay_js(&fetch_req));
                     let _ = event_tx.send(RawBackendEvent::Other(
                         BackendEvent::BrowserConsoleEntryAppended(BrowserConsoleEntry {
                             id: 0,
@@ -6096,6 +6254,12 @@ impl BackendBridge {
                             dialogs: Vec::new(),
                             ok: false,
                             elapsed_ms: 0,
+                            detail_text,
+                            replay_js,
+                            jump_target: Some(BrowserConsoleJumpTarget::RepeaterTab {
+                                tab_id,
+                                switch_to_fuzzer: false,
+                            }),
                         }),
                     ));
                     let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::RepeaterFinished {
@@ -6206,6 +6370,14 @@ impl BackendBridge {
                     dialogs: Vec::new(),
                     ok: true,
                     elapsed_ms: 0,
+                    detail_text: Some(format!(
+                        "模式: {mode_name}\n标签页: {tab_title}\n目标页面: {target_title}\n总请求数: {total}\n提示: 点击「跳转」可直接回到 Fuzzer 结果表查看每条 Payload 响应。"
+                    )),
+                    replay_js: None,
+                    jump_target: Some(BrowserConsoleJumpTarget::RepeaterTab {
+                        tab_id: rep_id,
+                        switch_to_fuzzer: true,
+                    }),
                 }),
             ));
             wake();
@@ -6489,7 +6661,7 @@ impl BackendBridge {
             let summary_res = if send_mode == FuzzerSendMode::BrowserDomXss {
                 format!("完成 {final_comp}/{total} 条，捕获 {hits} 个 DOM-XSS 弹窗")
             } else {
-                format!("完成 {final_comp}/{total} 条 Browser Fetch 请求")
+                format!("完成 {final_comp}/{total} 条 {mode_name} 请求")
             };
             let _ = event_tx.send(RawBackendEvent::Other(
                 BackendEvent::BrowserConsoleEntryAppended(BrowserConsoleEntry {
@@ -6497,14 +6669,22 @@ impl BackendBridge {
                     timestamp_ms: now_unix_ms(),
                     source: BrowserConsoleSource::Fuzzer,
                     source_label: format!("Fuzzer · {tab_title}"),
-                    target_title,
+                    target_title: target_title.clone(),
                     code_or_summary: format!("结束 {mode_name}"),
-                    result_text: summary_res,
+                    result_text: summary_res.clone(),
                     value_type: "http".to_owned(),
                     console_logs: Vec::new(),
                     dialogs: Vec::new(),
                     ok: true,
                     elapsed_ms: 0,
+                    detail_text: Some(format!(
+                        "模式: {mode_name}\n标签页: {tab_title}\n目标页面: {target_title}\n完成进度: {final_comp}/{total}\n结果摘要: {summary_res}\n提示: 点击「跳转」可直接查看 Fuzzer 明细与差异对比。"
+                    )),
+                    replay_js: None,
+                    jump_target: Some(BrowserConsoleJumpTarget::RepeaterTab {
+                        tab_id: rep_id,
+                        switch_to_fuzzer: true,
+                    }),
                 }),
             ));
             let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::FuzzBatch {

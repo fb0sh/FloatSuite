@@ -3672,6 +3672,32 @@ pub struct BrowserState {
     pub last_error: Option<String>,
 }
 
+/// Top-level layout mode of `console.browser`:
+/// - `Console` (default): Chrome DevTools-style inline stream with filter bar & bottom-of-stream `›` prompt.
+/// - `Split`: Two-pane workbench with Left Editor (`脚本` | `前置签名`) and Right (`Output` | `History`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BrowserConsoleLayoutMode {
+    #[default]
+    Console,
+    Split,
+}
+
+/// Left pane mode in `console.browser` Split layout: JS script editor vs workspace `pre_request_js` hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BrowserConsoleEditorTab {
+    #[default]
+    Script,
+    PreRequest,
+}
+
+/// Right pane mode in `console.browser` Split layout: live Output detail vs History list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BrowserConsoleOutputTab {
+    #[default]
+    Output,
+    History,
+}
+
 /// Live state for the interactive `.floatsuite/console.browser` CDP Browser Console tab.
 pub struct BrowserConsoleState {
     pub connected: bool,
@@ -3684,6 +3710,13 @@ pub struct BrowserConsoleState {
     pub targets: Vec<floatsuite_core::browser_cdp::CdpTarget>,
     pub selected_target_id: Option<String>,
     pub nav_url_input: String,
+    pub layout_mode: BrowserConsoleLayoutMode,
+    pub editor_tab: BrowserConsoleEditorTab,
+    pub output_tab: BrowserConsoleOutputTab,
+    pub split_ratio: f32,
+    pub selected_entry_id: Option<u64>,
+    pub stream_filter_text: String,
+    pub console_cleared_notice: bool,
     pub js_input: String,
     pub js_draft_backup: String,
     pub js_history: Vec<String>,
@@ -3705,14 +3738,32 @@ pub struct BrowserConsoleState {
     /// Live V8 property completions cached per `(target_id, receiver_expr)`.
     pub completion_cache:
         HashMap<(String, String), Vec<floatsuite_core::browser_cdp::CdpCompletionItem>>,
+    /// Monotonic revision bumped whenever `completion_cache` changes (drives O(1) UI memoization).
+    pub completion_cache_rev: u64,
     /// Currently in-flight `(target_id, receiver_expr)` completion fetch (deduplicates bursts).
     pub completion_inflight: Option<(String, String)>,
+    /// Memoized completion query key `(target_id, js_input, cache_rev)` so idle frames do zero work.
+    pub completion_memo_key: Option<(Option<String>, String, u64)>,
+    /// Memoized ranked completion candidates (capped at 8 for instant flat rendering).
+    pub completion_memo_items: Vec<floatsuite_core::browser_cdp::CdpCompletionItem>,
+    /// Whether `completion_memo_items` came from live V8 CDP properties.
+    pub completion_memo_live: bool,
+    /// Byte offset in `js_input` where the active completion token begins.
+    pub completion_memo_replace_start: Option<usize>,
+    /// Pending uncached member receiver debounced before opening a CDP WebSocket.
+    pub completion_debounce_receiver: Option<String>,
+    /// `ui.elapsed()` timestamp at which `completion_debounce_receiver` should be dispatched.
+    pub completion_debounce_due_at: Option<Duration>,
     /// Highlighted row index in the DevTools autocomplete popup.
     pub completion_selected_idx: usize,
     /// `true` once the user explicitly pressed ↑/↓ inside the popup (so Enter accepts instead of running).
     pub completion_navigated: bool,
     /// Input text for which the user explicitly pressed Esc to hide the popup.
     pub completion_dismissed_for: Option<String>,
+    /// Memoized wrapped output text `(entry_id, wrap_cols, wrapped_result)` for the Split Output pane.
+    pub output_wrap_cache: Option<(u64, usize, String)>,
+    /// Memoized wrapped output text per `(entry_id, wrap_cols)` for the Console stream (zero per-frame wrapping).
+    pub stream_wrap_cache: HashMap<(u64, usize), String>,
 }
 
 impl Default for BrowserConsoleState {
@@ -3729,6 +3780,13 @@ impl Default for BrowserConsoleState {
             targets: Vec::new(),
             selected_target_id: None,
             nav_url_input: String::new(),
+            layout_mode: BrowserConsoleLayoutMode::Console,
+            editor_tab: BrowserConsoleEditorTab::Script,
+            output_tab: BrowserConsoleOutputTab::Output,
+            split_ratio: 0.48,
+            selected_entry_id: None,
+            stream_filter_text: String::new(),
+            console_cleared_notice: false,
             js_input: String::new(),
             js_draft_backup: String::new(),
             js_history: Vec::new(),
@@ -3748,10 +3806,19 @@ impl Default for BrowserConsoleState {
             nav_busy: false,
             last_error: None,
             completion_cache: HashMap::new(),
+            completion_cache_rev: 0,
             completion_inflight: None,
+            completion_memo_key: None,
+            completion_memo_items: Vec::new(),
+            completion_memo_live: false,
+            completion_memo_replace_start: None,
+            completion_debounce_receiver: None,
+            completion_debounce_due_at: None,
             completion_selected_idx: 0,
             completion_navigated: false,
             completion_dismissed_for: None,
+            output_wrap_cache: None,
+            stream_wrap_cache: HashMap::new(),
         }
     }
 }
@@ -6840,6 +6907,8 @@ impl FloatSuiteApp {
     pub fn open_browser_console_pre_script(&mut self) {
         self.open_browser_console_tab();
         self.browser_console.pre_request_expanded = true;
+        self.browser_console.layout_mode = BrowserConsoleLayoutMode::Split;
+        self.browser_console.editor_tab = BrowserConsoleEditorTab::PreRequest;
     }
 
     /// Reloads `.floatsuite/console.browser` snippets & `pre_request_js` into `self.browser_console`.
@@ -6952,6 +7021,8 @@ impl FloatSuiteApp {
         self.browser_console.selected_target_id = None;
         self.browser_console.last_error = None;
         self.browser_console.completion_cache.clear();
+        self.browser_console.completion_cache_rev =
+            self.browser_console.completion_cache_rev.wrapping_add(1);
         self.browser_console.completion_inflight = None;
         self.sync_plugin_browser_config();
     }
@@ -7048,10 +7119,14 @@ impl FloatSuiteApp {
             return;
         }
         if source == crate::backend::BrowserConsoleSource::Manual
-            && matches!(trimmed.as_str(), "clear()" | "clear();" | "clear")
+            && matches!(trimmed.as_str(), "clear()" | "clear();")
         {
             self.browser_console.entries.clear();
             self.browser_console.expanded_entries.clear();
+            self.browser_console.selected_entry_id = None;
+            self.browser_console.output_wrap_cache = None;
+            self.browser_console.stream_wrap_cache.clear();
+            self.browser_console.console_cleared_notice = true;
             self.browser_console.focus_js_input = true;
             return;
         }
@@ -7079,13 +7154,68 @@ impl FloatSuiteApp {
 
     /// Appends one entry to the `console.browser` live stream (capped at 400 recent items).
     pub fn browser_console_push_entry(&mut self, mut entry: crate::backend::BrowserConsoleEntry) {
+        let prev_latest_id = self.browser_console.entries.last().map(|e| e.id);
+        let is_manual = entry.source == crate::backend::BrowserConsoleSource::Manual;
         entry.id = self.browser_console.next_entry_id;
+        let new_id = entry.id;
         self.browser_console.next_entry_id = self.browser_console.next_entry_id.saturating_add(1);
         self.browser_console.entries.push(entry);
+        self.browser_console.console_cleared_notice = false;
         self.browser_console.auto_scroll_bottom = true;
+        if is_manual
+            || self.browser_console.selected_entry_id.is_none()
+            || self.browser_console.selected_entry_id == prev_latest_id
+        {
+            self.browser_console.selected_entry_id = Some(new_id);
+        }
+        if is_manual {
+            self.browser_console.output_tab = BrowserConsoleOutputTab::Output;
+        }
         if self.browser_console.entries.len() > 400 {
             let drain = self.browser_console.entries.len() - 400;
             self.browser_console.entries.drain(0..drain);
+        }
+    }
+
+    /// Navigates from a `console.browser` entry to its originating workbench tab/view.
+    pub fn browser_console_jump_to(&mut self, target: &crate::backend::BrowserConsoleJumpTarget) {
+        use crate::backend::BrowserConsoleJumpTarget;
+        match target {
+            BrowserConsoleJumpTarget::RepeaterTab {
+                tab_id,
+                switch_to_fuzzer,
+            } => {
+                if let Some(tab) = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.kind == TabKind::Repeater(*tab_id))
+                    .cloned()
+                {
+                    if let Some(rep) = self.repeaters.get_mut(tab_id) {
+                        rep.mode = if *switch_to_fuzzer {
+                            RepeaterMode::Fuzzer
+                        } else {
+                            RepeaterMode::Repeater
+                        };
+                    }
+                    self.active_tab_id = Some(tab.id);
+                } else {
+                    self.set_status_message("对应的 Repeater / Fuzzer 标签页已关闭");
+                }
+            }
+            BrowserConsoleJumpTarget::Proxy => {
+                self.open_proxy_tab();
+            }
+            BrowserConsoleJumpTarget::History => {
+                self.open_history_tab();
+            }
+            BrowserConsoleJumpTarget::AiChat => {
+                self.open_latest_ai_chat_tab();
+            }
+            BrowserConsoleJumpTarget::BrowserUrl(url) => {
+                self.browser_console.nav_url_input = url.clone();
+                self.browser_console_navigate(url.clone());
+            }
         }
     }
 
@@ -13859,6 +13989,13 @@ impl FloatSuiteApp {
                 } else {
                     crate::backend::BrowserConsoleSource::Plugin
                 };
+                let jump_target = match source {
+                    crate::backend::BrowserConsoleSource::Agent => {
+                        Some(crate::backend::BrowserConsoleJumpTarget::AiChat)
+                    }
+                    _ => None,
+                };
+                let replay_js = Some(code.clone());
                 self.browser_console_push_entry(crate::backend::BrowserConsoleEntry {
                     id: 0,
                     timestamp_ms: crate::backend::now_unix_ms(),
@@ -13872,6 +14009,9 @@ impl FloatSuiteApp {
                     dialogs: Vec::new(),
                     ok,
                     elapsed_ms,
+                    detail_text: None,
+                    replay_js,
+                    jump_target,
                 });
             }
             PluginHostEvent::HistoryChanged => {
@@ -18026,20 +18166,30 @@ impl FloatSuiteApp {
                 result,
             } => {
                 if let Some(summary_str) = summary {
-                    let (ok, res_text, vtype, elapsed) = match &result {
-                        Ok(out) => (
-                            out.response.status_code > 0 && out.response.status_code < 500,
-                            format!(
-                                "HTTP {} {} ({} B, {} ms)",
-                                out.response.status_code,
-                                out.response.reason,
-                                out.response.body.len(),
-                                out.duration_ms
-                            ),
-                            "http".to_owned(),
-                            out.duration_ms,
-                        ),
-                        Err(e) => (false, e.clone(), "error".to_owned(), 0),
+                    let (ok, res_text, vtype, elapsed, detail_text) = match &result {
+                        Ok(out) => {
+                            let head_str = String::from_utf8_lossy(&out.response.raw_head);
+                            let body_str = String::from_utf8_lossy(&out.response.body);
+                            let body_preview: String = body_str.chars().take(8192).collect();
+                            let detail = format!(
+                                "来源: AI Agent → Repeater ({tab_title})\n摘要: {summary_str}\n\n── 响应头 ──\n{head_str}\n── 响应体 ({} B) ──\n{body_preview}",
+                                out.response.body.len()
+                            );
+                            (
+                                out.response.status_code > 0 && out.response.status_code < 500,
+                                format!(
+                                    "HTTP {} {} ({} B, {} ms)",
+                                    out.response.status_code,
+                                    out.response.reason,
+                                    out.response.body.len(),
+                                    out.duration_ms
+                                ),
+                                "http".to_owned(),
+                                out.duration_ms,
+                                Some(detail),
+                            )
+                        }
+                        Err(e) => (false, e.clone(), "error".to_owned(), 0, None),
                     };
                     self.browser_console_push_entry(crate::backend::BrowserConsoleEntry {
                         id: 0,
@@ -18054,6 +18204,14 @@ impl FloatSuiteApp {
                         dialogs: Vec::new(),
                         ok,
                         elapsed_ms: elapsed,
+                        detail_text,
+                        replay_js: None,
+                        jump_target: Some(
+                            crate::backend::BrowserConsoleJumpTarget::RepeaterTab {
+                                tab_id: rep_id,
+                                switch_to_fuzzer: false,
+                            },
+                        ),
                     });
                 }
                 if let Some(rep) = self.repeaters.get_mut(&rep_id) {
@@ -21641,6 +21799,8 @@ impl FloatSuiteApp {
                             }
                             self.browser_console.last_error = None;
                             self.browser_console.completion_cache.clear();
+                            self.browser_console.completion_cache_rev =
+                                self.browser_console.completion_cache_rev.wrapping_add(1);
                             self.browser_console.completion_inflight = None;
                             self.sync_plugin_browser_config();
                             self.browser_console_request_completions(String::new());
@@ -21705,6 +21865,8 @@ impl FloatSuiteApp {
                         // Re-query runtime globals/properties after manual eval so newly defined
                         // variables and properties appear immediately in autocomplete.
                         self.browser_console.completion_cache.clear();
+                        self.browser_console.completion_cache_rev =
+                            self.browser_console.completion_cache_rev.wrapping_add(1);
                         self.browser_console.completion_inflight = None;
                         self.browser_console_request_completions(String::new());
                     }
@@ -21726,6 +21888,16 @@ impl FloatSuiteApp {
                                 .into_iter()
                                 .map(|d| format!("[{}] {}", d.dialog_type, d.message))
                                 .collect();
+                            let replay_js = Some(code.clone());
+                            let jump_target = match source {
+                                crate::backend::BrowserConsoleSource::Agent => {
+                                    Some(crate::backend::BrowserConsoleJumpTarget::AiChat)
+                                }
+                                crate::backend::BrowserConsoleSource::Proxy => {
+                                    Some(crate::backend::BrowserConsoleJumpTarget::Proxy)
+                                }
+                                _ => None,
+                            };
                             self.browser_console_push_entry(crate::backend::BrowserConsoleEntry {
                                 id: 0,
                                 timestamp_ms: crate::backend::now_unix_ms(),
@@ -21743,9 +21915,22 @@ impl FloatSuiteApp {
                                 dialogs,
                                 ok,
                                 elapsed_ms: eval.elapsed_ms,
+                                detail_text: None,
+                                replay_js,
+                                jump_target,
                             });
                         }
                         Err(err) => {
+                            let replay_js = Some(code.clone());
+                            let jump_target = match source {
+                                crate::backend::BrowserConsoleSource::Agent => {
+                                    Some(crate::backend::BrowserConsoleJumpTarget::AiChat)
+                                }
+                                crate::backend::BrowserConsoleSource::Proxy => {
+                                    Some(crate::backend::BrowserConsoleJumpTarget::Proxy)
+                                }
+                                _ => None,
+                            };
                             self.browser_console.last_error = Some(err.clone());
                             self.browser_console_push_entry(crate::backend::BrowserConsoleEntry {
                                 id: 0,
@@ -21760,6 +21945,9 @@ impl FloatSuiteApp {
                                 dialogs: Vec::new(),
                                 ok: false,
                                 elapsed_ms: 0,
+                                detail_text: None,
+                                replay_js,
+                                jump_target,
                             });
                         }
                     }
@@ -21770,6 +21958,8 @@ impl FloatSuiteApp {
                         Ok(final_url) => {
                             self.browser_console.nav_url_input = final_url.clone();
                             self.browser_console.completion_cache.clear();
+                            self.browser_console.completion_cache_rev =
+                                self.browser_console.completion_cache_rev.wrapping_add(1);
                             self.browser_console.completion_inflight = None;
                             self.browser_console_request_completions(String::new());
                             self.browser_console_push_entry(crate::backend::BrowserConsoleEntry {
@@ -21785,6 +21975,11 @@ impl FloatSuiteApp {
                                 dialogs: Vec::new(),
                                 ok: true,
                                 elapsed_ms: 0,
+                                detail_text: Some(format!("原始 URL: {url}\n最终 URL: {final_url}")),
+                                replay_js: None,
+                                jump_target: Some(
+                                    crate::backend::BrowserConsoleJumpTarget::BrowserUrl(final_url),
+                                ),
                             });
                         }
                         Err(err) => {
@@ -21809,6 +22004,8 @@ impl FloatSuiteApp {
                         self.browser_console.completion_cache.clear();
                     }
                     self.browser_console.completion_cache.insert(key, items);
+                    self.browser_console.completion_cache_rev =
+                        self.browser_console.completion_cache_rev.wrapping_add(1);
                 }
                 BackendEvent::WorkspaceFilesChanged {
                     workspace_gen,

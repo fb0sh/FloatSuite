@@ -12977,11 +12977,22 @@ fn console_browser_file_opens_interactive_tab_and_repeater_fuzzer_expose_browser
     assert!(h.find(Role::Button, "前置签名脚本").is_some());
     assert!(h.find(Role::Button, "Cookie").is_some());
 
-    // 2) Toggling `前置签名脚本` reveals the workspace signing hook editor.
+    // 2) Clicking `前置签名脚本` switches to Split + PreRequest editor with save action,
+    //    and switching back to `控制台` restores Chrome DevTools inline stream mode.
+    assert_eq!(
+        h.app.browser_console.layout_mode,
+        floatsuite_app::BrowserConsoleLayoutMode::Console
+    );
     h.click(Role::Button, "前置签名脚本");
     h.frame();
     assert!(h.app.browser_console.pre_request_expanded);
+    assert_eq!(
+        h.app.browser_console.layout_mode,
+        floatsuite_app::BrowserConsoleLayoutMode::Split
+    );
     assert!(h.find(Role::Button, "保存到 console.browser").is_some());
+    h.app.browser_console.layout_mode = floatsuite_app::BrowserConsoleLayoutMode::Console;
+    h.frame();
 
     // 3) Clicking a snippet chip while disconnected fills the JS input cleanly.
     h.click(Role::Button, "Cookie");
@@ -13053,21 +13064,33 @@ fn console_browser_file_opens_interactive_tab_and_repeater_fuzzer_expose_browser
             dialogs: Vec::new(),
             ok: true,
             elapsed_ms: 12,
+            detail_text: None,
+            replay_js: Some("document.cookie".to_owned()),
+            jump_target: None,
         });
     h.app
         .browser_console_push_entry(floatsuite_app::BrowserConsoleEntry {
             id: 0,
             timestamp_ms: 2,
-            source: floatsuite_app::BrowserConsoleSource::Manual,
-            source_label: "手动".to_owned(),
-            target_title: "搜索 - Microsoft 必应".to_owned(),
-            code_or_summary: "document.title".to_owned(),
-            result_text: "搜索 - Microsoft 必应".to_owned(),
-            value_type: "string".to_owned(),
+            source: floatsuite_app::BrowserConsoleSource::Repeater,
+            source_label: "Repeater · probe.http".to_owned(),
+            target_title: "Login Page".to_owned(),
+            code_or_summary: "fetch(GET https://app.example.com/api/me)".to_owned(),
+            result_text: "HTTP 200 OK (2608 B, 44 ms)".to_owned(),
+            value_type: "http".to_owned(),
             console_logs: Vec::new(),
             dialogs: Vec::new(),
             ok: true,
-            elapsed_ms: 4,
+            elapsed_ms: 44,
+            detail_text: Some(
+                "通道: Browser XHR (XMLHttpRequest)\n请求: GET https://app.example.com/api/me\n── 响应: HTTP 200 OK ──\n{\"user\":\"admin\"}"
+                    .to_owned(),
+            ),
+            replay_js: Some("await fetch(\"https://app.example.com/api/me\")".to_owned()),
+            jump_target: Some(floatsuite_app::BrowserConsoleJumpTarget::RepeaterTab {
+                tab_id: rep_id,
+                switch_to_fuzzer: false,
+            }),
         });
     h.app.open_browser_console_tab();
     h.frame();
@@ -13083,7 +13106,51 @@ fn console_browser_file_opens_interactive_tab_and_repeater_fuzzer_expose_browser
         copy2_rect.y > copy1_rect.y + 40.0,
         "console.browser log entries must render at full natural height (never squished to 16px!): row1={copy1_rect:?}, row2={copy2_rect:?}"
     );
-    // DevTools autocomplete & `clear()` command work smoothly in the REPL prompt.
+
+    // 6b) Repeater entry supports expanding detail, replaying into console prompt, and jumping back to Repeater tab.
+    assert!(h.find(Role::Button, "切换第 2 条输出展开").is_some());
+    h.click(Role::Button, "切换第 2 条输出展开");
+    h.frame();
+    assert!(h.app.browser_console.expanded_entries.contains(&2));
+    h.click(Role::Button, "在控制台复现第 2 条");
+    h.frame();
+    assert_eq!(
+        h.app.browser_console.js_input,
+        "await fetch(\"https://app.example.com/api/me\")"
+    );
+    h.click(Role::Button, "跳转到第 2 条来源");
+    h.frame();
+    assert!(
+        h.app
+            .active_tab_id
+            .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+            .is_some_and(|t| t.kind == floatsuite_app::TabKind::Repeater(rep_id)),
+        "clicking source jump button must focus the originating Repeater tab"
+    );
+    assert_eq!(
+        h.app.repeaters[&rep_id].mode,
+        floatsuite_app::RepeaterMode::Repeater
+    );
+    h.app.open_browser_console_tab();
+    h.frame();
+
+    // 6c) Split mode exposes Output / History switching and virtualized History selection.
+    h.app.browser_console.layout_mode = floatsuite_app::BrowserConsoleLayoutMode::Split;
+    h.app.browser_console.editor_tab = floatsuite_app::BrowserConsoleEditorTab::Script;
+    h.app.browser_console.output_tab = floatsuite_app::BrowserConsoleOutputTab::History;
+    h.frame();
+    assert!(h.find(Role::Button, "查看历史记录 #2").is_some());
+    h.click(Role::Button, "查看历史记录 #2");
+    h.frame();
+    assert_eq!(
+        h.app.browser_console.output_tab,
+        floatsuite_app::BrowserConsoleOutputTab::Output
+    );
+    assert_eq!(h.app.browser_console.selected_entry_id, Some(2));
+    assert!(h.find(Role::Button, "跳转到当前记录来源").is_some());
+
+    // Switch back to default Console mode and verify full-row-clickable V8 autocomplete + `clear()`.
+    h.app.browser_console.layout_mode = floatsuite_app::BrowserConsoleLayoutMode::Console;
     h.app.browser_console.js_input = "doc".to_owned();
     h.frame();
     assert!(h.find(Role::Button, "补全项 document").is_some());
@@ -13103,6 +13170,7 @@ fn console_browser_file_opens_interactive_tab_and_repeater_fuzzer_expose_browser
     );
     h.frame();
     assert!(h.app.browser_console.entries.is_empty());
+    assert!(h.app.browser_console.console_cleared_notice);
 
     let new_tab_rect = h.get(Role::Button, "新建标签页").rect();
     assert!(

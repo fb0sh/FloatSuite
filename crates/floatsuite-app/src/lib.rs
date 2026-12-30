@@ -14,11 +14,13 @@ pub use actions::{
     Cmd, KeymapPreset, build_keymap, build_keymap_for, cmd_shortcut_label, format_shortcut,
 };
 pub use backend::{
-    BackendBridge, BackendEvent, BrowserConsoleEntry, BrowserConsoleSource, FuzzerSendMode,
+    BackendBridge, BackendEvent, BrowserConsoleEntry, BrowserConsoleJumpTarget,
+    BrowserConsoleSource, FuzzerSendMode,
 };
 pub use clipboard::Clipboard;
 pub use state::{
-    CaExportFormat, FileTabState, FloatSuiteApp, HistoryState, PayloadViewMode, ProxyState,
-    RepeaterHistoryItem, RepeaterMode, RepeaterSendMode, RepeaterTabState, SidebarMode, TabEntry,
-    TabKind, TerminalTabState, ThemeMode, build_theme,
+    BrowserConsoleEditorTab, BrowserConsoleLayoutMode, BrowserConsoleOutputTab, CaExportFormat,
+    FileTabState, FloatSuiteApp, HistoryState, PayloadViewMode, ProxyState, RepeaterHistoryItem,
+    RepeaterMode, RepeaterSendMode, RepeaterTabState, SidebarMode, TabEntry, TabKind,
+    TerminalTabState, ThemeMode, build_theme,
 };
