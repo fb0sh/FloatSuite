@@ -1607,3 +1607,40 @@ fn ai_composer_slash_skill_autocomplete_and_live_skill_chip() {
         "unknown /skill: token followed by newline must show warning chip"
     );
 }
+
+#[test]
+fn ai_streaming_wave_displays_scrolling_gray_think_ticker_and_toggles_reasoning() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut h = Harness::with(
+        Setup::new().size(1200, 780),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.app.ai_panel_visible = true;
+    h.app.ai_panel_width = 420.0;
+    let mut asst = make_assistant_msg(2, "接下来修改 `framework-fingerprint` 的特征规则...");
+    asst.reasoning = "第一行旧思考内容\n- **正在比对** 目标站点的 Set-Cookie 与 Shiro rememberMe 响应特征，准备写入检测逻辑并验证边界情况".to_owned();
+    asst.reasoning_expanded = false;
+    h.app.ai.messages = vec![make_user_msg(1, "优化指纹识别插件"), asst];
+    h.app.ai.sending = true;
+    h.frame();
+    h.advance(Duration::from_millis(66));
+    h.frame();
+
+    let expected_aria = "实时思考链：正在比对 目标站点的 Set-Cookie 与 Shiro rememberMe 响应特征，准备写入检测逻辑并验证边界情况";
+    let ticker = h
+        .find(Role::Button, expected_aria)
+        .expect("streaming wave row must display live 1-line gray thinking ticker");
+    assert!(
+        ticker.rect().h <= 20.0 && ticker.rect().w > 40.0,
+        "thinking ticker must stay single-line and occupy remaining row width: {:?}",
+        ticker.rect()
+    );
+
+    // Clicking the scrolling gray thinking ticker expands the full reasoning block!
+    h.click(Role::Button, expected_aria);
+    h.frame();
+    assert!(
+        h.app.ai.messages[1].reasoning_expanded,
+        "clicking the live thinking ticker must toggle full reasoning disclosure"
+    );
+}

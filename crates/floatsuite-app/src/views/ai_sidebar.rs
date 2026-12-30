@@ -9,7 +9,8 @@ use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use cpui::{Align, Color, IconName, LineCap, Motion, Path, Rect, Side, StrokeStyle, Ui};
+use cpui::accesskit::Role;
+use cpui::{Align, Color, Font, IconName, LineCap, Motion, Path, Rect, Side, Sizing, StrokeStyle, Ui};
 use floatsuite_core::search::fuzzy_match_path;
 use floatsuite_core::workspace::FileTreeNode;
 
@@ -219,44 +220,220 @@ fn message_entrance_motion(
 
 /// Renders a refined 3-dot staggered breathing wave indicator for active AI streaming.
 /// Requests repaints ONLY while rendered (i.e. strictly while `sending == true`).
-fn show_live_streaming_wave(ui: &mut Ui<'_>, label: &str, is_dark: bool) {
+#[derive(Clone, Copy, Default)]
+struct ThinkTickerMotion {
+    scroll_x: f32,
+    last_elapsed: Duration,
+    last_line_hash: u64,
+}
+
+/// Extracts the latest single-line live thinking snippet from a streaming `reasoning` buffer in
+/// O(1) bounded tail time, stripping leading Markdown markers so it reads cleanly as a quiet
+/// one-line ticker beside the streaming wave indicator.
+fn extract_live_thinking_ticker(reasoning: &str) -> Option<String> {
+    let trimmed = reasoning.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    const MAX_TAIL_BYTES: usize = 960;
+    let tail = if trimmed.len() > MAX_TAIL_BYTES {
+        let mut start = trimmed.len() - MAX_TAIL_BYTES;
+        while start < trimmed.len() && !trimmed.is_char_boundary(start) {
+            start += 1;
+        }
+        &trimmed[start..]
+    } else {
+        trimmed
+    };
+    let latest_line = tail
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| {
+            let cleaned = line.trim_start_matches(['#', '-', '*', '>', ' ', '\t']);
+            !cleaned.is_empty()
+        })?;
+    let stripped = latest_line
+        .trim_start_matches(['#', '-', '*', '>', ' ', '\t'])
+        .trim();
+    let mut out = String::with_capacity(stripped.len());
+    let mut prev_space = false;
+    for ch in stripped.chars() {
+        if ch == '`' || ch == '*' {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    let final_str = out.trim().to_owned();
+    (!final_str.is_empty()).then_some(final_str)
+}
+
+fn show_live_streaming_wave(
+    ui: &mut Ui<'_>,
+    msg_id: u64,
+    label: &str,
+    thinking_line: Option<&str>,
+    is_dark: bool,
+) -> bool {
     let t = ui.theme();
-    let phase = ui.elapsed().as_secs_f32() * 5.2;
+    let now = ui.elapsed();
+    let phase = now.as_secs_f32() * 5.2;
     let reduce_motion = t.motion <= 0.0;
     if !reduce_motion {
         ui.request_repaint_after(Duration::from_millis(33));
     }
     let dot_base = t.accent;
     let halo_alpha = if is_dark { 0.22 } else { 0.14 };
-    ui.row().w_fill().gap(7).items_center().children(|ui| {
-        ui.canvas(26, 14).pointer_events_none().paint(move |p| {
-            for i in 0..3 {
-                let s = if reduce_motion {
-                    0.5
-                } else {
-                    ((phase - (i as f32) * 0.85).sin() + 1.0) * 0.5
-                };
-                let cx = 5.0 + (i as f32) * 8.0;
-                let cy = 8.2 - s * 3.0;
-                let r = 2.0 + s * 0.65;
-                let a = 0.34 + s * 0.66;
-                if s > 0.55 {
-                    let hr = r + 1.8;
+
+    let ticker_key = ("ai_think_ticker", msg_id);
+    let ticker_state = ui.local(ticker_key, ThinkTickerMotion::default);
+    let line_hash = thinking_line.map_or(0u64, |s| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        // Hash the line prefix so appending tokens to the same line preserves smooth scroll_x,
+        // while switching to a new thought line resets scroll cleanly.
+        let prefix_len = s.len().min(24);
+        let mut p = prefix_len;
+        while p > 0 && !s.is_char_boundary(p) {
+            p -= 1;
+        }
+        s[..p].hash(&mut h);
+        h.finish()
+    });
+    let draw_scroll_x = if ticker_state.last_line_hash == line_hash {
+        ticker_state.scroll_x
+    } else {
+        0.0
+    };
+
+    let mut measured_target: Option<f32> = None;
+    let mut ticker_clicked = false;
+    let text_col = t.muted_foreground.alpha(if is_dark { 0.68 } else { 0.74 });
+    let bg_col = t.background;
+
+    ui.row()
+        .w_fill()
+        .min_w(0)
+        .gap(7)
+        .items_center()
+        .children(|ui| {
+            ui.canvas(26, 14).pointer_events_none().paint(move |p| {
+                for i in 0..3 {
+                    let s = if reduce_motion {
+                        0.5
+                    } else {
+                        ((phase - (i as f32) * 0.85).sin() + 1.0) * 0.5
+                    };
+                    let cx = 5.0 + (i as f32) * 8.0;
+                    let cy = 8.2 - s * 3.0;
+                    let r = 2.0 + s * 0.65;
+                    let a = 0.34 + s * 0.66;
+                    if s > 0.55 {
+                        let hr = r + 1.8;
+                        p.rounded(
+                            Rect::new(cx - hr, cy - hr, hr * 2.0, hr * 2.0),
+                            hr,
+                            dot_base.alpha(halo_alpha * s),
+                        );
+                    }
                     p.rounded(
-                        Rect::new(cx - hr, cy - hr, hr * 2.0, hr * 2.0),
-                        hr,
-                        dot_base.alpha(halo_alpha * s),
+                        Rect::new(cx - r, cy - r, r * 2.0, r * 2.0),
+                        r,
+                        dot_base.alpha(a),
                     );
                 }
-                p.rounded(
-                    Rect::new(cx - r, cy - r, r * 2.0, r * 2.0),
-                    r,
-                    dot_base.alpha(a),
-                );
+            });
+            ui.text(label).text_size(11.5).muted();
+
+            if let Some(think_text) = thinking_line {
+                ui.text("·")
+                    .text_size(11.5)
+                    .text_color(t.muted_foreground.alpha(0.45));
+                let think_owned = think_text.to_owned();
+                let resp = ui
+                    .canvas(Sizing::Grow(1.0), Sizing::Fixed(18.0))
+                    .aria_role(Role::Button)
+                    .aria_label(format_args!("实时思考链：{think_text}"))
+                    .paint(|p| {
+                        let (w, h) = p.size();
+                        if w <= 4.0 || h <= 4.0 {
+                            return;
+                        }
+                        let font = Font::ui(11.5);
+                        let tw = p.measure(font, &think_owned);
+                        let target_x = (tw - w + 10.0).max(0.0);
+                        measured_target = Some(target_x);
+                        let sx = if reduce_motion {
+                            target_x
+                        } else {
+                            draw_scroll_x.clamp(0.0, target_x.max(draw_scroll_x))
+                        };
+                        let text_y = ((h - 14.0) * 0.5).max(0.0);
+                        p.text(font, (-sx, text_y), &think_owned, text_col);
+
+                        // Soft left & right edge fade masks so scrolling thoughts dissolve cleanly.
+                        if sx > 1.5 {
+                            let fade_w = 18.0_f32.min(w * 0.25);
+                            let steps = 6usize;
+                            let sw = fade_w / (steps as f32);
+                            for i in 0..steps {
+                                let frac = 1.0 - (i as f32) / (steps as f32);
+                                p.rect(
+                                    Rect::new((i as f32) * sw, 0.0, sw + 0.5, h),
+                                    bg_col.alpha(frac * frac),
+                                );
+                            }
+                        }
+                        if tw - sx > w - 1.5 {
+                            let fade_w = 14.0_f32.min(w * 0.2);
+                            let steps = 5usize;
+                            let sw = fade_w / (steps as f32);
+                            for i in 0..steps {
+                                let frac = ((i + 1) as f32) / (steps as f32);
+                                p.rect(
+                                    Rect::new(w - fade_w + (i as f32) * sw, 0.0, sw + 0.5, h),
+                                    bg_col.alpha(frac * frac),
+                                );
+                            }
+                        }
+                    });
+                if resp.clicked() {
+                    ticker_clicked = true;
+                }
             }
         });
-        ui.text(label).text_size(11.5).muted();
-    });
+
+    if let Some(target_x) = measured_target {
+        ui.local_mut(ticker_key, ThinkTickerMotion::default, |st| {
+            if st.last_line_hash != line_hash {
+                st.scroll_x = if reduce_motion { target_x } else { 0.0 };
+                st.last_line_hash = line_hash;
+                st.last_elapsed = now;
+            }
+            let dt = now
+                .saturating_sub(st.last_elapsed)
+                .as_secs_f32()
+                .clamp(0.0, 0.1);
+            st.last_elapsed = now;
+            if reduce_motion {
+                st.scroll_x = target_x;
+            } else {
+                let alpha = 1.0 - (-dt * 10.5).exp();
+                st.scroll_x += (target_x - st.scroll_x) * alpha.max(0.08);
+                if (target_x - st.scroll_x).abs() < 0.35 {
+                    st.scroll_x = target_x;
+                }
+            }
+        });
+    }
+    ticker_clicked
 }
 
 enum AiChatSurface<'a> {
@@ -1404,7 +1581,7 @@ fn show_ai_surface(
                                             }
                                         }
 
-                                        // Bespoke 3-dot wave streaming indicator (zero idle repaints!)
+                                        // Bespoke 3-dot wave streaming indicator + live 1-line scrolling gray thinking ticker
                                         if is_streaming_here
                                             && (!msg.content.is_empty() || !trace_has_live_spinner)
                                         {
@@ -1413,7 +1590,20 @@ fn show_ai_surface(
                                             } else {
                                                 "正在生成…"
                                             };
-                                            show_live_streaming_wave(ui, hint, is_dark);
+                                            let live_think =
+                                                extract_live_thinking_ticker(&msg.reasoning);
+                                            if show_live_streaming_wave(
+                                                ui,
+                                                msg.id,
+                                                hint,
+                                                live_think.as_deref(),
+                                                is_dark,
+                                            ) && !msg.reasoning.trim().is_empty()
+                                            {
+                                                action = Some(AiSidebarAction::ToggleReasoning(
+                                                    msg.id,
+                                                ));
+                                            }
                                         } else if !is_streaming_here
                                             && (!msg.content.is_empty() || msg.interrupted)
                                         {
