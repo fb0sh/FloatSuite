@@ -3903,8 +3903,11 @@ impl BackendBridge {
         let wake = self.wake_callback();
         self.runtime.spawn_blocking(move || {
             let report = match disabled_ids {
-                Some(ids) => mgr.reload(active_workspace_dir.as_deref(), &ids),
-                None => mgr.reload_preserving_disabled(active_workspace_dir.as_deref()),
+                Some(ids) => mgr.reload_with_seq(reload_id, active_workspace_dir.as_deref(), &ids),
+                None => mgr.reload_preserving_disabled_with_seq(
+                    reload_id,
+                    active_workspace_dir.as_deref(),
+                ),
             };
             let plugins = mgr.list_plugins();
             let global_catalog = mgr.list_global_catalog(catalog_workspace_dir.as_deref());
@@ -4527,7 +4530,10 @@ impl BackendBridge {
             .saturating_add(1);
         self.runtime.spawn_blocking(move || {
             if mgr.check_mtime_changed(active_workspace_dir.as_deref()) {
-                let report = mgr.reload_preserving_disabled(active_workspace_dir.as_deref());
+                let report = mgr.reload_preserving_disabled_with_seq(
+                    seq_next,
+                    active_workspace_dir.as_deref(),
+                );
                 let plugins = mgr.list_plugins();
                 let global_catalog = mgr.list_global_catalog(catalog_workspace_dir.as_deref());
                 let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::PluginsReloaded {

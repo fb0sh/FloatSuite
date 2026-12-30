@@ -12569,8 +12569,11 @@ impl FloatSuiteApp {
     }
 
     /// Returns resolved context-menu actions for enabled loaded plugins supporting `target`.
-    pub fn plugin_actions_for_target(&self, target: ActionTarget) -> Vec<ResolvedPluginMenuAction> {
-        self.backend.plugin_manager().actions_for_target(target)
+    pub fn plugin_actions_for_target(
+        &self,
+        target: ActionTarget,
+    ) -> Arc<[ResolvedPluginMenuAction]> {
+        self.backend.plugin_manager().actions_for_target_arc(target)
     }
 
     /// Triggers a plugin right-click action on a History row or its Request/Response inspector,

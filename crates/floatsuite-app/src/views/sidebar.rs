@@ -3320,7 +3320,9 @@ fn render_dir_context_menu(
             });
         }
 
-        let folder_plugin_actions = ctx.plugin_manager.actions_for_target(ActionTarget::Folder);
+        let folder_plugin_actions = ctx
+            .plugin_manager
+            .actions_for_target_arc(ActionTarget::Folder);
         if let Some(inv) = show_plugin_menu_items(
             ui,
             ActionTarget::Folder,
@@ -3580,19 +3582,22 @@ fn render_file_context_menu(
             });
         }
 
-        let mut file_plugin_actions = ctx.plugin_manager.actions_for_target(ActionTarget::File);
+        let base_file_actions = ctx
+            .plugin_manager
+            .actions_for_target_arc(ActionTarget::File);
+        let mut file_plugin_actions = std::borrow::Cow::Borrowed(base_file_actions.as_ref());
         if is_http_file || is_resp_file {
             let http_target = if is_http_file {
                 ActionTarget::HistoryRequest
             } else {
                 ActionTarget::HistoryResponse
             };
-            for act in ctx.plugin_manager.actions_for_target(http_target) {
+            for act in ctx.plugin_manager.actions_for_target_arc(http_target).iter() {
                 if !file_plugin_actions
                     .iter()
                     .any(|e| e.plugin_id == act.plugin_id && e.action_id == act.action_id)
                 {
-                    file_plugin_actions.push(act);
+                    file_plugin_actions.to_mut().push(act.clone());
                 }
             }
         }

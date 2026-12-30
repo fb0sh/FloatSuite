@@ -2684,8 +2684,10 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             } else if is_config_toml {
                 settings::show_standalone_config_toml_tab(app, tab_id, file_id, &title, ui);
             } else {
-                let mut editor_plugin_actions =
+                let base_editor_actions =
                     app.plugin_actions_for_target(floatsuite_plugin::ActionTarget::Editor);
+                let mut editor_plugin_actions =
+                    std::borrow::Cow::Borrowed(base_editor_actions.as_ref());
                 let http_file_kind = app.files.get(&file_id).map(|f| {
                     let ext_http = f
                         .path
@@ -2711,12 +2713,12 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     } else {
                         floatsuite_plugin::ActionTarget::HistoryResponse
                     };
-                    for act in app.plugin_actions_for_target(http_target) {
+                    for act in app.plugin_actions_for_target(http_target).iter() {
                         if !editor_plugin_actions
                             .iter()
                             .any(|e| e.plugin_id == act.plugin_id && e.action_id == act.action_id)
                         {
-                            editor_plugin_actions.push(act);
+                            editor_plugin_actions.to_mut().push(act.clone());
                         }
                     }
                 }

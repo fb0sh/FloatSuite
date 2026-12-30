@@ -897,8 +897,7 @@ pub fn show_plugin_bundle_tab(
                                     Arc::clone(&cache.tasks)
                                 },
                             );
-                            let downstream_menu =
-                                DownstreamMenuSnapshot::from_rules(&app.proxy.rules);
+                            let downstream_menu = app.proxy.downstream_menu_snapshot();
                             let page_state = app.plugin_pages.entry(pid.to_owned()).or_default();
                             if let Some(page) = page_state.page.take() {
                                 let rctx = PageRenderCtx {
