@@ -3955,6 +3955,16 @@ pub enum BrowserConsoleOutputTab {
     History,
 }
 
+/// Output representation mode for structured JSON/object results in `console.browser`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BrowserConsoleOutputViewMode {
+    /// Interactive Chrome DevTools collapsible object/array tree (falls back to raw text for primitives).
+    #[default]
+    Tree,
+    /// Monospace wrapped raw text output.
+    Raw,
+}
+
 /// Live state for the interactive `.floatsuite/console.browser` CDP Browser Console tab.
 pub struct BrowserConsoleState {
     pub connected: bool,
@@ -3970,11 +3980,16 @@ pub struct BrowserConsoleState {
     pub layout_mode: BrowserConsoleLayoutMode,
     pub editor_tab: BrowserConsoleEditorTab,
     pub output_tab: BrowserConsoleOutputTab,
+    pub output_view_mode: BrowserConsoleOutputViewMode,
     pub split_ratio: f32,
     pub selected_entry_id: Option<u64>,
     pub stream_filter_text: String,
     pub console_cleared_notice: bool,
     pub js_input: String,
+    /// Embedded Winc JS code editor canvas state for Split mode (`脚本` tab).
+    pub script_editor: FileTabState,
+    /// Embedded Winc JS code editor canvas state for Split mode (`前置签名` tab).
+    pub pre_request_editor: FileTabState,
     pub js_draft_backup: String,
     pub js_history: Vec<String>,
     pub js_history_idx: Option<usize>,
@@ -3982,6 +3997,8 @@ pub struct BrowserConsoleState {
     pub move_caret_to_end: bool,
     pub auto_scroll_bottom: bool,
     pub expanded_entries: std::collections::HashSet<u64>,
+    /// Expanded JSON tree node keys (`"<entry_id>:<json_path>"`) for DevTools object inspection.
+    pub expanded_json_paths: std::collections::HashSet<String>,
     pub pre_request_enabled: bool,
     pub pre_request_js: String,
     pub pre_request_expanded: bool,
@@ -3999,14 +4016,16 @@ pub struct BrowserConsoleState {
     pub completion_cache_rev: u64,
     /// Currently in-flight `(target_id, receiver_expr)` completion fetch (deduplicates bursts).
     pub completion_inflight: Option<(String, String)>,
-    /// Memoized completion query key `(target_id, js_input, cache_rev)` so idle frames do zero work.
-    pub completion_memo_key: Option<(Option<String>, String, u64)>,
-    /// Memoized ranked completion candidates (capped at 8 for instant flat rendering).
+    /// Memoized completion query key `(target_id, js_input, caret_pos, cache_rev)` so idle frames do zero work.
+    pub completion_memo_key: Option<(Option<String>, String, usize, u64)>,
+    /// Memoized ranked completion candidates (capped at 24 for instant flat rendering).
     pub completion_memo_items: Vec<floatsuite_core::browser_cdp::CdpCompletionItem>,
     /// Whether `completion_memo_items` came from live V8 CDP properties.
     pub completion_memo_live: bool,
     /// Byte offset in `js_input` where the active completion token begins.
     pub completion_memo_replace_start: Option<usize>,
+    /// Byte offset in `js_input` where the active completion token ends (caret position).
+    pub completion_memo_replace_end: Option<usize>,
     /// Pending uncached member receiver debounced before opening a CDP WebSocket.
     pub completion_debounce_receiver: Option<String>,
     /// `ui.elapsed()` timestamp at which `completion_debounce_receiver` should be dispatched.
@@ -4019,6 +4038,10 @@ pub struct BrowserConsoleState {
     pub completion_dismissed_for: Option<String>,
     /// Memoized wrapped output text `(entry_id, wrap_cols, wrapped_result)` for the Split Output pane.
     pub output_wrap_cache: Option<(u64, usize, String)>,
+    /// Memoized parsed JSON tree `(entry_id, parsed_object_or_array)` for Split Output pane.
+    pub output_json_cache: Option<(u64, Option<Arc<serde_json::Value>>)>,
+    /// Memoized parsed JSON tree per `entry_id` for Chrome DevTools Console stream inspection.
+    pub stream_json_cache: HashMap<u64, Option<Arc<serde_json::Value>>>,
     /// Memoized wrapped output text per `(entry_id, wrap_cols)` for the Console stream (zero per-frame wrapping).
     pub stream_wrap_cache: HashMap<(u64, usize), String>,
     /// Lazily cached `(is_large, code_display, compact_preview)` per `(entry_id, wrap_cols)`.
@@ -4054,11 +4077,24 @@ impl Default for BrowserConsoleState {
             layout_mode: BrowserConsoleLayoutMode::Console,
             editor_tab: BrowserConsoleEditorTab::Script,
             output_tab: BrowserConsoleOutputTab::Output,
+            output_view_mode: BrowserConsoleOutputViewMode::Tree,
             split_ratio: 0.48,
             selected_entry_id: None,
             stream_filter_text: String::new(),
             console_cleared_notice: false,
             js_input: String::new(),
+            script_editor: FileTabState::new(
+                PathBuf::from("console.js"),
+                String::new(),
+                None,
+                false,
+            ),
+            pre_request_editor: FileTabState::new(
+                PathBuf::from("pre_request.js"),
+                String::new(),
+                None,
+                false,
+            ),
             js_draft_backup: String::new(),
             js_history: Vec::new(),
             js_history_idx: None,
@@ -4066,6 +4102,7 @@ impl Default for BrowserConsoleState {
             move_caret_to_end: false,
             auto_scroll_bottom: false,
             expanded_entries: std::collections::HashSet::new(),
+            expanded_json_paths: std::collections::HashSet::new(),
             pre_request_enabled: cfg.pre_request_enabled,
             pre_request_js: cfg.pre_request_js,
             pre_request_expanded: false,
@@ -4083,12 +4120,15 @@ impl Default for BrowserConsoleState {
             completion_memo_items: Vec::new(),
             completion_memo_live: false,
             completion_memo_replace_start: None,
+            completion_memo_replace_end: None,
             completion_debounce_receiver: None,
             completion_debounce_due_at: None,
             completion_selected_idx: 0,
             completion_navigated: false,
             completion_dismissed_for: None,
             output_wrap_cache: None,
+            output_json_cache: None,
+            stream_json_cache: HashMap::new(),
             stream_wrap_cache: HashMap::new(),
             stream_entry_cache: HashMap::new(),
             cached_wrap_cols: 0,
@@ -4103,12 +4143,41 @@ impl Default for BrowserConsoleState {
 }
 
 impl BrowserConsoleState {
+    /// Returns the currently selected non-empty JavaScript slice inside the Split `脚本` code
+    /// editor, or `None` when there is no selection (or selection is whitespace-only).
+    pub fn selected_script_code(&self) -> Option<String> {
+        let len = self.js_input.len();
+        let mut a = self.script_editor.anchor.min(len);
+        let mut b = self.script_editor.cursor.min(len);
+        if a == b {
+            return None;
+        }
+        if a > b {
+            std::mem::swap(&mut a, &mut b);
+        }
+        while a > 0 && !self.js_input.is_char_boundary(a) {
+            a -= 1;
+        }
+        while b < len && !self.js_input.is_char_boundary(b) {
+            b += 1;
+        }
+        let slice = &self.js_input[a..b];
+        if slice.trim().is_empty() {
+            None
+        } else {
+            Some(slice.to_owned())
+        }
+    }
+
     /// Clears all console stream entries and resets associated caches cleanly.
     pub fn clear_entries(&mut self) {
         self.entries.clear();
         self.expanded_entries.clear();
+        self.expanded_json_paths.clear();
         self.selected_entry_id = None;
         self.output_wrap_cache = None;
+        self.output_json_cache = None;
+        self.stream_json_cache.clear();
         self.stream_wrap_cache.clear();
         self.stream_entry_cache.clear();
         self.cached_filter_key = None;

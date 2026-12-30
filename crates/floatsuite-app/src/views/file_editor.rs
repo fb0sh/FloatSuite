@@ -202,6 +202,7 @@ pub(crate) fn show_ai_context_submenu(
 pub struct EditorCanvasOutcome {
     pub dirty_changed: Option<bool>,
     pub edited: bool,
+    pub focused: bool,
     pub save_clicked: bool,
     pub send_to_repeater_clicked: bool,
     pub ai_action: Option<AiContextAction>,
@@ -585,6 +586,40 @@ pub(crate) fn show_http_pane_canvas_with_menu(
         copy_all_label,
         send_to_repeater_label,
         plugin_target,
+        plugin_actions,
+        clipboard,
+        ui,
+        &mut extra_menu,
+    );
+    std::mem::swap(&mut editor.content, text);
+    outcome
+}
+
+/// Renders an embedded Winc JavaScript code canvas (line numbers, JS syntax highlighting,
+/// selection, auto-indent, undo/redo, bracket matching, and right-click context menu) backed
+/// by `text` and `editor` (whose virtual `path` should end in `.js`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn show_js_pane_canvas_with_menu(
+    editor: &mut FileTabState,
+    text: &mut String,
+    aria_label: &str,
+    read_only: bool,
+    plugin_actions: &[ResolvedPluginMenuAction],
+    clipboard: &Clipboard,
+    ui: &mut Ui<'_>,
+    mut extra_menu: impl FnMut(&mut Ui<'_>),
+) -> EditorCanvasOutcome {
+    std::mem::swap(&mut editor.content, text);
+    let outcome = show_code_canvas_core(
+        editor,
+        "",
+        aria_label,
+        read_only,
+        false,
+        false,
+        "复制",
+        None,
+        ActionTarget::Editor,
         plugin_actions,
         clipboard,
         ui,
@@ -2154,6 +2189,7 @@ fn show_code_canvas_core(
     EditorCanvasOutcome {
         dirty_changed: dirty_update,
         edited,
+        focused: res.focused(),
         save_clicked,
         send_to_repeater_clicked,
         ai_action,

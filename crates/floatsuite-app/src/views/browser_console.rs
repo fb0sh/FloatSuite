@@ -16,6 +16,7 @@
 //!    - Right Pane: segmented `Output` | `History (N)` with cached wrapping & 54px virtual list
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use cpui::accesskit::Role;
@@ -24,14 +25,18 @@ use floatsuite_core::browser_cdp::{CdpCompletionItem, CdpCompletionKind};
 
 use crate::backend::{BrowserConsoleJumpTarget, BrowserConsoleSource};
 use crate::state::{
-    BrowserConsoleEditorTab, BrowserConsoleLayoutMode, BrowserConsoleOutputTab, FloatSuiteApp,
-    SettingsSection,
+    BrowserConsoleEditorTab, BrowserConsoleLayoutMode, BrowserConsoleOutputTab,
+    BrowserConsoleOutputViewMode, FloatSuiteApp, SettingsSection,
 };
+use crate::views::file_editor::{AiContextAction, show_js_pane_canvas_with_menu};
 use crate::views::{responsive_split_bounds, show_quiet_empty};
 
 const COMPLETION_DEBOUNCE: Duration = Duration::from_millis(120);
 const INLINE_PREVIEW_MAX_CHARS: usize = 400;
 const INLINE_PREVIEW_MAX_LINES: usize = 8;
+const MAX_JSON_INSPECT_BYTES: usize = 512 * 1024;
+const MAX_JSON_TREE_NODES: usize = 400;
+const MAX_JSON_CHILDREN_PER_NODE: usize = 100;
 
 enum ConsoleAction {
     LaunchGuiBrowser(Option<String>),
@@ -53,6 +58,7 @@ enum ConsoleAction {
     RecallHistory(isize),
     AcceptCompletion {
         replace_start: usize,
+        replace_end: usize,
         label: String,
     },
     MoveCompletion(isize),
@@ -61,6 +67,10 @@ enum ConsoleAction {
     OpenPreRequestEditor,
     SetEditorTab(BrowserConsoleEditorTab),
     SetOutputTab(BrowserConsoleOutputTab),
+    SetOutputViewMode(BrowserConsoleOutputViewMode),
+    ToggleJsonPath(String),
+    ExpandAllJson(u64, Arc<serde_json::Value>),
+    CollapseAllJson(u64),
     SelectEntry(u64, bool),
     ToggleExpandEntry(u64),
     SetFilter(Option<BrowserConsoleSource>),
@@ -71,6 +81,7 @@ enum ConsoleAction {
     DismissError,
     CopyText(String),
     JumpTo(BrowserConsoleJumpTarget),
+    EditorAiAction(AiContextAction),
 }
 
 /// Parsed JS completion context at the end of the Console editor buffer.
@@ -664,6 +675,435 @@ fn result_value_color(t: &cpui::Theme, value_type: &str, ok: bool) -> Color {
     }
 }
 
+/// Parses `raw` into a structured JSON object/array for interactive Chrome DevTools tree
+/// inspection (returns `None` for primitives, non-JSON strings, or oversized payloads).
+pub fn parse_inspectable_json(raw: &str) -> Option<Arc<serde_json::Value>> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 2 || trimmed.len() > MAX_JSON_INSPECT_BYTES {
+        return None;
+    }
+    let first = trimmed.as_bytes()[0];
+    if first != b'{' && first != b'[' {
+        return None;
+    }
+    let val = serde_json::from_str::<serde_json::Value>(trimmed).ok()?;
+    if val.is_object() || val.is_array() {
+        Some(Arc::new(val))
+    } else {
+        None
+    }
+}
+
+fn format_json_scalar_short(val: &serde_json::Value, max_str_chars: usize) -> String {
+    match val {
+        serde_json::Value::Null => "null".to_owned(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::String(s) => format!("\"{}\"", truncate_chars(s, max_str_chars)),
+        serde_json::Value::Array(arr) => format!("Array({})", arr.len()),
+        serde_json::Value::Object(_) => "{…}".to_owned(),
+    }
+}
+
+/// Formats a compact Chrome DevTools-style inline summary for a JSON object or array
+/// (e.g. `Array(3) [1, "ok", {…}]` or `{status: 200, data: Array(3)}`).
+pub fn format_devtools_inline_preview(val: &serde_json::Value, max_chars: usize) -> String {
+    let limit = max_chars.max(24);
+    match val {
+        serde_json::Value::Array(arr) => {
+            if arr.is_empty() {
+                return "Array(0) []".to_owned();
+            }
+            let mut out = format!("Array({}) [", arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                let piece = format_json_scalar_short(item, 24);
+                if out.chars().count() + piece.chars().count() + 4 > limit {
+                    out.push('…');
+                    break;
+                }
+                out.push_str(&piece);
+            }
+            out.push(']');
+            out
+        }
+        serde_json::Value::Object(map) => {
+            if map.is_empty() {
+                return "{}".to_owned();
+            }
+            let mut out = String::from("{");
+            for (idx, (k, v)) in map.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                let piece = format!("{k}: {}", format_json_scalar_short(v, 24));
+                if out.chars().count() + piece.chars().count() + 4 > limit {
+                    out.push('…');
+                    break;
+                }
+                out.push_str(&piece);
+            }
+            out.push('}');
+            out
+        }
+        other => format_json_scalar_short(other, limit),
+    }
+}
+
+fn collect_expandable_json_paths(
+    entry_id: u64,
+    val: &serde_json::Value,
+    path: &str,
+    depth: usize,
+    max_depth: usize,
+    cap: usize,
+    out: &mut HashSet<String>,
+) {
+    if depth > max_depth || out.len() >= cap {
+        return;
+    }
+    match val {
+        serde_json::Value::Object(map) if !map.is_empty() => {
+            out.insert(format!("{entry_id}:{path}"));
+            for (k, v) in map.iter().take(MAX_JSON_CHILDREN_PER_NODE) {
+                if out.len() >= cap {
+                    break;
+                }
+                let child_path = format!("{path}.{k}");
+                collect_expandable_json_paths(entry_id, v, &child_path, depth + 1, max_depth, cap, out);
+            }
+        }
+        serde_json::Value::Array(arr) if !arr.is_empty() => {
+            out.insert(format!("{entry_id}:{path}"));
+            for (idx, v) in arr.iter().take(MAX_JSON_CHILDREN_PER_NODE).enumerate() {
+                if out.len() >= cap {
+                    break;
+                }
+                let child_path = format!("{path}[{idx}]");
+                collect_expandable_json_paths(entry_id, v, &child_path, depth + 1, max_depth, cap, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DevToolsJsonPalette {
+    key: Color,
+    string: Color,
+    number: Color,
+    boolean: Color,
+    null: Color,
+    meta: Color,
+    hover_bg: Color,
+    guide: Color,
+}
+
+fn devtools_json_palette(t: &cpui::Theme) -> DevToolsJsonPalette {
+    let is_dark = t.is_dark();
+    DevToolsJsonPalette {
+        key: if is_dark {
+            Color::hex(0xD4A5FF)
+        } else {
+            Color::hex(0x881391)
+        },
+        string: if is_dark {
+            Color::hex(0xE89173)
+        } else {
+            Color::hex(0xC41A16)
+        },
+        number: if is_dark {
+            Color::hex(0x9CDCFE)
+        } else {
+            Color::hex(0x1C00CF)
+        },
+        boolean: if is_dark {
+            Color::hex(0x569CD6)
+        } else {
+            Color::hex(0x0D22AA)
+        },
+        null: t.muted_foreground,
+        meta: t.muted_foreground,
+        hover_bg: t.foreground.alpha(if is_dark { 0.05 } else { 0.04 }),
+        guide: t.border.alpha(if is_dark { 0.45 } else { 0.65 }),
+    }
+}
+
+/// Interactive Chrome DevTools-style collapsible JSON / Object tree renderer.
+#[allow(clippy::too_many_arguments)]
+fn render_devtools_json_node(
+    ui: &mut Ui<'_>,
+    entry_id: u64,
+    key_label: Option<&str>,
+    val: &serde_json::Value,
+    path: &str,
+    depth: usize,
+    root_default_expanded: bool,
+    expanded_paths: &HashSet<String>,
+    pal: DevToolsJsonPalette,
+    rendered_count: &mut usize,
+    action: &mut Option<ConsoleAction>,
+) {
+    if *rendered_count >= MAX_JSON_TREE_NODES {
+        return;
+    }
+    *rendered_count += 1;
+
+    let indent = (depth as f32) * 14.0;
+    let is_container = matches!(
+        val,
+        serde_json::Value::Object(_) | serde_json::Value::Array(_)
+    );
+    let container_len = match val {
+        serde_json::Value::Object(m) => m.len(),
+        serde_json::Value::Array(a) => a.len(),
+        _ => 0,
+    };
+    let toggle_key = if depth == 0 && root_default_expanded {
+        format!("{entry_id}:$:collapsed")
+    } else {
+        format!("{entry_id}:{path}")
+    };
+    let is_expanded = if !is_container || container_len == 0 {
+        false
+    } else if depth == 0 && root_default_expanded {
+        !expanded_paths.contains(&toggle_key)
+    } else {
+        expanded_paths.contains(&toggle_key)
+    };
+
+    ui.key(("bc_json", entry_id, path), |ui| {
+        if is_container {
+            let preview = format_devtools_inline_preview(val, 84);
+            let arrow = if container_len == 0 {
+                " "
+            } else if is_expanded {
+                "▾"
+            } else {
+                "▸"
+            };
+            let (_, row_resp) = ui
+                .stack()
+                .w_fill()
+                .min_w(0)
+                .min_h(22)
+                .rounded(4)
+                .hover(|s| s.bg(pal.hover_bg))
+                .children_with_response(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .min_w(0)
+                        .pl(indent + 4.0)
+                        .pr(6)
+                        .py(2)
+                        .gap(4)
+                        .items_center()
+                        .children(|ui| {
+                            ui.text(arrow)
+                                .font(FontKind::Mono)
+                                .text_size(11.0)
+                                .text_color(pal.meta);
+                            if let Some(k) = key_label {
+                                ui.text(format_args!("{k}:"))
+                                    .font(FontKind::Mono)
+                                    .text_size(12.0)
+                                    .text_color(pal.key);
+                            }
+                            let label = if is_expanded {
+                                match val {
+                                    serde_json::Value::Array(a) => format!("Array({})", a.len()),
+                                    serde_json::Value::Object(m) => format!("Object ({})", m.len()),
+                                    _ => preview.clone(),
+                                }
+                            } else {
+                                preview.clone()
+                            };
+                            ui.text(label)
+                                .font(FontKind::Mono)
+                                .text_size(12.0)
+                                .text_color(pal.meta)
+                                .truncate();
+                        });
+                    if container_len > 0 {
+                        let aria = match key_label {
+                            Some(k) => format!("展开或折叠属性 {k}"),
+                            None => format!("展开或折叠结果树 {path}"),
+                        };
+                        let hit = ui
+                            .canvas(Sizing::FILL, Sizing::FILL)
+                            .aria_role(Role::Button)
+                            .aria_label(aria.as_str())
+                            .paint(|_| {});
+                        if hit.clicked() {
+                            *action = Some(ConsoleAction::ToggleJsonPath(toggle_key.clone()));
+                        }
+                    }
+                });
+            ui.context_menu(&row_resp).children(|ui| {
+                if ui.menu_item("复制 JSON 值").icon(IconName::Copy).clicked() {
+                    let s = serde_json::to_string_pretty(val).unwrap_or_default();
+                    *action = Some(ConsoleAction::CopyText(s));
+                }
+                if ui
+                    .menu_item(format_args!("复制路径 ({path})"))
+                    .icon(IconName::Link)
+                    .clicked()
+                {
+                    *action = Some(ConsoleAction::CopyText(path.to_owned()));
+                }
+            });
+
+            if is_expanded {
+                let mut total_children = 0usize;
+                ui.row()
+                    .w_fill()
+                    .min_w(0)
+                    .children(|ui| {
+                        ui.column()
+                            .w_fill()
+                            .min_w(0)
+                            .children(|ui| match val {
+                                serde_json::Value::Object(map) => {
+                                    total_children = map.len();
+                                    for (k, child_v) in map.iter().take(MAX_JSON_CHILDREN_PER_NODE) {
+                                        if *rendered_count >= MAX_JSON_TREE_NODES {
+                                            break;
+                                        }
+                                        let child_path = format!("{path}.{k}");
+                                        render_devtools_json_node(
+                                            ui,
+                                            entry_id,
+                                            Some(k.as_str()),
+                                            child_v,
+                                            &child_path,
+                                            depth + 1,
+                                            root_default_expanded,
+                                            expanded_paths,
+                                            pal,
+                                            rendered_count,
+                                            action,
+                                        );
+                                    }
+                                }
+                                serde_json::Value::Array(arr) => {
+                                    total_children = arr.len();
+                                    for (idx, child_v) in
+                                        arr.iter().take(MAX_JSON_CHILDREN_PER_NODE).enumerate()
+                                    {
+                                        if *rendered_count >= MAX_JSON_TREE_NODES {
+                                            break;
+                                        }
+                                        let idx_label = idx.to_string();
+                                        let child_path = format!("{path}[{idx}]");
+                                        render_devtools_json_node(
+                                            ui,
+                                            entry_id,
+                                            Some(idx_label.as_str()),
+                                            child_v,
+                                            &child_path,
+                                            depth + 1,
+                                            root_default_expanded,
+                                            expanded_paths,
+                                            pal,
+                                            rendered_count,
+                                            action,
+                                        );
+                                    }
+                                    if *rendered_count < MAX_JSON_TREE_NODES {
+                                        ui.row()
+                                            .w_fill()
+                                            .pl(((depth + 1) as f32) * 14.0 + 16.0)
+                                            .py(1)
+                                            .gap(4)
+                                            .children(|ui| {
+                                                ui.text("length:")
+                                                    .font(FontKind::Mono)
+                                                    .text_size(11.5)
+                                                    .text_color(pal.meta);
+                                                ui.text(arr.len().to_string())
+                                                    .font(FontKind::Mono)
+                                                    .text_size(11.5)
+                                                    .text_color(pal.number);
+                                            });
+                                    }
+                                }
+                                _ => {}
+                            });
+                    });
+                if total_children > MAX_JSON_CHILDREN_PER_NODE {
+                    let rem = total_children - MAX_JSON_CHILDREN_PER_NODE;
+                    ui.row()
+                        .w_fill()
+                        .pl(((depth + 1) as f32) * 14.0 + 16.0)
+                        .py(2)
+                        .children(|ui| {
+                            ui.text(format_args!(
+                                "… 其余 {rem} 项已折叠，切换「原始」可查看全部"
+                            ))
+                            .font(FontKind::Mono)
+                            .text_size(11.0)
+                            .text_color(pal.meta);
+                        });
+                }
+                let _ = pal.guide;
+            }
+        } else {
+            let (val_str, val_color) = match val {
+                serde_json::Value::String(s) => {
+                    (format!("\"{}\"", truncate_chars(s, 240)), pal.string)
+                }
+                serde_json::Value::Number(n) => (n.to_string(), pal.number),
+                serde_json::Value::Bool(b) => (b.to_string(), pal.boolean),
+                serde_json::Value::Null => ("null".to_owned(), pal.null),
+                _ => (String::new(), pal.meta),
+            };
+            let (_, row_resp) = ui
+                .row()
+                .w_fill()
+                .min_w(0)
+                .min_h(21)
+                .pl(indent + 16.0)
+                .pr(6)
+                .py(1)
+                .gap(5)
+                .rounded(4)
+                .hover(|s| s.bg(pal.hover_bg))
+                .items_start()
+                .children_with_response(|ui| {
+                    if let Some(k) = key_label {
+                        ui.text(format_args!("{k}:"))
+                            .font(FontKind::Mono)
+                            .text_size(12.0)
+                            .text_color(pal.key);
+                    }
+                    ui.text(val_str)
+                        .font(FontKind::Mono)
+                        .text_size(12.0)
+                        .text_color(val_color)
+                        .w_fill();
+                });
+            ui.context_menu(&row_resp).children(|ui| {
+                if ui.menu_item("复制值").icon(IconName::Copy).clicked() {
+                    let s = match val {
+                        serde_json::Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    *action = Some(ConsoleAction::CopyText(s));
+                }
+                if ui
+                    .menu_item(format_args!("复制路径 ({path})"))
+                    .icon(IconName::Link)
+                    .clicked()
+                {
+                    *action = Some(ConsoleAction::CopyText(path.to_owned()));
+                }
+            });
+        }
+    });
+}
+
 /// Renders a single full-row-clickable V8 completion row (`ui.stack` with transparent top button
 /// canvas so clicking anywhere across the row — icon, label, type badge, or whitespace — works).
 #[allow(clippy::too_many_arguments)]
@@ -672,6 +1112,7 @@ fn render_completion_row(
     item: &CdpCompletionItem,
     is_sel: bool,
     rs: usize,
+    re: usize,
     t: &cpui::Theme,
     sel_bg: Color,
     hover_bg: Color,
@@ -727,6 +1168,7 @@ fn render_completion_row(
             if hit.clicked() {
                 *action = Some(ConsoleAction::AcceptCompletion {
                     replace_start: rs,
+                    replace_end: re,
                     label: item.label.clone(),
                 });
             }
@@ -792,13 +1234,39 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let layout_mode = app.browser_console.layout_mode;
     let editor_tab = app.browser_console.editor_tab;
     let output_tab = app.browser_console.output_tab;
+    let output_view_mode = app.browser_console.output_view_mode;
     let last_error = app.browser_console.last_error.clone();
     let total_entries = app.browser_console.entries.len();
     let console_cleared_notice = app.browser_console.console_cleared_notice;
+    let selected_script = if layout_mode == BrowserConsoleLayoutMode::Split
+        && editor_tab == BrowserConsoleEditorTab::Script
+    {
+        app.browser_console.selected_script_code()
+    } else {
+        None
+    };
 
     // Read editor focus state at top scope (and write back at the exact same scope at the bottom).
     let editor_was_focused = ui.local("bc_editor_focused", || false);
     let mut editor_focused = false;
+
+    // Caret-aware byte offset for live V8 autocomplete (end of buffer in Console mode; exact
+    // Winc Code Editor caret position in Split mode).
+    let completion_caret_pos = if layout_mode == BrowserConsoleLayoutMode::Split
+        && editor_tab == BrowserConsoleEditorTab::Script
+    {
+        let mut p = app
+            .browser_console
+            .script_editor
+            .cursor
+            .min(app.browser_console.js_input.len());
+        while p > 0 && !app.browser_console.js_input.is_char_boundary(p) {
+            p -= 1;
+        }
+        p
+    } else {
+        app.browser_console.js_input.len()
+    };
 
     // O(1) memoized V8 completion refresh — ZERO sorting/hashing on idle frames!
     let prev_input = ui.local("bc_prev_js_input", String::new);
@@ -828,10 +1296,12 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         let memo_key = (
             active_target_id.clone(),
             app.browser_console.js_input.clone(),
+            completion_caret_pos,
             app.browser_console.completion_cache_rev,
         );
         if app.browser_console.completion_memo_key.as_ref() != Some(&memo_key) {
-            if let Some(ctx) = parse_js_completion_context(&app.browser_console.js_input) {
+            let prefix_slice = &app.browser_console.js_input[..completion_caret_pos];
+            if let Some(ctx) = parse_js_completion_context(prefix_slice) {
                 let cached = active_target_id.as_ref().and_then(|tid| {
                     let key = (tid.clone(), ctx.receiver.clone());
                     app.browser_console
@@ -856,10 +1326,12 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 app.browser_console.completion_memo_items = items;
                 app.browser_console.completion_memo_live = live;
                 app.browser_console.completion_memo_replace_start = Some(ctx.replace_start);
+                app.browser_console.completion_memo_replace_end = Some(completion_caret_pos);
             } else {
                 app.browser_console.completion_memo_items.clear();
                 app.browser_console.completion_memo_live = false;
                 app.browser_console.completion_memo_replace_start = None;
+                app.browser_console.completion_memo_replace_end = None;
                 app.browser_console.completion_debounce_receiver = None;
                 app.browser_console.completion_debounce_due_at = None;
             }
@@ -879,6 +1351,7 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     }
 
     let popup_open = script_editor_active
+        && selected_script.is_none()
         && !completion_dismissed
         && app.browser_console.completion_memo_replace_start.is_some()
         && !app.browser_console.completion_memo_items.is_empty();
@@ -889,6 +1362,10 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let selected_completion_idx = app.browser_console.completion_selected_idx;
     let completion_navigated = app.browser_console.completion_navigated;
     let completion_replace_start = app.browser_console.completion_memo_replace_start;
+    let completion_replace_end = app
+        .browser_console
+        .completion_memo_replace_end
+        .unwrap_or(completion_caret_pos);
     let completions_live = app.browser_console.completion_memo_live;
     let completion_fetching = dispatch_completion_receiver.is_some()
         || app.browser_console.completion_inflight.is_some();
@@ -938,6 +1415,7 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 {
                     action = Some(ConsoleAction::AcceptCompletion {
                         replace_start: rs,
+                        replace_end: completion_replace_end,
                         label: item.label.clone(),
                     });
                 }
@@ -961,6 +1439,7 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 {
                     action = Some(ConsoleAction::AcceptCompletion {
                         replace_start: rs,
+                        replace_end: completion_replace_end,
                         label: item.label.clone(),
                     });
                 }
@@ -988,8 +1467,11 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     action = Some(ConsoleAction::RecallHistory(1));
                 }
             } else if cmd_held && ui.take_key(Key::Enter) {
-                // Split Editor mode: ⌘/Ctrl+Enter executes script without clearing the editor.
-                let code = app.browser_console.js_input.clone();
+                // Split Editor mode: ⌘/Ctrl+Enter executes selected region when non-empty,
+                // or the full script otherwise (without clearing the editor).
+                let code = selected_script
+                    .clone()
+                    .unwrap_or_else(|| app.browser_console.js_input.clone());
                 if !code.trim().is_empty() {
                     action = Some(ConsoleAction::RunScriptJs(code));
                 }
@@ -1713,12 +2195,46 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                                 } else {
                                                                     t.danger
                                                                 });
+                                                            let json_pal = devtools_json_palette(&t);
+                                                            let stream_json = if entry_ok {
+                                                                app.browser_console
+                                                                    .stream_json_cache
+                                                                    .entry(entry_id)
+                                                                    .or_insert_with(|| {
+                                                                        parse_inspectable_json(
+                                                                            &entry.result_text,
+                                                                        )
+                                                                    })
+                                                                    .clone()
+                                                            } else {
+                                                                None
+                                                            };
                                                             ui.column()
                                                                 .w(Sizing::Grow(1.0))
                                                                 .min_w(0)
                                                                 .gap(4)
                                                                 .children(|ui| {
-                                                                    if entry_is_fn && entry_ok {
+                                                                    if let Some(ref json_val) =
+                                                                        stream_json
+                                                                    {
+                                                                        let mut rendered = 0usize;
+                                                                        render_devtools_json_node(
+                                                                            ui,
+                                                                            entry_id,
+                                                                            None,
+                                                                            json_val,
+                                                                            "$",
+                                                                            0,
+                                                                            false,
+                                                                            &app.browser_console
+                                                                                .expanded_json_paths,
+                                                                            json_pal,
+                                                                            &mut rendered,
+                                                                            &mut action,
+                                                                        );
+                                                                    } else if entry_is_fn
+                                                                        && entry_ok
+                                                                    {
                                                                         ui.rich_text::<()>(|rt| {
                                                                             rt.text(display_text)
                                                                                 .italic()
@@ -1730,7 +2246,10 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                                             .text_size(12.5)
                                                                             .text_color(val_color);
                                                                     }
-                                                                    if is_large || entry.detail_text.is_some() {
+                                                                    if (stream_json.is_none()
+                                                                        && is_large)
+                                                                        || entry.detail_text.is_some()
+                                                                    {
                                                                         let toggle_label = if expanded {
                                                                             if entry.detail_text.is_some() {
                                                                                 "▾ 收起详情".to_owned()
@@ -2032,6 +2551,7 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                                 item,
                                                                 idx == selected_completion_idx,
                                                                 rs,
+                                                                completion_replace_end,
                                                                 &t,
                                                                 sel_bg,
                                                                 hover_bg,
@@ -2145,12 +2665,21 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                             }
                                             match editor_tab {
                                                 BrowserConsoleEditorTab::Script => {
+                                                    let has_sel = selected_script.is_some();
+                                                    let run_label = if eval_busy {
+                                                        "执行中…"
+                                                    } else if has_sel {
+                                                        "运行选中"
+                                                    } else {
+                                                        "运行"
+                                                    };
+                                                    let run_tip = if has_sel {
+                                                        "仅执行选中的代码区域 (⌘/Ctrl+Enter)"
+                                                    } else {
+                                                        "运行脚本 (⌘/Ctrl+Enter)"
+                                                    };
                                                     if ui
-                                                        .button(if eval_busy {
-                                                            "执行中…"
-                                                        } else {
-                                                            "运行"
-                                                        })
+                                                        .button(run_label)
                                                         .icon(IconName::Play)
                                                         .primary()
                                                         .small()
@@ -2163,8 +2692,25 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                                     .is_empty(),
                                                         )
                                                         .aria_label("执行 JavaScript")
-                                                        .tooltip("运行脚本 (⌘/Ctrl+Enter)")
+                                                        .tooltip(run_tip)
                                                         .clicked()
+                                                    {
+                                                        let code = selected_script
+                                                            .clone()
+                                                            .unwrap_or_else(|| {
+                                                                app.browser_console.js_input.clone()
+                                                            });
+                                                        action =
+                                                            Some(ConsoleAction::RunScriptJs(code));
+                                                    }
+                                                    if has_sel
+                                                        && ui
+                                                            .button("运行全部")
+                                                            .ghost()
+                                                            .small()
+                                                            .disabled(eval_busy)
+                                                            .aria_label("运行全部脚本")
+                                                            .clicked()
                                                     {
                                                         let code =
                                                             app.browser_console.js_input.clone();
@@ -2199,43 +2745,84 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
                                     match editor_tab {
                                         BrowserConsoleEditorTab::Script => {
+                                            if app.browser_console.move_caret_to_end {
+                                                let end = app.browser_console.js_input.len();
+                                                app.browser_console.script_editor.cursor = end;
+                                                app.browser_console.script_editor.anchor = end;
+                                                app.browser_console
+                                                    .script_editor
+                                                    .pending_scroll_to_caret = true;
+                                                app.browser_console.move_caret_to_end = false;
+                                            }
+                                            if app.browser_console.focus_js_input {
+                                                app.browser_console
+                                                    .script_editor
+                                                    .pending_focus_editor = true;
+                                                app.browser_console.focus_js_input = false;
+                                            }
+
                                             ui.column()
                                                 .w_fill()
                                                 .min_w(0)
                                                 .min_h(0)
                                                 .h(Sizing::Grow(1.0))
-                                                .px(12)
-                                                .py(8)
                                                 .children(|ui| {
-                                                    let resp =
-                                                        ui.key("browser_console_split_input", |ui| {
-                                                            ui.textarea(
+                                                    let sel_for_menu = selected_script.clone();
+                                                    let all_for_menu =
+                                                        app.browser_console.js_input.clone();
+                                                    let ed_out = ui.key(
+                                                        "browser_console_split_code_editor",
+                                                        |ui| {
+                                                            show_js_pane_canvas_with_menu(
+                                                                &mut app
+                                                                    .browser_console
+                                                                    .script_editor,
                                                                 &mut app.browser_console.js_input,
+                                                                "Browser Console JS 代码编辑器",
+                                                                false,
+                                                                &[],
+                                                                &app.clipboard,
+                                                                ui,
+                                                                |ui| {
+                                                                    if let Some(ref sel) =
+                                                                        sel_for_menu
+                                                                        && ui
+                                                                            .menu_item("运行选中代码 (⌘/Ctrl+Enter)")
+                                                                            .icon(IconName::Play)
+                                                                            .disabled(eval_busy)
+                                                                            .clicked()
+                                                                    {
+                                                                        action = Some(
+                                                                            ConsoleAction::RunScriptJs(
+                                                                                sel.clone(),
+                                                                            ),
+                                                                        );
+                                                                    }
+                                                                    if !all_for_menu
+                                                                        .trim()
+                                                                        .is_empty()
+                                                                        && ui
+                                                                            .menu_item("运行全部脚本")
+                                                                            .icon(IconName::Play)
+                                                                            .disabled(eval_busy)
+                                                                            .clicked()
+                                                                    {
+                                                                        action = Some(
+                                                                            ConsoleAction::RunScriptJs(
+                                                                                all_for_menu.clone(),
+                                                                            ),
+                                                                        );
+                                                                    }
+                                                                    ui.menu_separator();
+                                                                },
                                                             )
-                                                            .unframed()
-                                                            .mono()
-                                                            .placeholder(if connected {
-                                                                "// 输入 JavaScript（支持顶层 await、$ / $$ / $_）\n// ⌘/Ctrl+Enter 运行 · ↑↓ 选择补全 · Tab 补全"
-                                                            } else {
-                                                                "// 请先在顶部启动浏览器或连接 CDP，即可在真实页面上下文中执行 JS…"
-                                                            })
-                                                            .w_fill()
-                                                            .h_fill()
-                                                            .aria_label("Browser Console JS 输入框")
-                                                            .response()
-                                                        });
-                                                    editor_focused = resp.focused();
-                                                    if app.browser_console.move_caret_to_end {
-                                                        let end =
-                                                            app.browser_console.js_input.len();
-                                                        ui.select_text(&resp, end..end);
-                                                        app.browser_console.move_caret_to_end =
-                                                            false;
-                                                    }
-                                                    if app.browser_console.focus_js_input {
-                                                        ui.focus(&resp);
-                                                        app.browser_console.focus_js_input = false;
-                                                        editor_focused = true;
+                                                        },
+                                                    );
+                                                    editor_focused = ed_out.focused;
+                                                    if let Some(ai_act) = ed_out.ai_action {
+                                                        action = Some(
+                                                            ConsoleAction::EditorAiAction(ai_act),
+                                                        );
                                                     }
                                                 });
 
@@ -2299,6 +2886,7 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                                     item,
                                                                     idx == selected_completion_idx,
                                                                     rs,
+                                                                    completion_replace_end,
                                                                     &t,
                                                                     sel_bg,
                                                                     hover_bg,
@@ -2316,7 +2904,7 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                     });
                                             }
 
-                                            // Left footer: quick snippets & shortcut hint
+                                            // Left footer: quick snippets & caret/selection status hint
                                             ui.row()
                                                 .w_fill()
                                                 .h(1)
@@ -2354,9 +2942,20 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                             }
                                                         }
                                                     }
-                                                    ui.text("⌘/Ctrl+Enter 运行 · Tab 补全")
+                                                    if let Some(ref sel) = selected_script {
+                                                        ui.text(format_args!(
+                                                            "已选 {} 字符 · ⌘/Ctrl+Enter 运行选中",
+                                                            sel.chars().count()
+                                                        ))
+                                                        .text_size(10.5)
+                                                        .text_color(t.accent);
+                                                    } else {
+                                                        ui.text(
+                                                            "⌘/Ctrl+Enter 运行（选中则运行选区）· Tab 补全",
+                                                        )
                                                         .text_size(10.5)
                                                         .muted();
+                                                    }
                                                 });
                                         }
                                         BrowserConsoleEditorTab::PreRequest => {
@@ -2365,28 +2964,50 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                 .min_w(0)
                                                 .min_h(0)
                                                 .h(Sizing::Grow(1.0))
-                                                .px(12)
-                                                .py(8)
-                                                .gap(6)
                                                 .children(|ui| {
-                                                    ui.text(
-                                                        "Repeater / Fuzzer 经浏览器发包前自动执行此脚本；修改 req = { method, url, headers, body } 并 return req。",
-                                                    )
-                                                    .text_size(11.5)
-                                                    .muted();
-                                                    ui.key("browser_console_pre_js", |ui| {
-                                                        ui.textarea(
-                                                            &mut app
-                                                                .browser_console
-                                                                .pre_request_js,
-                                                        )
-                                                        .unframed()
-                                                        .mono()
+                                                    ui.row()
                                                         .w_fill()
-                                                        .h_fill()
-                                                        .aria_label("前置签名脚本编辑器")
-                                                        .response();
-                                                    });
+                                                        .min_w(0)
+                                                        .px(12)
+                                                        .py(6)
+                                                        .children(|ui| {
+                                                            ui.text(
+                                                                "Repeater / Fuzzer 经浏览器发包前自动执行此脚本；修改 req = { method, url, headers, body } 并 return req。",
+                                                            )
+                                                            .text_size(11.5)
+                                                            .muted();
+                                                        });
+                                                    ui.row()
+                                                        .w_fill()
+                                                        .h(1)
+                                                        .bg(divider_color)
+                                                        .children(|_| {});
+                                                    ui.column()
+                                                        .w_fill()
+                                                        .min_w(0)
+                                                        .min_h(0)
+                                                        .h(Sizing::Grow(1.0))
+                                                        .children(|ui| {
+                                                            ui.key(
+                                                                "browser_console_pre_code_editor",
+                                                                |ui| {
+                                                                    show_js_pane_canvas_with_menu(
+                                                                        &mut app
+                                                                            .browser_console
+                                                                            .pre_request_editor,
+                                                                        &mut app
+                                                                            .browser_console
+                                                                            .pre_request_js,
+                                                                        "前置签名脚本编辑器",
+                                                                        false,
+                                                                        &[],
+                                                                        &app.clipboard,
+                                                                        ui,
+                                                                        |_| {},
+                                                                    );
+                                                                },
+                                                            );
+                                                        });
                                                 });
                                         }
                                     }
@@ -2626,37 +3247,142 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                     (((right_w - 44.0).max(120.0) / 7.4).floor()
                                                         as usize)
                                                         .clamp(16, 140);
-                                                let cache_hit = app
+                                                let json_cache_hit = app
                                                     .browser_console
-                                                    .output_wrap_cache
+                                                    .output_json_cache
                                                     .as_ref()
-                                                    .is_some_and(|(cid, ccols, _)| {
-                                                        *cid == entry_id && *ccols == wrap_cols
-                                                    });
-                                                if !cache_hit {
-                                                    let entry_ref = &app.browser_console.entries[idx];
-                                                    let combined = match &entry_ref.detail_text {
-                                                        Some(detail) => format!(
-                                                            "{}\n\n{detail}",
-                                                            entry_ref.result_text
-                                                        ),
-                                                        None => entry_ref.result_text.clone(),
-                                                    };
-                                                    let capped = if combined.chars().count() > 65_536
-                                                    {
-                                                        let prefix: String =
-                                                            combined.chars().take(65_536).collect();
-                                                        format!(
-                                                            "{prefix}\n…（内容超过 64 KB，已截断显示，点击右上角「复制」可获取完整文本）"
+                                                    .is_some_and(|(cid, _)| *cid == entry_id);
+                                                if !json_cache_hit {
+                                                    let parsed = if entry_ok {
+                                                        parse_inspectable_json(
+                                                            &app.browser_console.entries[idx]
+                                                                .result_text,
                                                         )
                                                     } else {
-                                                        combined
+                                                        None
                                                     };
-                                                    let wrapped =
-                                                        soft_wrap_long_lines(&capped, wrap_cols);
-                                                    app.browser_console.output_wrap_cache =
-                                                        Some((entry_id, wrap_cols, wrapped));
+                                                    app.browser_console.output_json_cache =
+                                                        Some((entry_id, parsed));
                                                 }
+                                                let output_json: Option<Arc<serde_json::Value>> =
+                                                    app.browser_console
+                                                        .output_json_cache
+                                                        .as_ref()
+                                                        .and_then(|(_, v)| v.clone());
+
+                                                if let Some(ref json_val) = output_json {
+                                                    ui.flow()
+                                                        .w_fill()
+                                                        .min_w(0)
+                                                        .px(12)
+                                                        .py(5)
+                                                        .gap_x(6)
+                                                        .gap_y(4)
+                                                        .items_center()
+                                                        .children(|ui| {
+                                                            let mut cur_vm = output_view_mode;
+                                                            if ui
+                                                                .segmented(&mut cur_vm)
+                                                                .small()
+                                                                .aria_label("切换结果树与原始视图")
+                                                                .children(|g| {
+                                                                    g.item(
+                                                                        BrowserConsoleOutputViewMode::Tree,
+                                                                        "树形",
+                                                                    );
+                                                                    g.item(
+                                                                        BrowserConsoleOutputViewMode::Raw,
+                                                                        "原始",
+                                                                    );
+                                                                })
+                                                            {
+                                                                action = Some(
+                                                                    ConsoleAction::SetOutputViewMode(
+                                                                        cur_vm,
+                                                                    ),
+                                                                );
+                                                            }
+                                                            if output_view_mode
+                                                                == BrowserConsoleOutputViewMode::Tree
+                                                            {
+                                                                if ui
+                                                                    .button("展开")
+                                                                    .ghost()
+                                                                    .small()
+                                                                    .aria_label("展开全部结果节点")
+                                                                    .clicked()
+                                                                {
+                                                                    action = Some(
+                                                                        ConsoleAction::ExpandAllJson(
+                                                                            entry_id,
+                                                                            Arc::clone(json_val),
+                                                                        ),
+                                                                    );
+                                                                }
+                                                                if ui
+                                                                    .button("折叠")
+                                                                    .ghost()
+                                                                    .small()
+                                                                    .aria_label("折叠全部结果节点")
+                                                                    .clicked()
+                                                                {
+                                                                    action = Some(
+                                                                        ConsoleAction::CollapseAllJson(
+                                                                            entry_id,
+                                                                        ),
+                                                                    );
+                                                                }
+                                                            }
+                                                        });
+                                                    ui.row()
+                                                        .w_fill()
+                                                        .h(1)
+                                                        .bg(divider_color)
+                                                        .children(|_| {});
+                                                }
+
+                                                let use_tree = output_json.is_some()
+                                                    && output_view_mode
+                                                        == BrowserConsoleOutputViewMode::Tree;
+
+                                                if !use_tree {
+                                                    let cache_hit = app
+                                                        .browser_console
+                                                        .output_wrap_cache
+                                                        .as_ref()
+                                                        .is_some_and(|(cid, ccols, _)| {
+                                                            *cid == entry_id && *ccols == wrap_cols
+                                                        });
+                                                    if !cache_hit {
+                                                        let entry_ref =
+                                                            &app.browser_console.entries[idx];
+                                                        let combined = match &entry_ref.detail_text
+                                                        {
+                                                            Some(detail) => format!(
+                                                                "{}\n\n{detail}",
+                                                                entry_ref.result_text
+                                                            ),
+                                                            None => entry_ref.result_text.clone(),
+                                                        };
+                                                        let capped =
+                                                            if combined.chars().count() > 65_536 {
+                                                                let prefix: String = combined
+                                                                    .chars()
+                                                                    .take(65_536)
+                                                                    .collect();
+                                                                format!(
+                                                                    "{prefix}\n…（内容超过 64 KB，已截断显示，点击右上角「复制」可获取完整文本）"
+                                                                )
+                                                            } else {
+                                                                combined
+                                                            };
+                                                        let wrapped =
+                                                            soft_wrap_long_lines(&capped, wrap_cols);
+                                                        app.browser_console.output_wrap_cache =
+                                                            Some((entry_id, wrap_cols, wrapped));
+                                                    }
+                                                }
+
                                                 let wrapped_res = app
                                                     .browser_console
                                                     .output_wrap_cache
@@ -2676,6 +3402,10 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                 } else {
                                                     result_value_color(&t, &entry_vtype, entry_ok)
                                                 };
+                                                let json_pal = devtools_json_palette(&t);
+                                                let detail_extra = app.browser_console.entries[idx]
+                                                    .detail_text
+                                                    .clone();
 
                                                 ui.scroll()
                                                     .fill()
@@ -2688,10 +3418,51 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                             .p(12)
                                                             .gap(8)
                                                             .children(|ui| {
-                                                                ui.text(display_out)
-                                                                    .font(FontKind::Mono)
-                                                                    .text_size(12.5)
-                                                                    .text_color(val_col);
+                                                                if use_tree
+                                                                    && let Some(ref json_val) =
+                                                                        output_json
+                                                                {
+                                                                    let mut rendered = 0usize;
+                                                                    render_devtools_json_node(
+                                                                        ui,
+                                                                        entry_id,
+                                                                        None,
+                                                                        json_val,
+                                                                        "$",
+                                                                        0,
+                                                                        true,
+                                                                        &app.browser_console
+                                                                            .expanded_json_paths,
+                                                                        json_pal,
+                                                                        &mut rendered,
+                                                                        &mut action,
+                                                                    );
+                                                                    if rendered
+                                                                        >= MAX_JSON_TREE_NODES
+                                                                    {
+                                                                        ui.text("… 已达单次展示节点上限，可折叠部分分支或切换「原始」查看全部")
+                                                                            .text_size(11.0)
+                                                                            .muted();
+                                                                    }
+                                                                    if let Some(ref det) =
+                                                                        detail_extra
+                                                                    {
+                                                                        ui.row()
+                                                                            .w_fill()
+                                                                            .h(1)
+                                                                            .bg(divider_color)
+                                                                            .children(|_| {});
+                                                                        ui.text(det)
+                                                                            .font(FontKind::Mono)
+                                                                            .text_size(11.5)
+                                                                            .muted();
+                                                                    }
+                                                                } else {
+                                                                    ui.text(display_out)
+                                                                        .font(FontKind::Mono)
+                                                                        .text_size(12.5)
+                                                                        .text_color(val_col);
+                                                                }
 
                                                             if !entry_logs.is_empty() {
                                                                 ui.row()
@@ -3048,16 +3819,28 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             }
             ConsoleAction::AcceptCompletion {
                 replace_start,
+                replace_end,
                 label,
             } => {
-                let start = replace_start.min(app.browser_console.js_input.len());
-                app.browser_console.js_input.replace_range(start.., &label);
+                let len = app.browser_console.js_input.len();
+                let start = replace_start.min(len);
+                let end = replace_end.clamp(start, len);
+                app.browser_console
+                    .js_input
+                    .replace_range(start..end, &label);
+                let next_caret = start + label.len();
+                app.browser_console.script_editor.cursor = next_caret;
+                app.browser_console.script_editor.anchor = next_caret;
+                app.browser_console.script_editor.pending_scroll_to_caret = true;
+                app.browser_console.script_editor.bump_content_rev();
                 app.browser_console.completion_selected_idx = 0;
                 app.browser_console.completion_navigated = false;
                 app.browser_console.completion_dismissed_for = None;
                 app.browser_console.completion_memo_key = None;
                 app.browser_console.focus_js_input = true;
-                app.browser_console.move_caret_to_end = true;
+                if app.browser_console.layout_mode == BrowserConsoleLayoutMode::Console {
+                    app.browser_console.move_caret_to_end = true;
+                }
             }
             ConsoleAction::MoveCompletion(delta) => {
                 let count = app.browser_console.completion_memo_items.len();
@@ -3080,6 +3863,13 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 if mode == BrowserConsoleLayoutMode::Console {
                     app.browser_console.auto_scroll_bottom = true;
                     app.browser_console.focus_js_input = true;
+                } else {
+                    let end = app.browser_console.js_input.len();
+                    app.browser_console.script_editor.cursor =
+                        app.browser_console.script_editor.cursor.min(end);
+                    app.browser_console.script_editor.anchor =
+                        app.browser_console.script_editor.anchor.min(end);
+                    app.browser_console.focus_js_input = true;
                 }
             }
             ConsoleAction::OpenPreRequestEditor => {
@@ -3094,6 +3884,32 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             }
             ConsoleAction::SetOutputTab(tab) => {
                 app.browser_console.output_tab = tab;
+            }
+            ConsoleAction::SetOutputViewMode(vm) => {
+                app.browser_console.output_view_mode = vm;
+            }
+            ConsoleAction::ToggleJsonPath(key) => {
+                if !app.browser_console.expanded_json_paths.remove(&key) {
+                    app.browser_console.expanded_json_paths.insert(key);
+                }
+            }
+            ConsoleAction::ExpandAllJson(entry_id, val) => {
+                let collapsed_root = format!("{entry_id}:$:collapsed");
+                app.browser_console
+                    .expanded_json_paths
+                    .remove(&collapsed_root);
+                let mut added = HashSet::new();
+                collect_expandable_json_paths(entry_id, &val, "$", 0, 4, 160, &mut added);
+                app.browser_console.expanded_json_paths.extend(added);
+            }
+            ConsoleAction::CollapseAllJson(entry_id) => {
+                let prefix = format!("{entry_id}:");
+                app.browser_console
+                    .expanded_json_paths
+                    .retain(|k| !k.starts_with(&prefix));
+                app.browser_console
+                    .expanded_json_paths
+                    .insert(format!("{entry_id}:$:collapsed"));
             }
             ConsoleAction::SelectEntry(id, switch_to_output) => {
                 app.browser_console.selected_entry_id = Some(id);
@@ -3132,6 +3948,44 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             }
             ConsoleAction::JumpTo(target) => {
                 app.browser_console_jump_to(&target);
+            }
+            ConsoleAction::EditorAiAction(ai_act) => {
+                let (sel, auto_send, prompt) = match ai_act {
+                    AiContextAction::Attach { selection, .. } => (selection, false, String::new()),
+                    AiContextAction::AnalyzeSecurity { selection, .. } => (
+                        selection,
+                        true,
+                        "请审查这段 Browser Console JavaScript 代码，指出潜在 bug、安全风险与优化建议。"
+                            .to_owned(),
+                    ),
+                    AiContextAction::Explain { selection, .. } => (
+                        selection,
+                        true,
+                        "请简明解释这段 Browser Console JavaScript 代码的逻辑与作用。".to_owned(),
+                    ),
+                    AiContextAction::GeneratePoc { selection } => (
+                        selection,
+                        true,
+                        "请基于这段 Browser Console JavaScript 代码生成可直接复现的脚本。".to_owned(),
+                    ),
+                };
+                let snippet = sel
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| app.browser_console.js_input.clone());
+                if !snippet.trim().is_empty() {
+                    app.ai_panel_visible = true;
+                    app.ai.focus_input_requested = true;
+                    let attached = Some(crate::state::AiAttachedContext {
+                        label: "console.browser".to_owned(),
+                        payload: format!("```javascript\n{snippet}\n```"),
+                    });
+                    if auto_send && !app.ai.sending {
+                        app.send_ai_prompt(prompt, attached);
+                    } else {
+                        app.ai.attached_context = attached;
+                        app.set_status_message("已将代码附加到 AI 助手");
+                    }
+                }
             }
         }
     }

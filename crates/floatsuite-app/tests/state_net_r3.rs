@@ -507,3 +507,159 @@ fn history_radio_button_order_and_site_arc_snapshot_stay_intact() {
     st.snapshot = Some(Arc::clone(&snap));
     assert_eq!(Arc::strong_count(&snap), 2);
 }
+
+#[test]
+fn browser_console_split_js_editor_selection_execution_caret_completion_and_devtools_json_tree() {
+    use floatsuite_app::state::{BrowserConsoleLayoutMode, BrowserConsoleOutputViewMode};
+
+    let ws = tempfile::tempdir().expect("ws tempdir");
+    let mut app = FloatSuiteApp::new_headless_for_test(Some(ws.path().to_path_buf()));
+    app.open_browser_console_tab();
+    app.browser_console.layout_mode = BrowserConsoleLayoutMode::Split;
+    app.browser_console.connected = true;
+    app.browser_console.cdp_http_url = "http://127.0.0.1:9222".to_owned();
+    app.browser_console.targets = vec![CdpTarget {
+        id: "t-split".to_owned(),
+        target_type: "page".to_owned(),
+        title: "Login Page".to_owned(),
+        url: "http://127.0.0.1/login".to_owned(),
+        ws_debugger_url: "ws://127.0.0.1:9222/devtools/page/t-split".to_owned(),
+    }];
+    app.browser_console.selected_target_id = Some("t-split".to_owned());
+
+    // Seed a multi-line JS script with caret in the middle (`document.co` on line 2 before line 3).
+    let script = "const a = 1;\ndocument.co\nconst b = 2;";
+    let caret_after_co = "const a = 1;\ndocument.co".len();
+    app.browser_console.js_input = script.to_owned();
+    app.browser_console.script_editor.cursor = caret_after_co;
+    app.browser_console.script_editor.anchor = caret_after_co;
+
+    // Seed an entry with a nested JSON object + array result to inspect in the right Output pane.
+    app.browser_console_push_entry(BrowserConsoleEntry {
+        id: 0,
+        timestamp_ms: 1_700_000_001_000,
+        source: BrowserConsoleSource::Manual,
+        source_label: "手动".to_owned(),
+        target_title: "Login Page".to_owned(),
+        code_or_summary: "await fetch('/api/me').then(r => r.json())".to_owned(),
+        result_text: r#"{"status":200,"user":{"name":"alice","roles":["admin","sec"]},"ok":true}"#
+            .to_owned(),
+        value_type: "object".to_owned(),
+        console_logs: Vec::new(),
+        dialogs: Vec::new(),
+        ok: true,
+        elapsed_ms: 14,
+        detail_text: None,
+        replay_js: None,
+        jump_target: None,
+    });
+
+    let mut h = Harness::with(Setup::new().size(1280.0, 820.0), app);
+    h.frame();
+
+    // 1) Caret-aware V8 autocomplete detects `document.co` at mid-buffer caret & offers `cookie`.
+    assert!(
+        h.find(Role::Button, "补全项 cookie").is_some(),
+        "caret-aware V8 autocomplete must offer `cookie` at mid-buffer caret"
+    );
+    h.click(Role::Button, "补全项 cookie");
+    h.frame();
+    assert_eq!(
+        h.app.browser_console.js_input, "const a = 1;\ndocument.cookie\nconst b = 2;",
+        "accepting completion at mid-buffer caret must replace only the token before caret and preserve trailing lines"
+    );
+
+    // 2) Select ONLY line 2 (`document.cookie`) -> Run button switches to `运行选中` and popup hides.
+    let sel_start = "const a = 1;\n".len();
+    let sel_end = "const a = 1;\ndocument.cookie".len();
+    h.app.browser_console.script_editor.anchor = sel_start;
+    h.app.browser_console.script_editor.cursor = sel_end;
+    h.frame();
+
+    assert_eq!(
+        h.app.browser_console.selected_script_code().as_deref(),
+        Some("document.cookie")
+    );
+    assert!(
+        h.find(Role::Button, "运行全部脚本").is_some(),
+        "selecting a code region must reveal the secondary 运行全部 button"
+    );
+    assert!(
+        h.find(Role::Label, "已选 15 字符 · ⌘/Ctrl+Enter 运行选中").is_some(),
+        "footer must show selected character count hint"
+    );
+
+    // Clicking primary Execute button runs ONLY the selected slice (`document.cookie`)!
+    h.click(Role::Button, "执行 JavaScript");
+    h.frame();
+    assert_eq!(
+        h.app.browser_console.js_history.last().map(String::as_str),
+        Some("document.cookie"),
+        "clicking 运行选中 must execute ONLY the selected region, not the entire script"
+    );
+
+    // 3) Right Output pane renders Chrome DevTools collapsible JSON tree!
+    // Re-select entry #1 (the JSON object) so we inspect its tree.
+    h.app.browser_console.selected_entry_id = Some(1);
+    h.frame();
+
+    assert_eq!(
+        h.app.browser_console.output_view_mode,
+        BrowserConsoleOutputViewMode::Tree
+    );
+    // Root is auto-expanded: top-level keys `status:` and `user:` are visible, while nested `name:` is collapsed.
+    assert!(
+        h.find(Role::Label, "status:").is_some() && h.find(Role::Label, "user:").is_some(),
+        "root JSON object must auto-expand 1 level in Split Output pane"
+    );
+    assert!(
+        h.find(Role::Label, "name:").is_none(),
+        "nested `user` object must start collapsed until clicked"
+    );
+
+    // Click nested `user` object row to expand it -> reveals `name:` and `roles:`!
+    h.click(Role::Button, "展开或折叠属性 user");
+    h.frame();
+    assert!(
+        h.find(Role::Label, "name:").is_some() && h.find(Role::Label, "roles:").is_some(),
+        "clicking nested object row must expand it like Chrome DevTools"
+    );
+
+    // Click nested `roles` array row -> reveals index `0:` and `length:`!
+    h.click(Role::Button, "展开或折叠属性 roles");
+    h.frame();
+    assert!(
+        h.find(Role::Label, "0:").is_some() && h.find(Role::Label, "length:").is_some(),
+        "clicking nested array row must expand elements and length"
+    );
+
+    // Click `折叠` collapses tree back to root preview, and `展开` expands it again.
+    h.click(Role::Button, "折叠全部结果节点");
+    h.frame();
+    assert!(h.find(Role::Label, "status:").is_none());
+
+    h.click(Role::Button, "展开全部结果节点");
+    h.frame();
+    assert!(h.find(Role::Label, "name:").is_some() && h.find(Role::Label, "0:").is_some());
+
+    // Verify JSON tree cache is populated and preserved across steady frames (zero per-frame re-parse).
+    let cached_ptr = h
+        .app
+        .browser_console
+        .output_json_cache
+        .as_ref()
+        .and_then(|(_, v)| v.as_ref().map(Arc::as_ptr))
+        .expect("output_json_cache populated");
+    h.frame();
+    let cached_ptr_2 = h
+        .app
+        .browser_console
+        .output_json_cache
+        .as_ref()
+        .and_then(|(_, v)| v.as_ref().map(Arc::as_ptr))
+        .expect("output_json_cache still populated");
+    assert_eq!(
+        cached_ptr, cached_ptr_2,
+        "parsed JSON Arc must be reused on steady frames with zero re-parsing"
+    );
+}
