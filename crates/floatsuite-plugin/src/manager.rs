@@ -256,6 +256,11 @@ impl PluginManager {
         self.state_store.set_network_rules(rules);
     }
 
+    /// Updates the host AI settings snapshot borrowed by plugins via `floatsuite.ai.*`.
+    pub fn set_ai_config(&self, cfg: crate::host_api::PluginAiHostConfig) {
+        self.state_store.set_ai_config(cfg);
+    }
+
     /// Updates live plugin worker-pool thread counts, task concurrency caps, hook timeouts,
     /// batch concurrency, and QuickJS VM memory ceiling without requiring a restart.
     pub fn apply_runtime_config(&self, config: floatsuite_core::workspace::PluginRuntimeConfig) {

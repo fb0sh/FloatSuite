@@ -505,3 +505,54 @@ export function onSearch(query, ctx) {
   - `floatsuite.compress`：`gzipCompress` / `gzipDecompress`、`deflate` / `inflate`、`brotliCompress` / `brotliDecompress`（解压上限 `32 MiB`）
   - `floatsuite.httpUtil`：`parseUrl`、`parseQuery`、`buildQuery`、`parseCookies`、`parseSetCookie`、`parseRawHttp`、`buildRawHttp`、**`faviconHash(bytes)`**（SDK v2.6，Shodan / FOFA 标准有符号 MurmurHash3 图标指纹）
   - `floatsuite.log.{info, warn, error}`
+
+### 6.5 宿主 AI 能力与多步自主 Agent（`floatsuite.ai.*`，SDK v2.9）
+
+> **凭据隔离与配置借用**：插件直接复用用户在 FloatSuite「设置 → AI」（`~/.floatsuite/config/ai.toml`）中配置的 Endpoint、API Key、模型档位（`[[models]]`）与上游代理规则。插件**永远无法读取原始 `api_key` 或覆盖 `baseUrl`**，但可读取脱敏后的模型列表并在插件设置页让用户按场景自选模型与思考强度（如批量初筛用快模型、深度测绘用强推理模型）。
+
+- **配置查询与下拉选项（只读内存查询，允许在 `render(ctx)` 中直接调用）**：
+  - `floatsuite.ai.isConfigured()` → `boolean`
+  - `floatsuite.ai.config()` → `{ configured, baseUrlHost, defaultModel, defaultReasoning, defaultTemperature, defaultMaxTokens, defaultContextWindow, defaultMaxToolRounds, models: ModelInfo[] }`（每项 `ModelInfo` 含 `{ id, name, isDefault, source: "profile"|"default"|"discovered", contextWindow, maxOutputTokens, inputText, inputImage, reasoningEnabled, reasoningLevels }`）
+  - `floatsuite.ai.listModels()` → `ModelInfo[]`
+  - `floatsuite.ai.modelOptions({ includeDefault?, defaultLabel? }?)` → `Array<{ value, label }>`，可直接传给 `ui.select` / `ui.combobox`（默认首项为 `{ value: "", label: "跟随全局默认 (...)" }`）
+  - `floatsuite.ai.reasoningOptions(modelId?, { includeDefault?, defaultLabel? }?)` → `Array<{ value, label }>`，按所选模型的 `reasoningLevels` 生成思考强度选项（含 `""` 跟随默认与 `"none"` 关闭思考）
+- **模型调用（禁止在 `render` / `onRequest` / `onResponse` / `onSearch` 中调用；强烈推荐在 `onTask` 中执行，自动继承任务取消信号与超时预算）**：
+  - 通用配置覆盖字段（均可省略，省略则继承用户全局/模型 Profile 配置）：`{ model?, reasoning?, temperature?, maxTokens?, timeoutMs?, throwOnError? }`。若 `model` 匹配用户在 `ai.toml` 中配置的 `[[models]]`（按 `id` 或 `name`），会自动继承该 Profile 的 `max_output_tokens` 与 `reasoning_levels` API 映射值；400 参数差异（`max_tokens` ↔ `max_completion_tokens`、`stream_options`、`reasoning_effort`、`response_format`、`temperature`）由宿主自动兼容重试。
+  - **`floatsuite.ai.chat(opts)`**（也支持简写 `chat(prompt, opts?)`）：
+    - 参数：`{ system?, prompt?, messages?, tools?, toolChoice?, responseFormat?: "json" | object, model?, reasoning?, temperature?, maxTokens?, timeoutMs?, throwOnError? }`
+    - 返回：`{ ok, content, reasoning, toolCalls: [{ id, name, arguments, parsedArgs }], finishReason, model, usage: { promptTokens, completionTokens, totalTokens }, elapsedMs, error }`
+  - **`floatsuite.ai.json(opts)`**（结构化 JSON 抽取，自动启用 JSON 模式、剥离 Markdown 代码围栏并内置格式自修复重试）：
+    - 参数：同 `chat` + `{ schema?, schemaName?, strict?, retries?: 1 }`
+    - 返回：`{ ok, data, raw, reasoning, model, usage, elapsedMs, error }`
+  - **`floatsuite.ai.agent(opts)`**（在 `onTask` 内运行自主多步 Tool-Calling Agent 循环，工具在插件自身沙箱内执行）：
+    - 参数：
+      ```js
+      floatsuite.ai.agent({
+        model, reasoning, temperature, maxTokens, timeoutMs,
+        system: "你是 Web JS 逆向与后端 API 测绘专家...",
+        prompt: "测绘目标 URL 的真实后端 API 端点...",
+        maxSteps: 12,                 // 默认 10，上限 40
+        maxTotalTokens: 200000,       // 可选 token 预算保护
+        maxToolResultChars: 24000,    // 单次工具返回截断上限（默认 24000）
+        outputFormat: "json",         // "text" | "json"（为 "json" 时自动解析最终结论到 res.data）
+        schema,                       // 可选 JSON Schema
+        tools: [
+          {
+            name: "fetch_js",
+            description: "抓取指定 URL 的 HTML/JS 内容",
+            parameters: { type: "object", properties: { url: { type: "string" } }, required: ["url"] },
+            execute(args, stepCtx) {
+              const r = floatsuite.http.get(args.url, { timeoutMs: 15000 });
+              return { status: r.status, body: r.text().slice(0, 30000) };
+            },
+          },
+        ],
+        onStep(info) {
+          // info = { step, maxSteps, phase: "llm"|"tool"|"done", toolName?, toolArgs?, contentPreview?, usage }
+          task.progress(info.step, info.maxSteps, info.toolName ? `调用 ${info.toolName}` : `第 ${info.step} 轮分析`);
+        },
+      })
+      ```
+    - 返回：`{ ok, content, data, reasoning, steps, toolHistory: [{ step, name, arguments, resultPreview, ok, elapsedMs }], messages, usage, model, stoppedReason: "completed"|"max_steps"|"token_budget"|"cancelled"|"error", error }`
+  - **`floatsuite.ai.extractJson(text)`**：纯工具函数，从任意文本/代码块中提取并解析首个合法 JSON，返回 `{ ok, data, error }`。
+- **离线校验（`check_plugin`）**：在 `DryRun` 沙箱中 `floatsuite.ai.*` 不会发真实请求；配合 `check_plugin` 的 `test_ai: [{ model?, match?, content?, json?, reasoning?, toolCalls?, error? }]`（按 FIFO 顺序消费）与 `test_http`，可完整离线回归 `ai.json` 与多步 `ai.agent` 工具循环。

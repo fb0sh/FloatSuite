@@ -12,7 +12,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::host_api::{DryRunHttpMock, MemoryClipboardProvider, PluginHostMode, PluginStateStore};
+use crate::host_api::{
+    DryRunAiMock, DryRunAiToolCall, DryRunHttpMock, MemoryClipboardProvider, PluginHostMode,
+    PluginStateStore,
+};
 use crate::quickjs::{WorkerVm, inspect_esm_plugin};
 use crate::runtime::{LogSink, PluginError};
 use crate::scope::ScopeMatcher;
@@ -119,11 +122,43 @@ pub struct PluginCheckOptions {
     pub test_response: Option<PluginCheckHttpResponse>,
     pub test_action: Option<PluginCheckAction>,
     pub test_http: Vec<PluginCheckHttpMock>,
+    pub test_ai: Vec<PluginCheckAiMock>,
     pub test_event: Option<PluginCheckEvent>,
     pub test_events: Vec<PluginCheckEvent>,
     pub test_page_mount: bool,
     pub test_task: Option<PluginCheckTask>,
     pub initial_values: HashMap<String, serde_json::Value>,
+}
+
+/// Synthetic tool call returned by a [`PluginCheckAiMock`] during `check_plugin` dry-runs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PluginCheckAiToolCall {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub arguments: serde_json::Value,
+}
+
+/// Synthetic AI completion stub injected into `floatsuite.ai.*` during `check_plugin` dry-runs
+/// (`test_ai`), consumed in FIFO order so multi-step `floatsuite.ai.agent(...)` & `json(...)`
+/// flows can be verified offline.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PluginCheckAiMock {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default, alias = "match")]
+    pub match_text: Option<String>,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub json: Option<serde_json::Value>,
+    #[serde(default)]
+    pub reasoning: Option<String>,
+    #[serde(default, alias = "toolCalls")]
+    pub tool_calls: Vec<PluginCheckAiToolCall>,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 /// Compact summary of parsed `manifest` fields returned inside [`PluginCheckReport`].
@@ -318,6 +353,37 @@ pub fn check_plugin_source(
             })
             .collect();
         state_store.set_dry_run_http_mocks(mocks);
+    }
+    if !opts.test_ai.is_empty() {
+        let ai_mocks = opts
+            .test_ai
+            .iter()
+            .map(|m| {
+                let content = m.content.clone().or_else(|| {
+                    m.json
+                        .as_ref()
+                        .and_then(|v| serde_json::to_string(v).ok())
+                });
+                let tool_calls = m
+                    .tool_calls
+                    .iter()
+                    .map(|tc| DryRunAiToolCall {
+                        id: tc.id.clone(),
+                        name: tc.name.clone(),
+                        arguments: tc.arguments.clone(),
+                    })
+                    .collect();
+                DryRunAiMock {
+                    model: m.model.clone(),
+                    match_text: m.match_text.clone(),
+                    content,
+                    reasoning: m.reasoning.clone(),
+                    tool_calls,
+                    error: m.error.clone(),
+                }
+            })
+            .collect();
+        state_store.set_dry_run_ai_mocks(ai_mocks);
     }
     state_store.set_clipboard_provider(Arc::new(MemoryClipboardProvider::default()));
     state_store.enable_sandbox_bundle_overlay();
@@ -3299,5 +3365,135 @@ export function onEvent(eventId, payload) {
         assert_eq!(step1.open_overlays, vec!["drawer:hit_drawer".to_owned()]);
         let pm = rep.page_mount_check.as_ref().expect("page_mount_check");
         assert!(pm.open_overlays_after_remount.is_empty());
+    }
+
+    #[test]
+    fn check_plugin_supports_test_ai_and_test_http_for_js_backend_mapper_agent() {
+        let src = r#"
+export const manifest = {
+  id: "js-backend-mapper-test",
+  name: "JS 后端测绘",
+  version: "1.0.0",
+  scopes: [],
+};
+
+export function render(ctx) {
+  const ui = floatsuite.ui;
+  const db = floatsuite.data.sqlite("map.db");
+  const rows = db.tables().includes("apis")
+    ? db.query("SELECT id, method, path, source FROM apis")
+    : [];
+  const modelVal = (ctx.values && ctx.values.model) || "";
+  return ui.page({
+    layout: "full",
+    body: [
+      ui.row([
+        ui.select("model", floatsuite.ai.modelOptions(), { value: modelVal, label: "模型" }),
+        ui.button("run_map", "开始测绘", { variant: "primary" }),
+      ]),
+      ui.table(
+        [
+          { key: "method", title: "方法", width: 80 },
+          { key: "path", title: "真实 API 端点", mono: true },
+          { key: "source", title: "来源 JS", mono: true },
+        ],
+        rows.map((r) => ({ id: r.id, cells: { method: r.method, path: r.path, source: r.source } })),
+        { id: "apis" }
+      ),
+    ],
+  });
+}
+
+export function onEvent(eventId, payload, ctx) {
+  if (eventId === "run_map") {
+    floatsuite.task.spawn("map_target", { url: "https://portal.test/", model: ctx.values.model || "" });
+    return { notify: "开始测绘" };
+  }
+  return {};
+}
+
+export function onTask(name, payload, task) {
+  if (name !== "map_target") return {};
+  const res = floatsuite.ai.agent({
+    model: payload.model,
+    system: "分析 JS 提取真实后端 API 端点",
+    prompt: "目标 URL: " + payload.url,
+    outputFormat: "json",
+    maxSteps: 4,
+    tools: [
+      {
+        name: "fetch_url",
+        description: "抓取页面或 JS 文件",
+        parameters: { type: "object", properties: { url: { type: "string" } }, required: ["url"] },
+        execute(args) {
+          const r = floatsuite.http.get(args.url);
+          return { status: r.status, body: r.text() };
+        },
+      },
+    ],
+    onStep(info) {
+      task.progress(info.step, info.maxSteps, info.toolName || "thinking");
+    },
+  });
+  if (!res.ok || !res.data || !Array.isArray(res.data.endpoints)) {
+    throw new Error("agent failed: " + (res.error || "no endpoints"));
+  }
+  const db = floatsuite.data.sqlite("map.db");
+  db.exec("CREATE TABLE IF NOT EXISTS apis (id TEXT PRIMARY KEY, method TEXT, path TEXT, source TEXT)");
+  for (const ep of res.data.endpoints) {
+    db.exec(
+      "INSERT OR REPLACE INTO apis(id, method, path, source) VALUES (?, ?, ?, ?)",
+      [ep.method + ":" + ep.path, ep.method, ep.path, ep.source || ""]
+    );
+  }
+  return { count: res.data.endpoints.length };
+}
+"#;
+        let rep = check_plugin_source(
+            PathBuf::from("js-backend-mapper-test.plugin/index.js"),
+            src.to_owned(),
+            PluginCheckOptions {
+                test_http: vec![PluginCheckHttpMock {
+                    method: Some("GET".to_owned()),
+                    url: Some("portal.test/app.js".to_owned()),
+                    status: Some(200),
+                    headers: HashMap::new(),
+                    body: Some("axios.post('/internal/v3/orders/export', payload)".to_owned()),
+                }],
+                test_ai: vec![
+                    PluginCheckAiMock {
+                        tool_calls: vec![PluginCheckAiToolCall {
+                            id: Some("call_1".to_owned()),
+                            name: "fetch_url".to_owned(),
+                            arguments: serde_json::json!({ "url": "https://portal.test/app.js" }),
+                        }],
+                        ..Default::default()
+                    },
+                    PluginCheckAiMock {
+                        match_text: Some("/internal/v3/orders/export".to_owned()),
+                        json: Some(serde_json::json!({
+                            "endpoints": [
+                                { "method": "POST", "path": "/internal/v3/orders/export", "source": "app.js" }
+                            ]
+                        })),
+                        ..Default::default()
+                    },
+                ],
+                test_task: Some(PluginCheckTask {
+                    name: "map_target".to_owned(),
+                    payload: serde_json::json!({ "url": "https://portal.test/", "model": "" }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        assert!(rep.ok, "test_ai + test_http agent dry-run must pass: {rep:?}");
+        assert_eq!(rep.task_checks.len(), 1);
+        assert!(rep.task_checks[0].ok);
+        let post = rep
+            .post_hook_render_check
+            .as_ref()
+            .expect("post_hook_render_check");
+        assert_eq!(post.table_row_counts, vec![1]);
     }
 }

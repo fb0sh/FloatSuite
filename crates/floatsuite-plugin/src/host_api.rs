@@ -232,6 +232,64 @@ pub struct DryRunHttpMock {
     pub body: String,
 }
 
+/// Sanitized + host-internal AI configuration snapshot synced from FloatSuite's user settings
+/// (`ai.toml` + discovered `/models`) into [`PluginStateStore`].
+///
+/// Plugins can inspect sanitized model metadata (`floatsuite.ai.config()` / `listModels()`) and
+/// borrow any configured model/reasoning tier without ever seeing `api_key`.
+#[derive(Debug, Clone, Default)]
+pub struct PluginAiHostConfig {
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub reasoning_effort: String,
+    pub temperature: Option<f64>,
+    pub max_tokens: u64,
+    pub context_window: u64,
+    pub max_tool_rounds: usize,
+    pub models: Vec<floatsuite_core::workspace::AiModelProfile>,
+    pub discovered_models: Vec<String>,
+}
+
+impl PluginAiHostConfig {
+    /// Returns `true` when the user has configured an AI endpoint (base URL + API key or local
+    /// Ollama/vLLM-style localhost URL where keys are optional).
+    pub fn is_configured(&self) -> bool {
+        let base = self.base_url.trim();
+        if base.is_empty() {
+            return false;
+        }
+        if !self.api_key.trim().is_empty() {
+            return true;
+        }
+        let low = base.to_ascii_lowercase();
+        low.contains("://127.0.0.1")
+            || low.contains("://localhost")
+            || low.contains("://[::1]")
+            || low.contains("://0.0.0.0")
+    }
+}
+
+/// Synthetic tool call returned by a [`DryRunAiMock`] in `check_plugin` dry-runs.
+#[derive(Debug, Clone)]
+pub struct DryRunAiToolCall {
+    pub id: Option<String>,
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+
+/// Synthetic AI completion stub injected during `check_plugin` dry-runs (`test_ai`) so plugins
+/// using `floatsuite.ai.{chat,json,agent}` can be verified offline without network calls.
+#[derive(Debug, Clone, Default)]
+pub struct DryRunAiMock {
+    pub model: Option<String>,
+    pub match_text: Option<String>,
+    pub content: Option<String>,
+    pub reasoning: Option<String>,
+    pub tool_calls: Vec<DryRunAiToolCall>,
+    pub error: Option<String>,
+}
+
 /// Thread-safe per-plugin data storage (`.floatsuite/data/<plugin-id>/`) and live host services
 /// handle shared across all QuickJS workers, proxy hooks, and background task workers.
 #[derive(Clone)]
@@ -263,6 +321,8 @@ pub struct PluginStateStore {
     clipboard: Arc<RwLock<Arc<dyn ClipboardProvider>>>,
     dry_run_file_overlay: Arc<RwLock<DryRunFileOverlay>>,
     dry_run_http_mocks: Arc<RwLock<Vec<DryRunHttpMock>>>,
+    ai_config: Arc<RwLock<PluginAiHostConfig>>,
+    dry_run_ai_mocks: Arc<Mutex<std::collections::VecDeque<DryRunAiMock>>>,
     task_manager: Arc<RwLock<Weak<crate::tasks::PluginTaskManager>>>,
 }
 
@@ -291,6 +351,8 @@ impl Default for PluginStateStore {
             clipboard: Arc::new(RwLock::new(Arc::new(MemoryClipboardProvider::default()))),
             dry_run_file_overlay: Arc::new(RwLock::new(HashMap::new())),
             dry_run_http_mocks: Arc::new(RwLock::new(Vec::new())),
+            ai_config: Arc::new(RwLock::new(PluginAiHostConfig::default())),
+            dry_run_ai_mocks: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             task_manager: Arc::new(RwLock::new(Weak::new())),
         }
     }
@@ -348,6 +410,63 @@ impl PluginStateStore {
             return Some(mock.clone());
         }
         None
+    }
+
+    /// Updates the host AI configuration snapshot synced from FloatSuite's user settings.
+    pub fn set_ai_config(&self, cfg: PluginAiHostConfig) {
+        *self.ai_config.write().unwrap_or_else(|e| e.into_inner()) = cfg;
+    }
+
+    /// Returns a cloned snapshot of the current host AI configuration.
+    pub fn ai_config(&self) -> PluginAiHostConfig {
+        self.ai_config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Registers queued synthetic AI completion mocks used exclusively when `mode == DryRun`.
+    pub fn set_dry_run_ai_mocks(&self, mocks: Vec<DryRunAiMock>) {
+        *self
+            .dry_run_ai_mocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = mocks.into_iter().collect();
+    }
+
+    /// Returns `true` when at least one `DryRun` AI mock is currently registered.
+    pub fn has_dry_run_ai_mocks(&self) -> bool {
+        !self
+            .dry_run_ai_mocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    /// Consumes the first matching [`DryRunAiMock`] in FIFO order for `(model, combined_prompt)`.
+    pub fn pop_dry_run_ai_mock(&self, model: &str, combined_prompt: &str) -> Option<DryRunAiMock> {
+        let mut queue = self
+            .dry_run_ai_mocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prompt_low = combined_prompt.to_ascii_lowercase();
+        let idx = queue.iter().position(|mock| {
+            if let Some(m) = mock.model.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != "*")
+                && !m.eq_ignore_ascii_case(model)
+            {
+                return false;
+            }
+            if let Some(pat) = mock
+                .match_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "*")
+                && !prompt_low.contains(&pat.to_ascii_lowercase())
+            {
+                return false;
+            }
+            true
+        })?;
+        queue.remove(idx)
     }
 
     pub fn attach_history_store(&self, store: Option<Arc<HistoryStore>>) {
@@ -1712,7 +1831,8 @@ pub(crate) fn install_host_api<'js>(
         api_obj.set("ui", ui_obj)?;
     }
     crate::net_api::install_net_api(ctx, &api_obj, active_plugin.clone(), state_store.clone())?;
-    crate::sys_api::install_sys_api(ctx, &api_obj, active_plugin.clone(), state_store)?;
+    crate::sys_api::install_sys_api(ctx, &api_obj, active_plugin.clone(), state_store.clone())?;
+    crate::ai_api::install_ai_api(ctx, &api_obj, active_plugin.clone(), state_store)?;
     crate::util_api::install_util_api(ctx, &api_obj, active_plugin)?;
     ctx.globals().set("floatsuite", api_obj.clone())?;
     // Temporary compatibility alias for existing `.plugin` bundles written against `fs.*`.

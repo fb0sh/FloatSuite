@@ -2165,6 +2165,70 @@ async fn execute_http_spec(
     res
 }
 
+/// Raw HTTP response returned by [`execute_plugin_ai_http_post`].
+pub(crate) struct AiHttpPostResponse {
+    pub status: u16,
+    pub content_type: String,
+    pub body: String,
+}
+
+/// Executes an internal OpenAI-compatible HTTP `POST` on behalf of `floatsuite.ai.*`, reusing
+/// FloatSuite's TLS, decompression, upstream proxy rules, and cooperative cancellation without
+/// recording LLM API traffic into the user's capture History.
+pub(crate) async fn execute_plugin_ai_http_post(
+    url: &str,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    timeout: Duration,
+    cancel: Arc<AtomicBool>,
+    state: PluginStateStore,
+) -> std::result::Result<AiHttpPostResponse, String> {
+    let parsed = parse_http_url(url)?;
+    let timeout_ms = timeout.as_millis().clamp(1, u64::MAX as u128) as u64;
+    let idle_ms = timeout_ms.min(180_000);
+    let spec = HttpRequestSpec {
+        kind: HttpRequestKind::Structured {
+            url: parsed,
+            method: "POST".to_owned(),
+            headers,
+            body,
+            auto_content_length: true,
+        },
+        timeout_ms,
+        read_idle_timeout_ms: Some(idle_ms),
+        follow_redirects: true,
+        max_redirects: 5,
+        insecure: false,
+        sni: None,
+        connect_host: None,
+        record_to_history: false,
+        history_tags: Vec::new(),
+        proxy: ProxySpec::Upstream,
+        fallback_plain_http: false,
+        bypass_host_overrides: false,
+        decompress: true,
+        max_response_bytes: 16 * 1024 * 1024,
+        retries: 0,
+        retry_delay_ms: 0,
+        throw_on_error: true,
+    };
+    let resp = execute_http_spec(spec, timeout, cancel, state)
+        .await
+        .map_err(|f| f.message)?;
+    let content_type = resp
+        .headers_list
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
+    let body = String::from_utf8_lossy(&resp.body_bytes).into_owned();
+    Ok(AiHttpPostResponse {
+        status: resp.status,
+        content_type,
+        body,
+    })
+}
+
 async fn execute_http_spec_with_retries(
     spec: HttpRequestSpec,
     deadline: Instant,

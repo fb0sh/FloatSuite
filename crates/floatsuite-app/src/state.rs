@@ -3752,6 +3752,10 @@ impl FloatSuiteApp {
         backend.set_intercept_enabled(initial_proxy.intercept_enabled);
         backend.update_proxy_rules(initial_proxy.rules.clone());
         backend.apply_plugin_runtime_config(global_dir.config.plugin_runtime.clone());
+        backend.set_plugin_ai_config(Self::plugin_ai_config_from_workspace(
+            &global_dir.config,
+            &[],
+        ));
         let mut initial_expanded = BTreeSet::new();
         initial_expanded.insert(global_dir.root.clone());
         let ca_cert_display = backend.ca_cert_path().display().to_string();
@@ -4086,6 +4090,7 @@ impl FloatSuiteApp {
         self.backend.update_proxy_rules(self.proxy.rules.clone());
         self.backend
             .apply_plugin_runtime_config(effective.plugin_runtime.clone());
+        self.sync_plugin_ai_config();
         self.proxy.strict_upstream_tls = effective.strict_upstream_tls;
         let loaded_preset = KeymapPreset::from_key(&effective.keymap_preset);
         if self.keymap_preset != loaded_preset {
@@ -8296,6 +8301,7 @@ impl FloatSuiteApp {
             self.backend
                 .apply_plugin_runtime_config(next.plugin_runtime.clone());
         }
+        self.sync_plugin_ai_config();
         if keymap_changed {
             let preset = KeymapPreset::from_key(&next.keymap_preset);
             if self.keymap_preset != preset {
@@ -8729,7 +8735,43 @@ impl FloatSuiteApp {
             .save_ai_config()
             .map_err(|err| format!("保存 ai.toml 失败: {err}"))?;
         self.global_config_fingerprint = self.global_dir.config_mtime_fingerprint();
+        self.sync_plugin_ai_config();
         Ok(())
+    }
+
+    fn plugin_ai_config_from_workspace(
+        eff: &WorkspaceConfig,
+        discovered_models: &[String],
+    ) -> floatsuite_plugin::PluginAiHostConfig {
+        let temperature = eff
+            .ai_temperature
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && (0.0..=2.0).contains(v));
+        floatsuite_plugin::PluginAiHostConfig {
+            base_url: eff.ai_base_url.clone(),
+            api_key: eff.ai_api_key.clone(),
+            model: eff.ai_model.clone(),
+            reasoning_effort: eff.ai_reasoning_effort.clone(),
+            temperature,
+            max_tokens: eff.ai_max_tokens,
+            context_window: eff.ai_context_window,
+            max_tool_rounds: eff.ai_max_tool_rounds.min(1000),
+            models: eff.ai_models.clone(),
+            discovered_models: discovered_models.to_vec(),
+        }
+    }
+
+    /// Pushes the active user AI settings + discovered models into `PluginManager` so plugins
+    /// always see up-to-date model options and borrow live credentials via `floatsuite.ai.*`.
+    pub fn sync_plugin_ai_config(&self) {
+        let eff = self.effective_config();
+        self.backend
+            .set_plugin_ai_config(Self::plugin_ai_config_from_workspace(
+                &eff,
+                &self.ai.models,
+            ));
     }
 
     /// Returns effective metadata for the active AI model by overlaying any user-defined
@@ -19619,6 +19661,7 @@ impl FloatSuiteApp {
                                 let count = models.len();
                                 self.ai.models = models;
                                 self.ai.models_error = None;
+                                self.sync_plugin_ai_config();
                                 self.ai.settings_draft.test_status = AiConnectionTestStatus::Ok {
                                     model_count: count,
                                     latency_ms,
@@ -19674,6 +19717,7 @@ impl FloatSuiteApp {
                             Ok(models) => {
                                 self.ai.models = models;
                                 self.ai.models_error = None;
+                                self.sync_plugin_ai_config();
                             }
                             Err(err) => {
                                 self.ai.models_error = Some(err);

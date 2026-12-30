@@ -5,7 +5,7 @@ description: Build, architect, debug, and verify production-grade FloatSuite Qui
 
 <!-- FloatSuite 内置维护技能：随版本更新自动覆盖同步；如需自定义请新建自己的技能目录 -->
 
-# FloatSuite 插件开发最佳实践（SDK v2.8）
+# FloatSuite 插件开发最佳实践（SDK v2.9）
 
 新建、重构或排障任何 FloatSuite `.plugin/` 插件时，按以下 6 条工程规范执行：
 
@@ -31,7 +31,11 @@ description: Build, architect, debug, and verify production-grade FloatSuite Qui
 
 ## 4. 钩子职责、后台任务与通知联动
 - **`render(ctx)` / `onSearch` 必须纯只读、快返回**：禁止发起网络请求、调用 `sleep`/`exec` 或执行写盘操作。
-- **耗时扫描 / 主动发包一律走 `onTask`**：在 `onEvent` / `onAction` / 匹配命中时调用 `floatsuite.task.spawn(name, payload, { title, ref })`，在 `onTask` 内轮询 `task.isCancelled()` 并上报 `task.progress(done, total, msg)`；网络请求统一设置合理 `timeoutMs`，避免拖死任务池。
+- **耗时扫描 / 主动发包 / AI 推理一律走 `onTask`**：在 `onEvent` / `onAction` / 匹配命中时调用 `floatsuite.task.spawn(name, payload, { title, ref })`，在 `onTask` 内轮询 `task.isCancelled()` 并上报 `task.progress(done, total, msg)`；网络请求与 AI 调用统一设置合理 `timeoutMs`，避免拖死任务池。
+- **使用宿主 AI 能力（`floatsuite.ai.*`）时借用用户配置、严禁自存 Key**：
+  - 在设置页用 `ui.select("ai_model", floatsuite.ai.modelOptions(), { stateKey: "ai_model" })` 与 `floatsuite.ai.reasoningOptions(selectedModel)` 让用户选择已有模型与思考档位（默认值 `""` 表示跟随 FloatSuite 全局默认）；
+  - 单次结构化提取优先 `floatsuite.ai.json(...)`（自动解析 JSON 并带自修复重试），复杂多步探索/测绘使用 `floatsuite.ai.agent({ tools, maxSteps, outputFormat, onStep })` 并在 `onStep` 中上报 `task.progress`；
+  - 永远先检查 `floatsuite.ai.isConfigured()`，未配置时用清晰 `ui.alert` 引导用户在「设置 → AI」配置。
 - **高价值结果主动推送可点击通知**：调用 `floatsuite.notice.push({ title, message, tone, onClick: { type: "plugin", event: "inspect", payload: { id } } })`，让用户点通知即可直达目标条目。
 - **无缝衔接工作台流转**：表格行与 `ui.httpView` 附带 `context: ui.requestContext(...)`，自动获得右键「保存为 Request / 发送到下游 / AI 分析 / 复制 cURL / 交给其他插件」。
 
@@ -45,5 +49,5 @@ description: Build, architect, debug, and verify production-grade FloatSuite Qui
 1. 有 `onRequest` / `onResponse`：传入贴近真实场景的 `test_request` / `test_response`，检查写入数据后的 `post_hook_render_check`；
 2. 有 `onAction` 或主动 HTTP 探测（`floatsuite.http.*` / `onTask`）：传入 `test_action` 与 `test_http` 模拟响应桩，一次验证右键触发 → 后台发包命中 → 写库 → 重渲染全链路；
 3. 有 `onEvent` / `ui.drawer` / `ui.dialog`：传入多步 `test_events`（例如 打开 → 关闭 → 同 `id` 再打开）并设置 **`test_page_mount: true`**，核对每步 `render_summary`（`node_count` / `table_count` / `open_overlays`）及重挂后 `open_overlays_after_remount` 为空；
-4. 有 `onTask`：传入 `test_task`（可配合 `test_http`）覆盖任务路径；
+4. 有 `onTask`：传入 `test_task`（可配合 `test_http` 与 `test_ai` 模拟 AI 工具循环与结构化返回）覆盖任务路径；
 5. 确认 `ok: true`、`logs` 中无被 `try/catch` 吞掉的 `error`、清理合理的 UI 布局/设计警告后再回复用户。

@@ -21,7 +21,7 @@ description: Design clean, modern Winc-style declarative plugin UIs for FloatSui
 ## 3. Winc 视觉与防挤爆准则
 - **不重复标题**：宿主顶栏已展示插件名，`ui.page` 不要再重复写相同的 `title`。
 - **零卡片套娃**：禁止 `ui.card` 嵌套 `ui.card`，表单分区用 `ui.heading` + `ui.divider()` + 留白。
-- **工具栏防拥挤**：控件 ≥ 5 个加 `{ wrap: true }`，次要操作收纳进 `ui.dropdown` 或 `ui.popover`；多徽标一律放 `ui.flow`；数字配置优先用 `ui.numberInput`，长列表用 `ui.pagination`，多选过滤用 `ui.toggleGroup` / `ui.combobox`。
+- **工具栏防拥挤**：控件 ≥ 5 个加 `{ wrap: true }`，次要操作收纳进 `ui.dropdown` 或 `ui.popover`；多徽标一律放 `ui.flow`；数字配置优先用 `ui.numberInput`，长列表用 `ui.pagination`，多选过滤用 `ui.toggleGroup` / `ui.combobox`；需要让用户选择 AI 模型/思考档位的插件直接用 `ui.select("ai_model", floatsuite.ai.modelOptions(), { stateKey: "ai_model" })` 与 `floatsuite.ai.reasoningOptions(...)` 复用全局 AI 设置，切勿让用户在插件里手填 API Key。
 - **表格自适应**：固定 `width` 列总和 ≤ `900px`，至少留 1 列不设 `width` 吃满剩余宽度；单元格直接用 `[ui.badge(...), ui.text(...)]` 富节点。
 
 ## 4. 通知联动与 `check_plugin` 闭环

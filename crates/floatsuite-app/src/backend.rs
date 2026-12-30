@@ -3459,6 +3459,12 @@ impl BackendBridge {
         self.plugin_manager.apply_runtime_config(config);
     }
 
+    /// Syncs the current user AI settings snapshot into `PluginManager` so plugins can borrow
+    /// configured models/profiles via `floatsuite.ai.*` without seeing raw credentials.
+    pub fn set_plugin_ai_config(&self, config: floatsuite_plugin::PluginAiHostConfig) {
+        self.plugin_manager.set_ai_config(config);
+    }
+
     /// Performs a lightweight `mtime` scan on the background pool and reloads plugins only if changed.
     pub fn check_plugin_mtime_and_reload(
         &self,

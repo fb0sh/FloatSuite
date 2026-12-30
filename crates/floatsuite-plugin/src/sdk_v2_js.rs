@@ -1891,6 +1891,550 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
       },
     };
   }
+
+  // ---------------------------------------------------------------------------
+  // 8. Ergonomic Host AI SDK (`floatsuite.ai.*`, borrowing user AI settings)
+  // ---------------------------------------------------------------------------
+  if (fs.ai && typeof fs.ai === "object") {
+    function extractJsonFromText(raw) {
+      if (typeof raw !== "string") return { ok: false, data: null, error: "empty AI response" };
+      const trimmed = raw.trim();
+      if (!trimmed) return { ok: false, data: null, error: "empty AI response" };
+      try {
+        return { ok: true, data: JSON.parse(trimmed), error: null };
+      } catch (_) {}
+
+      const fenceRe = /```(?:json)?\s*([\s\S]*?)```/gi;
+      let m;
+      while ((m = fenceRe.exec(trimmed)) !== null) {
+        const inner = (m[1] || "").trim();
+        if (!inner) continue;
+        try {
+          return { ok: true, data: JSON.parse(inner), error: null };
+        } catch (_) {}
+      }
+
+      // Balanced top-level object/array scanner respecting JSON string literals.
+      for (let start = 0; start < trimmed.length; start++) {
+        const ch = trimmed[start];
+        if (ch !== "{" && ch !== "[") continue;
+        const closeCh = ch === "{" ? "}" : "]";
+        let depth = 0;
+        let inStr = false;
+        let esc = false;
+        for (let i = start; i < trimmed.length; i++) {
+          const c = trimmed[i];
+          if (inStr) {
+            if (esc) esc = false;
+            else if (c === "\\") esc = true;
+            else if (c === "\"") inStr = false;
+            continue;
+          }
+          if (c === "\"") {
+            inStr = true;
+            continue;
+          }
+          if (c === ch) depth++;
+          else if (c === closeCh) {
+            depth--;
+            if (depth === 0) {
+              const candidate = trimmed.slice(start, i + 1);
+              try {
+                return { ok: true, data: JSON.parse(candidate), error: null };
+              } catch (_) {
+                break;
+              }
+            }
+          }
+        }
+      }
+      return { ok: false, data: null, error: "AI 输出不包含合法 JSON" };
+    }
+
+    function normalizeChatMessages(opts) {
+      const out = [];
+      const sys = typeof opts.system === "string" ? opts.system.trim() : "";
+      const hasInputMsgs = Array.isArray(opts.messages) && opts.messages.length > 0;
+      if (sys && (!hasInputMsgs || String(opts.messages[0].role || "") !== "system")) {
+        out.push({ role: "system", content: sys });
+      }
+      if (hasInputMsgs) {
+        for (const msg of opts.messages) {
+          if (msg && typeof msg === "object") out.push(msg);
+        }
+      }
+      if (typeof opts.prompt === "string" && opts.prompt.length > 0) {
+        out.push({ role: "user", content: opts.prompt });
+      }
+      return out;
+    }
+
+    function normalizeChatOptions(input, extra) {
+      let opts;
+      if (typeof input === "string") {
+        opts = Object.assign({ prompt: input }, extra || {});
+      } else {
+        opts = Object.assign({}, input || {}, extra || {});
+      }
+      const messages = normalizeChatMessages(opts);
+      const req = {
+        messages,
+      };
+      if (typeof opts.model === "string" && opts.model.trim()) req.model = opts.model.trim();
+      if (typeof opts.reasoning === "string") req.reasoning = opts.reasoning;
+      if (typeof opts.temperature === "number" && Number.isFinite(opts.temperature)) {
+        req.temperature = opts.temperature;
+      }
+      if (typeof opts.maxTokens === "number" && opts.maxTokens > 0) {
+        req.maxTokens = Math.floor(opts.maxTokens);
+      }
+      if (typeof opts.timeoutMs === "number" && opts.timeoutMs > 0) {
+        req.timeoutMs = Math.floor(opts.timeoutMs);
+      }
+      if (opts.responseFormat !== undefined) req.responseFormat = opts.responseFormat;
+      if (Array.isArray(opts.tools) && opts.tools.length > 0) req.tools = opts.tools;
+      if (opts.toolChoice !== undefined) req.toolChoice = opts.toolChoice;
+      if (opts.throwOnError === true) req.throwOnError = true;
+      return req;
+    }
+
+    function addUsage(acc, u) {
+      if (!u || typeof u !== "object") return;
+      acc.promptTokens += Number(u.promptTokens || 0);
+      acc.completionTokens += Number(u.completionTokens || 0);
+      acc.totalTokens += Number(u.totalTokens || 0);
+    }
+
+    function truncateToolOutput(val, maxChars) {
+      let text;
+      if (typeof val === "string") {
+        text = val;
+      } else if (val === undefined) {
+        text = "null";
+      } else {
+        try {
+          text = JSON.stringify(val);
+        } catch (_) {
+          text = String(val);
+        }
+      }
+      if (text.length <= maxChars) return text;
+      return (
+        text.slice(0, maxChars) +
+        `\n...[truncated ${text.length - maxChars} chars; narrow your query or slice range]`
+      );
+    }
+
+    fs.ai.extractJson = function (text) {
+      return extractJsonFromText(text);
+    };
+
+    fs.ai.modelOptions = function (opts) {
+      const o = opts && typeof opts === "object" ? opts : {};
+      const includeDefault = o.includeDefault !== false;
+      const cfg = fs.ai.config();
+      const out = [];
+      if (includeDefault) {
+        const defName = cfg.defaultModel ? ` (${cfg.defaultModel})` : "";
+        out.push({
+          value: "",
+          label: o.defaultLabel || `跟随全局默认${defName}`,
+        });
+      }
+      const models = Array.isArray(cfg.models) ? cfg.models : [];
+      for (const m of models) {
+        const ctxSuffix =
+          m.contextWindow >= 1000000
+            ? ` · ${Math.round(m.contextWindow / 100000) / 10}M`
+            : m.contextWindow >= 1000
+              ? ` · ${Math.round(m.contextWindow / 1000)}K`
+              : "";
+        const label =
+          m.name && m.name !== m.id ? `${m.name} (${m.id})${ctxSuffix}` : `${m.id}${ctxSuffix}`;
+        out.push({ value: m.id, label });
+      }
+      return out;
+    };
+
+    fs.ai.reasoningOptions = function (modelId, opts) {
+      const o = opts && typeof opts === "object" ? opts : {};
+      const cfg = fs.ai.config();
+      const targetId =
+        typeof modelId === "string" && modelId.trim() ? modelId.trim() : cfg.defaultModel || "";
+      const models = Array.isArray(cfg.models) ? cfg.models : [];
+      const matched = models.find(
+        (m) =>
+          String(m.id || "").toLowerCase() === targetId.toLowerCase() ||
+          String(m.name || "").toLowerCase() === targetId.toLowerCase()
+      );
+      const out = [];
+      if (o.includeDefault !== false) {
+        const defR = cfg.defaultReasoning ? ` (${cfg.defaultReasoning})` : "";
+        out.push({ value: "", label: o.defaultLabel || `跟随全局默认${defR}` });
+      }
+      out.push({ value: "none", label: "关闭思考 (none)" });
+      const levels =
+        matched && Array.isArray(matched.reasoningLevels) && matched.reasoningLevels.length > 0
+          ? matched.reasoningLevels
+          : ["low", "high", "max"];
+      for (const lvl of levels) {
+        const s = String(lvl || "").trim();
+        if (!s || s.toLowerCase() === "none") continue;
+        out.push({ value: s, label: s });
+      }
+      return out;
+    };
+
+    fs.ai.chat = function (input, extra) {
+      const req = normalizeChatOptions(input, extra);
+      return fs.ai._chatRaw(req);
+    };
+
+    fs.ai.json = function (input, extra) {
+      const opts =
+        typeof input === "string"
+          ? Object.assign({ prompt: input }, extra || {})
+          : Object.assign({}, input || {}, extra || {});
+      const retries =
+        typeof opts.retries === "number" && opts.retries >= 0 ? Math.min(3, Math.floor(opts.retries)) : 1;
+      const responseFormat = opts.schema
+        ? {
+            type: "json_schema",
+            json_schema: {
+              name: opts.schemaName || "result",
+              strict: opts.strict !== false,
+              schema: opts.schema,
+            },
+          }
+        : "json";
+      const baseSystem = typeof opts.system === "string" ? opts.system.trim() : "";
+      const jsonHint = "你必须仅输出合法 JSON，不要包含额外解释文本。";
+      const system = baseSystem ? `${baseSystem}\n\n${jsonHint}` : jsonHint;
+      const baseReq = normalizeChatOptions(
+        Object.assign({}, opts, {
+          system,
+          responseFormat,
+          throwOnError: false,
+        })
+      );
+
+      const started = Date.now();
+      const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+      let messages = baseReq.messages.slice();
+      let lastRes = null;
+      let lastParseErr = "AI 输出不包含合法 JSON";
+
+      for (let attempt = 0; attempt <= retries; attempt++) {
+        const res = fs.ai._chatRaw(Object.assign({}, baseReq, { messages }));
+        lastRes = res;
+        addUsage(usage, res.usage);
+        if (!res.ok) {
+          if (opts.throwOnError) throw new Error(res.error || "AI 请求失败");
+          return {
+            ok: false,
+            data: null,
+            raw: res.content || "",
+            reasoning: res.reasoning || "",
+            model: res.model || "",
+            usage,
+            elapsedMs: Date.now() - started,
+            error: res.error || "AI 请求失败",
+          };
+        }
+        const parsed = extractJsonFromText(res.content || "");
+        if (parsed.ok) {
+          return {
+            ok: true,
+            data: parsed.data,
+            raw: res.content || "",
+            reasoning: res.reasoning || "",
+            model: res.model || "",
+            usage,
+            elapsedMs: Date.now() - started,
+            error: null,
+          };
+        }
+        lastParseErr = parsed.error || "JSON 解析失败";
+        if (attempt < retries) {
+          messages = messages.concat([
+            { role: "assistant", content: res.content || "" },
+            {
+              role: "user",
+              content: `你刚才的输出不是合法 JSON（错误：${lastParseErr}）。请严格修复并只输出合法 JSON。`,
+            },
+          ]);
+        }
+      }
+
+      if (opts.throwOnError) throw new Error(lastParseErr);
+      return {
+        ok: false,
+        data: null,
+        raw: (lastRes && lastRes.content) || "",
+        reasoning: (lastRes && lastRes.reasoning) || "",
+        model: (lastRes && lastRes.model) || "",
+        usage,
+        elapsedMs: Date.now() - started,
+        error: lastParseErr,
+      };
+    };
+
+    fs.ai.agent = function (input) {
+      const opts = input && typeof input === "object" ? input : {};
+      const maxSteps = Math.max(1, Math.min(40, Math.floor(Number(opts.maxSteps || 10))));
+      const maxTotalTokens =
+        typeof opts.maxTotalTokens === "number" && opts.maxTotalTokens > 0
+          ? Math.floor(opts.maxTotalTokens)
+          : 0;
+      const maxToolResultChars = Math.max(
+        1000,
+        Math.min(120000, Math.floor(Number(opts.maxToolResultChars || 24000)))
+      );
+      const outputFormat = String(opts.outputFormat || "text").toLowerCase();
+      const onStep = typeof opts.onStep === "function" ? opts.onStep : null;
+
+      const rawTools = Array.isArray(opts.tools) ? opts.tools : [];
+      const toolMap = new Map();
+      const wireTools = [];
+      for (const t of rawTools) {
+        if (!t || typeof t !== "object" || !t.name) continue;
+        const name = String(t.name).trim();
+        const execFn =
+          typeof t.execute === "function"
+            ? t.execute
+            : typeof t.handler === "function"
+              ? t.handler
+              : typeof t.run === "function"
+                ? t.run
+                : null;
+        if (!name || !execFn) continue;
+        toolMap.set(name, execFn);
+        wireTools.push({
+          type: "function",
+          function: {
+            name,
+            description: String(t.description || ""),
+            parameters:
+              t.parameters && typeof t.parameters === "object"
+                ? t.parameters
+                : { type: "object", properties: {} },
+          },
+        });
+      }
+
+      let messages = normalizeChatMessages(opts);
+      if (messages.length === 0) {
+        throw new Error("floatsuite.ai.agent requires prompt or messages");
+      }
+
+      const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+      const toolHistory = [];
+      let allReasoning = [];
+      let finalContent = "";
+      let lastModel = typeof opts.model === "string" ? opts.model : "";
+      let steps = 0;
+
+      function emitStep(info) {
+        if (!onStep) return;
+        try {
+          onStep(info);
+        } catch (_) {}
+      }
+
+      function buildResult(ok, stoppedReason, error, data) {
+        return {
+          ok,
+          content: finalContent,
+          data: data === undefined ? null : data,
+          reasoning: allReasoning.join("\n\n"),
+          steps,
+          toolHistory,
+          messages,
+          usage,
+          model: lastModel,
+          stoppedReason,
+          error: error || null,
+        };
+      }
+
+      function callLlm(includeTools, extraRf) {
+        const req = {
+          messages,
+          throwOnError: false,
+        };
+        if (typeof opts.model === "string" && opts.model.trim()) req.model = opts.model.trim();
+        if (typeof opts.reasoning === "string") req.reasoning = opts.reasoning;
+        if (typeof opts.temperature === "number" && Number.isFinite(opts.temperature)) {
+          req.temperature = opts.temperature;
+        }
+        if (typeof opts.maxTokens === "number" && opts.maxTokens > 0) {
+          req.maxTokens = Math.floor(opts.maxTokens);
+        }
+        if (typeof opts.timeoutMs === "number" && opts.timeoutMs > 0) {
+          req.timeoutMs = Math.floor(opts.timeoutMs);
+        }
+        if (includeTools && wireTools.length > 0) {
+          req.tools = wireTools;
+          req.toolChoice = opts.toolChoice !== undefined ? opts.toolChoice : "auto";
+        }
+        if (extraRf !== undefined) req.responseFormat = extraRf;
+        return fs.ai._chatRaw(req);
+      }
+
+      for (let step = 1; step <= maxSteps; step++) {
+        if (fs.ai._isCancelled()) {
+          return buildResult(false, "cancelled", "任务已取消", null);
+        }
+        if (maxTotalTokens > 0 && usage.totalTokens >= maxTotalTokens) {
+          return buildResult(false, "token_budget", `超出 token 预算 (${maxTotalTokens})`, null);
+        }
+
+        steps = step;
+        emitStep({ step, maxSteps, phase: "llm", usage: Object.assign({}, usage) });
+
+        const res = callLlm(true, undefined);
+        addUsage(usage, res.usage);
+        if (res.model) lastModel = res.model;
+        if (res.reasoning) allReasoning.push(res.reasoning);
+
+        if (!res.ok) {
+          if (opts.throwOnError) throw new Error(res.error || "Agent LLM 调用失败");
+          return buildResult(false, "error", res.error || "Agent LLM 调用失败", null);
+        }
+
+        const toolCalls = Array.isArray(res.toolCalls) ? res.toolCalls : [];
+        if (toolCalls.length === 0) {
+          finalContent = res.content || "";
+          messages.push({ role: "assistant", content: finalContent });
+          let parsedData = null;
+          if (outputFormat === "json") {
+            let parsed = extractJsonFromText(finalContent);
+            if (!parsed.ok && !fs.ai._isCancelled()) {
+              messages.push({
+                role: "user",
+                content: "请将你的最终结论整理为严格合法的 JSON 输出，不要包含多余文本。",
+              });
+              const fixRes = callLlm(
+                false,
+                opts.schema
+                  ? {
+                      type: "json_schema",
+                      json_schema: {
+                        name: opts.schemaName || "result",
+                        strict: opts.strict !== false,
+                        schema: opts.schema,
+                      },
+                    }
+                  : "json"
+              );
+              addUsage(usage, fixRes.usage);
+              if (fixRes.ok) {
+                finalContent = fixRes.content || finalContent;
+                parsed = extractJsonFromText(finalContent);
+              }
+            }
+            if (!parsed.ok) {
+              if (opts.throwOnError) throw new Error(parsed.error || "Agent 最终输出不是合法 JSON");
+              return buildResult(false, "error", parsed.error || "Agent 最终输出不是合法 JSON", null);
+            }
+            parsedData = parsed.data;
+          }
+          emitStep({
+            step,
+            maxSteps,
+            phase: "done",
+            contentPreview: finalContent.slice(0, 200),
+            usage: Object.assign({}, usage),
+          });
+          return buildResult(true, "completed", null, parsedData);
+        }
+
+        // Record assistant message with tool_calls for the next turn.
+        const assistantMsg = {
+          role: "assistant",
+          content: res.content || "",
+          tool_calls: toolCalls.map((tc) => ({
+            id: tc.id,
+            type: "function",
+            function: { name: tc.name, arguments: tc.arguments || "{}" },
+          })),
+        };
+        if (res.reasoning) assistantMsg.reasoning_content = res.reasoning;
+        messages.push(assistantMsg);
+
+        for (const tc of toolCalls) {
+          if (fs.ai._isCancelled()) {
+            return buildResult(false, "cancelled", "任务已取消", null);
+          }
+          const fn = toolMap.get(tc.name);
+          const toolStarted = Date.now();
+          let toolOk = true;
+          let toolOut;
+          emitStep({
+            step,
+            maxSteps,
+            phase: "tool",
+            toolName: tc.name,
+            toolArgs: tc.parsedArgs || {},
+            usage: Object.assign({}, usage),
+          });
+          if (!fn) {
+            toolOk = false;
+            toolOut = { error: `Unknown tool: ${tc.name}` };
+          } else {
+            try {
+              toolOut = fn(tc.parsedArgs || {}, {
+                step,
+                maxSteps,
+                toolCallId: tc.id,
+                model: lastModel,
+              });
+            } catch (err) {
+              toolOk = false;
+              toolOut = { error: err && err.message ? err.message : String(err) };
+            }
+          }
+          const contentStr = truncateToolOutput(toolOut, maxToolResultChars);
+          toolHistory.push({
+            step,
+            name: tc.name,
+            arguments: tc.parsedArgs || {},
+            resultPreview: contentStr.slice(0, 400),
+            ok: toolOk,
+            elapsedMs: Date.now() - toolStarted,
+          });
+          messages.push({
+            role: "tool",
+            tool_call_id: tc.id,
+            name: tc.name,
+            content: contentStr,
+          });
+        }
+      }
+
+      // Max steps reached while tools were still being called: run one consolidation turn without tools.
+      if (!fs.ai._isCancelled()) {
+        messages.push({
+          role: "user",
+          content:
+            outputFormat === "json"
+              ? "已达到最大工具调用步数，请立即基于目前已收集的证据整理最终结果，仅输出合法 JSON。"
+              : "已达到最大工具调用步数，请立即基于目前已收集的证据给出完整的最终总结。",
+        });
+        const finalRes = callLlm(false, outputFormat === "json" ? "json" : undefined);
+        addUsage(usage, finalRes.usage);
+        if (finalRes.ok) {
+          finalContent = finalRes.content || "";
+          if (outputFormat === "json") {
+            const parsed = extractJsonFromText(finalContent);
+            return buildResult(parsed.ok, "max_steps", parsed.error, parsed.data);
+          }
+          return buildResult(true, "max_steps", null, null);
+        }
+      }
+      return buildResult(false, "max_steps", "达到最大推理步数上限", null);
+    };
+  }
 })();
 "#;
 

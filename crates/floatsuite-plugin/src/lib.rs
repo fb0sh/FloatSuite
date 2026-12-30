@@ -6,6 +6,7 @@
 //! - Multi-core QuickJS worker pool with memory/stack limits and timeout circuit breakers
 //! - Rust-native `fs.crypto`, `fs.encoding`, `fs.compress`, and `fs.log` acceleration APIs
 
+pub mod ai_api;
 pub mod host_api;
 pub mod manager;
 pub(crate) mod module_loader;
@@ -23,8 +24,9 @@ pub mod util_api;
 pub mod verify;
 
 pub use host_api::{
-    ClipboardProvider, HostEventSink, MAX_PLUGIN_BUNDLE_FILE_BYTES, MemoryClipboardProvider,
-    PluginHostEvent, PluginHostMode, PluginStateStore, StateChangeSink, SystemClipboardProvider,
+    ClipboardProvider, DryRunAiMock, DryRunAiToolCall, DryRunHttpMock, HostEventSink,
+    MAX_PLUGIN_BUNDLE_FILE_BYTES, MemoryClipboardProvider, PluginAiHostConfig, PluginHostEvent,
+    PluginHostMode, PluginStateStore, StateChangeSink, SystemClipboardProvider,
 };
 pub use manager::{PluginManager, apply_header_edit};
 pub use pool::QuickJsWorkerPool;
@@ -36,10 +38,11 @@ pub use templates::{
 };
 pub use verify::{
     ActionCheckSummary, EventCheckSummary, HookCheckSummary, PageMountCheckSummary,
-    PluginCheckAction, PluginCheckEvent, PluginCheckHttpMock, PluginCheckHttpRequest,
-    PluginCheckHttpResponse, PluginCheckLogEntry, PluginCheckOptions, PluginCheckReport,
-    PluginCheckTask, PluginHooksSummary, PluginManifestSummary, RenderCheckSummary,
-    SearchCheckSummary, TaskCheckSummary, check_plugin_source,
+    PluginCheckAction, PluginCheckAiMock, PluginCheckAiToolCall, PluginCheckEvent,
+    PluginCheckHttpMock, PluginCheckHttpRequest, PluginCheckHttpResponse, PluginCheckLogEntry,
+    PluginCheckOptions, PluginCheckReport, PluginCheckTask, PluginHooksSummary,
+    PluginManifestSummary, RenderCheckSummary, SearchCheckSummary, TaskCheckSummary,
+    check_plugin_source,
 };
 pub use types::{
     ActionContext, ActionEffects, ActionFileData, ActionFolderData, ActionHistoryData,
