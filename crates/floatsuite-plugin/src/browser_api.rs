@@ -16,8 +16,8 @@ use floatsuite_core::browser::{
     BrowserKind, MoliFetchRequest, MoliFetchResult, normalize_proxy_url_for_browser, run_moli_fetch,
 };
 use floatsuite_core::browser_cdp::{
-    CdpHttpFetchSpec, ManagedMoliServer, cdp_create_target, cdp_eval_js, cdp_fetch_in_page,
-    cdp_list_targets, cdp_navigate, cdp_send_raw_command,
+    CdpHttpFetchSpec, CdpHttpTransport, ManagedMoliServer, cdp_create_target, cdp_eval_js,
+    cdp_fetch_in_page, cdp_list_targets, cdp_navigate, cdp_send_raw_command,
 };
 use floatsuite_core::proxy_rules::UpstreamProxyKind;
 use rquickjs::function::Opt;
@@ -489,6 +489,7 @@ fn build_plugin_session_object<'js>(
                     let mut body: Option<String> = None;
                     let mut pre_script: Option<String> = None;
                     let mut timeout_ms = 25_000u64;
+                    let mut transport = CdpHttpTransport::Fetch;
                     if let Some(v) = opts_val.0
                         && v.is_object()
                     {
@@ -505,6 +506,11 @@ fn build_plugin_session_object<'js>(
                             && !p.trim().is_empty()
                         {
                             pre_script = Some(p);
+                        }
+                        if let Ok(tr) = obj.get::<_, String>("transport")
+                            && tr.trim().eq_ignore_ascii_case("xhr")
+                        {
+                            transport = CdpHttpTransport::Xhr;
                         }
                         if let Ok(ms) = obj.get::<_, u64>("timeoutMs") {
                             timeout_ms = ms.clamp(1_000, 120_000);
@@ -552,6 +558,7 @@ fn build_plugin_session_object<'js>(
                             headers,
                             body,
                             body_base64: None,
+                            transport,
                         };
                         let res = block_on_cdp_val(cdp_fetch_in_page(
                             &ws,

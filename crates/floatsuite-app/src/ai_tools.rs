@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static ATOMIC_WRITE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+use base64::Engine as _;
 use floatsuite_plugin::{
     PluginCheckAction, PluginCheckAiMock, PluginCheckBrowserMock, PluginCheckEvent,
     PluginCheckHttpMock, PluginCheckHttpRequest, PluginCheckHttpResponse, PluginCheckOptions,
@@ -125,6 +126,73 @@ pub struct AiToolNotice {
 /// originating AI chat session/tab.
 pub type AiNoticeSink = Arc<dyn Fn(AiToolNotice) + Send + Sync>;
 
+/// Bidirectional command sent from an AI Agent tool to the live workbench (`FloatSuiteApp`).
+#[derive(Debug, Clone)]
+pub enum AiWorkbenchCommand {
+    /// List, inspect, modify, or create a live Repeater tab.
+    RepeaterEdit {
+        action: String,
+        tab_title: Option<String>,
+        scheme: Option<String>,
+        host: Option<String>,
+        port: Option<u16>,
+        raw_request: Option<String>,
+        set_headers: Vec<(String, String)>,
+        remove_headers: Vec<String>,
+        body: Option<String>,
+        send_mode: Option<String>,
+        browser_target_id: Option<String>,
+        auto_content_length: Option<bool>,
+    },
+    /// Prepares a live Repeater tab for sending (validating target, resolving same-origin browser
+    /// tab, and setting `sending = true`), returning the execution descriptor for the background thread.
+    RepeaterPrepareSend {
+        tab_title: Option<String>,
+        send_mode_override: Option<String>,
+    },
+    /// Delivers an AI-initiated Repeater send outcome back into the live Repeater UI & history.
+    RepeaterRecordResult {
+        rep_id: u64,
+        tab_title: String,
+        summary: Option<String>,
+        target_title: Option<String>,
+        result: Result<floatsuite_core::repeater::RepeaterOutcome, String>,
+    },
+    /// Read or mutate `console.browser` state (`pre_request_js`, `pre_request_enabled`, `js_input`,
+    /// active `target_id`, or opening a new browser tab).
+    BrowserConsoleConfigure {
+        action: String,
+        pre_request_js: Option<String>,
+        pre_request_enabled: Option<bool>,
+        js_input: Option<String>,
+        target_id: Option<String>,
+        open_tab_url: Option<String>,
+    },
+    /// Opens a `history.flow` record in a new Repeater tab.
+    HistoryOpenInRepeater { history_id: i64 },
+    /// Inspect, toggle, modify & forward, or drop the front intercepted Proxy item.
+    ProxyInterceptControl {
+        action: String,
+        intercept_enabled: Option<bool>,
+        modified_raw: Option<String>,
+    },
+    /// Configures Fuzzer markers (`§...§`), attack mode, payload list, and transport on a Repeater tab.
+    FuzzerPrepare {
+        tab_title: Option<String>,
+        template: Option<String>,
+        attack_mode: Option<String>,
+        payloads: Option<Vec<String>>,
+        send_mode: Option<String>,
+        grep_pattern: Option<String>,
+        switch_to_fuzz_mode: bool,
+    },
+}
+
+/// Callback invoked by workbench-interactive AI tools to execute an [`AiWorkbenchCommand`] on
+/// `FloatSuiteApp` and receive its structured JSON response.
+pub type AiWorkbenchDispatcher =
+    Arc<dyn Fn(AiWorkbenchCommand) -> Result<serde_json::Value, String> + Send + Sync>;
+
 /// Workspace context snapshot passed into an AI agent turn.
 #[derive(Clone, Default)]
 pub struct AiWorkspaceContext {
@@ -140,6 +208,9 @@ pub struct AiWorkspaceContext {
     pub global_write_approver: Option<AiWriteApprover>,
     /// Optional sink for `notify_user` tool calls emitted by the AI agent.
     pub notice_sink: Option<AiNoticeSink>,
+    /// Optional bidirectional dispatcher to inspect/mutate live workbench state (Repeater,
+    /// `console.browser`, Proxy intercept, Fuzzer).
+    pub workbench_dispatcher: Option<AiWorkbenchDispatcher>,
     /// Whether the active workspace is trusted for AI file write/edit operations (fail-closed `false`).
     pub allow_workspace_writes: bool,
     /// Active AI tool permission mode (`ReadOnly`, `WorkspaceWrite` [default], or `FullAccess`).
@@ -169,6 +240,7 @@ impl fmt::Debug for AiWorkspaceContext {
             .field("plugin_render_errors", &self.plugin_render_errors)
             .field("has_global_write_approver", &self.global_write_approver.is_some())
             .field("has_notice_sink", &self.notice_sink.is_some())
+            .field("has_workbench_dispatcher", &self.workbench_dispatcher.is_some())
             .field("allow_workspace_writes", &self.allow_workspace_writes)
             .field("permission_mode", &self.permission_mode)
             .finish()
@@ -742,6 +814,278 @@ pub fn tool_definitions_json() -> serde_json::Value {
                     "additionalProperties": false
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "repeater_edit",
+                "description": "查看、修改或新建工作台中的实时 Repeater（.http）请求标签页：支持列出所有打开的 Repeater 标签、读取当前报文、修改目标 scheme/host/port、按名增删改请求头（如 Cookie / Authorization / X-Sign）、替换 Body 或整份报文、切换发包通道（native / browser_console / browser_xhr）及绑定浏览器标签页（auto 或 target_id）。改动会立即反映在用户界面。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["list", "get", "update", "create"],
+                            "description": "操作类型：list 列出打开的 Repeater 标签；get 读取请求详情；update 修改当前/指定 Repeater；create 新建 Repeater 标签（省略时：有写入字段默认 update，否则 get）"
+                        },
+                        "tab_title": {
+                            "type": "string",
+                            "description": "可选，目标 Repeater 标签名或子串；留空默认操作当前激活的 Repeater 标签"
+                        },
+                        "scheme": {
+                            "type": "string",
+                            "enum": ["http", "https"],
+                            "description": "可选，修改目标协议"
+                        },
+                        "host": {
+                            "type": "string",
+                            "description": "可选，修改目标主机名或 IP"
+                        },
+                        "port": {
+                            "type": "integer",
+                            "description": "可选，修改目标端口（1–65535）"
+                        },
+                        "raw_request": {
+                            "type": "string",
+                            "description": "可选，替换整份 HTTP 报文（含请求行、请求头与可选空行+请求体）"
+                        },
+                        "set_headers": {
+                            "type": "object",
+                            "description": "可选，按请求头名新增或覆盖（大小写不敏感），例如 {\"Cookie\": \"sid=123\", \"X-Token\": \"abc\"}"
+                        },
+                        "remove_headers": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "可选，按名称删除指定请求头"
+                        },
+                        "body": {
+                            "type": "string",
+                            "description": "可选，替换请求体内容"
+                        },
+                        "send_mode": {
+                            "type": "string",
+                            "enum": ["native", "browser_console", "browser_xhr"],
+                            "description": "可选，切换发包通道：native（Rust 直连）、browser_console（浏览器 Fetch）、browser_xhr（浏览器 XMLHttpRequest，可触发页面 XHR Hook）"
+                        },
+                        "browser_target_id": {
+                            "type": "string",
+                            "description": "可选，浏览器发包绑定的标签页：\"auto\"（自动匹配同源）或具体 CDP target_id"
+                        },
+                        "auto_content_length": {
+                            "type": "boolean",
+                            "description": "可选，是否自动重算 Content-Length"
+                        }
+                    },
+                    "additionalProperties": false
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "repeater_send",
+                "description": "立即发送当前（或指定）Repeater 标签页中的 HTTP 请求（支持直连、浏览器 Fetch、浏览器 XHR），将响应实时回填到工作台 Repeater 界面并返回状态码、响应头与响应体，便于多轮分析与调包。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "tab_title": {
+                            "type": "string",
+                            "description": "可选，指定要发送的 Repeater 标签名；留空默认发送当前激活的 Repeater"
+                        },
+                        "send_mode": {
+                            "type": "string",
+                            "enum": ["native", "browser_console", "browser_xhr"],
+                            "description": "可选，临时覆盖本次发包通道（不传则使用该标签页当前所选通道）"
+                        },
+                        "timeout_ms": {
+                            "type": "integer",
+                            "description": "可选，超时毫秒数（默认 30000，上限 120000）"
+                        }
+                    },
+                    "additionalProperties": false
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "browser_console_configure",
+                "description": "读取或修改 console.browser 控制台状态：可读取/写入并开关前置签名脚本（pre_request_js，同步落盘至 .floatsuite/console.browser）、往控制台底部 REPL 输入框预填 JS 表达式（js_input）、切换当前活动浏览器标签页（target_id）或在已连浏览器中打开新标签页（open_tab_url）。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["get", "set"],
+                            "description": "操作类型：get 读取当前 console.browser 状态；set 应用下方字段修改（省略时：有写入字段默认 set，否则 get）"
+                        },
+                        "pre_request_js": {
+                            "type": "string",
+                            "description": "可选，写入前置签名脚本正文（接收 req={method,url,headers,body}，可改写 headers/url/body 后返回 req）"
+                        },
+                        "pre_request_enabled": {
+                            "type": "boolean",
+                            "description": "可选，启用或关闭前置签名脚本"
+                        },
+                        "js_input": {
+                            "type": "string",
+                            "description": "可选，写入 console.browser 底部输入框的 JS 表达式（方便用户审核或直接回车执行）"
+                        },
+                        "target_id": {
+                            "type": "string",
+                            "description": "可选，切换 console.browser 当前选中的浏览器标签页 ID"
+                        },
+                        "open_tab_url": {
+                            "type": "string",
+                            "description": "可选，在已连接的浏览器中新建并打开指定 URL 的标签页"
+                        }
+                    },
+                    "additionalProperties": false
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "history_search",
+                "description": "查询当前工作区 .floatsuite/history.flow 抓包历史记录，支持按关键词、域名、HTTP 方法、状态码类别过滤，返回精简列表（id / method / url / status / len / mime / duration_ms）。只读操作，所有权限模式下均可用。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "search": {
+                            "type": "string",
+                            "description": "可选，按 URL / 主机 / 路径过滤；配合 search_payload=true 可检索请求/响应体"
+                        },
+                        "search_payload": {
+                            "type": "boolean",
+                            "description": "是否同时在请求与响应报文中搜索关键词（默认 false）"
+                        },
+                        "host": {
+                            "type": "string",
+                            "description": "可选，按 Host 域名过滤"
+                        },
+                        "method": {
+                            "type": "string",
+                            "description": "可选，按 HTTP 方法过滤（如 GET / POST）"
+                        },
+                        "status_class": {
+                            "type": "integer",
+                            "enum": [200, 300, 400, 500],
+                            "description": "可选，按状态码段过滤（200=2xx, 300=3xx, 400=4xx, 500=5xx）"
+                        },
+                        "hide_static": {
+                            "type": "boolean",
+                            "description": "是否隐藏图片/字体/CSS 等静态资源（默认 false）"
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "description": "返回条数上限（默认 20，最大 100）"
+                        },
+                        "offset": {
+                            "type": "integer",
+                            "description": "分页偏移量（默认 0）"
+                        }
+                    },
+                    "additionalProperties": false
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "history_get",
+                "description": "按 ID 读取 .floatsuite/history.flow 中某条抓包记录的完整请求与响应报文；传入 open_in_repeater=true 时可直接将其发送到新的 Repeater 标签页供后续改包重放。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "id": {
+                            "type": "integer",
+                            "description": "history_search 返回的记录 ID"
+                        },
+                        "max_body_chars": {
+                            "type": "integer",
+                            "description": "请求/响应文本截断上限字符数（默认 8192，最大 32768）"
+                        },
+                        "open_in_repeater": {
+                            "type": "boolean",
+                            "description": "是否同时将该记录打开为新的 Repeater 标签页（默认 false）"
+                        }
+                    },
+                    "required": ["id"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "proxy_intercept_control",
+                "description": "查看或控制 stream.proxy 代理拦截队列：status 查看当前拦截开关与队首被拦报文；toggle 开关 Intercept；forward 放行队首报文（可附带 modified_raw 修改后放行）；drop 丢弃队首拦截请求。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["status", "toggle", "forward", "drop"],
+                            "description": "操作类型：status 查看状态与队首拦截包；toggle 切换拦截开关；forward 放行（支持改包）；drop 丢弃"
+                        },
+                        "intercept_enabled": {
+                            "type": "boolean",
+                            "description": "action=toggle 时显式指定开启/关闭（省略则翻转当前状态）"
+                        },
+                        "modified_raw": {
+                            "type": "string",
+                            "description": "action=forward 时可选，修改后的完整 HTTP 报文文本（自动替换队首编辑区后放行）"
+                        }
+                    },
+                    "required": ["action"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "fuzzer_prepare",
+                "description": "为当前（或指定）Repeater 标签页配置 Fuzzer：设置含 §...§ 注入点标记的模板、攻击模式、Payload 字典列表、发包通道（native / browser_fetch / browser_xhr / browser_dom_xss）与结果 Grep 规则，并自动切换到 Fuzz 配置页等待用户审核或开始。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "tab_title": {
+                            "type": "string",
+                            "description": "可选，目标 Repeater 标签名；留空默认操作当前激活的 Repeater"
+                        },
+                        "template": {
+                            "type": "string",
+                            "description": "可选，带 §...§ 注入点标记的完整 HTTP 请求模板"
+                        },
+                        "attack_mode": {
+                            "type": "string",
+                            "enum": ["sniper", "battering_ram", "pitchfork", "cluster_bomb"],
+                            "description": "可选，攻击模式（默认保持当前）"
+                        },
+                        "payloads": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "可选，第一组 Payload 字典条目列表（写入 Simple List）"
+                        },
+                        "send_mode": {
+                            "type": "string",
+                            "enum": ["native", "browser_fetch", "browser_xhr", "browser_dom_xss"],
+                            "description": "可选，切换 Fuzzer 发包模式"
+                        },
+                        "grep_pattern": {
+                            "type": "string",
+                            "description": "可选，命中高亮的响应关键词或正则"
+                        },
+                        "switch_to_fuzz_mode": {
+                            "type": "boolean",
+                            "description": "是否自动将标签页切换到 Fuzz 视图（默认 true）"
+                        }
+                    },
+                    "additionalProperties": false
+                }
+            }
         }
     ]);
     if let (Some(arr), Some(extra)) = (base.as_array_mut(), browser_console_tools.as_array()) {
@@ -863,6 +1207,41 @@ pub fn summarize_tool_call(name: &str, args_json: &str) -> String {
                 .unwrap_or("");
             format!("Browser Console 跳转 {}", url.chars().take(44).collect::<String>())
         }
+        "repeater_edit" => {
+            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("edit");
+            format!("操作 Repeater ({act})")
+        }
+        "repeater_send" => {
+            let tab = args
+                .get("tab_title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("当前标签");
+            format!("发送 Repeater 请求 ({tab})")
+        }
+        "browser_console_configure" => {
+            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("set");
+            format!("配置 console.browser ({act})")
+        }
+        "history_search" => {
+            let q = args
+                .get("search")
+                .or_else(|| args.get("host"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("*");
+            format!("检索 history.flow: {q}")
+        }
+        "history_get" => {
+            let id = args.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+            format!("读取抓包记录 #{id}")
+        }
+        "proxy_intercept_control" => {
+            let act = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("status");
+            format!("Proxy 拦截控制 ({act})")
+        }
+        "fuzzer_prepare" => "配置 Fuzzer 模板与字典".to_owned(),
         other => {
             if let Some(rest) = other.strip_prefix("mcp__")
                 && let Some((server, tool)) = rest.split_once("__")
@@ -885,6 +1264,7 @@ pub fn is_read_only_tool(name: &str) -> bool {
             | "read_file"
             | "search_files"
             | "get_plugin_diagnostics"
+            | "history_search"
     )
 }
 
@@ -994,6 +1374,13 @@ pub fn execute_tool(
         "browser_console_targets" => tool_browser_console_targets(ctx, &args, summary),
         "browser_console_eval" => tool_browser_console_eval(ctx, &args, summary),
         "browser_console_navigate" => tool_browser_console_navigate(ctx, &args, summary),
+        "repeater_edit" => tool_repeater_edit(ctx, &args, summary),
+        "repeater_send" => tool_repeater_send(ctx, &args, summary),
+        "browser_console_configure" => tool_browser_console_configure(ctx, &args, summary),
+        "history_search" => tool_history_search(ctx, &args, summary),
+        "history_get" => tool_history_get(ctx, &args, summary),
+        "proxy_intercept_control" => tool_proxy_intercept_control(ctx, &args, summary),
+        "fuzzer_prepare" => tool_fuzzer_prepare(ctx, &args, summary),
         other => AiToolOutcome {
             ok: false,
             summary,
@@ -4224,6 +4611,970 @@ fn tool_browser_console_navigate(
     }
 }
 
+/// Applies header additions/overrides, header removals, and optional body replacement to a raw
+/// HTTP/1.1 request string while preserving the request line and remaining headers.
+pub fn patch_http_request_text(
+    raw: &str,
+    set_headers: &[(String, String)],
+    remove_headers: &[String],
+    body_override: Option<&str>,
+) -> String {
+    let normalized = raw.replace("\r\n", "\n");
+    let (head_part, existing_body) = match normalized.split_once("\n\n") {
+        Some((h, b)) => (h, Some(b)),
+        None => (normalized.as_str(), None),
+    };
+    let mut lines = head_part.lines();
+    let req_line = lines.next().unwrap_or("GET / HTTP/1.1").to_owned();
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.push((k.trim().to_owned(), v.trim().to_owned()));
+        }
+    }
+    if !remove_headers.is_empty() {
+        headers.retain(|(k, _)| {
+            !remove_headers
+                .iter()
+                .any(|rm| rm.trim().eq_ignore_ascii_case(k))
+        });
+    }
+    for (k, v) in set_headers {
+        let key = k.trim();
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(slot) = headers
+            .iter_mut()
+            .find(|(ek, _)| ek.eq_ignore_ascii_case(key))
+        {
+            slot.1 = v.clone();
+        } else {
+            headers.push((key.to_owned(), v.clone()));
+        }
+    }
+    let mut out = String::with_capacity(normalized.len() + 64);
+    out.push_str(&req_line);
+    for (k, v) in headers {
+        out.push('\n');
+        out.push_str(&k);
+        out.push_str(": ");
+        out.push_str(&v);
+    }
+    let final_body = body_override.or(existing_body);
+    if let Some(b) = final_body
+        && (!b.is_empty() || body_override.is_some())
+    {
+        out.push_str("\n\n");
+        out.push_str(b);
+    }
+    out
+}
+
+fn require_write_permission(
+    ctx: &AiWorkspaceContext,
+    tool_name: &str,
+    summary: &str,
+) -> Option<AiToolOutcome> {
+    let mode = ctx.effective_permission_mode();
+    if mode == AiPermissionMode::ReadOnly {
+        let msg = format!(
+            "当前为「只读模式」，已拦截 {tool_name} 写/发包操作。请在 AI 输入框底部将权限切为「工作区可读写」或「完全访问」后重试。"
+        );
+        return Some(AiToolOutcome {
+            ok: false,
+            summary: summary.to_owned(),
+            output_preview: "只读模式下已拦截写操作".to_owned(),
+            tool_result: format!("Error: {msg}"),
+            mutated_path: None,
+        });
+    }
+    if mode == AiPermissionMode::WorkspaceWrite && !ctx.allow_workspace_writes {
+        let msg = format!(
+            "当前工作区尚未获得信任，无法执行 {tool_name} 写/发包操作。请先信任当前工作区。"
+        );
+        return Some(AiToolOutcome {
+            ok: false,
+            summary: summary.to_owned(),
+            output_preview: "工作区未信任".to_owned(),
+            tool_result: format!("Error: {msg}"),
+            mutated_path: None,
+        });
+    }
+    None
+}
+
+fn dispatch_workbench(
+    ctx: &AiWorkspaceContext,
+    cmd: AiWorkbenchCommand,
+    summary: String,
+    ok_preview: &str,
+) -> AiToolOutcome {
+    let Some(dispatcher) = ctx.workbench_dispatcher.as_ref() else {
+        let err = "当前会话未挂载工作台实时通道（workbench_dispatcher 不可用）".to_owned();
+        return AiToolOutcome {
+            ok: false,
+            summary,
+            output_preview: err.clone(),
+            tool_result: format!("Error: {err}"),
+            mutated_path: None,
+        };
+    };
+    match dispatcher(cmd) {
+        Ok(val) => AiToolOutcome {
+            ok: true,
+            summary,
+            output_preview: ok_preview.to_owned(),
+            tool_result: val.to_string(),
+            mutated_path: None,
+        },
+        Err(err) => AiToolOutcome {
+            ok: false,
+            summary,
+            output_preview: err.chars().take(72).collect(),
+            tool_result: format!("Error: {err}"),
+            mutated_path: None,
+        },
+    }
+}
+
+fn tool_repeater_edit(
+    ctx: &AiWorkspaceContext,
+    args: &serde_json::Value,
+    summary: String,
+) -> AiToolOutcome {
+    let tab_title = args
+        .get("tab_title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let scheme = args
+        .get("scheme")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s == "http" || s == "https");
+    let host = args
+        .get("host")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let port = args
+        .get("port")
+        .and_then(|v| v.as_u64())
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|&p| p > 0);
+    let raw_request = args
+        .get("raw_request")
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+    let mut set_headers: Vec<(String, String)> = Vec::new();
+    if let Some(obj) = args.get("set_headers").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            let val = v
+                .as_str()
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| v.to_string());
+            set_headers.push((k.clone(), val));
+        }
+    }
+    let remove_headers: Vec<String> = args
+        .get("remove_headers")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let body = args
+        .get("body")
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+    let send_mode = args
+        .get("send_mode")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let browser_target_id = args
+        .get("browser_target_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let auto_content_length = args.get("auto_content_length").and_then(|v| v.as_bool());
+
+    let has_mutating = scheme.is_some()
+        || host.is_some()
+        || port.is_some()
+        || raw_request.is_some()
+        || !set_headers.is_empty()
+        || !remove_headers.is_empty()
+        || body.is_some()
+        || send_mode.is_some()
+        || browser_target_id.is_some()
+        || auto_content_length.is_some();
+
+    let action = args
+        .get("action")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| {
+            if has_mutating {
+                "update".to_owned()
+            } else {
+                "get".to_owned()
+            }
+        });
+
+    if matches!(action.as_str(), "update" | "create")
+        && let Some(denied) = require_write_permission(ctx, "repeater_edit", &summary)
+    {
+        return denied;
+    }
+
+    let preview = match action.as_str() {
+        "list" => "已列出打开的 Repeater 标签",
+        "get" => "已读取 Repeater 请求报文",
+        "create" => "已新建并填充 Repeater 标签页",
+        _ => "已实时更新 Repeater 请求报文",
+    };
+
+    dispatch_workbench(
+        ctx,
+        AiWorkbenchCommand::RepeaterEdit {
+            action,
+            tab_title,
+            scheme,
+            host,
+            port,
+            raw_request,
+            set_headers,
+            remove_headers,
+            body,
+            send_mode,
+            browser_target_id,
+            auto_content_length,
+        },
+        summary,
+        preview,
+    )
+}
+
+fn tool_repeater_send(
+    ctx: &AiWorkspaceContext,
+    args: &serde_json::Value,
+    summary: String,
+) -> AiToolOutcome {
+    if let Some(denied) = require_write_permission(ctx, "repeater_send", &summary) {
+        return denied;
+    }
+    let Some(dispatcher) = ctx.workbench_dispatcher.as_ref() else {
+        let err = "当前会话未挂载工作台实时通道（workbench_dispatcher 不可用）".to_owned();
+        return AiToolOutcome {
+            ok: false,
+            summary,
+            output_preview: err.clone(),
+            tool_result: format!("Error: {err}"),
+            mutated_path: None,
+        };
+    };
+
+    let tab_title = args
+        .get("tab_title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let send_mode_override = args
+        .get("send_mode")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let timeout_ms = args
+        .get("timeout_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(30_000)
+        .clamp(1_000, 120_000);
+
+    let prepared = match dispatcher(AiWorkbenchCommand::RepeaterPrepareSend {
+        tab_title,
+        send_mode_override,
+    }) {
+        Ok(v) => v,
+        Err(err) => {
+            return AiToolOutcome {
+                ok: false,
+                summary,
+                output_preview: err.chars().take(72).collect(),
+                tool_result: format!("Error: {err}"),
+                mutated_path: None,
+            };
+        }
+    };
+
+    let rep_id = prepared.get("rep_id").and_then(|v| v.as_u64()).unwrap_or(0);
+    let resolved_title = prepared
+        .get("tab_title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("request.http")
+        .to_owned();
+    let send_mode = prepared
+        .get("send_mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("native")
+        .to_owned();
+    let target = floatsuite_core::http_wire::TargetEndpoint {
+        scheme: prepared
+            .pointer("/target/scheme")
+            .and_then(|v| v.as_str())
+            .unwrap_or("https")
+            .to_owned(),
+        host: prepared
+            .pointer("/target/host")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned(),
+        port: prepared
+            .pointer("/target/port")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(443) as u16,
+    };
+    let method = prepared
+        .get("method")
+        .and_then(|v| v.as_str())
+        .unwrap_or("GET")
+        .to_owned();
+    let raw_wire_b64 = prepared
+        .get("raw_wire_b64")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let raw_wire = match base64::engine::general_purpose::STANDARD.decode(raw_wire_b64) {
+        Ok(b) => b,
+        Err(err) => {
+            let msg = format!("解码待发报文失败: {err}");
+            let _ = dispatcher(AiWorkbenchCommand::RepeaterRecordResult {
+                rep_id,
+                tab_title: resolved_title,
+                summary: None,
+                target_title: None,
+                result: Err(msg.clone()),
+            });
+            return AiToolOutcome {
+                ok: false,
+                summary,
+                output_preview: msg.clone(),
+                tool_result: format!("Error: {msg}"),
+                mutated_path: None,
+            };
+        }
+    };
+
+    let timeout = std::time::Duration::from_millis(timeout_ms);
+    let mut mirror_summary: Option<String> = None;
+    let mut mirror_target_title: Option<String> = None;
+
+    let outcome_res: Result<floatsuite_core::repeater::RepeaterOutcome, String> =
+        if send_mode == "browser_console" || send_mode == "browser_xhr" {
+            let ws_url = prepared
+                .get("ws_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let target_title = prepared
+                .get("target_title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let pre_script = prepared
+                .get("pre_script")
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned);
+            let transport = if send_mode == "browser_xhr" {
+                floatsuite_core::browser_cdp::CdpHttpTransport::Xhr
+            } else {
+                floatsuite_core::browser_cdp::CdpHttpTransport::Fetch
+            };
+            match crate::backend::build_cdp_fetch_request_from_wire(&target, &raw_wire) {
+                Ok(mut req) => {
+                    req.transport = transport;
+                    let fn_name = match transport {
+                        floatsuite_core::browser_cdp::CdpHttpTransport::Xhr => "xhr",
+                        floatsuite_core::browser_cdp::CdpHttpTransport::Fetch => "fetch",
+                    };
+                    mirror_summary = Some(format!("{fn_name}({} {})", req.method, req.url));
+                    mirror_target_title = Some(target_title);
+                    match block_on_cdp_tool(async {
+                        Ok(floatsuite_core::browser_cdp::cdp_fetch_in_page(
+                            &ws_url,
+                            &req,
+                            pre_script.as_deref(),
+                            timeout,
+                        )
+                        .await)
+                    }) {
+                        Ok(res) if res.ok => Ok(crate::backend::cdp_fetch_result_to_repeater_outcome(
+                            res, transport,
+                        )),
+                        Ok(res) => Err(res
+                            .error
+                            .unwrap_or_else(|| "Browser Console 发包失败".to_owned())),
+                        Err(err) => Err(err),
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        } else {
+            let strict_tls = prepared
+                .get("strict_tls")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let upstream_rules: Option<floatsuite_core::proxy_rules::ProxyRuntimeRules> = prepared
+                .get("upstream_rules")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            block_on_cdp_tool(async {
+                let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+                floatsuite_core::repeater::send_raw_request(
+                    &target,
+                    &raw_wire,
+                    &method,
+                    floatsuite_core::repeater::SendOptions {
+                        timeout,
+                        strict_tls,
+                        upstream_rules,
+                    },
+                    cancel_rx,
+                )
+                .await
+                .map_err(|err| err.to_string())
+            })
+        };
+
+    // Push result back to live Repeater UI + history regardless of Ok/Err.
+    let _ = dispatcher(AiWorkbenchCommand::RepeaterRecordResult {
+        rep_id,
+        tab_title: resolved_title.clone(),
+        summary: mirror_summary,
+        target_title: mirror_target_title,
+        result: outcome_res.clone(),
+    });
+
+    match outcome_res {
+        Ok(outcome) => {
+            let resp = outcome.response;
+            let head_str = String::from_utf8_lossy(&resp.raw_head).into_owned();
+            let decoded_bytes = floatsuite_core::http_wire::decompress_body_prefix(
+                &resp.body,
+                resp.content_encoding.as_deref(),
+                1024 * 1024,
+            )
+            .unwrap_or_else(|| resp.body.clone());
+            let body_full = String::from_utf8_lossy(&decoded_bytes);
+            let max_chars = 16_384;
+            let truncated = body_full.chars().count() > max_chars;
+            let body_text: String = if truncated {
+                body_full.chars().take(max_chars).collect()
+            } else {
+                body_full.into_owned()
+            };
+            AiToolOutcome {
+                ok: true,
+                summary,
+                output_preview: format!(
+                    "HTTP {} {} ({} ms, {} B)",
+                    resp.status_code,
+                    resp.reason,
+                    outcome.duration_ms,
+                    resp.body.len()
+                ),
+                tool_result: serde_json::json!({
+                    "ok": true,
+                    "rep_id": rep_id,
+                    "tab_title": resolved_title,
+                    "send_mode": send_mode,
+                    "status": resp.status_code,
+                    "reason": resp.reason,
+                    "duration_ms": outcome.duration_ms,
+                    "content_type": resp.content_type,
+                    "body_bytes": resp.body.len(),
+                    "response_head": head_str,
+                    "body": body_text,
+                    "body_truncated": truncated,
+                })
+                .to_string(),
+                mutated_path: None,
+            }
+        }
+        Err(err) => AiToolOutcome {
+            ok: false,
+            summary,
+            output_preview: err.chars().take(72).collect(),
+            tool_result: format!("Error: {err}"),
+            mutated_path: None,
+        },
+    }
+}
+
+fn tool_browser_console_configure(
+    ctx: &AiWorkspaceContext,
+    args: &serde_json::Value,
+    summary: String,
+) -> AiToolOutcome {
+    let pre_request_js = args
+        .get("pre_request_js")
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+    let pre_request_enabled = args.get("pre_request_enabled").and_then(|v| v.as_bool());
+    let js_input = args
+        .get("js_input")
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+    let target_id = args
+        .get("target_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let open_tab_url = args
+        .get("open_tab_url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let has_mutating = pre_request_js.is_some()
+        || pre_request_enabled.is_some()
+        || js_input.is_some()
+        || target_id.is_some()
+        || open_tab_url.is_some();
+
+    let action = args
+        .get("action")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| {
+            if has_mutating {
+                "set".to_owned()
+            } else {
+                "get".to_owned()
+            }
+        });
+
+    if action == "set"
+        && let Some(denied) = require_write_permission(ctx, "browser_console_configure", &summary)
+    {
+        return denied;
+    }
+
+    dispatch_workbench(
+        ctx,
+        AiWorkbenchCommand::BrowserConsoleConfigure {
+            action: action.clone(),
+            pre_request_js,
+            pre_request_enabled,
+            js_input,
+            target_id,
+            open_tab_url,
+        },
+        summary,
+        if action == "get" {
+            "已读取 console.browser 配置"
+        } else {
+            "已更新 console.browser 配置"
+        },
+    )
+}
+
+fn tool_history_search(
+    ctx: &AiWorkspaceContext,
+    args: &serde_json::Value,
+    summary: String,
+) -> AiToolOutcome {
+    let db_path = ctx.workspace_root.join(".floatsuite/history.flow");
+    if !db_path.is_file() {
+        return AiToolOutcome {
+            ok: true,
+            summary,
+            output_preview: "暂无抓包历史记录".to_owned(),
+            tool_result: serde_json::json!({
+                "ok": true,
+                "total": 0,
+                "items": [],
+            })
+            .to_string(),
+            mutated_path: None,
+        };
+    }
+    let store = match floatsuite_core::storage::HistoryStore::open(&db_path) {
+        Ok(s) => s,
+        Err(err) => {
+            let msg = format!("打开 history.flow 失败: {err}");
+            return AiToolOutcome {
+                ok: false,
+                summary,
+                output_preview: msg.clone(),
+                tool_result: format!("Error: {msg}"),
+                mutated_path: None,
+            };
+        }
+    };
+
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(20)
+        .clamp(1, 100) as usize;
+    let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let filter = floatsuite_core::storage::HistoryFilter {
+        search: args
+            .get("search")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_owned(),
+        search_payload: args
+            .get("search_payload")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        method: args
+            .get("method")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty()),
+        host: args
+            .get("host")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        status_class: args
+            .get("status_class")
+            .and_then(|v| v.as_u64())
+            .map(|c| c as u16)
+            .filter(|c| matches!(c, 200 | 300 | 400 | 500)),
+        hide_static: args
+            .get("hide_static")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        limit: Some(limit),
+        offset: Some(offset),
+    };
+
+    let total = store.count_filtered(&filter, None).unwrap_or(0);
+    match store.query_summaries_page(&filter, limit, offset, None) {
+        Ok(rows) => {
+            let items: Vec<serde_json::Value> = rows
+                .into_iter()
+                .map(|r| {
+                    let default_port = (r.scheme == "http" && r.port == 80)
+                        || (r.scheme == "https" && r.port == 443);
+                    let authority = if default_port {
+                        r.host.clone()
+                    } else {
+                        format!("{}:{}", r.host, r.port)
+                    };
+                    let url = if r.query.is_empty() {
+                        format!("{}://{authority}{}", r.scheme, r.path)
+                    } else {
+                        format!("{}://{authority}{}?{}", r.scheme, r.path, r.query)
+                    };
+                    serde_json::json!({
+                        "id": r.id,
+                        "method": r.method,
+                        "url": url,
+                        "status": r.status_code,
+                        "response_len": r.response_len,
+                        "mime": r.mime_type,
+                        "duration_ms": r.duration_ms,
+                        "tags": r.tags,
+                    })
+                })
+                .collect();
+            let count = items.len();
+            AiToolOutcome {
+                ok: true,
+                summary,
+                output_preview: format!("命中 {count} / {total} 条抓包记录"),
+                tool_result: serde_json::json!({
+                    "ok": true,
+                    "total": total,
+                    "count": count,
+                    "offset": offset,
+                    "items": items,
+                })
+                .to_string(),
+                mutated_path: None,
+            }
+        }
+        Err(err) => {
+            let msg = format!("查询 history.flow 失败: {err}");
+            AiToolOutcome {
+                ok: false,
+                summary,
+                output_preview: msg.clone(),
+                tool_result: format!("Error: {msg}"),
+                mutated_path: None,
+            }
+        }
+    }
+}
+
+fn tool_history_get(
+    ctx: &AiWorkspaceContext,
+    args: &serde_json::Value,
+    summary: String,
+) -> AiToolOutcome {
+    let Some(id) = args.get("id").and_then(|v| v.as_i64()) else {
+        return AiToolOutcome {
+            ok: false,
+            summary,
+            output_preview: "缺少参数 id".to_owned(),
+            tool_result: "Error: missing required integer parameter 'id'".to_owned(),
+            mutated_path: None,
+        };
+    };
+    let max_body_chars = args
+        .get("max_body_chars")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(8_192)
+        .clamp(256, 32_768) as usize;
+    let open_in_repeater = args
+        .get("open_in_repeater")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if open_in_repeater
+        && let Some(denied) = require_write_permission(ctx, "history_get(open_in_repeater)", &summary)
+    {
+        return denied;
+    }
+
+    let db_path = ctx.workspace_root.join(".floatsuite/history.flow");
+    let store = match floatsuite_core::storage::HistoryStore::open(&db_path) {
+        Ok(s) => s,
+        Err(err) => {
+            let msg = format!("打开 history.flow 失败: {err}");
+            return AiToolOutcome {
+                ok: false,
+                summary,
+                output_preview: msg.clone(),
+                tool_result: format!("Error: {msg}"),
+                mutated_path: None,
+            };
+        }
+    };
+    let detail = match store.get_detail(id) {
+        Ok(Some(d)) => d,
+        Ok(None) => {
+            let msg = format!("未找到 history.flow 记录 #{id}");
+            return AiToolOutcome {
+                ok: false,
+                summary,
+                output_preview: msg.clone(),
+                tool_result: format!("Error: {msg}"),
+                mutated_path: None,
+            };
+        }
+        Err(err) => {
+            let msg = format!("读取 history.flow #{id} 失败: {err}");
+            return AiToolOutcome {
+                ok: false,
+                summary,
+                output_preview: msg.clone(),
+                tool_result: format!("Error: {msg}"),
+                mutated_path: None,
+            };
+        }
+    };
+
+    let format_raw_packet = |raw: &[u8], content_enc: Option<&str>| -> (String, bool) {
+        if let Some((head, body)) = floatsuite_core::http_wire::split_head_and_body(raw) {
+            let head_str = String::from_utf8_lossy(head).replace("\r\n", "\n");
+            let decoded =
+                floatsuite_core::http_wire::decompress_body_prefix(body, content_enc, 1024 * 1024)
+                    .unwrap_or_else(|| body.to_vec());
+            let body_str = String::from_utf8_lossy(&decoded);
+            let truncated = body_str.chars().count() > max_body_chars;
+            let body_clipped: String = if truncated {
+                body_str.chars().take(max_body_chars).collect()
+            } else {
+                body_str.into_owned()
+            };
+            if body_clipped.is_empty() {
+                (head_str, false)
+            } else {
+                (format!("{head_str}\n\n{body_clipped}"), truncated)
+            }
+        } else {
+            let s = String::from_utf8_lossy(raw);
+            let truncated = s.chars().count() > max_body_chars;
+            let clipped: String = if truncated {
+                s.chars().take(max_body_chars).collect()
+            } else {
+                s.into_owned()
+            };
+            (clipped, truncated)
+        }
+    };
+
+    let (req_text, req_trunc) = format_raw_packet(&detail.request_raw, None);
+    let (resp_text, resp_trunc) = format_raw_packet(
+        &detail.response_raw,
+        detail.response_content_encoding.as_deref(),
+    );
+
+    let mut repeater_info = serde_json::Value::Null;
+    if open_in_repeater
+        && let Some(dispatcher) = ctx.workbench_dispatcher.as_ref()
+    {
+        match dispatcher(AiWorkbenchCommand::HistoryOpenInRepeater { history_id: id }) {
+            Ok(v) => repeater_info = v,
+            Err(err) => {
+                repeater_info = serde_json::json!({ "ok": false, "error": err });
+            }
+        }
+    }
+
+    let s = &detail.summary;
+    AiToolOutcome {
+        ok: true,
+        summary,
+        output_preview: format!(
+            "#{} {} {} -> {}",
+            s.id, s.method, s.path, s.status_code
+        ),
+        tool_result: serde_json::json!({
+            "ok": true,
+            "id": s.id,
+            "scheme": s.scheme,
+            "host": s.host,
+            "port": s.port,
+            "method": s.method,
+            "path": s.path,
+            "query": s.query,
+            "status": s.status_code,
+            "mime": s.mime_type,
+            "duration_ms": s.duration_ms,
+            "tags": s.tags,
+            "request": req_text,
+            "request_truncated": req_trunc,
+            "response": resp_text,
+            "response_truncated": resp_trunc,
+            "opened_in_repeater": repeater_info,
+        })
+        .to_string(),
+        mutated_path: None,
+    }
+}
+
+fn tool_proxy_intercept_control(
+    ctx: &AiWorkspaceContext,
+    args: &serde_json::Value,
+    summary: String,
+) -> AiToolOutcome {
+    let action = args
+        .get("action")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "status".to_owned());
+    let intercept_enabled = args.get("intercept_enabled").and_then(|v| v.as_bool());
+    let modified_raw = args
+        .get("modified_raw")
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+
+    if action != "status"
+        && let Some(denied) = require_write_permission(ctx, "proxy_intercept_control", &summary)
+    {
+        return denied;
+    }
+
+    let preview = match action.as_str() {
+        "status" => "已读取 Proxy 拦截队列状态",
+        "toggle" => "已切换 Proxy 拦截开关",
+        "forward" => "已放行队首拦截报文",
+        "drop" => "已丢弃队首拦截报文",
+        _ => "已执行 Proxy 拦截控制",
+    };
+
+    dispatch_workbench(
+        ctx,
+        AiWorkbenchCommand::ProxyInterceptControl {
+            action,
+            intercept_enabled,
+            modified_raw,
+        },
+        summary,
+        preview,
+    )
+}
+
+fn tool_fuzzer_prepare(
+    ctx: &AiWorkspaceContext,
+    args: &serde_json::Value,
+    summary: String,
+) -> AiToolOutcome {
+    if let Some(denied) = require_write_permission(ctx, "fuzzer_prepare", &summary) {
+        return denied;
+    }
+    let tab_title = args
+        .get("tab_title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let template = args
+        .get("template")
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+    let attack_mode = args
+        .get("attack_mode")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let payloads = args
+        .get("payloads")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| v.to_string())
+                })
+                .collect::<Vec<String>>()
+        });
+    let send_mode = args
+        .get("send_mode")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let grep_pattern = args
+        .get("grep_pattern")
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+    let switch_to_fuzz_mode = args
+        .get("switch_to_fuzz_mode")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    dispatch_workbench(
+        ctx,
+        AiWorkbenchCommand::FuzzerPrepare {
+            tab_title,
+            template,
+            attack_mode,
+            payloads,
+            send_mode,
+            grep_pattern,
+            switch_to_fuzz_mode,
+        },
+        summary,
+        "已配置 Fuzzer 模板与字典",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4249,6 +5600,7 @@ mod tests {
             permission_mode: AiPermissionMode::WorkspaceWrite,
             live_permission_mode: None,
             notice_sink: None,
+            workbench_dispatcher: None,
         };
 
         // 1) list_files & read_file & search_files & get_active_context
@@ -4364,6 +5716,7 @@ export function render() {
             permission_mode: AiPermissionMode::WorkspaceWrite,
             live_permission_mode: None,
             notice_sink: None,
+            workbench_dispatcher: None,
         };
 
         // 0) Legacy single-file .plugin is explicitly rejected
@@ -4429,6 +5782,7 @@ export function render() {
             permission_mode: AiPermissionMode::WorkspaceWrite,
             live_permission_mode: None,
             notice_sink: None,
+            workbench_dispatcher: None,
         };
 
         let doc = execute_tool(
@@ -4477,6 +5831,7 @@ export function render() {
             permission_mode: AiPermissionMode::WorkspaceWrite,
             live_permission_mode: None,
             notice_sink: None,
+            workbench_dispatcher: None,
         };
 
         // 0) Default (no approver) MUST deny writes to `~/.floatsuite/plugins/`!
@@ -4701,6 +6056,7 @@ export function render() {
             permission_mode: AiPermissionMode::WorkspaceWrite,
             live_permission_mode: None,
             notice_sink: None,
+            workbench_dispatcher: None,
         };
         let denied_mkdir = execute_tool(
             &ctx_home_denied,
@@ -4739,6 +6095,7 @@ export function render() {
             permission_mode: AiPermissionMode::WorkspaceWrite,
             live_permission_mode: None,
             notice_sink: None,
+            workbench_dispatcher: None,
         };
         assert!(
             !execute_tool(
@@ -4802,6 +6159,7 @@ export function render() {
             permission_mode: AiPermissionMode::WorkspaceWrite,
             live_permission_mode: None,
             notice_sink: None,
+            workbench_dispatcher: None,
         };
         let raced = execute_tool(
             &ctx_race,
@@ -4831,6 +6189,7 @@ export function render() {
             permission_mode: AiPermissionMode::WorkspaceWrite,
             live_permission_mode: None,
             notice_sink: None,
+            workbench_dispatcher: None,
         };
         assert!(execute_tool(&ctx_untrusted, "read_file", r#"{"path": "note.txt"}"#).ok);
         assert!(
@@ -4885,6 +6244,7 @@ export function render(ctx) {
             permission_mode: AiPermissionMode::WorkspaceWrite,
             live_permission_mode: None,
             notice_sink: None,
+            workbench_dispatcher: None,
         };
 
         // 1) Without test_task: unreached_hooks includes onTask & onEvent and preview warns!
@@ -4954,6 +6314,7 @@ export function render(ctx) {
             permission_mode: AiPermissionMode::WorkspaceWrite,
             live_permission_mode: None,
             notice_sink: None,
+            workbench_dispatcher: None,
         };
 
         let listed = execute_tool(&ctx, "list_files", r#"{"path": "~/.floatsuite/docs"}"#);
@@ -5158,6 +6519,7 @@ export function render(ctx) {
             permission_mode: AiPermissionMode::WorkspaceWrite,
             live_permission_mode: None,
             notice_sink: None,
+            workbench_dispatcher: None,
         };
 
         let ext_arg = serde_json::json!({ "path": ext_file.to_string_lossy() }).to_string();
@@ -5355,5 +6717,92 @@ export function render(ctx) {
         assert_eq!(items[0].title.as_deref(), Some("扫描进展"));
         assert_eq!(items[0].message, "发现 2 个高危端点");
         assert_eq!(items[0].tone, "warning");
+    }
+
+    #[test]
+    fn patch_http_request_and_workbench_ai_tools_enforce_permissions_and_query_history() {
+        let patched = patch_http_request_text(
+            "POST /api/login HTTP/1.1\r\nHost: target.test\r\nCookie: old=1\r\nX-Drop: yes\r\n\r\n{\"a\":1}",
+            &[
+                ("cookie".to_owned(), "sid=fresh".to_owned()),
+                ("X-Sign".to_owned(), "sig123".to_owned()),
+            ],
+            &["x-drop".to_owned()],
+            Some("{\"a\":2}"),
+        );
+        assert!(patched.contains("Cookie: sid=fresh"));
+        assert!(patched.contains("X-Sign: sig123"));
+        assert!(!patched.contains("X-Drop"));
+        assert!(patched.ends_with("\n\n{\"a\":2}"));
+
+        // Seed a real SQLite `.floatsuite/history.flow` and verify `history_search` + `history_get`.
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join(".floatsuite")).expect("mkdir .floatsuite");
+        let store =
+            floatsuite_core::storage::HistoryStore::open(&dir.path().join(".floatsuite/history.flow"))
+                .expect("open history store");
+        let rec_id = store
+            .insert(floatsuite_core::storage::NewHistoryEntry {
+                timestamp_ms: 1_700_000_000_000,
+                scheme: "https".to_owned(),
+                host: "api.demo.test".to_owned(),
+                port: 443,
+                method: "POST".to_owned(),
+                path: "/v1/orders".to_owned(),
+                query: "page=1".to_owned(),
+                status_code: 200,
+                mime_type: "application/json".to_owned(),
+                duration_ms: 42,
+                tls: true,
+                edited: false,
+                truncated: false,
+                tags: vec!["auth".to_owned()],
+                note: String::new(),
+                request_raw: b"POST /v1/orders?page=1 HTTP/1.1\r\nHost: api.demo.test\r\n\r\n{\"item\":9}".to_vec(),
+                response_raw: b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}".to_vec(),
+                response_content_encoding: None,
+            })
+            .expect("insert history entry")
+            .id;
+        drop(store);
+
+        let ro_ctx = AiWorkspaceContext {
+            workspace_root: dir.path().to_path_buf(),
+            permission_mode: AiPermissionMode::ReadOnly,
+            allow_workspace_writes: true,
+            ..Default::default()
+        };
+        let search_out = execute_tool(&ro_ctx, "history_search", r#"{"host": "api.demo.test"}"#);
+        assert!(search_out.ok, "history_search must work in ReadOnly: {search_out:?}");
+        assert!(search_out.tool_result.contains("/v1/orders?page=1"));
+
+        let get_out = execute_tool(&ro_ctx, "history_get", &format!(r#"{{"id": {rec_id}}}"#));
+        assert!(get_out.ok, "history_get must work in ReadOnly: {get_out:?}");
+        assert!(get_out.tool_result.contains("\\\"ok\\\":true"));
+
+        // ReadOnly mode blocks mutating workbench tools cleanly.
+        let denied_rep = execute_tool(
+            &ro_ctx,
+            "repeater_edit",
+            r#"{"action": "update", "body": "hacked"}"#,
+        );
+        assert!(!denied_rep.ok);
+        assert!(denied_rep.tool_result.contains("只读模式"));
+
+        let denied_send = execute_tool(&ro_ctx, "repeater_send", r#"{}"#);
+        assert!(!denied_send.ok);
+        assert!(denied_send.tool_result.contains("只读模式"));
+
+        let denied_cfg = execute_tool(
+            &ro_ctx,
+            "browser_console_configure",
+            r#"{"pre_request_enabled": true}"#,
+        );
+        assert!(!denied_cfg.ok);
+        assert!(denied_cfg.tool_result.contains("只读模式"));
+
+        let denied_fuzz = execute_tool(&ro_ctx, "fuzzer_prepare", r#"{"payloads": ["1","2"]}"#);
+        assert!(!denied_fuzz.ok);
+        assert!(denied_fuzz.tool_result.contains("只读模式"));
     }
 }

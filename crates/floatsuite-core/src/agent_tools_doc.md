@@ -2,7 +2,7 @@
 
 # FloatSuite AI 助手工具与插件开发闭环指南
 
-## 1. 工作区内置工具（14 个）
+## 1. 工作区内置工具（21 个）
 
 所有工具均受工作区沙箱保护，严禁逃逸工作区或覆写 `history.flow` / `stream.proxy` / `console.browser` / `chat/` / `config/`：
 
@@ -20,6 +20,13 @@
 12. **`browser_console_targets(cdp_url?)`**：列出 `console.browser` 当前所连真实浏览器（可见 Chrome/Edge 或无头 Moli）中已打开的全部页面标签页（`id` / `title` / `url` / `isActive`）。
 13. **`browser_console_eval(code, target_id?, cdp_url?, await_promise?, timeout_ms?)`**：像 Chrome DevTools Console 一样在真实页面上下文中执行任意 JavaScript（支持顶层 `await`、调用页面签名函数、读取运行时状态或发送复用登录态的 `fetch`），结果实时同步到 `console.browser`。
 14. **`browser_console_navigate(url, target_id?, new_tab?, cdp_url?, timeout_ms?)`**：控制已连接的浏览器标签页导航到目标 URL（或 `new_tab: true` 新建标签页），结果实时同步到 `console.browser`。
+15. **`repeater_edit(action?, tab_title?, scheme?, host?, port?, raw_request?, set_headers?, remove_headers?, body?, send_mode?, browser_target_id?, auto_content_length?)`**：实时列出、读取、修改或新建工作台中的 Repeater（`.http`）请求标签页；支持增删改请求头（如 `Cookie` / `Authorization` / `X-Sign`）、改 Body/目标、切换 `native` / `browser_console`（Fetch） / `browser_xhr`（XMLHttpRequest）通道及绑定浏览器标签页，改动立即在 UI 生效。
+16. **`repeater_send(tab_title?, send_mode?, timeout_ms?)`**：发送当前或指定 Repeater 标签页中的 HTTP 请求（支持直连、浏览器 Fetch 与浏览器 XHR），同步把响应回填到 Repeater 界面与历史并返回状态码、响应头与响应体。
+17. **`browser_console_configure(action?, pre_request_js?, pre_request_enabled?, js_input?, target_id?, open_tab_url?)`**：读取或更新 `console.browser` 状态：编写/开关 `pre_request_js` 前置签名脚本（同步落盘 `.floatsuite/console.browser`）、往底部 REPL 输入框预填 JS、切换活动浏览器标签页或在浏览器中新建标签页。
+18. **`history_search(search?, search_payload?, host?, method?, status_class?, hide_static?, limit?, offset?)`**：只读检索工作区 `.floatsuite/history.flow` 抓包历史（所有权限模式下可用）。
+19. **`history_get(id, max_body_chars?, open_in_repeater?)`**：读取某条抓包记录的完整请求与响应报文；传 `open_in_repeater: true` 可一键在工作台打开为新的 Repeater 标签页。
+20. **`proxy_intercept_control(action, intercept_enabled?, modified_raw?)`**：查看 `stream.proxy` 拦截队列状态与队首报文、开关 Intercept、带可选改包放行（`forward`）或丢弃（`drop`）。
+21. **`fuzzer_prepare(tab_title?, template?, attack_mode?, payloads?, send_mode?, grep_pattern?, switch_to_fuzz_mode?)`**：为 Repeater 标签页配置含 `§...§` 注入点的 Fuzzer 模板、攻击模式、Payload 字典列表、发包通道（`native` / `browser_fetch` / `browser_xhr` / `browser_dom_xss`）与 Grep 规则并切到 Fuzz 配置页。
 
 ---
 

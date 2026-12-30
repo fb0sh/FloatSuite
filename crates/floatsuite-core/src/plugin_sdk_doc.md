@@ -613,7 +613,7 @@ export function onSearch(query, ctx) {
     - `session.newTab(url?)` → `{ id, title, url }`
     - `session.goto(url, { timeoutMs? }?)` → `{ ok, url }`
     - `session.eval(js, { awaitPromise?, timeoutMs? }?)` → `{ ok, value, valueType, exception, consoleLogs, dialogs, elapsedMs }`（支持顶层 `await`、调用页面前端签名函数、读取运行时状态）
-    - `session.fetch(url, { method?, headers?, body?, credentials?, preScript?, timeoutMs? }?)` → `{ status, statusText, headers, body, elapsedMs }`（在页面上下文中执行 `fetch(..., { credentials: "include" })` 复用真实 Cookie / 登录态）
+    - `session.fetch(url, { method?, headers?, body?, transport?: "fetch" | "xhr", preScript?, timeoutMs? }?)` → `{ status, statusText, headers, body, elapsedMs }`（在页面上下文中执行 `fetch(..., { credentials: "include" })` 或 `transport: "xhr"` 触发页面 `XMLHttpRequest.prototype` Hook，复用真实 Cookie / 登录态与动态令牌）
     - `session.cdp(method, params?)` → 任意原生 CDP 命令（如 `Network.getCookies`、`Page.captureScreenshot`）
     - `session.close()` → 关闭托管 Moli 并释放会话
 - **无头动态渲染抓取（`floatsuite.browser.fetch(url, opts?)` / 别名 `render`，禁止在 `render` / `onRequest` / `onResponse` 中调用，推荐在 `onTask` 中执行）**：

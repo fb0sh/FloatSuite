@@ -1724,6 +1724,22 @@ pub enum RepeaterSendMode {
     /// Sends inside the active Browser Console tab via `fetch(..., { credentials: "include" })`
     /// plus optional workspace `pre_request_js` signing hook.
     BrowserConsole,
+    /// Sends inside the active Browser Console tab via `new XMLHttpRequest()`
+    /// (`withCredentials = true`), triggering page `XMLHttpRequest.prototype` hooks.
+    BrowserConsoleXhr,
+}
+
+impl RepeaterSendMode {
+    pub fn is_browser(self) -> bool {
+        matches!(self, Self::BrowserConsole | Self::BrowserConsoleXhr)
+    }
+
+    pub fn cdp_transport(self) -> floatsuite_core::browser_cdp::CdpHttpTransport {
+        match self {
+            Self::BrowserConsoleXhr => floatsuite_core::browser_cdp::CdpHttpTransport::Xhr,
+            _ => floatsuite_core::browser_cdp::CdpHttpTransport::Fetch,
+        }
+    }
 }
 
 /// Which connected browser tab a Repeater / Fuzzer uses when sending via Browser Console.
@@ -10717,6 +10733,7 @@ impl FloatSuiteApp {
             plugin_render_errors,
             global_write_approver: None,
             notice_sink: None,
+            workbench_dispatcher: None,
             allow_workspace_writes: self.workspace_trusted,
             permission_mode: self.ai.permission_mode,
             live_permission_mode: Some(Arc::clone(&self.ai.live_permission_mode)),
@@ -17671,7 +17688,7 @@ impl FloatSuiteApp {
                     upstream_rules: Some(self.proxy.rules.clone()),
                 },
             ),
-            RepeaterSendMode::BrowserConsole => {
+            RepeaterSendMode::BrowserConsole | RepeaterSendMode::BrowserConsoleXhr => {
                 let req_origin = format_target_origin(&target);
                 let Some((_cdp, ws_url, target_title)) =
                     self.browser_console_ws_for_origin(&browser_target, Some(&req_origin))
@@ -17692,6 +17709,7 @@ impl FloatSuiteApp {
                     target_title,
                     target,
                     raw_wire,
+                    send_mode.cdp_transport(),
                     pre_script,
                     Duration::from_secs(30),
                 )
@@ -17700,6 +17718,630 @@ impl FloatSuiteApp {
         if let Some(rep) = self.repeaters.get_mut(&rep_id) {
             rep.sending = true;
             rep.active_send_id = send_id;
+        }
+    }
+
+    /// Resolves a Repeater tab ID for AI workbench tools by optional title/substring, falling
+    /// back to the active Repeater tab or the first open Repeater tab.
+    fn resolve_repeater_for_ai(&self, tab_title: Option<&str>) -> Option<(u64, u64, String)> {
+        if let Some(query) = tab_title.map(str::trim).filter(|s| !s.is_empty()) {
+            let q_low = query.to_ascii_lowercase();
+            if let Some(tab) = self.tabs.iter().find(|t| {
+                matches!(t.kind, TabKind::Repeater(_)) && t.title.eq_ignore_ascii_case(query)
+            }) && let TabKind::Repeater(rep_id) = tab.kind
+            {
+                return Some((tab.id, rep_id, tab.title.clone()));
+            }
+            if let Some(tab) = self.tabs.iter().find(|t| {
+                matches!(t.kind, TabKind::Repeater(_))
+                    && t.title.to_ascii_lowercase().contains(&q_low)
+            }) && let TabKind::Repeater(rep_id) = tab.kind
+            {
+                return Some((tab.id, rep_id, tab.title.clone()));
+            }
+        }
+        if let Some(active_id) = self.active_tab_id
+            && let Some(tab) = self.tabs.iter().find(|t| t.id == active_id)
+            && let TabKind::Repeater(rep_id) = tab.kind
+        {
+            return Some((tab.id, rep_id, tab.title.clone()));
+        }
+        self.tabs.iter().rev().find_map(|t| match t.kind {
+            TabKind::Repeater(rep_id) => Some((t.id, rep_id, t.title.clone())),
+            _ => None,
+        })
+    }
+
+    fn parse_repeater_send_mode(raw: &str) -> Option<RepeaterSendMode> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "native" | "direct" | "http" => Some(RepeaterSendMode::Native),
+            "browser_console" | "browser" | "fetch" | "browser_fetch" => {
+                Some(RepeaterSendMode::BrowserConsole)
+            }
+            "browser_xhr" | "xhr" => Some(RepeaterSendMode::BrowserConsoleXhr),
+            _ => None,
+        }
+    }
+
+    fn repeater_send_mode_str(mode: RepeaterSendMode) -> &'static str {
+        match mode {
+            RepeaterSendMode::Native => "native",
+            RepeaterSendMode::BrowserConsole => "browser_console",
+            RepeaterSendMode::BrowserConsoleXhr => "browser_xhr",
+        }
+    }
+
+    /// Executes a live workbench command issued by an AI Agent tool (`repeater_edit`,
+    /// `repeater_send`, `browser_console_configure`, `history_get(open_in_repeater)`,
+    /// `proxy_intercept_control`, `fuzzer_prepare`).
+    pub fn handle_ai_workbench_command(
+        &mut self,
+        cmd: crate::ai_tools::AiWorkbenchCommand,
+    ) -> Result<serde_json::Value, String> {
+        use base64::Engine as _;
+        use crate::ai_tools::AiWorkbenchCommand;
+
+        match cmd {
+            AiWorkbenchCommand::RepeaterEdit {
+                action,
+                tab_title,
+                scheme,
+                host,
+                port,
+                raw_request,
+                set_headers,
+                remove_headers,
+                body,
+                send_mode,
+                browser_target_id,
+                auto_content_length,
+            } => {
+                if action == "list" {
+                    let active_id = self.active_tab_id;
+                    let list: Vec<serde_json::Value> = self
+                        .tabs
+                        .iter()
+                        .filter_map(|t| {
+                            let TabKind::Repeater(rep_id) = t.kind else {
+                                return None;
+                            };
+                            let rep = self.repeaters.get(&rep_id)?;
+                            Some(serde_json::json!({
+                                "tab_id": t.id,
+                                "rep_id": rep_id,
+                                "title": t.title,
+                                "is_active": active_id == Some(t.id),
+                                "scheme": rep.scheme,
+                                "host": rep.host,
+                                "port": rep.port,
+                                "send_mode": Self::repeater_send_mode_str(rep.send_mode),
+                                "mode": if rep.mode == RepeaterMode::Fuzzer { "fuzzer" } else { "repeater" },
+                                "history_count": rep.history.len(),
+                            }))
+                        })
+                        .collect();
+                    return Ok(serde_json::json!({ "ok": true, "tabs": list }));
+                }
+
+                let (tab_id, rep_id, resolved_title) = if action == "create" {
+                    self.new_repeater_tab();
+                    let tab = self
+                        .active_tab_id
+                        .and_then(|aid| self.tabs.iter().find(|t| t.id == aid))
+                        .ok_or_else(|| "创建 Repeater 标签失败".to_owned())?;
+                    let TabKind::Repeater(rid) = tab.kind else {
+                        return Err("创建 Repeater 标签失败".to_owned());
+                    };
+                    (tab.id, rid, tab.title.clone())
+                } else {
+                    self.resolve_repeater_for_ai(tab_title.as_deref())
+                        .ok_or_else(|| {
+                            "当前没有打开的 Repeater 标签页，可传入 action: \"create\" 新建一个"
+                                .to_owned()
+                        })?
+                };
+
+                if action == "get" {
+                    let rep = self
+                        .repeaters
+                        .get(&rep_id)
+                        .ok_or_else(|| "Repeater 状态不存在".to_owned())?;
+                    let last_status = rep
+                        .history_index
+                        .and_then(|i| rep.history.get(i))
+                        .map(|h| h.status_code);
+                    let bt = match &rep.browser_target {
+                        BrowserTargetSelection::AutoOrigin => "auto".to_owned(),
+                        BrowserTargetSelection::Pinned(id) => id.clone(),
+                    };
+                    return Ok(serde_json::json!({
+                        "ok": true,
+                        "rep_id": rep_id,
+                        "title": resolved_title,
+                        "scheme": rep.scheme,
+                        "host": rep.host,
+                        "port": rep.port,
+                        "send_mode": Self::repeater_send_mode_str(rep.send_mode),
+                        "browser_target": bt,
+                        "auto_content_length": rep.auto_content_length,
+                        "raw_request": rep.raw_editor,
+                        "last_status": last_status,
+                        "history_count": rep.history.len(),
+                    }));
+                }
+
+                // "update" or "create"
+                {
+                    let rep = self
+                        .repeaters
+                        .get_mut(&rep_id)
+                        .ok_or_else(|| "Repeater 状态不存在".to_owned())?;
+                    if let Some(s) = scheme {
+                        rep.scheme = s;
+                    }
+                    if let Some(h) = host {
+                        rep.host = h;
+                    }
+                    if let Some(p) = port {
+                        rep.port = p.to_string();
+                    }
+                    if let Some(acl) = auto_content_length {
+                        rep.auto_content_length = acl;
+                    }
+                    if let Some(sm) = send_mode.as_deref() {
+                        if let Some(parsed) = Self::parse_repeater_send_mode(sm) {
+                            rep.send_mode = parsed;
+                        } else {
+                            return Err(format!("不支持的 send_mode: {sm}"));
+                        }
+                    }
+                    if let Some(bt) = browser_target_id {
+                        if bt.eq_ignore_ascii_case("auto") {
+                            rep.browser_target = BrowserTargetSelection::AutoOrigin;
+                        } else {
+                            rep.browser_target = BrowserTargetSelection::Pinned(bt);
+                        }
+                    }
+                    if let Some(raw) = raw_request {
+                        rep.raw_editor = raw.replace("\r\n", "\n");
+                        rep.parse_failed = false;
+                        rep.error = None;
+                        if let Some((head, b)) = rep.raw_editor.split_once("\n\n") {
+                            rep.head_text = head.to_owned();
+                            rep.body = RequestBody::Utf8(b.to_owned());
+                        } else {
+                            rep.head_text = rep.raw_editor.clone();
+                            rep.body = RequestBody::Utf8(String::new());
+                        }
+                    }
+                    if !set_headers.is_empty() || !remove_headers.is_empty() || body.is_some() {
+                        let patched = crate::ai_tools::patch_http_request_text(
+                            &rep.raw_editor,
+                            &set_headers,
+                            &remove_headers,
+                            body.as_deref(),
+                        );
+                        rep.raw_editor = patched;
+                        if let Some((head, b)) = rep.raw_editor.split_once("\n\n") {
+                            rep.head_text = head.to_owned();
+                            rep.body = RequestBody::Utf8(b.to_owned());
+                        } else {
+                            rep.head_text = rep.raw_editor.clone();
+                            rep.body = RequestBody::Utf8(String::new());
+                        }
+                    }
+                    rep.dirty = true;
+                }
+                self.active_tab_id = Some(tab_id);
+                self.auto_save_repeater_tab(tab_id, rep_id, false);
+                let rep = &self.repeaters[&rep_id];
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "rep_id": rep_id,
+                    "title": resolved_title,
+                    "scheme": rep.scheme,
+                    "host": rep.host,
+                    "port": rep.port,
+                    "send_mode": Self::repeater_send_mode_str(rep.send_mode),
+                    "raw_request": rep.raw_editor,
+                }))
+            }
+            AiWorkbenchCommand::RepeaterPrepareSend {
+                tab_title,
+                send_mode_override,
+            } => {
+                let (tab_id, rep_id, resolved_title) = self
+                    .resolve_repeater_for_ai(tab_title.as_deref())
+                    .ok_or_else(|| "当前没有打开的 Repeater 标签页可发送".to_owned())?;
+                self.auto_save_repeater_tab(tab_id, rep_id, false);
+
+                let (target, raw_wire, method, effective_mode, browser_target) = {
+                    let rep = self
+                        .repeaters
+                        .get_mut(&rep_id)
+                        .ok_or_else(|| "Repeater 状态不存在".to_owned())?;
+                    if rep.parse_failed {
+                        return Err("当前 .http 文件解析失败，请先修复后再发送".to_owned());
+                    }
+                    let target = rep.validated_target()?;
+                    let mut doc = rep.to_doc();
+                    doc.target = target.clone();
+                    let method = extract_request_method(&doc.head_text);
+                    let raw_wire = doc.to_wire_bytes();
+                    let mode = match send_mode_override.as_deref() {
+                        Some(m) => Self::parse_repeater_send_mode(m)
+                            .ok_or_else(|| format!("不支持的 send_mode: {m}"))?,
+                        None => rep.send_mode,
+                    };
+                    rep.error = None;
+                    rep.error_is_send = false;
+                    rep.sending = true;
+                    (target, raw_wire, method, mode, rep.browser_target.clone())
+                };
+
+                let mut ws_url = String::new();
+                let mut target_title = String::new();
+                let mut pre_script: Option<String> = None;
+                if effective_mode.is_browser() {
+                    let req_origin = format_target_origin(&target);
+                    let Some((_cdp, ws, title)) =
+                        self.browser_console_ws_for_origin(&browser_target, Some(&req_origin))
+                    else {
+                        if let Some(rep) = self.repeaters.get_mut(&rep_id) {
+                            rep.sending = false;
+                        }
+                        return Err(
+                            "尚未连接 Browser Console：请先调用 browser_open 或在 console.browser 中启动浏览器"
+                                .to_owned(),
+                        );
+                    };
+                    ws_url = ws;
+                    target_title = title;
+                    pre_script = self.browser_console_effective_pre_script();
+                }
+
+                Ok(serde_json::json!({
+                    "rep_id": rep_id,
+                    "tab_title": resolved_title,
+                    "send_mode": Self::repeater_send_mode_str(effective_mode),
+                    "target": {
+                        "scheme": target.scheme,
+                        "host": target.host,
+                        "port": target.port,
+                    },
+                    "method": method,
+                    "raw_wire_b64": base64::engine::general_purpose::STANDARD.encode(&raw_wire),
+                    "strict_tls": self.proxy.strict_upstream_tls,
+                    "upstream_rules": serde_json::to_value(&self.proxy.rules).unwrap_or(serde_json::Value::Null),
+                    "ws_url": ws_url,
+                    "target_title": target_title,
+                    "pre_script": pre_script,
+                }))
+            }
+            AiWorkbenchCommand::RepeaterRecordResult {
+                rep_id,
+                tab_title,
+                summary,
+                target_title,
+                result,
+            } => {
+                if let Some(summary_str) = summary {
+                    let (ok, res_text, vtype, elapsed) = match &result {
+                        Ok(out) => (
+                            out.response.status_code > 0 && out.response.status_code < 500,
+                            format!(
+                                "HTTP {} {} ({} B, {} ms)",
+                                out.response.status_code,
+                                out.response.reason,
+                                out.response.body.len(),
+                                out.duration_ms
+                            ),
+                            "http".to_owned(),
+                            out.duration_ms,
+                        ),
+                        Err(e) => (false, e.clone(), "error".to_owned(), 0),
+                    };
+                    self.browser_console_push_entry(crate::backend::BrowserConsoleEntry {
+                        id: 0,
+                        timestamp_ms: crate::backend::now_unix_ms(),
+                        source: crate::backend::BrowserConsoleSource::Agent,
+                        source_label: format!("AI · {tab_title}"),
+                        target_title: target_title.unwrap_or_default(),
+                        code_or_summary: summary_str,
+                        result_text: res_text,
+                        value_type: vtype,
+                        console_logs: Vec::new(),
+                        dialogs: Vec::new(),
+                        ok,
+                        elapsed_ms: elapsed,
+                    });
+                }
+                if let Some(rep) = self.repeaters.get_mut(&rep_id) {
+                    rep.sending = false;
+                    match result {
+                        Ok(outcome) => {
+                            rep.error = None;
+                            rep.error_is_send = false;
+                            rep.history.push(RepeaterHistoryItem {
+                                status_code: outcome.response.status_code,
+                                duration_ms: outcome.duration_ms,
+                                response_len: outcome.response.raw_head.len()
+                                    + outcome.response.body.len(),
+                                raw_response: Some(outcome.response),
+                                error: None,
+                            });
+                            rep.history_index = Some(rep.history.len() - 1);
+                            rep.sync_response_view();
+                        }
+                        Err(err) => {
+                            rep.error = Some(err);
+                            rep.error_is_send = true;
+                        }
+                    }
+                }
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            AiWorkbenchCommand::BrowserConsoleConfigure {
+                action,
+                pre_request_js,
+                pre_request_enabled,
+                js_input,
+                target_id,
+                open_tab_url,
+            } => {
+                if action == "set" {
+                    let mut persist_file = false;
+                    if let Some(js) = pre_request_js {
+                        self.browser_console.pre_request_js = js;
+                        persist_file = true;
+                    }
+                    if let Some(en) = pre_request_enabled {
+                        self.browser_console.pre_request_enabled = en;
+                        persist_file = true;
+                    }
+                    if persist_file {
+                        self.save_browser_console_file();
+                    }
+                    if let Some(inp) = js_input {
+                        self.browser_console.js_input = inp;
+                        self.browser_console.move_caret_to_end = true;
+                    }
+                    if let Some(tid) = target_id {
+                        if self.browser_console.targets.iter().any(|t| t.id == tid) {
+                            self.browser_console_select_target(tid);
+                        } else {
+                            return Err(format!("未找到浏览器标签页 ID: {tid}"));
+                        }
+                    }
+                    if let Some(url) = open_tab_url {
+                        if !self.browser_console.connected {
+                            return Err(
+                                "尚未连接浏览器，无法新建标签页；请先调用 browser_open".to_owned()
+                            );
+                        }
+                        self.browser_console_new_tab(Some(url));
+                    }
+                }
+                let targets: Vec<serde_json::Value> = self
+                    .browser_console
+                    .targets
+                    .iter()
+                    .map(|t| {
+                        serde_json::json!({
+                            "id": t.id,
+                            "title": t.title,
+                            "url": t.url,
+                            "is_active": self.browser_console.selected_target_id.as_deref() == Some(t.id.as_str()),
+                        })
+                    })
+                    .collect();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "connected": self.browser_console.connected,
+                    "engine_label": self.browser_console.engine_label,
+                    "cdp_http_url": self.browser_console.cdp_http_url,
+                    "selected_target_id": self.browser_console.selected_target_id,
+                    "targets": targets,
+                    "pre_request_enabled": self.browser_console.pre_request_enabled,
+                    "pre_request_js": self.browser_console.pre_request_js,
+                    "js_input": self.browser_console.js_input,
+                }))
+            }
+            AiWorkbenchCommand::HistoryOpenInRepeater { history_id } => {
+                let ws = self
+                    .workspace
+                    .as_ref()
+                    .ok_or_else(|| "当前未打开工作区".to_owned())?;
+                let store = floatsuite_core::storage::HistoryStore::open(&ws.history_db_path())
+                    .map_err(|e| format!("打开 history.flow 失败: {e}"))?;
+                let detail = store
+                    .get_detail(history_id)
+                    .map_err(|e| format!("读取记录 #{history_id} 失败: {e}"))?
+                    .ok_or_else(|| format!("未找到记录 #{history_id}"))?;
+                self.create_repeater_from_history_detail(&detail);
+                let created_title = self
+                    .active_tab_id
+                    .and_then(|aid| self.tabs.iter().find(|t| t.id == aid))
+                    .map(|t| t.title.clone())
+                    .unwrap_or_default();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "history_id": history_id,
+                    "repeater_tab_title": created_title,
+                }))
+            }
+            AiWorkbenchCommand::ProxyInterceptControl {
+                action,
+                intercept_enabled,
+                modified_raw,
+            } => match action.as_str() {
+                "status" => {
+                    self.sync_proxy_editor();
+                    let front = self.proxy.selected_request().map(|r| {
+                        serde_json::json!({
+                            "id": r.id,
+                            "direction": format!("{:?}", r.direction),
+                            "target": format!("{}://{}:{}", r.target.scheme, r.target.host, r.target.port),
+                            "raw_text": self.proxy.editor_unified,
+                        })
+                    });
+                    Ok(serde_json::json!({
+                        "ok": true,
+                        "proxy_running": self.proxy.running,
+                        "intercept_enabled": self.proxy.intercept_enabled,
+                        "queue_len": self.proxy.queue.len(),
+                        "front": front,
+                    }))
+                }
+                "toggle" => {
+                    let want = intercept_enabled.unwrap_or(!self.proxy.intercept_enabled);
+                    if want != self.proxy.intercept_enabled {
+                        self.toggle_intercept();
+                    }
+                    Ok(serde_json::json!({
+                        "ok": true,
+                        "intercept_enabled": self.proxy.intercept_enabled,
+                        "queue_len": self.proxy.queue.len(),
+                    }))
+                }
+                "forward" => {
+                    let Some(front_id) = self.proxy.selected_request().map(|r| r.id) else {
+                        return Err("当前 Proxy 拦截队列为空，没有可放行的报文".to_owned());
+                    };
+                    self.sync_proxy_editor();
+                    if let Some(raw) = modified_raw {
+                        let norm = raw.replace("\r\n", "\n");
+                        self.proxy.editor_unified = norm.clone();
+                        if let Some((head, b)) = norm.split_once("\n\n") {
+                            self.proxy.editor_head = head.to_owned();
+                            self.proxy.editor_body = RequestBody::Utf8(b.to_owned());
+                        } else {
+                            self.proxy.editor_head = norm;
+                            self.proxy.editor_body = RequestBody::Utf8(String::new());
+                        }
+                        self.proxy.editor_dirty = true;
+                    }
+                    self.forward_intercept(front_id);
+                    Ok(serde_json::json!({
+                        "ok": true,
+                        "forwarded_id": front_id,
+                        "remaining_queue_len": self.proxy.queue.len(),
+                    }))
+                }
+                "drop" => {
+                    let Some(front_id) = self.proxy.selected_request().map(|r| r.id) else {
+                        return Err("当前 Proxy 拦截队列为空，没有可丢弃的报文".to_owned());
+                    };
+                    self.drop_intercept(front_id);
+                    Ok(serde_json::json!({
+                        "ok": true,
+                        "dropped_id": front_id,
+                        "remaining_queue_len": self.proxy.queue.len(),
+                    }))
+                }
+                other => Err(format!("不支持的 proxy_intercept_control action: {other}")),
+            },
+            AiWorkbenchCommand::FuzzerPrepare {
+                tab_title,
+                template,
+                attack_mode,
+                payloads,
+                send_mode,
+                grep_pattern,
+                switch_to_fuzz_mode,
+            } => {
+                let (tab_id, rep_id, resolved_title) =
+                    match self.resolve_repeater_for_ai(tab_title.as_deref()) {
+                        Some(found) => found,
+                        None if template.is_some() => {
+                            self.new_repeater_tab();
+                            let tab = self
+                                .active_tab_id
+                                .and_then(|aid| self.tabs.iter().find(|t| t.id == aid))
+                                .ok_or_else(|| "创建 Repeater 标签失败".to_owned())?;
+                            let TabKind::Repeater(rid) = tab.kind else {
+                                return Err("创建 Repeater 标签失败".to_owned());
+                            };
+                            (tab.id, rid, tab.title.clone())
+                        }
+                        None => {
+                            return Err(
+                                "当前没有打开的 Repeater 标签页，可同时传入 template 自动创建"
+                                    .to_owned(),
+                            );
+                        }
+                    };
+
+                {
+                    let rep = self
+                        .repeaters
+                        .get_mut(&rep_id)
+                        .ok_or_else(|| "Repeater 状态不存在".to_owned())?;
+                    if let Some(tpl) = template {
+                        rep.raw_editor = tpl.replace("\r\n", "\n");
+                        if let Some((head, b)) = rep.raw_editor.split_once("\n\n") {
+                            rep.head_text = head.to_owned();
+                            rep.body = RequestBody::Utf8(b.to_owned());
+                        } else {
+                            rep.head_text = rep.raw_editor.clone();
+                            rep.body = RequestBody::Utf8(String::new());
+                        }
+                        rep.dirty = true;
+                    }
+                    if let Some(am) = attack_mode.as_deref() {
+                        rep.fuzz.attack_mode = match am {
+                            "battering_ram" => AttackMode::BatteringRam,
+                            "pitchfork" => AttackMode::Pitchfork,
+                            "cluster_bomb" => AttackMode::ClusterBomb,
+                            _ => AttackMode::Sniper,
+                        };
+                    }
+                    if let Some(list) = payloads {
+                        if rep.fuzz.payload_sets.is_empty() {
+                            rep.fuzz.payload_sets.push(PayloadSetConfig::default());
+                        }
+                        rep.fuzz.payload_sets[0].kind =
+                            floatsuite_core::fuzzer::PayloadSourceKind::List;
+                        rep.fuzz.payload_sets[0].list_text = list.join("\n");
+                    }
+                    if let Some(sm) = send_mode.as_deref() {
+                        rep.fuzz.send_mode = match sm {
+                            "browser_fetch" => crate::backend::FuzzerSendMode::BrowserFetch,
+                            "browser_xhr" => crate::backend::FuzzerSendMode::BrowserXhr,
+                            "browser_dom_xss" => crate::backend::FuzzerSendMode::BrowserDomXss,
+                            _ => crate::backend::FuzzerSendMode::Native,
+                        };
+                    }
+                    if let Some(gp) = grep_pattern {
+                        rep.fuzz.grep_pattern = gp;
+                    }
+                    if switch_to_fuzz_mode {
+                        rep.mode = RepeaterMode::Fuzzer;
+                        rep.fuzz.stage = FuzzViewStage::Config;
+                    }
+                }
+                self.active_tab_id = Some(tab_id);
+                let rep = &self.repeaters[&rep_id];
+                let marker_count = floatsuite_core::fuzzer::FuzzTemplate::parse(&rep.raw_editor)
+                    .map(|t| t.positions.len())
+                    .unwrap_or(0);
+                let payload_count = rep
+                    .fuzz
+                    .payload_sets
+                    .first()
+                    .map(|s| s.list_text.lines().filter(|l| !l.trim().is_empty()).count())
+                    .unwrap_or(0);
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "rep_id": rep_id,
+                    "title": resolved_title,
+                    "marker_count": marker_count,
+                    "payload_count": payload_count,
+                    "attack_mode": format!("{:?}", rep.fuzz.attack_mode),
+                    "send_mode": format!("{:?}", rep.fuzz.send_mode),
+                    "mode": if rep.mode == RepeaterMode::Fuzzer { "fuzzer" } else { "repeater" },
+                }))
+            }
         }
     }
 
@@ -17872,6 +18514,7 @@ impl FloatSuiteApp {
                 .backend
                 .start_fuzz(rep_id, template_text, mode, sets, ws_root, config),
             crate::backend::FuzzerSendMode::BrowserFetch
+            | crate::backend::FuzzerSendMode::BrowserXhr
             | crate::backend::FuzzerSendMode::BrowserDomXss => {
                 let req_origin = format_target_origin(&config.target);
                 let Some((cdp_http_url, ws_url, target_title)) =
@@ -20174,6 +20817,10 @@ impl FloatSuiteApp {
                             true,
                         );
                     }
+                }
+                BackendEvent::AiWorkbenchRequest { cmd, reply_tx } => {
+                    let res = self.handle_ai_workbench_command(cmd);
+                    let _ = reply_tx.send(res);
                 }
                 BackendEvent::AiWriteApprovalRequested {
                     request_id,

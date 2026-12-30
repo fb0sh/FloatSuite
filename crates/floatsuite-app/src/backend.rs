@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 use cpui::Waker;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use floatsuite_core::browser_cdp::{
-    CdpCompletionItem, CdpEvalResult, CdpHttpFetchResult, CdpHttpFetchSpec, CdpTarget,
-    ManagedMoliServer, cdp_complete_properties, cdp_create_target, cdp_dom_xss_probe, cdp_eval_js,
-    cdp_fetch_in_page, cdp_get_version, cdp_list_targets, cdp_navigate,
+    CdpCompletionItem, CdpEvalResult, CdpHttpFetchResult, CdpHttpFetchSpec, CdpHttpTransport,
+    CdpTarget, ManagedMoliServer, cdp_complete_properties, cdp_create_target, cdp_dom_xss_probe,
+    cdp_eval_js, cdp_fetch_in_page, cdp_get_version, cdp_list_targets, cdp_navigate,
 };
 use floatsuite_core::ca::{CA_CERT_FILENAME, CaAuthority};
 use floatsuite_core::chat_store::{
@@ -178,6 +178,9 @@ pub enum FuzzerSendMode {
     Native,
     /// Executes requests inside the active Browser Console tab via `fetch(..., { credentials: "include" })`.
     BrowserFetch,
+    /// Executes requests inside the active Browser Console tab via `new XMLHttpRequest()`
+    /// (`withCredentials = true`), triggering page `XMLHttpRequest.prototype` hooks.
+    BrowserXhr,
     /// Navigates temporary CDP tabs per payload to catch DOM-XSS dialogs (`alert`/`confirm`/`prompt`)
     /// and uncaught page JavaScript exceptions.
     BrowserDomXss,
@@ -261,10 +264,14 @@ pub(crate) fn build_cdp_fetch_request_from_wire(
         headers,
         body,
         body_base64: None,
+        transport: CdpHttpTransport::Fetch,
     })
 }
 
-fn cdp_fetch_result_to_repeater_outcome(res: CdpHttpFetchResult) -> RepeaterOutcome {
+pub(crate) fn cdp_fetch_result_to_repeater_outcome(
+    res: CdpHttpFetchResult,
+    transport: CdpHttpTransport,
+) -> RepeaterOutcome {
     let mut head = format!(
         "HTTP/1.1 {} {}\r\n",
         res.status,
@@ -284,7 +291,11 @@ fn cdp_fetch_result_to_repeater_outcome(res: CdpHttpFetchResult) -> RepeaterOutc
         head.push_str(v);
         head.push_str("\r\n");
     }
-    head.push_str("X-FloatSuite-Transport: browser-console-cdp\r\n\r\n");
+    let transport_hdr = match transport {
+        CdpHttpTransport::Fetch => "browser-console-cdp",
+        CdpHttpTransport::Xhr => "browser-console-cdp-xhr",
+    };
+    head.push_str(&format!("X-FloatSuite-Transport: {transport_hdr}\r\n\r\n"));
     let body = res.body.into_bytes();
     RepeaterOutcome {
         response: floatsuite_core::http_wire::RawHttpResponse {
@@ -425,6 +436,12 @@ pub enum BackendEvent {
         title: Option<String>,
         message: String,
         tone: String,
+    },
+    /// Bidirectional workbench command issued by an AI Agent tool (`repeater_edit`,
+    /// `repeater_send`, `browser_console_configure`, `proxy_intercept_control`, `fuzzer_prepare`).
+    AiWorkbenchRequest {
+        cmd: crate::ai_tools::AiWorkbenchCommand,
+        reply_tx: Sender<Result<serde_json::Value, String>>,
     },
     /// Emitted when an AI tool attempts to write to global `~/.floatsuite/plugins/` and needs
     /// explicit user confirmation via modal dialog before touching disk.
@@ -4632,6 +4649,38 @@ impl BackendBridge {
                 ));
                 notice_wake();
             }));
+            let wb_tx = event_tx.clone();
+            let wb_wake = Arc::clone(&wake);
+            let wb_cancel = cancel_rx.clone();
+            ctx.workbench_dispatcher = Some(Arc::new(move |cmd| {
+                let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+                if wb_tx
+                    .send(RawBackendEvent::Other(BackendEvent::AiWorkbenchRequest {
+                        cmd,
+                        reply_tx,
+                    }))
+                    .is_err()
+                {
+                    return Err("工作台事件通道已关闭".to_owned());
+                }
+                wb_wake();
+                let deadline = Instant::now() + Duration::from_secs(35);
+                loop {
+                    if *wb_cancel.borrow() {
+                        return Err("AI 会话已取消".to_owned());
+                    }
+                    if Instant::now() >= deadline {
+                        return Err("等待工作台响应超时".to_owned());
+                    }
+                    match reply_rx.recv_timeout(Duration::from_millis(40)) {
+                        Ok(res) => return res,
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                            return Err("工作台未返回结果".to_owned());
+                        }
+                    }
+                }
+            }));
             ctx
         });
         self.runtime.spawn(async move {
@@ -5960,6 +6009,7 @@ impl BackendBridge {
         target_title: String,
         target: TargetEndpoint,
         raw_wire: Vec<u8>,
+        transport: CdpHttpTransport,
         pre_script: Option<String>,
         timeout: Duration,
     ) -> u64 {
@@ -5972,7 +6022,7 @@ impl BackendBridge {
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
         self.runtime.spawn(async move {
-            let fetch_req = match build_cdp_fetch_request_from_wire(&target, &raw_wire) {
+            let mut fetch_req = match build_cdp_fetch_request_from_wire(&target, &raw_wire) {
                 Ok(r) => r,
                 Err(err) => {
                     let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::RepeaterFinished {
@@ -5984,14 +6034,19 @@ impl BackendBridge {
                     return;
                 }
             };
-            let summary = format!("fetch({} {})", fetch_req.method, fetch_req.url);
+            fetch_req.transport = transport;
+            let fn_name = match transport {
+                CdpHttpTransport::Fetch => "fetch",
+                CdpHttpTransport::Xhr => "xhr",
+            };
+            let summary = format!("{fn_name}({} {})", fetch_req.method, fetch_req.url);
             let res: Result<CdpHttpFetchResult, String> = tokio::select! {
                 _ = cancel_rx.changed() => Err("请求已取消".to_owned()),
                 r = cdp_fetch_in_page(&ws_url, &fetch_req, pre_script.as_deref(), timeout) => {
                     if r.ok {
                         Ok(r)
                     } else {
-                        Err(r.error.unwrap_or_else(|| "Browser Console fetch 失败".to_owned()))
+                        Err(r.error.unwrap_or_else(|| "Browser Console 请求失败".to_owned()))
                     }
                 }
             };
@@ -6001,7 +6056,7 @@ impl BackendBridge {
                     let status = cdp_res.status;
                     let status_text = cdp_res.status_text.clone();
                     let body_len = cdp_res.body.len();
-                    let outcome = cdp_fetch_result_to_repeater_outcome(cdp_res);
+                    let outcome = cdp_fetch_result_to_repeater_outcome(cdp_res, transport);
                     let _ = event_tx.send(RawBackendEvent::Other(
                         BackendEvent::BrowserConsoleEntryAppended(BrowserConsoleEntry {
                             id: 0,
@@ -6134,6 +6189,7 @@ impl BackendBridge {
             }));
             let mode_name = match send_mode {
                 FuzzerSendMode::BrowserDomXss => "Browser DOM-XSS",
+                FuzzerSendMode::BrowserXhr => "Browser XHR",
                 _ => "Browser Fetch",
             };
             let _ = event_tx.send(RawBackendEvent::Other(
@@ -6334,7 +6390,12 @@ impl BackendBridge {
                             &target_ep,
                             &concrete.wire_bytes,
                         ) {
-                            Ok(req) => {
+                            Ok(mut req) => {
+                                let transport = match send_mode {
+                                    FuzzerSendMode::BrowserXhr => CdpHttpTransport::Xhr,
+                                    _ => CdpHttpTransport::Fetch,
+                                };
+                                req.transport = transport;
                                 let res = cdp_fetch_in_page(
                                     &ws_c,
                                     &req,
@@ -6343,7 +6404,8 @@ impl BackendBridge {
                                 )
                                 .await;
                                 if res.ok {
-                                    let outcome = cdp_fetch_result_to_repeater_outcome(res);
+                                    let outcome =
+                                        cdp_fetch_result_to_repeater_outcome(res, transport);
                                     let resp = outcome.response;
                                     let decoded = String::from_utf8_lossy(&resp.body);
                                     let head_str = String::from_utf8_lossy(&resp.raw_head);
@@ -8084,6 +8146,7 @@ mod tests {
             permission_mode: crate::ai_tools::AiPermissionMode::WorkspaceWrite,
             live_permission_mode: None,
             notice_sink: None,
+            workbench_dispatcher: None,
         };
         let messages = vec![AiWireMessage {
             role: "user".to_owned(),
@@ -8283,6 +8346,7 @@ mod tests {
             permission_mode: crate::ai_tools::AiPermissionMode::WorkspaceWrite,
             live_permission_mode: None,
             notice_sink: None,
+            workbench_dispatcher: None,
         };
         let messages = vec![
             AiWireMessage {

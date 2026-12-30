@@ -94,7 +94,20 @@ pub struct CdpNavigateResult {
     pub error: Option<String>,
 }
 
-/// HTTP request translated into an in-page `fetch(..., { credentials: "include" })` call.
+/// In-page JavaScript HTTP engine used by [`cdp_fetch_in_page`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CdpHttpTransport {
+    /// Uses `window.fetch(..., { credentials: "include" })`.
+    #[default]
+    Fetch,
+    /// Uses `new XMLHttpRequest()` with `withCredentials = true` so site hooks on
+    /// `XMLHttpRequest.prototype.open/send` (e.g. Axios / jQuery / dynamic WAF token injectors)
+    /// are triggered faithfully.
+    Xhr,
+}
+
+/// HTTP request translated into an in-page `fetch` or `XMLHttpRequest` call.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CdpHttpFetchSpec {
     pub method: String,
@@ -102,6 +115,8 @@ pub struct CdpHttpFetchSpec {
     pub headers: Vec<(String, String)>,
     pub body: Option<String>,
     pub body_base64: Option<String>,
+    #[serde(default)]
+    pub transport: CdpHttpTransport,
 }
 
 /// Result of executing an HTTP request inside the browser page context via `fetch()`.
@@ -1529,8 +1544,9 @@ pub async fn cdp_fetch_in_page(
         )
     };
 
-    let expr = format!(
-        r#"(async () => {{
+    let expr = match spec.transport {
+        CdpHttpTransport::Fetch => format!(
+            r#"(async () => {{
   const req = {req_json};
   if (req.bodyBase64 && !req.body) {{
     const bin = atob(req.bodyBase64);
@@ -1578,7 +1594,79 @@ pub async fn cdp_fetch_in_page(
     elapsedMs: Math.round(performance.now() - t0),
   }};
 }})()"#
-    );
+        ),
+        CdpHttpTransport::Xhr => format!(
+            r#"(async () => {{
+  const req = {req_json};
+  if (req.bodyBase64 && !req.body) {{
+    const bin = atob(req.bodyBase64);
+    const arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    req.body = arr;
+  }}
+  {pre_runner}
+  const mUp = String(req.method || "GET").toUpperCase();
+  const t0 = performance.now();
+  const resp = await new Promise((resolve, reject) => {{
+    const xhr = new XMLHttpRequest();
+    xhr.open(mUp, req.url, true);
+    xhr.withCredentials = true;
+    xhr.responseType = "arraybuffer";
+    for (const [k, v] of Object.entries(req.headers || {{}})) {{
+      try {{ xhr.setRequestHeader(k, String(v)); }} catch (_) {{}}
+    }}
+    xhr.onload = () => {{
+      const rawH = xhr.getAllResponseHeaders() || "";
+      const headers = [];
+      for (const line of rawH.split(/\r?\n/)) {{
+        const idx = line.indexOf(":");
+        if (idx > 0) headers.push([line.slice(0, idx).trim(), line.slice(idx + 1).trim()]);
+      }}
+      resolve({{
+        status: xhr.status,
+        statusText: xhr.statusText || "",
+        responseType: "xhr",
+        url: xhr.responseURL || req.url,
+        headers,
+        buf: xhr.response instanceof ArrayBuffer ? xhr.response : new ArrayBuffer(0),
+      }});
+    }};
+    xhr.onerror = () => reject(new TypeError("Failed to fetch (XMLHttpRequest network/CORS error)"));
+    xhr.onabort = () => reject(new Error("XMLHttpRequest aborted"));
+    xhr.ontimeout = () => reject(new Error("XMLHttpRequest timeout"));
+    if (mUp !== "GET" && mUp !== "HEAD" && req.body !== null && req.body !== undefined) {{
+      xhr.send(req.body);
+    }} else {{
+      xhr.send();
+    }}
+  }});
+  const bytes = new Uint8Array(resp.buf);
+  let body = "";
+  let bodyBase64 = null;
+  try {{
+    body = new TextDecoder("utf-8", {{ fatal: true }}).decode(bytes);
+  }} catch (_) {{
+    let bin = "";
+    const step = 8192;
+    for (let i = 0; i < bytes.length; i += step) {{
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+    }}
+    bodyBase64 = btoa(bin);
+    body = new TextDecoder("utf-8", {{ fatal: false }}).decode(bytes.subarray(0, 65536));
+  }}
+  return {{
+    status: resp.status,
+    statusText: resp.statusText,
+    responseType: resp.responseType,
+    url: resp.url,
+    headers: resp.headers,
+    body,
+    bodyBase64,
+    elapsedMs: Math.round(performance.now() - t0),
+  }};
+}})()"#
+        ),
+    };
 
     // IMPORTANT: `repl_mode = false` so Chromium V8 awaits the returned Promise directly instead
     // of wrapping it in an outer REPL async function (which otherwise serializes the inner Promise
@@ -2041,6 +2129,7 @@ mod tests {
                 ],
                 body: Some("{\"x\":1}".to_owned()),
                 body_base64: None,
+                transport: CdpHttpTransport::Fetch,
             },
             Some("req.headers['X-Sign'] = 'signed'; return req;"),
             Duration::from_secs(3),

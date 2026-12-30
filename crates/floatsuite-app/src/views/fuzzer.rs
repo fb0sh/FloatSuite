@@ -358,14 +358,23 @@ pub fn show_repeater_fuzzer_view(
                             "当前为直连并发发包（最高性能）。点击可切换 Browser Fetch（带登录态/签名）或 Browser DOM-XSS"
                                 .to_owned(),
                         ),
-                        crate::backend::FuzzerSendMode::BrowserFetch => {
+                        crate::backend::FuzzerSendMode::BrowserFetch
+                        | crate::backend::FuzzerSendMode::BrowserXhr => {
+                            let mode_prefix =
+                                if rep.fuzz.send_mode == crate::backend::FuzzerSendMode::BrowserXhr
+                                {
+                                    "XHR"
+                                } else {
+                                    "Fetch"
+                                };
                             if !resolved_browser.connected {
                                 (
-                                    "Fetch · 未连接 ▾".to_owned(),
+                                    format!("{mode_prefix} · 未连接 ▾"),
                                     None,
                                     Some(IconName::Globe),
-                                    "已选 Browser Fetch 模式，但尚未连接浏览器。点击下拉打开 console.browser 启动浏览器"
-                                        .to_owned(),
+                                    format!(
+                                        "已选 Browser {mode_prefix} 模式，但尚未连接浏览器。点击下拉打开 console.browser 启动浏览器"
+                                    ),
                                 )
                             } else if resolved_browser.origin_matched {
                                 let tab_name = resolved_browser
@@ -374,11 +383,11 @@ pub fn show_repeater_fuzzer_view(
                                     .map(|tg| short_target_display_name(tg, 14))
                                     .unwrap_or_else(|| "已匹配".to_owned());
                                 (
-                                    format!("Fetch · {tab_name} ▾"),
+                                    format!("{mode_prefix} · {tab_name} ▾"),
                                     Some(Tone::Success),
                                     Some(IconName::Globe),
                                     format!(
-                                        "Browser Fetch 并发发包（已匹配同源：{} · 前置签名: {}）",
+                                        "Browser {mode_prefix} 并发发包（已匹配同源：{} · 前置签名: {}）",
                                         resolved_browser
                                             .target
                                             .as_ref()
@@ -393,11 +402,11 @@ pub fn show_repeater_fuzzer_view(
                                 )
                             } else {
                                 (
-                                    "Fetch · 跨源 ▾".to_owned(),
+                                    format!("{mode_prefix} · 跨源 ▾"),
                                     Some(Tone::Warning),
                                     Some(IconName::Globe),
                                     format!(
-                                        "当前浏览器未命中同源标签页（目标 {}），Browser Fetch 可能被 CORS/混合内容拦截",
+                                        "当前浏览器未命中同源标签页（目标 {}），Browser {mode_prefix} 可能被 CORS/混合内容拦截",
                                         req_origin.as_deref().unwrap_or("未知")
                                     ),
                                 )
@@ -465,6 +474,19 @@ pub fn show_repeater_fuzzer_view(
                             .clicked()
                         {
                             rep.fuzz.send_mode = crate::backend::FuzzerSendMode::BrowserFetch;
+                        }
+                        let is_bxhr =
+                            rep.fuzz.send_mode == crate::backend::FuzzerSendMode::BrowserXhr;
+                        if ui
+                            .menu_item(if is_bxhr {
+                                "✓ Browser XHR（页面内 XMLHttpRequest + 前置签名脚本）"
+                            } else {
+                                "Browser XHR（页面内 XMLHttpRequest + 前置签名脚本）"
+                            })
+                            .icon(IconName::Globe)
+                            .clicked()
+                        {
+                            rep.fuzz.send_mode = crate::backend::FuzzerSendMode::BrowserXhr;
                         }
                         let is_dom =
                             rep.fuzz.send_mode == crate::backend::FuzzerSendMode::BrowserDomXss;

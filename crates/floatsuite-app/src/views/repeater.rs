@@ -488,10 +488,15 @@ pub fn show_repeater_view(
                             "当前为直连发包（Rust HTTP）。点击可切换「经 Browser Console」复用真实浏览器 Cookie 与前端签名脚本"
                                 .to_owned(),
                         ),
-                        RepeaterSendMode::BrowserConsole => {
+                        RepeaterSendMode::BrowserConsole | RepeaterSendMode::BrowserConsoleXhr => {
+                            let prefix = if rep.send_mode == RepeaterSendMode::BrowserConsoleXhr {
+                                "浏览器 XHR"
+                            } else {
+                                "浏览器"
+                            };
                             if !resolved_browser.connected {
                                 (
-                                    "浏览器 · 未连接 ▾".to_owned(),
+                                    format!("{prefix} · 未连接 ▾"),
                                     None,
                                     Some(IconName::Globe),
                                     "已选 Browser Console 发包，但尚未连接浏览器。点击下拉打开 console.browser 启动浏览器"
@@ -504,11 +509,11 @@ pub fn show_repeater_view(
                                     .map(|tg| short_target_display_name(tg, 14))
                                     .unwrap_or_else(|| "已匹配".to_owned());
                                 (
-                                    format!("浏览器 · {tab_name} ▾"),
+                                    format!("{prefix} · {tab_name} ▾"),
                                     Some(Tone::Success),
                                     Some(IconName::Globe),
                                     format!(
-                                        "经 Browser Console 发包（已匹配同源：{} · 前置签名: {}）",
+                                        "经 {prefix} 发包（已匹配同源：{} · 前置签名: {}）",
                                         resolved_browser
                                             .target
                                             .as_ref()
@@ -523,7 +528,7 @@ pub fn show_repeater_view(
                                 )
                             } else {
                                 (
-                                    "浏览器 · 跨源 ▾".to_owned(),
+                                    format!("{prefix} · 跨源 ▾"),
                                     Some(Tone::Warning),
                                     Some(IconName::Globe),
                                     format!(
@@ -567,6 +572,16 @@ pub fn show_repeater_view(
                         if ui.menu_item(bc_label).icon(IconName::FileCode).clicked() {
                             action = Some(RepeaterAction::SetSendMode(
                                 RepeaterSendMode::BrowserConsole,
+                            ));
+                        }
+                        let xhr_label = if rep.send_mode == RepeaterSendMode::BrowserConsoleXhr {
+                            "✓ 经浏览器 XHR（触发 XMLHttpRequest Hook / 动态参数）"
+                        } else {
+                            "经浏览器 XHR（触发 XMLHttpRequest Hook / 动态参数）"
+                        };
+                        if ui.menu_item(xhr_label).icon(IconName::Globe).clicked() {
+                            action = Some(RepeaterAction::SetSendMode(
+                                RepeaterSendMode::BrowserConsoleXhr,
                             ));
                         }
 
@@ -970,8 +985,7 @@ pub fn show_repeater_view(
                         && let Some(err) = &rep.error
                         && !parse_failed
                     {
-                        let is_browser_cross_origin_fetch = rep.send_mode
-                            == RepeaterSendMode::BrowserConsole
+                        let is_browser_cross_origin_fetch = rep.send_mode.is_browser()
                             && resolved_browser.connected
                             && !resolved_browser.origin_matched
                             && err.contains("Failed to fetch");

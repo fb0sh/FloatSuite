@@ -5200,7 +5200,7 @@ fn ai_sessions_persist_auto_resume_and_agent_tools_read_edit_write_hot_reload() 
     // Verify wire requests included `tools` and the `tool` role outputs from read_file & edit_file
     let cap = captured.lock().expect("lock");
     assert_eq!(cap.len(), 4);
-    assert!(cap[0]["tools"].as_array().is_some_and(|t| t.len() == 14));
+    assert!(cap[0]["tools"].as_array().is_some_and(|t| t.len() == 21));
     assert!(
         cap[1]["messages"]
             .as_array()
@@ -13471,6 +13471,129 @@ fn browser_console_live_devtools_autocomplete_replaces_token_and_supports_keyboa
     h.key(Key::Escape);
     h.frame();
     assert!(h.find(Role::Button, "补全项 querySelector").is_none());
+}
+
+#[test]
+fn browser_xhr_mode_and_ai_workbench_tools_mutate_repeater_console_proxy_and_fuzzer_live() {
+    use floatsuite_app::ai_tools::AiWorkbenchCommand;
+    use floatsuite_app::state::{RepeaterMode, RepeaterSendMode};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+    let mut h = Harness::with(Setup::new().size(1280, 820), app);
+    h.frame();
+
+    // 1) AI `repeater_edit` creates a live Repeater tab, patches headers/body, and switches to Browser XHR.
+    let created = h
+        .app
+        .handle_ai_workbench_command(AiWorkbenchCommand::RepeaterEdit {
+            action: "create".to_owned(),
+            tab_title: None,
+            scheme: Some("http".to_owned()),
+            host: Some("10.66.66.2".to_owned()),
+            port: Some(32780),
+            raw_request: Some(
+                "POST /api/check HTTP/1.1\nHost: 10.66.66.2:32780\nCookie: a=1\n\n{\"x\":1}"
+                    .to_owned(),
+            ),
+            set_headers: vec![
+                ("Cookie".to_owned(), "JSESSIONID=NEW".to_owned()),
+                ("X-Sign".to_owned(), "rs_token".to_owned()),
+            ],
+            remove_headers: Vec::new(),
+            body: Some("{\"x\":2}".to_owned()),
+            send_mode: Some("browser_xhr".to_owned()),
+            browser_target_id: Some("auto".to_owned()),
+            auto_content_length: Some(true),
+        })
+        .expect("repeater_edit create");
+    assert_eq!(created["send_mode"], "browser_xhr");
+    let rep_id = created["rep_id"].as_u64().expect("rep_id");
+    h.frame();
+    assert_eq!(
+        h.app.repeaters[&rep_id].send_mode,
+        RepeaterSendMode::BrowserConsoleXhr
+    );
+    assert!(h.app.repeaters[&rep_id].raw_editor.contains("Cookie: JSESSIONID=NEW"));
+    assert!(h.app.repeaters[&rep_id].raw_editor.contains("X-Sign: rs_token"));
+
+    // 2) Repeater dropdown exposes the Browser XHR item cleanly.
+    h.click(Role::Button, "切换 Repeater 发包通道");
+    h.frame();
+    assert!(
+        h.find(
+            Role::MenuItem,
+            "✓ 经浏览器 XHR（触发 XMLHttpRequest Hook / 动态参数）"
+        )
+        .is_some()
+    );
+    h.key(Key::Escape);
+    h.frame();
+
+    // 3) AI `browser_console_configure` updates pre_request_js + js_input and persists `.floatsuite/console.browser`.
+    let bc = h
+        .app
+        .handle_ai_workbench_command(AiWorkbenchCommand::BrowserConsoleConfigure {
+            action: "set".to_owned(),
+            pre_request_js: Some("req.headers['X-Auto'] = '1'; return req;".to_owned()),
+            pre_request_enabled: Some(true),
+            js_input: Some("window.__sign()".to_owned()),
+            target_id: None,
+            open_tab_url: None,
+        })
+        .expect("browser_console_configure");
+    assert_eq!(bc["pre_request_enabled"], true);
+    assert_eq!(h.app.browser_console.js_input, "window.__sign()");
+    let bc_disk =
+        fs::read_to_string(dir.path().join(".floatsuite/console.browser")).expect("read console.browser");
+    assert!(bc_disk.contains("pre_request_enabled = true"));
+    assert!(bc_disk.contains("X-Auto"));
+
+    // 4) AI `proxy_intercept_control` toggles Intercept cleanly.
+    assert!(!h.app.proxy.intercept_enabled);
+    let p_on = h
+        .app
+        .handle_ai_workbench_command(AiWorkbenchCommand::ProxyInterceptControl {
+            action: "toggle".to_owned(),
+            intercept_enabled: Some(true),
+            modified_raw: None,
+        })
+        .expect("proxy toggle on");
+    assert_eq!(p_on["intercept_enabled"], true);
+    assert!(h.app.proxy.intercept_enabled);
+
+    // 5) AI `fuzzer_prepare` configures markers, payloads, Browser XHR mode, and switches tab to Fuzzer.
+    let fz = h
+        .app
+        .handle_ai_workbench_command(AiWorkbenchCommand::FuzzerPrepare {
+            tab_title: None,
+            template: Some(
+                "POST /api/check HTTP/1.1\nHost: 10.66.66.2:32780\n\n{\"id\":§1§}".to_owned(),
+            ),
+            attack_mode: Some("sniper".to_owned()),
+            payloads: Some(vec!["1".to_owned(), "2".to_owned(), "3".to_owned()]),
+            send_mode: Some("browser_xhr".to_owned()),
+            grep_pattern: Some("admin".to_owned()),
+            switch_to_fuzz_mode: true,
+        })
+        .expect("fuzzer_prepare");
+    assert_eq!(fz["marker_count"], 1);
+    assert_eq!(fz["payload_count"], 3);
+    assert_eq!(h.app.repeaters[&rep_id].mode, RepeaterMode::Fuzzer);
+    assert_eq!(
+        h.app.repeaters[&rep_id].fuzz.send_mode,
+        floatsuite_app::backend::FuzzerSendMode::BrowserXhr
+    );
+    h.frame();
+    h.click(Role::Button, "切换 Fuzzer 发包模式");
+    h.frame();
+    assert!(
+        h.find(
+            Role::MenuItem,
+            "✓ Browser XHR（页面内 XMLHttpRequest + 前置签名脚本）"
+        )
+        .is_some()
+    );
 }
 
 
