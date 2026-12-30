@@ -11262,8 +11262,10 @@ fn release_notes_auto_opens_on_version_change_renders_readonly_markdown_and_reop
 
     // 1) Welcome screen has a clickable "查看更新日志" button that opens TabKind::ReleaseNotes.
     assert!(h.app.tabs.is_empty());
+    assert_eq!(h.get(Role::Image, "FloatSuite").rect().w, 40.0);
     h.click(Role::Button, "查看更新日志");
     h.frame();
+    assert_eq!(h.get(Role::Image, "FloatSuite").rect().w, 20.0);
     assert_eq!(h.app.tabs.len(), 1);
     assert_eq!(h.app.tabs[0].kind, TabKind::ReleaseNotes);
     assert!(h.app.tabs[0].title.contains(env!("CARGO_PKG_VERSION")));

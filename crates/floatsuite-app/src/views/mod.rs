@@ -2358,6 +2358,21 @@ fn show_window_controls(ui: &mut Ui<'_>) {
     });
 }
 
+fn brand_icon(ui: &mut Ui<'_>, size: u32) {
+    static SMALL: std::sync::LazyLock<cpui::Bitmap> = std::sync::LazyLock::new(|| {
+        cpui::Bitmap::from_png(include_bytes!("../../../../assets/icons/png/24.png"))
+            .expect("valid small FloatSuite icon")
+    });
+    static LARGE: std::sync::LazyLock<cpui::Bitmap> = std::sync::LazyLock::new(|| {
+        cpui::Bitmap::from_png(include_bytes!("../../../../assets/icons/png/128.png"))
+            .expect("valid FloatSuite icon")
+    });
+    let icon = if size <= 24 { &SMALL } else { &LARGE };
+    ui.image(icon)
+        .size(size as f32, size as f32)
+        .alt("FloatSuite");
+}
+
 fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     app.sync_active_plugin_page_lifecycle(ui);
     let active = app
@@ -2379,7 +2394,10 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         ui.column().fill().center().p(24).children(|ui| {
             ui.column().w(360).gap(6).children(|ui| {
                 ui.column().w_fill().pb(10).gap(2).children(|ui| {
-                    ui.title("FloatSuite");
+                    ui.row().items_center().gap(10).children(|ui| {
+                        brand_icon(ui, 40);
+                        ui.title("FloatSuite");
+                    });
                     ui.row().items_center().gap(6).children(|ui| {
                         ui.text(format_args!("版本 {}", env!("CARGO_PKG_VERSION")))
                             .text_sm()
@@ -2618,7 +2636,7 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     .gap(8)
                     .items_center()
                     .children(|ui| {
-                        ui.icon(IconName::FileText).size(14).text_color(t.accent);
+                        brand_icon(ui, 20);
                         ui.text(format_args!(
                             "FloatSuite v{} · 更新日志",
                             env!("CARGO_PKG_VERSION")
