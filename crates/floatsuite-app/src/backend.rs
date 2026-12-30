@@ -3810,9 +3810,10 @@ impl BackendBridge {
         self.runtime.spawn(async move {
             let mut last_err = String::new();
             let mut product_ok: Option<String> = None;
-            // Poll briefly because freshly launched system Chrome/Edge needs ~300-1500ms to bind CDP.
-            for attempt in 0..25usize {
-                match cdp_get_version(&cdp_http_url, Duration::from_millis(1200)).await {
+            // Poll up to ~10s because freshly launched system Chrome/Edge on cold boot may take
+            // a few seconds to initialize its isolated temp profile and bind the CDP port.
+            for attempt in 0..40usize {
+                match cdp_get_version(&cdp_http_url, Duration::from_millis(1500)).await {
                     Ok(v) => {
                         let prod = v
                             .get("Browser")
@@ -3824,17 +3825,27 @@ impl BackendBridge {
                     }
                     Err(e) => {
                         last_err = e;
-                        if attempt < 24 {
-                            tokio::time::sleep(Duration::from_millis(180)).await;
+                        if attempt < 39 {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
                         }
                     }
                 }
             }
             let (browser_product, targets) = match product_ok {
                 Some(prod) => {
-                    let targets = cdp_list_targets(&cdp_http_url, Duration::from_secs(4))
-                        .await
-                        .unwrap_or_default();
+                    let mut targets = Vec::new();
+                    for attempt in 0..8usize {
+                        match cdp_list_targets(&cdp_http_url, Duration::from_secs(4)).await {
+                            Ok(list) if !list.is_empty() => {
+                                targets = list;
+                                break;
+                            }
+                            Ok(_) if attempt < 7 => {
+                                tokio::time::sleep(Duration::from_millis(160)).await;
+                            }
+                            _ => break,
+                        }
+                    }
                     (Ok(prod), targets)
                 }
                 None => (Err(last_err), Vec::new()),

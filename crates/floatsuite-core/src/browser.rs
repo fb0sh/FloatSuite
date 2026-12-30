@@ -466,6 +466,7 @@ pub fn build_chromium_launch_args(
     {
         args.push("--remote-debugging-address=127.0.0.1".to_owned());
         args.push(format!("--remote-debugging-port={port}"));
+        args.push("--remote-allow-origins=*".to_owned());
     }
     let url = opts
         .url

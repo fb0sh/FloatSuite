@@ -286,47 +286,96 @@ async fn cdp_http_request(
     let full = format!("{base}{path}");
     let (host, port, req_path) = parse_local_http_or_ws_url(&full)?;
     let fut = async {
-        let mut stream = TcpStream::connect((host.as_str(), port))
+        let stream = TcpStream::connect((host.as_str(), port))
             .await
             .map_err(|e| format!("无法连接 CDP 端点 {host}:{port}: {e}"))?;
         let _ = stream.set_nodelay(true);
+        let (rh, mut wh) = tokio::io::split(stream);
+        let mut reader = BufReader::new(rh);
+
         let req = format!(
             "{method} {req_path} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
         );
-        stream
-            .write_all(req.as_bytes())
+        wh.write_all(req.as_bytes())
             .await
             .map_err(|e| format!("发送 CDP HTTP 请求失败: {e}"))?;
-        stream
-            .flush()
+        wh.flush()
             .await
             .map_err(|e| format!("刷新 CDP HTTP 请求失败: {e}"))?;
 
-        let mut buf = Vec::with_capacity(4096);
-        stream
-            .read_to_end(&mut buf)
+        // Read HTTP response headers line-by-line (Chromium's DevTools HTTP server often keeps
+        // HTTP/1.1 connections alive even when `Connection: close` is sent, so we MUST NOT wait
+        // for EOF via `read_to_end` when `Content-Length` or `Transfer-Encoding: chunked` is set).
+        let mut status_line = String::new();
+        let n = reader
+            .read_line(&mut status_line)
             .await
-            .map_err(|e| format!("读取 CDP HTTP 响应失败: {e}"))?;
-        let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-            return Err("CDP HTTP 响应格式无效".to_owned());
-        };
-        let head = String::from_utf8_lossy(&buf[..head_end]);
-        let status = head
-            .lines()
-            .next()
-            .and_then(|l| l.split_whitespace().nth(1))
+            .map_err(|e| format!("读取 CDP HTTP 状态行失败: {e}"))?;
+        if n == 0 {
+            return Err("CDP HTTP 响应为空（连接已关闭）".to_owned());
+        }
+        let status = status_line
+            .split_whitespace()
+            .nth(1)
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(0);
-        let body_raw = &buf[head_end + 4..];
-        let is_chunked = head.lines().any(|l| {
-            l.to_ascii_lowercase().starts_with("transfer-encoding:")
-                && l.to_ascii_lowercase().contains("chunked")
-        });
+
+        let mut content_length: Option<usize> = None;
+        let mut is_chunked = false;
+        let mut header_count = 0usize;
+        loop {
+            let mut line = String::new();
+            let read_n = reader
+                .read_line(&mut line)
+                .await
+                .map_err(|e| format!("读取 CDP HTTP 响应头失败: {e}"))?;
+            if read_n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            header_count += 1;
+            if header_count > 128 {
+                return Err("CDP HTTP 响应头过多".to_owned());
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim();
+                let val = v.trim();
+                if key.eq_ignore_ascii_case("content-length") {
+                    if let Ok(len) = val.parse::<usize>() {
+                        content_length = Some(len);
+                    }
+                } else if key.eq_ignore_ascii_case("transfer-encoding")
+                    && val.to_ascii_lowercase().contains("chunked")
+                {
+                    is_chunked = true;
+                }
+            }
+        }
+
         let body = if is_chunked {
-            decode_chunked_bytes(body_raw)
+            read_chunked_body(&mut reader).await?
+        } else if let Some(len) = content_length {
+            if len > 16 * 1024 * 1024 {
+                return Err(format!("CDP HTTP 响应体过大 ({len} B)"));
+            }
+            let mut buf = vec![0u8; len];
+            if len > 0 {
+                reader
+                    .read_exact(&mut buf)
+                    .await
+                    .map_err(|e| format!("读取 CDP HTTP 响应体失败: {e}"))?;
+            }
+            buf
+        } else if matches!(status, 204 | 304) {
+            Vec::new()
         } else {
-            body_raw.to_vec()
+            let mut buf = Vec::with_capacity(4096);
+            reader
+                .read_to_end(&mut buf)
+                .await
+                .map_err(|e| format!("读取 CDP HTTP 响应失败: {e}"))?;
+            buf
         };
+
         let body_text = String::from_utf8_lossy(&body).into_owned();
         if !(200..300).contains(&status) {
             return Err(format!("CDP HTTP {status}: {}", body_text.trim()));
@@ -338,26 +387,47 @@ async fn cdp_http_request(
         .map_err(|_| format!("CDP 请求超时 ({}ms)", timeout.as_millis()))?
 }
 
-fn decode_chunked_bytes(raw: &[u8]) -> Vec<u8> {
+async fn read_chunked_body<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
+    reader: &mut R,
+) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos < raw.len() {
-        let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
-        let size_line = String::from_utf8_lossy(&raw[pos..pos + rel_end]);
-        let hex = size_line.trim().split(';').next().unwrap_or("").trim();
-        let Ok(len) = usize::from_str_radix(hex, 16) else {
-            break;
-        };
-        pos += rel_end + 2;
-        if len == 0 || pos + len > raw.len() {
+    loop {
+        let mut size_line = String::new();
+        let n = reader
+            .read_line(&mut size_line)
+            .await
+            .map_err(|e| format!("读取 CDP chunked 长度失败: {e}"))?;
+        if n == 0 {
             break;
         }
-        out.extend_from_slice(&raw[pos..pos + len]);
-        pos += len + 2;
+        let hex = size_line.trim().split(';').next().unwrap_or("").trim();
+        let len = usize::from_str_radix(hex, 16)
+            .map_err(|_| format!("无效的 CDP chunked 长度: {hex:?}"))?;
+        if len == 0 {
+            // Drain trailing headers/CRLF without hanging if the peer closes immediately.
+            loop {
+                let mut trailer = String::new();
+                match reader.read_line(&mut trailer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) if trailer == "\r\n" || trailer == "\n" => break,
+                    Ok(_) => {}
+                }
+            }
+            break;
+        }
+        if out.len().saturating_add(len) > 16 * 1024 * 1024 {
+            return Err("CDP chunked 响应体超过 16 MiB 上限".to_owned());
+        }
+        let mut chunk = vec![0u8; len];
+        reader
+            .read_exact(&mut chunk)
+            .await
+            .map_err(|e| format!("读取 CDP chunked 数据失败: {e}"))?;
+        out.extend_from_slice(&chunk);
+        let mut crlf = [0u8; 2];
+        let _ = reader.read_exact(&mut crlf).await;
     }
-    out
+    Ok(out)
 }
 
 /// Fetches `/json/version` metadata from a CDP HTTP endpoint (e.g. `http://127.0.0.1:9222`).
@@ -1658,5 +1728,41 @@ mod tests {
         assert!(fetched.body.contains("superadmin"));
         assert!(fetched.skipped_headers.iter().any(|h| h == "Host"));
         assert!(fetched.skipped_headers.iter().any(|h| h == "Cookie"));
+    }
+
+    #[tokio::test]
+    async fn cdp_http_request_completes_immediately_on_keep_alive_chromium_response() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf).await;
+            let body = r#"{"Browser":"Chrome/136.0.0.0","Protocol-Version":"1.3"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=UTF-8\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.flush().await;
+            // Mimic Chromium's DevTools net::HttpServer: keep TCP socket open past client timeout!
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let started = Instant::now();
+        let ver = cdp_get_version(&format!("http://{addr}"), Duration::from_millis(800))
+            .await
+            .expect("must not wait for EOF when Content-Length is present");
+        assert_eq!(ver["Browser"], "Chrome/136.0.0.0");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "keep-alive response should return immediately, took {:?}",
+            started.elapsed()
+        );
     }
 }
