@@ -12,9 +12,8 @@ use floatsuite_plugin::ActionTarget;
 
 use crate::file_dialog::DialogPurpose;
 use crate::state::{
-    BrowserPickerStyle, BrowserTargetSelection, FloatSuiteApp, FuzzConfigTab, FuzzRunStatus,
-    FuzzViewStage, PayloadViewMode, RepeaterFuzzState, RepeaterMode, RepeaterTabState,
-    format_endpoint_origin,
+    BrowserTargetSelection, FloatSuiteApp, FuzzConfigTab, FuzzRunStatus, FuzzViewStage,
+    PayloadViewMode, RepeaterFuzzState, RepeaterMode, RepeaterTabState, format_endpoint_origin,
 };
 use crate::views::file_editor::{
     AiContextAction, show_ai_context_submenu, show_http_pane_canvas,
@@ -24,8 +23,7 @@ use crate::views::proxy::{DownstreamMenuSnapshot, show_downstream_forward_menu};
 use crate::views::plugin_menu::{PluginMenuInvocation, show_plugin_menu_items};
 use crate::views::repeater::{
     BrowserPickerAction, BrowserPickerSnapshot, short_target_display_name, show_bar_divider,
-    show_browser_target_menu_items, show_dual_browser_target_pill, show_target_address_group,
-    tinted_outline_theme,
+    show_browser_target_menu_items, show_target_address_group, tinted_outline_theme,
 };
 use crate::views::response_render::{
     RenderContextMenu, RenderViewAction, RenderViewConfig, show_rendered_response,
@@ -350,8 +348,7 @@ pub fn show_repeater_fuzzer_view(
                     }
                 }
 
-                // Self-explanatory Fuzzer execution transport switcher (Plan A / Plan B)
-                let picker_style = browser_snap.picker_style;
+                // Self-explanatory single-pill Fuzzer execution transport & browser tab switcher
                 let (fuzz_mode_label, fuzz_mode_tone, fuzz_mode_icon, fuzz_mode_tip) =
                     match rep.fuzz.send_mode {
                         crate::backend::FuzzerSendMode::Native => (
@@ -361,69 +358,51 @@ pub fn show_repeater_fuzzer_view(
                             "当前为直连并发发包（最高性能）。点击可切换 Browser Fetch（带登录态/签名）或 Browser DOM-XSS"
                                 .to_owned(),
                         ),
-                        crate::backend::FuzzerSendMode::BrowserFetch => match picker_style {
-                            BrowserPickerStyle::SinglePill => {
-                                if !resolved_browser.connected {
-                                    (
-                                        "Fetch · 未连接 ▾".to_owned(),
-                                        None,
-                                        Some(IconName::Globe),
-                                        "已选 Browser Fetch 模式，但尚未连接浏览器。点击下拉打开 console.browser 启动浏览器"
-                                            .to_owned(),
-                                    )
-                                } else if resolved_browser.origin_matched {
-                                    let tab_name = resolved_browser
-                                        .target
-                                        .as_ref()
-                                        .map(|tg| short_target_display_name(tg, 14))
-                                        .unwrap_or_else(|| "已匹配".to_owned());
-                                    (
-                                        format!("Fetch · {tab_name} ▾"),
-                                        Some(Tone::Success),
-                                        Some(IconName::Globe),
-                                        format!(
-                                            "Browser Fetch 并发发包（已匹配同源：{} · 前置签名: {}）",
-                                            resolved_browser
-                                                .target
-                                                .as_ref()
-                                                .map(|tg| tg.url.as_str())
-                                                .unwrap_or(""),
-                                            if browser_snap.pre_enabled {
-                                                "已开启"
-                                            } else {
-                                                "未开启"
-                                            }
-                                        ),
-                                    )
-                                } else {
-                                    (
-                                        "Fetch · 跨源 ▾".to_owned(),
-                                        Some(Tone::Warning),
-                                        Some(IconName::Globe),
-                                        format!(
-                                            "当前浏览器未命中同源标签页（目标 {}），Browser Fetch 可能被 CORS/混合内容拦截",
-                                            req_origin.as_deref().unwrap_or("未知")
-                                        ),
-                                    )
-                                }
-                            }
-                            BrowserPickerStyle::DualPill => {
-                                let tone = if !resolved_browser.connected {
-                                    None
-                                } else if resolved_browser.origin_matched {
-                                    Some(Tone::Success)
-                                } else {
-                                    Some(Tone::Warning)
-                                };
+                        crate::backend::FuzzerSendMode::BrowserFetch => {
+                            if !resolved_browser.connected {
                                 (
-                                    "Browser Fetch ▾".to_owned(),
-                                    tone,
+                                    "Fetch · 未连接 ▾".to_owned(),
+                                    None,
                                     Some(IconName::Globe),
-                                    "当前为 Browser Fetch 模式，可在右侧标签选择器切换目标标签页"
+                                    "已选 Browser Fetch 模式，但尚未连接浏览器。点击下拉打开 console.browser 启动浏览器"
                                         .to_owned(),
                                 )
+                            } else if resolved_browser.origin_matched {
+                                let tab_name = resolved_browser
+                                    .target
+                                    .as_ref()
+                                    .map(|tg| short_target_display_name(tg, 14))
+                                    .unwrap_or_else(|| "已匹配".to_owned());
+                                (
+                                    format!("Fetch · {tab_name} ▾"),
+                                    Some(Tone::Success),
+                                    Some(IconName::Globe),
+                                    format!(
+                                        "Browser Fetch 并发发包（已匹配同源：{} · 前置签名: {}）",
+                                        resolved_browser
+                                            .target
+                                            .as_ref()
+                                            .map(|tg| tg.url.as_str())
+                                            .unwrap_or(""),
+                                        if browser_snap.pre_enabled {
+                                            "已开启"
+                                        } else {
+                                            "未开启"
+                                        }
+                                    ),
+                                )
+                            } else {
+                                (
+                                    "Fetch · 跨源 ▾".to_owned(),
+                                    Some(Tone::Warning),
+                                    Some(IconName::Globe),
+                                    format!(
+                                        "当前浏览器未命中同源标签页（目标 {}），Browser Fetch 可能被 CORS/混合内容拦截",
+                                        req_origin.as_deref().unwrap_or("未知")
+                                    ),
+                                )
                             }
-                        },
+                        }
                         crate::backend::FuzzerSendMode::BrowserDomXss => {
                             if resolved_browser.connected {
                                 (
@@ -501,9 +480,7 @@ pub fn show_repeater_fuzzer_view(
                             rep.fuzz.send_mode = crate::backend::FuzzerSendMode::BrowserDomXss;
                         }
 
-                        if picker_style == BrowserPickerStyle::SinglePill
-                            && resolved_browser.connected
-                        {
+                        if resolved_browser.connected {
                             ui.menu_separator();
                             if let Some(ba) = show_browser_target_menu_items(
                                 ui,
@@ -536,37 +513,8 @@ pub fn show_repeater_fuzzer_view(
                                 BrowserPickerAction::OpenConsole,
                             ));
                         }
-                        let (style_label, next_style) = match picker_style {
-                            BrowserPickerStyle::SinglePill => (
-                                "体验方案 B：切换为双胶囊样式",
-                                BrowserPickerStyle::DualPill,
-                            ),
-                            BrowserPickerStyle::DualPill => (
-                                "体验方案 A：切换为单胶囊样式",
-                                BrowserPickerStyle::SinglePill,
-                            ),
-                        };
-                        if ui.menu_item(style_label).icon(IconName::Settings).clicked() {
-                            action = Some(FuzzViewAction::BrowserPicker(
-                                BrowserPickerAction::SetPickerStyle(next_style),
-                            ));
-                        }
                     });
                 });
-
-                if picker_style == BrowserPickerStyle::DualPill
-                    && rep.fuzz.send_mode == crate::backend::FuzzerSendMode::BrowserFetch
-                    && let Some(ba) = show_dual_browser_target_pill(
-                        ui,
-                        &browser_snap,
-                        &rep.browser_target,
-                        &resolved_browser,
-                        is_active,
-                        &mut dropdown_open,
-                    )
-                {
-                    action = Some(FuzzViewAction::BrowserPicker(ba));
-                }
 
                 show_bar_divider(ui);
 
@@ -2421,9 +2369,6 @@ pub fn show_repeater_fuzzer_view(
                     if let Some(rep) = app.repeaters.get_mut(&rep_id) {
                         rep.browser_target = sel;
                     }
-                }
-                BrowserPickerAction::SetPickerStyle(style) => {
-                    app.browser_console.picker_style = style;
                 }
                 BrowserPickerAction::OpenOriginInBrowser(origin) => {
                     if let Some(rep) = app.repeaters.get_mut(&rep_id) {

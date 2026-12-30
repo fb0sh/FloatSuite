@@ -1736,16 +1736,6 @@ pub enum BrowserTargetSelection {
     Pinned(String),
 }
 
-/// Toolbar layout style for the Repeater / Fuzzer browser transport & tab selector (A/B preview).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum BrowserPickerStyle {
-    /// Plan A: single compact pill combining transport + live same-origin tab status.
-    #[default]
-    SinglePill,
-    /// Plan B: dual pills — transport mode + dedicated target tab picker when in browser mode.
-    DualPill,
-}
-
 /// Result of resolving which CDP browser tab will execute a request for a given origin.
 #[derive(Debug, Clone)]
 pub struct ResolvedBrowserTarget {
@@ -3696,7 +3686,6 @@ pub struct BrowserConsoleState {
     pub eval_busy: bool,
     pub nav_busy: bool,
     pub last_error: Option<String>,
-    pub picker_style: BrowserPickerStyle,
 }
 
 impl Default for BrowserConsoleState {
@@ -3731,7 +3720,6 @@ impl Default for BrowserConsoleState {
             eval_busy: false,
             nav_busy: false,
             last_error: None,
-            picker_style: BrowserPickerStyle::SinglePill,
         }
     }
 }

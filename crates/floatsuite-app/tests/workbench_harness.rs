@@ -13264,10 +13264,9 @@ export function onEvent(ev, payload) {
 }
 
 #[test]
-fn repeater_and_fuzzer_browser_tab_picker_supports_auto_origin_and_plan_a_b_switch() {
+fn repeater_and_fuzzer_browser_tab_picker_supports_auto_origin_and_single_pill_dropdown() {
     use floatsuite_app::state::{
-        BrowserPickerStyle, BrowserTargetSelection, RepeaterMode, RepeaterSendMode,
-        normalize_url_origin,
+        BrowserTargetSelection, RepeaterMode, RepeaterSendMode, normalize_url_origin,
     };
     use floatsuite_core::browser_cdp::CdpTarget;
 
@@ -13336,41 +13335,17 @@ fn repeater_and_fuzzer_browser_tab_picker_supports_auto_origin_and_plan_a_b_swit
         Some("tab-app")
     );
 
-    // 2) Plan A (SinglePill): no second pill yet; dropdown embeds tab list + switch to Plan B.
-    assert_eq!(
-        h.app.browser_console.picker_style,
-        BrowserPickerStyle::SinglePill
-    );
-    assert!(h.find(Role::Button, "选择目标浏览器标签页").is_none());
+    // 2) Single-pill dropdown embeds auto-origin status + open tabs and supports manual pinning.
     h.click(Role::Button, "切换 Repeater 发包通道");
     h.frame();
     assert!(
         h.find(Role::MenuItem, "✓ 自动匹配同源（已命中：Login Page）")
-            .is_some(),
-        "rep=({}:{}:{}), connected={}, native_item={}, bc_item={}, open_item={}",
-        h.app.repeaters[&rep_id].scheme,
-        h.app.repeaters[&rep_id].host,
-        h.app.repeaters[&rep_id].port,
-        h.app.browser_console.connected,
-        h.find(Role::MenuItem, "直连发包（Rust HTTP）").is_some(),
-        h.find(Role::MenuItem, "✓ 经 Browser Console（复用页面 Cookie / JS 签名）").is_some(),
-        h.find(Role::MenuItem, "打开 console.browser（已连接）").is_some(),
+            .is_some()
     );
     assert!(
         h.find(Role::MenuItem, "• Login Page · 10.66.66.2:32780 [同源]")
             .is_some()
     );
-    h.click(Role::MenuItem, "体验方案 B：切换为双胶囊样式");
-    h.frame();
-
-    // 3) Plan B (DualPill): dedicated second pill appears and lets the user pin Bing directly.
-    assert_eq!(
-        h.app.browser_console.picker_style,
-        BrowserPickerStyle::DualPill
-    );
-    assert!(h.find(Role::Button, "选择目标浏览器标签页").is_some());
-    h.click(Role::Button, "选择目标浏览器标签页");
-    h.frame();
     h.click(Role::MenuItem, "Microsoft Bing · cn.bing.com");
     h.frame();
     assert_eq!(
@@ -13378,7 +13353,7 @@ fn repeater_and_fuzzer_browser_tab_picker_supports_auto_origin_and_plan_a_b_swit
         BrowserTargetSelection::Pinned("tab-bing".to_owned())
     );
 
-    // 4) Cross-origin `Failed to fetch` renders recovery action to switch to same-origin tab.
+    // 3) Cross-origin `Failed to fetch` renders recovery action to switch to same-origin tab.
     {
         let rep = h.app.repeaters.get_mut(&rep_id).unwrap();
         rep.error = Some("TypeError: Failed to fetch".to_owned());
@@ -13387,23 +13362,21 @@ fn repeater_and_fuzzer_browser_tab_picker_supports_auto_origin_and_plan_a_b_swit
     h.frame();
     assert!(h.find(Role::Button, "切到同源标签页并重发").is_some());
 
-    // 5) Fuzzer Browser Fetch mode shares Plan B dual pill and can toggle back to Plan A.
+    // 4) Fuzzer Browser Fetch mode shares the single-pill dropdown and can restore AutoOrigin.
     {
         let rep = h.app.repeaters.get_mut(&rep_id).unwrap();
         rep.mode = RepeaterMode::Fuzzer;
         rep.fuzz.send_mode = floatsuite_app::backend::FuzzerSendMode::BrowserFetch;
     }
     h.frame();
-    assert!(h.find(Role::Button, "选择目标浏览器标签页").is_some());
-    h.click(Role::Button, "选择目标浏览器标签页");
+    h.click(Role::Button, "切换 Fuzzer 发包模式");
     h.frame();
-    h.click(Role::MenuItem, "切换为单胶囊样式（方案 A）");
+    h.click(Role::MenuItem, "自动匹配同源（可命中：Login Page）");
     h.frame();
     assert_eq!(
-        h.app.browser_console.picker_style,
-        BrowserPickerStyle::SinglePill
+        h.app.repeaters[&rep_id].browser_target,
+        BrowserTargetSelection::AutoOrigin
     );
-    assert!(h.find(Role::Button, "选择目标浏览器标签页").is_none());
 }
 
 

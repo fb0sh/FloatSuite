@@ -8,9 +8,9 @@ use floatsuite_plugin::ActionTarget;
 
 use crate::actions::{Cmd, cmd_shortcut_label};
 use crate::state::{
-    BrowserPickerStyle, BrowserTargetSelection, FloatSuiteApp, FuzzRunStatus, PayloadViewMode,
-    RepeaterMode, RepeaterSendMode, ResolvedBrowserTarget, format_endpoint_origin,
-    normalize_url_origin, resolve_browser_target_in_list,
+    BrowserTargetSelection, FloatSuiteApp, FuzzRunStatus, PayloadViewMode, RepeaterMode,
+    RepeaterSendMode, ResolvedBrowserTarget, format_endpoint_origin, normalize_url_origin,
+    resolve_browser_target_in_list,
 };
 use crate::views::file_editor::{
     AiContextAction, show_ai_context_submenu, show_http_pane_canvas_with_menu,
@@ -136,7 +136,6 @@ pub(crate) fn show_bar_divider(ui: &mut Ui<'_>) {
 pub(crate) struct BrowserPickerSnapshot {
     pub connected: bool,
     pub pre_enabled: bool,
-    pub picker_style: BrowserPickerStyle,
     pub targets: Vec<floatsuite_core::browser_cdp::CdpTarget>,
     pub selected_console_target_id: Option<String>,
 }
@@ -147,7 +146,6 @@ impl BrowserPickerSnapshot {
             connected: app.browser_console.connected
                 && !app.browser_console.cdp_http_url.is_empty(),
             pre_enabled: app.browser_console.pre_request_enabled,
-            picker_style: app.browser_console.picker_style,
             targets: app.browser_console.targets.clone(),
             selected_console_target_id: app.browser_console.selected_target_id.clone(),
         }
@@ -168,10 +166,9 @@ impl BrowserPickerSnapshot {
     }
 }
 
-/// Actions emitted by the shared Plan A / Plan B browser transport & target-tab picker.
+/// Actions emitted by the shared browser transport & target-tab picker.
 pub(crate) enum BrowserPickerAction {
     SetSelection(BrowserTargetSelection),
-    SetPickerStyle(BrowserPickerStyle),
     OpenOriginInBrowser(String),
     RefreshTargets,
     OpenPreScript,
@@ -322,112 +319,6 @@ pub(crate) fn show_browser_target_menu_items(
     {
         out = Some(BrowserPickerAction::RefreshTargets);
     }
-    out
-}
-
-/// Renders Plan B's dedicated second pill for selecting/inspecting the bound browser tab.
-pub(crate) fn show_dual_browser_target_pill(
-    ui: &mut Ui<'_>,
-    snap: &BrowserPickerSnapshot,
-    selection: &BrowserTargetSelection,
-    resolved: &ResolvedBrowserTarget,
-    disabled: bool,
-    dropdown_open: &mut bool,
-) -> Option<BrowserPickerAction> {
-    let t = ui.theme();
-    let mut out = None;
-
-    let (label, tone, tip) = if !resolved.connected {
-        (
-            "未连接浏览器 ▾".to_owned(),
-            None,
-            "尚未连接 Browser Console。点击打开 console.browser 启动浏览器或连接 CDP".to_owned(),
-        )
-    } else if resolved.origin_matched {
-        let name = resolved
-            .target
-            .as_ref()
-            .map(|tg| short_target_display_name(tg, 14))
-            .unwrap_or_else(|| "同源页".to_owned());
-        let mode_tag = match selection {
-            BrowserTargetSelection::AutoOrigin => "自动",
-            BrowserTargetSelection::Pinned(_) => "锁定",
-        };
-        let url_info = resolved
-            .target
-            .as_ref()
-            .map(|tg| tg.url.as_str())
-            .unwrap_or("");
-        (
-            format!("{mode_tag} · {name} ▾"),
-            Some(Tone::Success),
-            format!("已匹配同源标签页（{mode_tag}）：{url_info}。点击可切换其他标签页"),
-        )
-    } else {
-        let active_url = resolved
-            .target
-            .as_ref()
-            .map(|tg| tg.url.as_str())
-            .unwrap_or("无可用标签页");
-        let want = resolved.req_origin.as_deref().unwrap_or("目标站点");
-        let label = match selection {
-            BrowserTargetSelection::AutoOrigin => "跨源 · 未匹配 ▾".to_owned(),
-            BrowserTargetSelection::Pinned(_) => {
-                let name = resolved
-                    .target
-                    .as_ref()
-                    .map(|tg| short_target_display_name(tg, 12))
-                    .unwrap_or_else(|| "跨源页".to_owned());
-                format!("跨源 · {name} ▾")
-            }
-        };
-        (
-            label,
-            Some(Tone::Warning),
-            format!(
-                "当前标签页（{active_url}）与请求目标（{want}）不同源，发包可能被浏览器 CORS/混合内容策略拦截。点击下拉可一键在浏览器打开同源页或切换标签页"
-            ),
-        )
-    };
-
-    let pill_theme = tinted_outline_theme(&t, tone);
-    let tab_btn = ui.with_theme(pill_theme, |ui| {
-        ui.button(label)
-            .icon(IconName::Globe)
-            .small()
-            .outline()
-            .disabled(disabled)
-            .aria_label("选择目标浏览器标签页")
-            .tooltip(tip)
-            .response()
-    });
-    ui.dropdown_menu(&tab_btn).children(|ui| {
-        *dropdown_open = true;
-        ui.with_theme(t, |ui| {
-            if resolved.connected {
-                if let Some(a) = show_browser_target_menu_items(ui, snap, selection, resolved) {
-                    out = Some(a);
-                }
-            } else if ui
-                .menu_item("打开 console.browser 启动浏览器…")
-                .icon(IconName::Globe)
-                .clicked()
-            {
-                out = Some(BrowserPickerAction::OpenConsole);
-            }
-            ui.menu_separator();
-            if ui
-                .menu_item("切换为单胶囊样式（方案 A）")
-                .icon(IconName::Settings)
-                .clicked()
-            {
-                out = Some(BrowserPickerAction::SetPickerStyle(
-                    BrowserPickerStyle::SinglePill,
-                ));
-            }
-        });
-    });
-
     out
 }
 
@@ -587,8 +478,7 @@ pub fn show_repeater_view(
                     action = Some(RepeaterAction::Send);
                 }
 
-                // Self-explanatory transport switcher: Direct HTTP vs Browser Console (Plan A / Plan B)
-                let picker_style = browser_snap.picker_style;
+                // Self-explanatory single-pill transport & same-origin browser tab switcher
                 let (send_mode_label, send_mode_tone, send_mode_icon, send_mode_tip) =
                     match rep.send_mode {
                         RepeaterSendMode::Native => (
@@ -598,66 +488,32 @@ pub fn show_repeater_view(
                             "当前为直连发包（Rust HTTP）。点击可切换「经 Browser Console」复用真实浏览器 Cookie 与前端签名脚本"
                                 .to_owned(),
                         ),
-                        RepeaterSendMode::BrowserConsole => match picker_style {
-                            BrowserPickerStyle::SinglePill => {
-                                if !resolved_browser.connected {
-                                    (
-                                        "浏览器 · 未连接 ▾".to_owned(),
-                                        None,
-                                        Some(IconName::Globe),
-                                        "已选 Browser Console 发包，但尚未连接浏览器。点击下拉打开 console.browser 启动浏览器"
-                                            .to_owned(),
-                                    )
-                                } else if resolved_browser.origin_matched {
-                                    let tab_name = resolved_browser
-                                        .target
-                                        .as_ref()
-                                        .map(|tg| short_target_display_name(tg, 14))
-                                        .unwrap_or_else(|| "已匹配".to_owned());
-                                    (
-                                        format!("浏览器 · {tab_name} ▾"),
-                                        Some(Tone::Success),
-                                        Some(IconName::Globe),
-                                        format!(
-                                            "经 Browser Console 发包（已匹配同源：{} · 前置签名: {}）",
-                                            resolved_browser
-                                                .target
-                                                .as_ref()
-                                                .map(|tg| tg.url.as_str())
-                                                .unwrap_or(""),
-                                            if browser_snap.pre_enabled {
-                                                "已开启"
-                                            } else {
-                                                "未开启"
-                                            }
-                                        ),
-                                    )
-                                } else {
-                                    (
-                                        "浏览器 · 跨源 ▾".to_owned(),
-                                        Some(Tone::Warning),
-                                        Some(IconName::Globe),
-                                        format!(
-                                            "当前浏览器未命中同源标签页（目标 {}），发包可能触发 CORS / 混合内容拦截。点击下拉可一键在浏览器打开同源页或切换标签页",
-                                            req_origin.as_deref().unwrap_or("未知")
-                                        ),
-                                    )
-                                }
-                            }
-                            BrowserPickerStyle::DualPill => {
-                                let tone = if !resolved_browser.connected {
-                                    None
-                                } else if resolved_browser.origin_matched {
-                                    Some(Tone::Success)
-                                } else {
-                                    Some(Tone::Warning)
-                                };
+                        RepeaterSendMode::BrowserConsole => {
+                            if !resolved_browser.connected {
                                 (
-                                    "浏览器 ▾".to_owned(),
-                                    tone,
+                                    "浏览器 · 未连接 ▾".to_owned(),
+                                    None,
+                                    Some(IconName::Globe),
+                                    "已选 Browser Console 发包，但尚未连接浏览器。点击下拉打开 console.browser 启动浏览器"
+                                        .to_owned(),
+                                )
+                            } else if resolved_browser.origin_matched {
+                                let tab_name = resolved_browser
+                                    .target
+                                    .as_ref()
+                                    .map(|tg| short_target_display_name(tg, 14))
+                                    .unwrap_or_else(|| "已匹配".to_owned());
+                                (
+                                    format!("浏览器 · {tab_name} ▾"),
+                                    Some(Tone::Success),
                                     Some(IconName::Globe),
                                     format!(
-                                        "当前经 Browser Console 发包（前置签名: {}），可在右侧标签选择器切换目标标签页",
+                                        "经 Browser Console 发包（已匹配同源：{} · 前置签名: {}）",
+                                        resolved_browser
+                                            .target
+                                            .as_ref()
+                                            .map(|tg| tg.url.as_str())
+                                            .unwrap_or(""),
                                         if browser_snap.pre_enabled {
                                             "已开启"
                                         } else {
@@ -665,8 +521,18 @@ pub fn show_repeater_view(
                                         }
                                     ),
                                 )
+                            } else {
+                                (
+                                    "浏览器 · 跨源 ▾".to_owned(),
+                                    Some(Tone::Warning),
+                                    Some(IconName::Globe),
+                                    format!(
+                                        "当前浏览器未命中同源标签页（目标 {}），发包可能触发 CORS / 混合内容拦截。点击下拉可一键在浏览器打开同源页或切换标签页",
+                                        req_origin.as_deref().unwrap_or("未知")
+                                    ),
+                                )
                             }
-                        },
+                        }
                     };
                 let mode_theme = tinted_outline_theme(&t, send_mode_tone);
                 let mode_btn = ui.with_theme(mode_theme, |ui| {
@@ -704,10 +570,7 @@ pub fn show_repeater_view(
                             ));
                         }
 
-                        // Plan A: embed target-tab selector directly inside the unified dropdown.
-                        if picker_style == BrowserPickerStyle::SinglePill
-                            && resolved_browser.connected
-                        {
+                        if resolved_browser.connected {
                             ui.menu_separator();
                             if let Some(ba) = show_browser_target_menu_items(
                                 ui,
@@ -740,38 +603,8 @@ pub fn show_repeater_view(
                                 BrowserPickerAction::OpenConsole,
                             ));
                         }
-                        let (style_label, next_style) = match picker_style {
-                            BrowserPickerStyle::SinglePill => (
-                                "体验方案 B：切换为双胶囊样式",
-                                BrowserPickerStyle::DualPill,
-                            ),
-                            BrowserPickerStyle::DualPill => (
-                                "体验方案 A：切换为单胶囊样式",
-                                BrowserPickerStyle::SinglePill,
-                            ),
-                        };
-                        if ui.menu_item(style_label).icon(IconName::Settings).clicked() {
-                            action = Some(RepeaterAction::BrowserPicker(
-                                BrowserPickerAction::SetPickerStyle(next_style),
-                            ));
-                        }
                     });
                 });
-
-                // Plan B: show the dedicated browser target-tab pill alongside the transport pill.
-                if picker_style == BrowserPickerStyle::DualPill
-                    && rep.send_mode == RepeaterSendMode::BrowserConsole
-                    && let Some(ba) = show_dual_browser_target_pill(
-                        ui,
-                        &browser_snap,
-                        &rep.browser_target,
-                        &resolved_browser,
-                        sending,
-                        &mut dropdown_open,
-                    )
-                {
-                    action = Some(RepeaterAction::BrowserPicker(ba));
-                }
 
                 // Session history stepper — shown only once responses exist to keep idle view quiet
                 if hist_len > 0 {
@@ -1390,9 +1223,6 @@ pub fn show_repeater_view(
             RepeaterAction::SwitchToSameOriginAndResend => app.send_repeater_tab(rep_id),
             RepeaterAction::BrowserPicker(ba) => match ba {
                 BrowserPickerAction::SetSelection(_) => {}
-                BrowserPickerAction::SetPickerStyle(style) => {
-                    app.browser_console.picker_style = style;
-                }
                 BrowserPickerAction::OpenOriginInBrowser(origin) => {
                     app.browser_console_new_tab(Some(origin.clone()));
                     app.set_status_message(format!(
