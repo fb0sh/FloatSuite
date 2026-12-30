@@ -1627,6 +1627,10 @@ fn ai_streaming_wave_displays_scrolling_gray_think_ticker_and_toggles_reasoning(
     h.frame();
 
     let expected_aria = "实时思考链：正在比对 目标站点的 Set-Cookie 与 Shiro rememberMe 响应特征，准备写入检测逻辑并验证边界情况";
+    assert!(
+        h.find(Role::Label, "正在生成…").is_none() && h.find(Role::Label, "正在思考…").is_none(),
+        "streaming wave row must stay clean without verbose 正在生成/正在思考 labels"
+    );
     let ticker = h
         .find(Role::Button, expected_aria)
         .expect("streaming wave row must display live 1-line gray thinking ticker");

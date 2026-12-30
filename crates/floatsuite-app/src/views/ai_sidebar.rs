@@ -279,7 +279,6 @@ fn extract_live_thinking_ticker(reasoning: &str) -> Option<String> {
 fn show_live_streaming_wave(
     ui: &mut Ui<'_>,
     msg_id: u64,
-    label: &str,
     thinking_line: Option<&str>,
     is_dark: bool,
 ) -> bool {
@@ -321,41 +320,41 @@ fn show_live_streaming_wave(
     ui.row()
         .w_fill()
         .min_w(0)
-        .gap(7)
+        .gap(8)
         .items_center()
         .children(|ui| {
-            ui.canvas(26, 14).pointer_events_none().paint(move |p| {
-                for i in 0..3 {
-                    let s = if reduce_motion {
-                        0.5
-                    } else {
-                        ((phase - (i as f32) * 0.85).sin() + 1.0) * 0.5
-                    };
-                    let cx = 5.0 + (i as f32) * 8.0;
-                    let cy = 8.2 - s * 3.0;
-                    let r = 2.0 + s * 0.65;
-                    let a = 0.34 + s * 0.66;
-                    if s > 0.55 {
-                        let hr = r + 1.8;
+            ui.canvas(26, 14)
+                .pointer_events_none()
+                .aria_role(Role::Status)
+                .aria_label("AI 正在生成")
+                .paint(move |p| {
+                    for i in 0..3 {
+                        let s = if reduce_motion {
+                            0.5
+                        } else {
+                            ((phase - (i as f32) * 0.85).sin() + 1.0) * 0.5
+                        };
+                        let cx = 5.0 + (i as f32) * 8.0;
+                        let cy = 8.2 - s * 3.0;
+                        let r = 2.0 + s * 0.65;
+                        let a = 0.34 + s * 0.66;
+                        if s > 0.55 {
+                            let hr = r + 1.8;
+                            p.rounded(
+                                Rect::new(cx - hr, cy - hr, hr * 2.0, hr * 2.0),
+                                hr,
+                                dot_base.alpha(halo_alpha * s),
+                            );
+                        }
                         p.rounded(
-                            Rect::new(cx - hr, cy - hr, hr * 2.0, hr * 2.0),
-                            hr,
-                            dot_base.alpha(halo_alpha * s),
+                            Rect::new(cx - r, cy - r, r * 2.0, r * 2.0),
+                            r,
+                            dot_base.alpha(a),
                         );
                     }
-                    p.rounded(
-                        Rect::new(cx - r, cy - r, r * 2.0, r * 2.0),
-                        r,
-                        dot_base.alpha(a),
-                    );
-                }
-            });
-            ui.text(label).text_size(11.5).muted();
+                });
 
             if let Some(think_text) = thinking_line {
-                ui.text("·")
-                    .text_size(11.5)
-                    .text_color(t.muted_foreground.alpha(0.45));
                 let think_owned = think_text.to_owned();
                 let resp = ui
                     .canvas(Sizing::Grow(1.0), Sizing::Fixed(18.0))
@@ -1585,17 +1584,11 @@ fn show_ai_surface(
                                         if is_streaming_here
                                             && (!msg.content.is_empty() || !trace_has_live_spinner)
                                         {
-                                            let hint = if msg.content.is_empty() {
-                                                "正在思考…"
-                                            } else {
-                                                "正在生成…"
-                                            };
                                             let live_think =
                                                 extract_live_thinking_ticker(&msg.reasoning);
                                             if show_live_streaming_wave(
                                                 ui,
                                                 msg.id,
-                                                hint,
                                                 live_think.as_deref(),
                                                 is_dark,
                                             ) && !msg.reasoning.trim().is_empty()

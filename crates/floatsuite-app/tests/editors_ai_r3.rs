@@ -675,7 +675,9 @@ fn ai_conversation_welcome_timeline_trace_streaming_wave_and_copy_feedback_rende
 
     assert!(h.find(Role::Button, "切换执行过程").is_some());
     assert!(h.find(Role::Button, "复制用户消息").is_some());
-    assert!(h.find(Role::Label, "正在生成…").is_some());
+    assert!(h.find(Role::Status, "AI 正在生成").is_some());
+    assert!(h.find(Role::Label, "正在生成…").is_none());
+    assert!(h.find(Role::Label, "正在思考…").is_none());
 
     // 3) Finish streaming -> copy button on assistant reply works & keeps aria_label
     h.app.ai.sending = false;
