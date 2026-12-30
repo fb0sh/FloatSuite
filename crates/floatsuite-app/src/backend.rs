@@ -553,11 +553,14 @@ pub enum BackendEvent {
         target_dir: Option<PathBuf>,
         error: Option<String>,
     },
-    /// Incremental streamed token/reasoning delta from an active AI chat completion.
+    /// Incremental streamed token/reasoning/tool-arg delta from an active AI chat completion.
     AiChatDelta {
         request_id: u64,
         content: String,
         reasoning: String,
+        /// Estimated fractional tokens streamed in `delta.tool_calls[].function.arguments`
+        /// during this frame (drives accurate live `tok/s` while generating large tool calls).
+        tool_est_tokens: f32,
     },
     /// Live start/completion event for one workspace tool call inside an AI agent turn.
     AiToolCallEvent {
@@ -623,10 +626,10 @@ pub enum BackendEvent {
         sessions: Option<Vec<AiSessionSummary>>,
         chat_files: Option<Vec<ChatFileSummary>>,
     },
-    /// Token usage metadata reported by the AI endpoint for the active chat completion.
+    /// Token usage & prompt-cache metadata reported by the AI endpoint for the active completion.
     AiChatUsage {
         request_id: u64,
-        total_tokens: u64,
+        usage: AiUsageReport,
     },
     /// Emitted when an active multi-round Agent loop auto-compacted older tool turns mid-flight.
     AiChatInLoopCompacted {
@@ -1142,25 +1145,120 @@ fn extract_text_from_value(val: &serde_json::Value) -> String {
     }
 }
 
-fn extract_usage_tokens(json: &serde_json::Value) -> Option<u64> {
-    let usage = json.get("usage")?;
-    if let Some(total) = usage.get("total_tokens").and_then(|v| v.as_u64())
-        && total > 0
-    {
-        return Some(total);
+/// Structured token usage & prompt-cache report extracted from OpenAI, DeepSeek, Anthropic,
+/// OpenRouter, and Gemini OpenAI-compatible `usage` objects.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AiUsageReport {
+    pub total_tokens: u64,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub cached_prompt_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+}
+
+fn estimate_fractional_tokens_str(text: &str) -> f32 {
+    if text.is_empty() {
+        return 0.0;
     }
-    let prompt = usage
-        .get("prompt_tokens")
-        .or_else(|| usage.get("input_tokens"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let completion = usage
+    let mut ascii = 0u64;
+    let mut non_ascii = 0u64;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii += 1;
+        } else {
+            non_ascii += 1;
+        }
+    }
+    ((ascii as f64) * 0.25 + (non_ascii as f64) * 0.67) as f32
+}
+
+fn estimate_tool_deltas_tokens(deltas: &[SseToolCallDelta]) -> f32 {
+    let mut sum = 0.0_f32;
+    for d in deltas {
+        if let Some(name) = d.name.as_deref() {
+            sum += estimate_fractional_tokens_str(name);
+        }
+        if !d.arguments_chunk.is_empty() {
+            sum += estimate_fractional_tokens_str(&d.arguments_chunk);
+        }
+    }
+    sum
+}
+
+fn extract_usage_report(json: &serde_json::Value) -> Option<AiUsageReport> {
+    let usage = json.get("usage")?;
+    let cache_read_anthropic = usage
+        .get("cache_read_input_tokens")
+        .and_then(|v| v.as_u64());
+    let cache_write_tokens = usage
+        .get("cache_creation_input_tokens")
+        .and_then(|v| v.as_u64());
+    let deepseek_hit = usage
+        .get("prompt_cache_hit_tokens")
+        .and_then(|v| v.as_u64());
+    let deepseek_miss = usage
+        .get("prompt_cache_miss_tokens")
+        .and_then(|v| v.as_u64());
+    let openai_cached = usage
+        .get("prompt_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(|v| v.as_u64());
+    let flat_cached = usage.get("cached_tokens").and_then(|v| v.as_u64());
+
+    let cached_prompt_tokens = openai_cached
+        .or(deepseek_hit)
+        .or(cache_read_anthropic)
+        .or(flat_cached);
+
+    let prompt_tokens = if let Some(pt) = usage.get("prompt_tokens").and_then(|v| v.as_u64()) {
+        Some(pt)
+    } else if let Some(inp) = usage.get("input_tokens").and_then(|v| v.as_u64()) {
+        if cache_read_anthropic.is_some() || cache_write_tokens.is_some() {
+            Some(
+                inp.saturating_add(cache_read_anthropic.unwrap_or(0))
+                    .saturating_add(cache_write_tokens.unwrap_or(0)),
+            )
+        } else {
+            Some(inp)
+        }
+    } else if let (Some(h), Some(m)) = (deepseek_hit, deepseek_miss) {
+        Some(h.saturating_add(m))
+    } else {
+        None
+    };
+
+    let completion_tokens = usage
         .get("completion_tokens")
         .or_else(|| usage.get("output_tokens"))
+        .and_then(|v| v.as_u64());
+
+    let total_tokens = usage
+        .get("total_tokens")
         .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let sum = prompt.saturating_add(completion);
-    (sum > 0).then_some(sum)
+        .filter(|&t| t > 0)
+        .unwrap_or_else(|| {
+            prompt_tokens
+                .unwrap_or(0)
+                .saturating_add(completion_tokens.unwrap_or(0))
+        });
+
+    if total_tokens == 0 && prompt_tokens.is_none() && completion_tokens.is_none() {
+        return None;
+    }
+
+    Some(AiUsageReport {
+        total_tokens,
+        prompt_tokens,
+        completion_tokens,
+        cached_prompt_tokens: cached_prompt_tokens.map(|c| {
+            if let Some(p) = prompt_tokens {
+                c.min(p)
+            } else {
+                c
+            }
+        }),
+        cache_write_tokens,
+    })
 }
 
 /// Incremental tool-call fragment parsed from one OpenAI SSE `delta.tool_calls[]` item.
@@ -1185,7 +1283,7 @@ struct AiToolCallRequest {
 struct SseParsedFrame {
     content: String,
     reasoning: String,
-    usage: Option<u64>,
+    usage: Option<AiUsageReport>,
     tool_calls: Vec<SseToolCallDelta>,
     finish_reason: Option<String>,
 }
@@ -1212,7 +1310,7 @@ fn parse_sse_event_line(line: &str) -> Result<Option<SseParsedFrame>, String> {
             .unwrap_or("AI 流式接口返回错误");
         return Err(msg.to_owned());
     }
-    let usage = extract_usage_tokens(&json);
+    let usage = extract_usage_report(&json);
     let first_choice = json
         .get("choices")
         .and_then(|c| c.as_array())
@@ -1293,7 +1391,8 @@ fn parse_sse_event_line(line: &str) -> Result<Option<SseParsedFrame>, String> {
 /// Legacy helper kept for existing unit tests.
 #[cfg(test)]
 fn parse_sse_data_line(line: &str) -> Result<Option<(String, String, Option<u64>)>, String> {
-    Ok(parse_sse_event_line(line)?.map(|f| (f.content, f.reasoning, f.usage)))
+    Ok(parse_sse_event_line(line)?
+        .map(|f| (f.content, f.reasoning, f.usage.map(|u| u.total_tokens))))
 }
 
 fn merge_tool_call_deltas(
@@ -1346,14 +1445,23 @@ struct AiSingleRoundOutcome {
 #[allow(clippy::type_complexity)]
 fn parse_non_streaming_chat_round(
     text: &str,
-) -> Result<(String, String, Option<u64>, Vec<AiToolCallRequest>, Option<String>), String> {
+) -> Result<
+    (
+        String,
+        String,
+        Option<AiUsageReport>,
+        Vec<AiToolCallRequest>,
+        Option<String>,
+    ),
+    String,
+> {
     let json: serde_json::Value = serde_json::from_str(text).map_err(|err| {
         format!(
             "解析 AI 响应 JSON 失败: {err}; 响应: {}",
             truncate_chars(text, 300)
         )
     })?;
-    let usage = extract_usage_tokens(&json);
+    let usage = extract_usage_report(&json);
     let first_choice = json
         .get("choices")
         .and_then(|c| c.as_array())
@@ -1433,7 +1541,7 @@ fn parse_non_streaming_chat_round(
 #[cfg(test)]
 fn parse_non_streaming_chat_json(text: &str) -> Result<(String, String, Option<u64>), String> {
     let (c, r, u, _, _) = parse_non_streaming_chat_round(text)?;
-    Ok((c, r, u))
+    Ok((c, r, u.map(|rep| rep.total_tokens)))
 }
 
 /// One base64 data-URL image attached to an outgoing AI chat message.
@@ -1867,8 +1975,8 @@ async fn compact_wire_messages_in_loop(
     if compact_cfg.max_tokens == 0 || compact_cfg.max_tokens > 2048 {
         compact_cfg.max_tokens = 2048;
     }
-    let mut noop_delta = |_: String, _: String| {};
-    let mut noop_usage = |_: u64| {};
+    let mut noop_delta = |_: String, _: String, _: f32| {};
+    let mut noop_usage = |_: AiUsageReport| {};
     let compact_opts = AiRoundPayloadOpts::for_compaction();
     let summary = match send_ai_chat_round_async(
         &compact_cfg,
@@ -1948,8 +2056,8 @@ async fn send_ai_chat_round_async<F, U>(
     on_usage: &mut U,
 ) -> Result<AiSingleRoundOutcome, (bool, Option<u16>, String)>
 where
-    F: FnMut(String, String),
-    U: FnMut(u64),
+    F: FnMut(String, String, f32),
+    U: FnMut(AiUsageReport),
 {
     let (target, endpoint, host_header) =
         parse_ai_endpoint(&cfg.base_url).map_err(|e| (false, None, e))?;
@@ -2062,21 +2170,28 @@ where
                 for line in decoder.push_bytes(chunk) {
                     match parse_sse_event_line(&line) {
                         Ok(Some(frame)) => {
-                            if let Some(total) = frame.usage {
-                                on_usage(total);
+                            if let Some(usage) = frame.usage {
+                                on_usage(usage);
                             }
                             if let Some(fr) = frame.finish_reason {
                                 finish_reason = Some(fr);
                             }
-                            if !frame.tool_calls.is_empty() {
+                            let tool_est = if !frame.tool_calls.is_empty() {
                                 saw_any_delta = true;
+                                let est = estimate_tool_deltas_tokens(&frame.tool_calls);
                                 merge_tool_call_deltas(&mut tool_acc, frame.tool_calls);
-                            }
-                            if !frame.content.is_empty() || !frame.reasoning.is_empty() {
+                                est
+                            } else {
+                                0.0
+                            };
+                            if !frame.content.is_empty()
+                                || !frame.reasoning.is_empty()
+                                || tool_est > 0.0
+                            {
                                 saw_any_delta = true;
                                 round_content.push_str(&frame.content);
                                 round_reasoning.push_str(&frame.reasoning);
-                                on_delta(frame.content, frame.reasoning);
+                                on_delta(frame.content, frame.reasoning, tool_est);
                             }
                         }
                         Ok(None) => {}
@@ -2141,21 +2256,25 @@ where
         if let Some(last_line) = decoder.finish() {
             match parse_sse_event_line(&last_line) {
                 Ok(Some(frame)) => {
-                    if let Some(total) = frame.usage {
-                        on_usage(total);
+                    if let Some(usage) = frame.usage {
+                        on_usage(usage);
                     }
                     if let Some(fr) = frame.finish_reason {
                         finish_reason = Some(fr);
                     }
-                    if !frame.tool_calls.is_empty() {
+                    let tool_est = if !frame.tool_calls.is_empty() {
                         saw_any_delta = true;
+                        let est = estimate_tool_deltas_tokens(&frame.tool_calls);
                         merge_tool_call_deltas(&mut tool_acc, frame.tool_calls);
-                    }
-                    if !frame.content.is_empty() || !frame.reasoning.is_empty() {
+                        est
+                    } else {
+                        0.0
+                    };
+                    if !frame.content.is_empty() || !frame.reasoning.is_empty() || tool_est > 0.0 {
                         saw_any_delta = true;
                         round_content.push_str(&frame.content);
                         round_reasoning.push_str(&frame.reasoning);
-                        on_delta(frame.content, frame.reasoning);
+                        on_delta(frame.content, frame.reasoning, tool_est);
                     }
                 }
                 Ok(None) => {}
@@ -2187,21 +2306,25 @@ where
         for line in text.lines() {
             match parse_sse_event_line(line) {
                 Ok(Some(frame)) => {
-                    if let Some(total) = frame.usage {
-                        on_usage(total);
+                    if let Some(usage) = frame.usage {
+                        on_usage(usage);
                     }
                     if let Some(fr) = frame.finish_reason {
                         finish_reason = Some(fr);
                     }
-                    if !frame.tool_calls.is_empty() {
+                    let tool_est = if !frame.tool_calls.is_empty() {
                         any = true;
+                        let est = estimate_tool_deltas_tokens(&frame.tool_calls);
                         merge_tool_call_deltas(&mut tool_acc, frame.tool_calls);
-                    }
-                    if !frame.content.is_empty() || !frame.reasoning.is_empty() {
+                        est
+                    } else {
+                        0.0
+                    };
+                    if !frame.content.is_empty() || !frame.reasoning.is_empty() || tool_est > 0.0 {
                         any = true;
                         round_content.push_str(&frame.content);
                         round_reasoning.push_str(&frame.reasoning);
-                        on_delta(frame.content, frame.reasoning);
+                        on_delta(frame.content, frame.reasoning, tool_est);
                     }
                 }
                 Ok(None) => {}
@@ -2220,11 +2343,11 @@ where
     }
     let (content, reasoning, usage, tool_calls, non_sse_finish) =
         parse_non_streaming_chat_round(&text).map_err(|err| (false, None, err))?;
-    if let Some(total) = usage {
-        on_usage(total);
+    if let Some(usage) = usage {
+        on_usage(usage);
     }
     if !content.is_empty() || !reasoning.is_empty() {
-        on_delta(content.clone(), reasoning.clone());
+        on_delta(content.clone(), reasoning.clone(), 0.0);
     }
     Ok(AiSingleRoundOutcome {
         content,
@@ -2249,8 +2372,8 @@ async fn send_ai_chat_agent_loop_async<F, U, T, M, C>(
     mut on_in_loop_compact: C,
 ) -> Result<AiAgentLoopOutcome, (bool, String)>
 where
-    F: FnMut(String, String),
-    U: FnMut(u64),
+    F: FnMut(String, String, f32),
+    U: FnMut(AiUsageReport),
     T: FnMut(String, String, String, String, String, bool, bool),
     M: FnMut(PathBuf),
     C: FnMut(u64),
@@ -2296,7 +2419,7 @@ where
                 .unwrap_or_else(|| estimate_json_values_tokens(&wire_messages));
             let mut need_separator = emitted_content_before;
             let mut emitted_content_this_attempt = false;
-            let mut wrapped_delta = |content: String, reasoning: String| {
+            let mut wrapped_delta = |content: String, reasoning: String, tool_est: f32| {
                 let out_content = if !content.is_empty() && need_separator {
                     need_separator = false;
                     format!("\n\n{content}")
@@ -2307,11 +2430,13 @@ where
                     emitted_content_this_attempt = true;
                     emitted_content_before = true;
                 }
-                on_delta(out_content, reasoning);
+                on_delta(out_content, reasoning, tool_est);
             };
-            let mut wrapped_usage = |tokens: u64| {
-                last_reported_tokens = Some(tokens);
-                on_usage(tokens);
+            let mut wrapped_usage = |usage: AiUsageReport| {
+                if usage.total_tokens > 0 {
+                    last_reported_tokens = Some(usage.total_tokens);
+                }
+                on_usage(usage);
             };
 
             let round_res = send_ai_chat_round_async(
@@ -5016,18 +5141,19 @@ impl BackendBridge {
                 Some(mcp_manager),
                 upstream_rules,
                 cancel_rx,
-                move |content, reasoning| {
+                move |content, reasoning, tool_est_tokens| {
                     let _ = delta_tx.send(RawBackendEvent::Other(BackendEvent::AiChatDelta {
                         request_id,
                         content,
                         reasoning,
+                        tool_est_tokens,
                     }));
                     delta_wake();
                 },
-                move |total_tokens| {
+                move |usage| {
                     let _ = usage_tx.send(RawBackendEvent::Other(BackendEvent::AiChatUsage {
                         request_id,
-                        total_tokens,
+                        usage,
                     }));
                     usage_wake();
                 },
@@ -5121,8 +5247,8 @@ impl BackendBridge {
                 .iter()
                 .map(AiWireMessage::to_json)
                 .collect();
-            let mut noop_delta = |_: String, _: String| {};
-            let mut noop_usage = |_: u64| {};
+            let mut noop_delta = |_: String, _: String, _: f32| {};
+            let mut noop_usage = |_: AiUsageReport| {};
             let compact_opts = AiRoundPayloadOpts::for_compaction();
             let res = send_ai_chat_round_async(
                 &compact_cfg,
@@ -8504,8 +8630,8 @@ mod tests {
                 None,
                 None,
                 cancel_rx,
-                |c, _| final_content.push_str(&c),
-                |u| last_usage = u,
+                |c, _, _| final_content.push_str(&c),
+                |u| last_usage = u.total_tokens,
                 |_, _, _, _, _, _, _| {},
                 |_| {},
                 |_| {},
@@ -8721,7 +8847,7 @@ mod tests {
                 None,
                 None,
                 cancel_rx,
-                |c, _| final_text.push_str(&c),
+                |c, _, _| final_text.push_str(&c),
                 |_| {},
                 |_, _, _, _, _, _, _| {},
                 |_| {},
@@ -8767,5 +8893,54 @@ mod tests {
                 .unwrap()
                 .contains("NOT executed")
         );
+    }
+
+    #[test]
+    fn extract_usage_report_parses_openai_deepseek_and_anthropic_prompt_cache_fields() {
+        // 1) OpenAI / OpenRouter / Gemini compat (`prompt_tokens_details.cached_tokens`)
+        let openai = serde_json::json!({
+            "usage": {
+                "prompt_tokens": 50_000,
+                "completion_tokens": 420,
+                "total_tokens": 50_420,
+                "prompt_tokens_details": { "cached_tokens": 42_100 }
+            }
+        });
+        let r1 = extract_usage_report(&openai).expect("openai usage");
+        assert_eq!(r1.total_tokens, 50_420);
+        assert_eq!(r1.prompt_tokens, Some(50_000));
+        assert_eq!(r1.completion_tokens, Some(420));
+        assert_eq!(r1.cached_prompt_tokens, Some(42_100));
+
+        // 2) DeepSeek native (`prompt_cache_hit_tokens` + `prompt_cache_miss_tokens`)
+        let deepseek = serde_json::json!({
+            "usage": {
+                "prompt_tokens": 47_000,
+                "completion_tokens": 310,
+                "total_tokens": 47_310,
+                "prompt_cache_hit_tokens": 39_600,
+                "prompt_cache_miss_tokens": 7_400
+            }
+        });
+        let r2 = extract_usage_report(&deepseek).expect("deepseek usage");
+        assert_eq!(r2.prompt_tokens, Some(47_000));
+        assert_eq!(r2.cached_prompt_tokens, Some(39_600));
+        assert_eq!(r2.completion_tokens, Some(310));
+
+        // 3) Anthropic (`input_tokens` excludes `cache_read_input_tokens` + `cache_creation_input_tokens`)
+        let anthropic = serde_json::json!({
+            "usage": {
+                "input_tokens": 2_000,
+                "cache_read_input_tokens": 16_000,
+                "cache_creation_input_tokens": 2_000,
+                "output_tokens": 250
+            }
+        });
+        let r3 = extract_usage_report(&anthropic).expect("anthropic usage");
+        assert_eq!(r3.prompt_tokens, Some(20_000));
+        assert_eq!(r3.cached_prompt_tokens, Some(16_000));
+        assert_eq!(r3.cache_write_tokens, Some(2_000));
+        assert_eq!(r3.completion_tokens, Some(250));
+        assert_eq!(r3.total_tokens, 20_250);
     }
 }

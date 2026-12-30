@@ -280,6 +280,7 @@ fn show_live_streaming_wave(
     ui: &mut Ui<'_>,
     msg_id: u64,
     tokens_per_sec: Option<u32>,
+    tps_calibrated: bool,
     thinking_line: Option<&str>,
     is_dark: bool,
 ) -> bool {
@@ -356,10 +357,17 @@ fn show_live_streaming_wave(
                 });
 
             if let Some(tps) = tokens_per_sec {
-                ui.text(format_args!("{tps} tok/s"))
-                    .text_size(11.5)
-                    .tabular_nums(true)
-                    .muted();
+                if tps_calibrated {
+                    ui.text(format_args!("{tps} tok/s"))
+                        .text_size(11.5)
+                        .tabular_nums(true)
+                        .muted();
+                } else {
+                    ui.text(format_args!("~{tps} tok/s"))
+                        .text_size(11.5)
+                        .tabular_nums(true)
+                        .muted();
+                }
             }
 
             if let Some(think_text) = thinking_line {
@@ -514,6 +522,7 @@ fn show_ai_surface(
     let clipboard = &app.clipboard;
     let ai = &mut app.ai;
     let live_tps = ai.stream_speed.display_tps();
+    let live_tps_calibrated = ai.stream_speed.is_calibrated();
 
     // Clear stale `ai.model_filter` whenever the configured provider endpoint changes.
     let provider_changed = ui.local_mut(
@@ -1602,6 +1611,7 @@ fn show_ai_surface(
                                                 ui,
                                                 msg.id,
                                                 live_tps,
+                                                live_tps_calibrated,
                                                 live_think.as_deref(),
                                                 is_dark,
                                             ) && !msg.reasoning.trim().is_empty()
@@ -4025,6 +4035,64 @@ fn show_context_usage_popover(
                     });
             }
         });
+
+        if let Some(hit_pct) = usage.last_cache_hit_rate {
+            let cached = usage.last_cached_tokens.unwrap_or(0);
+            let hit_color = if hit_pct >= 50.0 {
+                t.success
+            } else if hit_pct >= 15.0 {
+                t.accent
+            } else {
+                t.muted_foreground
+            };
+            ui.separator();
+            ui.column().w_fill().gap(4).children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .justify_between()
+                    .children(|ui| {
+                        ui.text("缓存命中率").text_size(11.0).muted();
+                        ui.text(format_args!(
+                            "{hit_pct:.1}% ({})",
+                            format_compact_tokens(cached)
+                        ))
+                        .text_size(11.0)
+                        .mono()
+                        .tabular_nums(true)
+                        .text_color(hit_color);
+                    });
+                if let Some(sess_pct) = usage.session_cache_hit_rate
+                    && usage.session_prompt_tokens > usage.last_prompt_tokens.unwrap_or(0)
+                {
+                    ui.row()
+                        .w_fill()
+                        .items_center()
+                        .justify_between()
+                        .children(|ui| {
+                            ui.text("本会话累计").text_size(10.5).muted();
+                            ui.text(format_args!(
+                                "{sess_pct:.1}% ({})",
+                                format_compact_tokens(usage.session_cached_tokens)
+                            ))
+                            .text_size(10.5)
+                            .mono()
+                            .tabular_nums(true)
+                            .muted();
+                        });
+                }
+            });
+        } else if usage.from_api {
+            ui.separator();
+            ui.row()
+                .w_fill()
+                .items_center()
+                .justify_between()
+                .children(|ui| {
+                    ui.text("缓存命中率").text_size(11.0).muted();
+                    ui.text("接口未上报").text_size(10.5).muted();
+                });
+        }
 
         if msg_count > 0 {
             ui.separator();

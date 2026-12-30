@@ -3529,6 +3529,10 @@ pub struct ParkedAiSession {
     pub thinking_started_at: Option<std::time::Instant>,
     pub last_usage_tokens: Option<u64>,
     pub last_usage_msg_count: usize,
+    pub last_prompt_tokens: Option<u64>,
+    pub last_cached_tokens: Option<u64>,
+    pub session_prompt_tokens: u64,
+    pub session_cached_tokens: u64,
     pub queued_prompts: Vec<AiQueuedPrompt>,
     pub last_error: Option<String>,
     pub plugin_draft: Option<AiPluginDraft>,
@@ -3556,22 +3560,54 @@ impl ParkedAiSession {
 }
 
 /// State for the AI assistant (persisted per workspace as JSONL files in `.floatsuite/chat/*.chat`).
-/// Tracks live streaming output throughput (`tok/s`) across incremental SSE chunks,
-/// automatically resetting across tool-execution pauses so tool latency never distorts token speed.
-#[derive(Debug, Clone, Default)]
+/// Tracks live streaming output throughput (`tok/s`) using a 1.5-second sliding window across
+/// `reasoning`, `content`, and `tool_calls` argument chunks, with automatic tokenizer ratio
+/// calibration from real API `usage.completion_tokens` reports.
+#[derive(Debug, Clone)]
 pub struct AiStreamSpeed {
-    pub burst_started_at: Option<std::time::Instant>,
+    /// Sliding window `(timestamp, uncalibrated_est_tokens)` over the last 1.5 seconds.
+    pub window_samples: VecDeque<(std::time::Instant, f64)>,
+    pub window_raw_tokens: f64,
     pub last_chunk_at: Option<std::time::Instant>,
-    pub burst_tokens: f64,
+    /// Uncalibrated tokens estimated in the current completion round (compared against real
+    /// `usage.completion_tokens` when the round ends to calibrate `calibration_factor`).
+    pub round_raw_tokens: f64,
+    /// Per-session multiplicative calibration factor (`real_tokens / raw_est_tokens`), starts 1.0.
+    pub calibration_factor: f64,
+    pub calibrated_rounds: u32,
+    /// Smoothed EMA tokens-per-second displayed in the UI (`None` until >=0.25s elapsed).
     pub smoothed_tps: Option<f32>,
 }
 
+impl Default for AiStreamSpeed {
+    fn default() -> Self {
+        Self {
+            window_samples: VecDeque::new(),
+            window_raw_tokens: 0.0,
+            last_chunk_at: None,
+            round_raw_tokens: 0.0,
+            calibration_factor: 1.0,
+            calibrated_rounds: 0,
+            smoothed_tps: None,
+        }
+    }
+}
+
 impl AiStreamSpeed {
-    pub fn reset(&mut self) {
-        self.burst_started_at = None;
+    /// Resets per-turn window & display speed while preserving learned `calibration_factor`.
+    pub fn reset_turn(&mut self) {
+        self.window_samples.clear();
+        self.window_raw_tokens = 0.0;
         self.last_chunk_at = None;
-        self.burst_tokens = 0.0;
+        self.round_raw_tokens = 0.0;
         self.smoothed_tps = None;
+    }
+
+    /// Full reset (e.g. switching session / clearing chat).
+    pub fn reset(&mut self) {
+        self.reset_turn();
+        self.calibration_factor = 1.0;
+        self.calibrated_rounds = 0;
     }
 
     pub fn record_chunk(&mut self, text: &str, now: std::time::Instant) {
@@ -3587,39 +3623,74 @@ impl AiStreamSpeed {
                 non_ascii += 1;
             }
         }
-        let delta_tokens = (ascii as f64) * 0.25 + (non_ascii as f64) * 0.67;
-        if delta_tokens <= 0.0 {
+        let delta_raw = (ascii as f64) * 0.25 + (non_ascii as f64) * 0.67;
+        self.record_raw_tokens(delta_raw, now);
+    }
+
+    pub fn record_raw_tokens(&mut self, delta_raw: f64, now: std::time::Instant) {
+        if !delta_raw.is_finite() || delta_raw <= 0.0 {
             return;
         }
+        const SLIDING_WINDOW: Duration = Duration::from_millis(1500);
+        const IDLE_PAUSE_RESET: Duration = Duration::from_millis(2500);
 
-        // Start a fresh burst if idle for >2.5s (e.g. after a tool call finishes).
-        let should_reset_burst = self
+        if self
             .last_chunk_at
-            .is_some_and(|prev| now.saturating_duration_since(prev) > Duration::from_millis(2500));
-        if should_reset_burst || self.burst_started_at.is_none() {
-            self.burst_started_at = Some(now);
-            self.burst_tokens = delta_tokens;
-        } else {
-            self.burst_tokens += delta_tokens;
+            .is_some_and(|prev| now.saturating_duration_since(prev) > IDLE_PAUSE_RESET)
+        {
+            self.window_samples.clear();
+            self.window_raw_tokens = 0.0;
         }
         self.last_chunk_at = Some(now);
+        self.window_samples.push_back((now, delta_raw));
+        self.window_raw_tokens += delta_raw;
+        self.round_raw_tokens += delta_raw;
 
-        if let Some(started) = self.burst_started_at {
-            let elapsed = now.saturating_duration_since(started).as_secs_f64();
-            if elapsed >= 0.22 && self.burst_tokens >= 2.0 {
-                let instant = (self.burst_tokens / elapsed).clamp(1.0, 9999.0) as f32;
+        while let Some(&(ts, val)) = self.window_samples.front() {
+            if self.window_samples.len() > 2 && now.saturating_duration_since(ts) > SLIDING_WINDOW {
+                self.window_samples.pop_front();
+                self.window_raw_tokens = (self.window_raw_tokens - val).max(0.0);
+            } else {
+                break;
+            }
+        }
+
+        if let Some(&(oldest_ts, _)) = self.window_samples.front() {
+            let span = now.saturating_duration_since(oldest_ts).as_secs_f64();
+            let calibrated = self.window_raw_tokens * self.calibration_factor;
+            if span >= 0.25 && calibrated >= 2.0 {
+                let instant = (calibrated / span).clamp(1.0, 9999.0) as f32;
                 self.smoothed_tps = Some(match self.smoothed_tps {
-                    Some(prev) => prev * 0.65 + instant * 0.35,
+                    Some(prev) => prev * 0.55 + instant * 0.45,
                     None => instant,
                 });
             }
         }
     }
 
+    /// Calibrates future real-time `tok/s` estimates from the API's authoritative
+    /// `usage.completion_tokens` reported at the end of a completion round.
+    pub fn calibrate_from_completion_tokens(&mut self, real_completion_tokens: u64) {
+        if real_completion_tokens >= 16 && self.round_raw_tokens >= 8.0 {
+            let measured = (real_completion_tokens as f64 / self.round_raw_tokens).clamp(0.45, 2.2);
+            self.calibration_factor = if self.calibrated_rounds == 0 {
+                measured
+            } else {
+                self.calibration_factor * 0.4 + measured * 0.6
+            };
+            self.calibrated_rounds = self.calibrated_rounds.saturating_add(1);
+        }
+        self.round_raw_tokens = 0.0;
+    }
+
     pub fn display_tps(&self) -> Option<u32> {
         self.smoothed_tps
             .filter(|v| v.is_finite() && *v >= 1.0)
             .map(|v| v.round() as u32)
+    }
+
+    pub fn is_calibrated(&self) -> bool {
+        self.calibrated_rounds > 0
     }
 }
 
@@ -3681,6 +3752,12 @@ pub struct AiState {
     /// Last token count reported by the API (`usage.total_tokens`) and the message count it covered.
     pub last_usage_tokens: Option<u64>,
     pub last_usage_msg_count: usize,
+    /// Prompt tokens & cached prompt tokens reported on the latest API round.
+    pub last_prompt_tokens: Option<u64>,
+    pub last_cached_tokens: Option<u64>,
+    /// Cumulative prompt & cached prompt tokens across all cache-reporting rounds in this session.
+    pub session_prompt_tokens: u64,
+    pub session_cached_tokens: u64,
     /// Uncommitted AI Settings form draft state.
     pub settings_draft: AiSettingsDraft,
     /// Pending confirmation dialog when AI tries to mutate `~/.floatsuite/plugins/`.
@@ -3727,7 +3804,7 @@ pub struct PendingAiWriteApproval {
 }
 
 /// Breakdown of current AI conversation context token consumption.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AiContextUsage {
     pub system_tokens: u64,
     pub history_tokens: u64,
@@ -3739,6 +3816,12 @@ pub struct AiContextUsage {
     pub total_tokens: u64,
     pub limit_tokens: Option<u64>,
     pub from_api: bool,
+    pub last_prompt_tokens: Option<u64>,
+    pub last_cached_tokens: Option<u64>,
+    pub last_cache_hit_rate: Option<f32>,
+    pub session_prompt_tokens: u64,
+    pub session_cached_tokens: u64,
+    pub session_cache_hit_rate: Option<f32>,
 }
 
 /// Fast, dependency-free token estimator tuned for mixed Chinese / ASCII code prompts.
@@ -6980,6 +7063,11 @@ impl FloatSuiteApp {
                 self.ai.thinking_started_at = None;
                 self.ai.last_usage_tokens = None;
                 self.ai.last_usage_msg_count = 0;
+                self.ai.last_prompt_tokens = None;
+                self.ai.last_cached_tokens = None;
+                self.ai.session_prompt_tokens = 0;
+                self.ai.session_cached_tokens = 0;
+                self.ai.stream_speed.reset();
                 self.next_ai_request_id();
             }
             let removed_sids: Vec<i64> = self
@@ -8160,6 +8248,10 @@ impl FloatSuiteApp {
             thinking_started_at: self.ai.thinking_started_at.take(),
             last_usage_tokens: self.ai.last_usage_tokens.take(),
             last_usage_msg_count: self.ai.last_usage_msg_count,
+            last_prompt_tokens: self.ai.last_prompt_tokens.take(),
+            last_cached_tokens: self.ai.last_cached_tokens.take(),
+            session_prompt_tokens: std::mem::take(&mut self.ai.session_prompt_tokens),
+            session_cached_tokens: std::mem::take(&mut self.ai.session_cached_tokens),
             queued_prompts: std::mem::take(&mut self.ai.queued_prompts),
             last_error: self.ai.last_error.take(),
             plugin_draft: self.ai.plugin_draft.take(),
@@ -8208,6 +8300,11 @@ impl FloatSuiteApp {
         self.ai.thinking_started_at = parked.thinking_started_at;
         self.ai.last_usage_tokens = parked.last_usage_tokens;
         self.ai.last_usage_msg_count = parked.last_usage_msg_count;
+        self.ai.last_prompt_tokens = parked.last_prompt_tokens;
+        self.ai.last_cached_tokens = parked.last_cached_tokens;
+        self.ai.session_prompt_tokens = parked.session_prompt_tokens;
+        self.ai.session_cached_tokens = parked.session_cached_tokens;
+        self.ai.stream_speed.reset_turn();
         self.ai.queued_prompts = parked.queued_prompts;
         self.ai.last_error = parked.last_error;
         self.ai.plugin_draft = parked.plugin_draft;
@@ -8450,6 +8547,11 @@ impl FloatSuiteApp {
         self.ai.thinking_started_at = None;
         self.ai.last_usage_tokens = None;
         self.ai.last_usage_msg_count = 0;
+        self.ai.last_prompt_tokens = None;
+        self.ai.last_cached_tokens = None;
+        self.ai.session_prompt_tokens = 0;
+        self.ai.session_cached_tokens = 0;
+        self.ai.stream_speed.reset();
         self.ai.compacting = false;
         self.ai.compact_earlier_expanded = false;
         self.ai.compact_notice = None;
@@ -10882,6 +10984,19 @@ impl FloatSuiteApp {
         let limit_tokens = self
             .effective_ai_model_info()
             .and_then(|i| i.limit_context);
+        let last_cache_hit_rate = match (self.ai.last_prompt_tokens, self.ai.last_cached_tokens) {
+            (Some(p), Some(c)) if p > 0 => Some(((c.min(p) as f64 / p as f64) * 100.0) as f32),
+            _ => None,
+        };
+        let session_cache_hit_rate = if self.ai.session_prompt_tokens > 0 {
+            Some(
+                ((self.ai.session_cached_tokens.min(self.ai.session_prompt_tokens) as f64
+                    / self.ai.session_prompt_tokens as f64)
+                    * 100.0) as f32,
+            )
+        } else {
+            None
+        };
         AiContextUsage {
             system_tokens,
             history_tokens,
@@ -10891,6 +11006,12 @@ impl FloatSuiteApp {
             total_tokens,
             limit_tokens,
             from_api,
+            last_prompt_tokens: self.ai.last_prompt_tokens,
+            last_cached_tokens: self.ai.last_cached_tokens,
+            last_cache_hit_rate,
+            session_prompt_tokens: self.ai.session_prompt_tokens,
+            session_cached_tokens: self.ai.session_cached_tokens,
+            session_cache_hit_rate,
         }
     }
 
@@ -11509,6 +11630,11 @@ impl FloatSuiteApp {
         self.ai.thinking_started_at = None;
         self.ai.last_usage_tokens = None;
         self.ai.last_usage_msg_count = 0;
+        self.ai.last_prompt_tokens = None;
+        self.ai.last_cached_tokens = None;
+        self.ai.session_prompt_tokens = 0;
+        self.ai.session_cached_tokens = 0;
+        self.ai.stream_speed.reset();
         self.ai.compacting = false;
         self.ai.compact_earlier_expanded = false;
         self.ai.compact_notice = None;
@@ -12454,7 +12580,7 @@ impl FloatSuiteApp {
         self.ai.last_error = None;
         self.ai.plugin_draft = None;
         self.ai.sending = true;
-        self.ai.stream_speed.reset();
+        self.ai.stream_speed.reset_turn();
         self.ai.scroll_to_bottom_requested = true;
         self.ai.thinking_started_at = Some(std::time::Instant::now());
         let request_id = self.next_ai_request_id();
@@ -12513,7 +12639,7 @@ impl FloatSuiteApp {
         }
         self.backend.cancel_ai_chat_request(active_req_id);
         self.ai.sending = false;
-        self.ai.stream_speed.reset();
+        self.ai.stream_speed.reset_turn();
         let thinking_elapsed = self
             .ai
             .thinking_started_at
@@ -21438,10 +21564,16 @@ impl FloatSuiteApp {
                     request_id,
                     content,
                     reasoning,
+                    tool_est_tokens,
                 } => {
                     if request_id == self.ai.request_id {
                         let mut changed = false;
                         let now = std::time::Instant::now();
+                        if tool_est_tokens > 0.0 {
+                            self.ai
+                                .stream_speed
+                                .record_raw_tokens(f64::from(tool_est_tokens), now);
+                        }
                         if let Some(msg) = self.ai.messages.last_mut()
                             && msg.role == AiRole::Assistant
                         {
@@ -21889,21 +22021,45 @@ impl FloatSuiteApp {
                     }
                     self.refresh_file_tree_async();
                 }
-                BackendEvent::AiChatUsage {
-                    request_id,
-                    total_tokens,
-                } => {
+                BackendEvent::AiChatUsage { request_id, usage } => {
                     if request_id == self.ai.request_id {
-                        self.ai.last_usage_tokens = Some(total_tokens);
-                        self.ai.last_usage_msg_count = self.ai.messages.len();
+                        if usage.total_tokens > 0 {
+                            self.ai.last_usage_tokens = Some(usage.total_tokens);
+                            self.ai.last_usage_msg_count = self.ai.messages.len();
+                        }
+                        if let Some(ct) = usage.completion_tokens {
+                            self.ai.stream_speed.calibrate_from_completion_tokens(ct);
+                        }
+                        if let Some(pt) = usage.prompt_tokens {
+                            self.ai.last_prompt_tokens = Some(pt);
+                            self.ai.last_cached_tokens = usage.cached_prompt_tokens;
+                            if let Some(ct) = usage.cached_prompt_tokens {
+                                self.ai.session_prompt_tokens =
+                                    self.ai.session_prompt_tokens.saturating_add(pt);
+                                self.ai.session_cached_tokens =
+                                    self.ai.session_cached_tokens.saturating_add(ct.min(pt));
+                            }
+                        }
                     } else if let Some(bg) = self
                         .ai
                         .background_sessions
                         .iter_mut()
                         .find(|b| b.request_id == request_id)
                     {
-                        bg.last_usage_tokens = Some(total_tokens);
-                        bg.last_usage_msg_count = bg.messages.len();
+                        if usage.total_tokens > 0 {
+                            bg.last_usage_tokens = Some(usage.total_tokens);
+                            bg.last_usage_msg_count = bg.messages.len();
+                        }
+                        if let Some(pt) = usage.prompt_tokens {
+                            bg.last_prompt_tokens = Some(pt);
+                            bg.last_cached_tokens = usage.cached_prompt_tokens;
+                            if let Some(ct) = usage.cached_prompt_tokens {
+                                bg.session_prompt_tokens =
+                                    bg.session_prompt_tokens.saturating_add(pt);
+                                bg.session_cached_tokens =
+                                    bg.session_cached_tokens.saturating_add(ct.min(pt));
+                            }
+                        }
                     }
                 }
                 BackendEvent::AiChatInLoopCompacted {
@@ -25799,6 +25955,7 @@ mod tests {
                 request_id: chat_a_req,
                 content: "已完成第一阶段重构，正在继续校验。".to_owned(),
                 reasoning: "先迁移 ctx.tasks.ref".to_owned(),
+                tool_est_tokens: 0.0,
             });
         app.poll_backend();
 

@@ -1629,8 +1629,15 @@ fn ai_streaming_wave_displays_scrolling_gray_think_ticker_and_toggles_reasoning(
 
     let expected_aria = "实时思考链：正在比对 目标站点的 Set-Cookie 与 Shiro rememberMe 响应特征，准备写入检测逻辑并验证边界情况";
     assert!(
+        h.find(Role::Label, "~112 tok/s").is_some(),
+        "before calibration, streaming wave row must display estimated ~112 tok/s"
+    );
+    // Once calibrated by API completion_tokens, displays exact `112 tok/s` without `~`.
+    h.app.ai.stream_speed.calibrated_rounds = 1;
+    h.frame();
+    assert!(
         h.find(Role::Label, "112 tok/s").is_some(),
-        "streaming wave row must display live token speed (112 tok/s)"
+        "after calibration, streaming wave row must display calibrated 112 tok/s"
     );
     assert!(
         h.find(Role::Label, "·").is_some(),
@@ -1655,5 +1662,38 @@ fn ai_streaming_wave_displays_scrolling_gray_think_ticker_and_toggles_reasoning(
     assert!(
         h.app.ai.messages[1].reasoning_expanded,
         "clicking the live thinking ticker must toggle full reasoning disclosure"
+    );
+
+    // Verify sliding-window speed calibration + prompt cache hit rate inside 上下文占用 popover!
+    h.app.ai.last_usage_tokens = Some(47_310);
+    h.app.ai.last_usage_msg_count = h.app.ai.messages.len();
+    h.app.ai.last_prompt_tokens = Some(47_000);
+    h.app.ai.last_cached_tokens = Some(39_600);
+    h.app.ai.session_prompt_tokens = 120_000;
+    h.app.ai.session_cached_tokens = 96_000;
+    h.frame();
+
+    let ctx_usage = h.app.ai_context_usage();
+    let hit_pct = ctx_usage.last_cache_hit_rate.expect("last_cache_hit_rate");
+    assert!((hit_pct - 84.255).abs() < 0.2, "got {hit_pct}");
+    let sess_pct = ctx_usage
+        .session_cache_hit_rate
+        .expect("session_cache_hit_rate");
+    assert!((sess_pct - 80.0).abs() < 0.1, "got {sess_pct}");
+
+    // Open the context ring popover and confirm cache hit rate rows render cleanly.
+    let ring = h
+        .all(Role::Label)
+        .into_iter()
+        .find(|el| el.name().is_some_and(|n| n.contains("47K")))
+        .expect("context token pill");
+    h.click_at(ring.center());
+    h.frame();
+    assert!(
+        h.find(Role::Label, "缓存命中率").is_some()
+            && h.find(Role::Label, "84.3% (39K)").is_some()
+            && h.find(Role::Label, "本会话累计").is_some()
+            && h.find(Role::Label, "80.0% (96K)").is_some(),
+        "context usage popover must show prompt cache hit rate and session cumulative hit rate"
     );
 }
