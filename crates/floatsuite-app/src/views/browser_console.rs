@@ -1827,10 +1827,8 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         .align(Align::End)
                         .children(|ui| {
                             ui.column()
-                                .w(340)
-                                .p(14)
+                                .w(332)
                                 .gap(10)
-                                .bg(t.background)
                                 .children(|ui| {
                                     ui.row()
                                         .w_fill()
@@ -1871,13 +1869,13 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                         });
 
                                     ui.text(
-                                        "无页面注入 · 零改 CSP：将外部 HTTP/HTTPS 代理请求转交浏览器原生 Fetch/XHR 执行，自动复用登录态与前端签名。",
+                                        "无页面注入 · 零改 CSP：将发往隧道端口的外部 HTTP/HTTPS 代理请求直接交给浏览器原生 Fetch/XHR 执行（无需加任何请求头）。",
                                     )
                                     .text_size(11.5)
-                                    .text_color(t.muted);
+                                    .text_color(t.muted_foreground);
 
                                     if !connected {
-                                        ui.text("提示：隧道转发请求前请先在顶部启动浏览器或连接 CDP。")
+                                        ui.text("提示：转发请求前请先在顶部启动浏览器或连接 CDP。")
                                             .text_size(11.5)
                                             .text_color(t.warning);
                                     }
@@ -1897,8 +1895,8 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                         .children(|ui| {
                                             ui.text("监听地址")
                                                 .text_size(12)
-                                                .text_color(t.muted)
-                                                .w(64);
+                                                .text_color(t.muted_foreground)
+                                                .w(60);
                                             let addr_resp = ui
                                                 .text_input(&mut app.browser_console.tunnel_addr_input)
                                                 .placeholder("127.0.0.1:8081")
@@ -1929,8 +1927,8 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                         .children(|ui| {
                                             ui.text("执行引擎")
                                                 .text_size(12)
-                                                .text_color(t.muted)
-                                                .w(64);
+                                                .text_color(t.muted_foreground)
+                                                .w(60);
                                             let mut cur_transport = tunnel_transport;
                                             if ui
                                                 .segmented(&mut cur_transport)
@@ -1951,22 +1949,46 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                     if ui
                                         .checkbox(
                                             &mut hdr_trig,
-                                            "主代理支持 X-FloatSuite-Browser 请求头按需触发",
+                                            "同时允许主代理 :8080 按头触发（可选）",
                                         )
+                                        .tooltip("开启后，向主代理发包时加 X-FloatSuite-Browser: fetch/xhr 也可走浏览器；直接用 :8081 隧道时无需加头")
                                         .changed()
                                     {
                                         action = Some(ConsoleAction::SetTunnelHeaderTrigger(hdr_trig));
                                     }
 
-                                    let mut use_pre = tunnel_use_pre_request;
-                                    let pre_cb_label = if pre_enabled {
-                                        "转发前执行工作区「前置签名」脚本（已启用）"
-                                    } else {
-                                        "转发前执行工作区「前置签名」脚本（当前未开启）"
-                                    };
-                                    if ui.checkbox(&mut use_pre, pre_cb_label).changed() {
-                                        action = Some(ConsoleAction::SetTunnelUsePreRequest(use_pre));
-                                    }
+                                    ui.row()
+                                        .w_fill()
+                                        .items_center()
+                                        .gap(6)
+                                        .children(|ui| {
+                                            let mut use_pre = tunnel_use_pre_request;
+                                            if ui
+                                                .checkbox(
+                                                    &mut use_pre,
+                                                    "转发前执行「前置签名」脚本",
+                                                )
+                                                .tooltip("若已在工作区「前置签名」标签启用并编写脚本，转发前会在页面上下文自动执行")
+                                                .changed()
+                                            {
+                                                action = Some(
+                                                    ConsoleAction::SetTunnelUsePreRequest(use_pre),
+                                                );
+                                            }
+                                            if tunnel_use_pre_request && !pre_enabled {
+                                                ui.spacer();
+                                                if ui
+                                                    .button("去配置 →")
+                                                    .ghost()
+                                                    .small()
+                                                    .aria_label("打开前置签名脚本配置")
+                                                    .clicked()
+                                                {
+                                                    action =
+                                                        Some(ConsoleAction::OpenPreRequestEditor);
+                                                }
+                                            }
+                                        });
 
                                     ui.row().w_fill().h(1).bg(divider_color).children(|_| {});
 
@@ -1991,7 +2013,7 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                 "curl -k -x http://{tunnel_active_addr} {example_target_url}"
                                             );
                                             if ui
-                                                .button("复制 curl 示例")
+                                                .button("复制 curl")
                                                 .icon(IconName::Copy)
                                                 .outline()
                                                 .small()
@@ -2009,7 +2031,7 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                 "curl -k -x http://{main_proxy_addr} -H \"X-FloatSuite-Browser: {mode_val}\" {example_target_url}"
                                             );
                                             if ui
-                                                .button("复制头触发示例")
+                                                .button("头触发 curl")
                                                 .icon(IconName::Copy)
                                                 .ghost()
                                                 .small()
@@ -2028,7 +2050,9 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                         "自动按 Origin 匹配同源标签页，建议在目标站点登录后保持页面打开"
                                             .to_owned()
                                     };
-                                    ui.text(foot_note).text_size(11).text_color(t.muted);
+                                    ui.text(foot_note)
+                                        .text_size(11)
+                                        .text_color(t.muted_foreground);
                                 });
                         });
 
