@@ -155,7 +155,7 @@ pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let is_dark = t.is_dark();
 
     if app.workspace.is_none() {
-        ui.column().fill().px(10).pt(2).pb(8).gap(6).children(|ui| {
+        ui.column().fill().min_w(0).px(10).pt(2).pb(8).gap(6).children(|ui| {
             ui.row().w_fill().h(26).gap(2).items_center().children(|ui| {
                 ui.text("搜索").text_size(12.0).muted();
             });
@@ -190,7 +190,11 @@ pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         || app.global_search.include_ignored
         || app.global_search.include_global;
 
-    ui.column().fill().px(10).pt(2).pb(8).gap(6).children(|ui| {
+    let sidebar_w = ui.available_width();
+    let narrow_sidebar = sidebar_w < 230.0;
+    let subrow_indent = if narrow_sidebar { 0.0 } else { 24.0 };
+
+    ui.column().fill().min_w(0).px(10).pt(2).pb(8).gap(6).children(|ui| {
         // Frameless header row: title + quick actions (directly on `sb_bg`, zero grey bar).
         ui.row().w_fill().h(26).gap(2).items_center().children(|ui| {
             ui.text("搜索").text_size(12.0).muted();
@@ -264,7 +268,7 @@ pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         });
 
         // Search input row: [▸/▾] [Query input]
-        ui.row().w_fill().gap(4).items_center().children(|ui| {
+        ui.row().w_fill().min_w(0).gap(4).items_center().children(|ui| {
             let mut chev_t = t;
             chev_t.control_height_sm = 22.0;
             chev_t.foreground = chrome_icon(is_dark);
@@ -285,13 +289,14 @@ pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 app.global_search.replace_open = !app.global_search.replace_open;
             }
 
-            let q_resp = ui
-                .text_input(&mut app.global_search.query)
-                .placeholder("搜索文件、History、Proxy、数据与插件")
-                .small()
-                .w_fill()
-                .aria_label("全局搜索")
-                .response();
+            let q_resp = ui.row().w_fill().min_w(0).children(|ui| {
+                ui.text_input(&mut app.global_search.query)
+                    .placeholder("搜索文件、History、Proxy、数据与插件")
+                    .small()
+                    .w_fill()
+                    .aria_label("全局搜索")
+                    .response()
+            });
             if app.global_search.pending_focus_query {
                 app.global_search.pending_focus_query = false;
                 ui.focus(&q_resp);
@@ -308,7 +313,13 @@ pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         });
 
         // Compact search option pills row (`[Aa] [ab] [.*]`)
-        ui.row().w_fill().pl(24).gap(4).items_center().children(|ui| {
+        ui.row()
+            .w_fill()
+            .min_w(0)
+            .pl(subrow_indent)
+            .gap(4)
+            .items_center()
+            .children(|ui| {
             if show_search_toggle_pill(
                 ui,
                 &mut app.global_search.case_sensitive,
@@ -392,14 +403,21 @@ pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
         // Collapsible Replace row (strictly targets editable workspace files)
         if app.global_search.replace_open {
-            ui.row().w_fill().pl(24).gap(4).items_center().children(|ui| {
-                let rep_resp = ui
-                    .text_input(&mut app.global_search.replace)
-                    .placeholder("替换文件中的匹配项")
-                    .small()
-                    .w_fill()
-                    .aria_label("全局替换")
-                    .response();
+            ui.row()
+                .w_fill()
+                .min_w(0)
+                .pl(subrow_indent)
+                .gap(4)
+                .items_center()
+                .children(|ui| {
+                let rep_resp = ui.row().w_fill().min_w(0).children(|ui| {
+                    ui.text_input(&mut app.global_search.replace)
+                        .placeholder("替换文件中的匹配项")
+                        .small()
+                        .w_fill()
+                        .aria_label("全局替换")
+                        .response()
+                });
                 if app.global_search.pending_focus_replace {
                     app.global_search.pending_focus_replace = false;
                     ui.focus(&rep_resp);
@@ -425,7 +443,12 @@ pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
         // Collapsible Include / Exclude glob, `.gitignore`, and `~/.floatsuite` filters
         if app.global_search.filters_open {
-            ui.column().w_fill().pl(24).gap(4).children(|ui| {
+            ui.column()
+                .w_fill()
+                .min_w(0)
+                .pl(subrow_indent)
+                .gap(4)
+                .children(|ui| {
                 let inc = ui
                     .text_input(&mut app.global_search.include_glob)
                     .placeholder("包含文件（如 *.rs, *.js, *.chat）")
@@ -476,7 +499,13 @@ pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         }
 
         // Summary / status line
-        ui.row().w_fill().px(2).items_center().children(|ui| {
+        ui.row()
+            .w_fill()
+            .min_w(0)
+            .px(2)
+            .items_center()
+            .overflow_hidden()
+            .children(|ui| {
             if let Some(err) = &app.global_search.error {
                 ui.text(format_args!("{err}"))
                     .text_size(11.5)
@@ -490,13 +519,15 @@ pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 ))
                 .text_size(11.5)
                 .muted()
-                .tabular_nums(true);
+                .tabular_nums(true)
+                .truncate();
             } else if app.global_search.query.is_empty() {
                 ui.text("输入关键词搜索整个工作区与各模块")
                     .text_size(11.5)
-                    .muted();
+                    .muted()
+                    .truncate();
             } else if !has_any_results {
-                ui.text("未找到匹配结果").text_size(11.5).muted();
+                ui.text("未找到匹配结果").text_size(11.5).muted().truncate();
             } else {
                 let total = app.global_search.total_all_matches();
                 let files = app.global_search.results.len();
@@ -515,17 +546,20 @@ pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     ))
                     .text_size(11.5)
                     .muted()
-                    .tabular_nums(true);
+                    .tabular_nums(true)
+                    .truncate();
                 } else if mod_hits > 0 {
                     ui.text(format_args!("模块中共有 {mod_hits} 个结果{suffix}"))
                         .text_size(11.5)
                         .muted()
-                        .tabular_nums(true);
+                        .tabular_nums(true)
+                        .truncate();
                 } else {
                     ui.text(format_args!("{files} 个文件中有 {total} 个结果{suffix}"))
                         .text_size(11.5)
                         .muted()
-                        .tabular_nums(true);
+                        .tabular_nums(true)
+                        .truncate();
                 }
             }
         });
@@ -647,6 +681,7 @@ pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             ui.list(flat_rows.len())
                 .row_height(24.0)
                 .fill()
+                .scrollbar_gutter()
                 .show(|ui, idx| match flat_rows[idx] {
                     FlatSearchRow::ModuleHeader {
                         key,
@@ -659,11 +694,13 @@ pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             let (_, row_resp) = ui
                                 .row()
                                 .w_fill()
+                                .min_w(0)
                                 .h(24)
                                 .px(4)
                                 .gap(4)
                                 .items_center()
                                 .rounded(5)
+                                .overflow_hidden()
                                 .hover(|s| s.bg(row_hover_bg))
                                 .children_with_response(|ui| {
                                     ui.icon(if collapsed {
@@ -674,8 +711,14 @@ pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                     .size(12)
                                     .text_color(chrome_icon(is_dark));
                                     ui.icon(icon).size(13).text_color(t.accent);
-                                    ui.text(title).text_size(12.0).truncate();
-                                    ui.spacer();
+                                    ui.row()
+                                        .w_fill()
+                                        .min_w(0)
+                                        .items_center()
+                                        .overflow_hidden()
+                                        .children(|ui| {
+                                            ui.text(title).text_size(12.0).truncate();
+                                        });
                                     ui.row()
                                         .px(5)
                                         .h(16)
@@ -807,11 +850,13 @@ pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             let (_, row_resp) = ui
                                 .row()
                                 .w_fill()
+                                .min_w(0)
                                 .h(24)
                                 .px(4)
                                 .gap(4)
                                 .items_center()
                                 .rounded(5)
+                                .overflow_hidden()
                                 .hover(|s| s.bg(row_hover_bg))
                                 .children_with_response(|ui| {
                                     ui.icon(if collapsed {
@@ -822,16 +867,23 @@ pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                     .size(12)
                                     .text_color(chrome_icon(is_dark));
                                     ui.icon(icon).size(13).text_color(chrome_icon(is_dark));
-                                    ui.text(format_args!("{file_name}"))
-                                        .text_size(12.0)
-                                        .truncate();
-                                    if !parent_dir.is_empty() {
-                                        ui.text(format_args!("{parent_dir}"))
-                                            .text_size(11.0)
-                                            .muted()
-                                            .truncate();
-                                    }
-                                    ui.spacer();
+                                    ui.row()
+                                        .w_fill()
+                                        .min_w(0)
+                                        .gap(4)
+                                        .items_center()
+                                        .overflow_hidden()
+                                        .children(|ui| {
+                                            ui.text(format_args!("{file_name}"))
+                                                .text_size(12.0)
+                                                .truncate();
+                                            if !parent_dir.is_empty() {
+                                                ui.text(format_args!("{parent_dir}"))
+                                                    .text_size(11.0)
+                                                    .muted()
+                                                    .truncate();
+                                            }
+                                        });
                                     ui.row()
                                         .px(5)
                                         .h(16)

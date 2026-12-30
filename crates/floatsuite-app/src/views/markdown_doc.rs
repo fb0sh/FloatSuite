@@ -35,7 +35,7 @@ use crate::views::markdown::{
     OwnedMdInline, compute_table_column_widths, estimate_table_col_bounds, parse_owned_inlines,
 };
 use crate::views::syntax::{HighlightSpan, SyntaxLang, highlight_line, token_style};
-use crate::views::with_chrome_icons;
+use crate::views::{responsive_split_bounds, with_chrome_icons};
 
 /// Base reading font size (logical px), matching Winc's 16/13 body scale on 13px editor text.
 const BODY_SIZE: f32 = 15.0;
@@ -781,18 +781,19 @@ fn show_markdown_split(
     let path_hash = hash_path(&file.path);
     let split_key = ("md_split_drag", path_hash);
     let mut dragging = ui.local(split_key, || Option::<(f32, f32)>::None);
-    let container_w = ui.local(("md_split_w", path_hash), || 720.0_f32);
+    let container_w = ui.available_width().max(1.0);
+    let divider_w = 6.0;
+    let usable_w = (container_w - divider_w).max(1.0);
 
     let ratio = file.md_split_ratio.clamp(0.25, 0.75);
-    let max_left = (container_w - 220.0).max(160.0);
-    let left_w = (container_w * ratio).round().clamp(160.0, max_left);
+    let (left_w_f, _, _) = responsive_split_bounds(usable_w, ratio);
+    let left_w = left_w_f.round();
 
-    let (_, outer_resp) = ui
-        .row()
+    ui.row()
         .fill()
         .min_w(0)
         .overflow_hidden()
-        .children_with_response(|ui| {
+        .children(|ui| {
             // Left: Winc frameless source editor
             ui.column()
                 .w(left_w)
@@ -846,7 +847,7 @@ fn show_markdown_split(
             if let Some((start_x, start_ratio)) = dragging {
                 if ptr_down {
                     let dx = ptr_x - start_x;
-                    let denom = container_w.max(300.0);
+                    let denom = usable_w.max(200.0);
                     file.md_split_ratio = (start_ratio + dx / denom).clamp(0.25, 0.75);
                 } else {
                     dragging = None;
@@ -871,11 +872,6 @@ fn show_markdown_split(
                 });
         });
 
-    if outer_resp.rect().w > 100.0 {
-        ui.local_mut(("md_split_w", path_hash), || 720.0_f32, |w| {
-            *w = outer_resp.rect().w;
-        });
-    }
     ui.local_mut(split_key, || Option::<(f32, f32)>::None, |slot| {
         *slot = dragging;
     });
@@ -1002,15 +998,16 @@ fn show_markdown_preview_inner(
         }
     }
 
-    let outer_w = ui.local(("md_preview_w", path_hash), || 680.0_f32);
+    let outer_w = ui.available_width();
+    let win_h = ui.window_size().1;
+    let stored_h = ui.local(("md_preview_h", path_hash), || (win_h - 120.0).max(200.0));
+    let pane_h = stored_h.min(win_h).max(160.0);
     let wide = outer_w >= 640.0;
     let h_pad = if wide { 36.0 } else { 14.0 };
     let show_gutter = !readonly && outer_w >= 420.0;
     let show_toc_bars = show_toc && outer_w >= 560.0;
-    let avail_table_w = (outer_w
-        - h_pad * 2.0
-        - if show_gutter { GUTTER_W + GUTTER_GAP } else { 0.0 })
-    .clamp(220.0, READING_MAX_W);
+    let gutter_w = if show_gutter { GUTTER_W + GUTTER_GAP } else { 0.0 };
+    let avail_table_w = (outer_w - h_pad * 2.0 - gutter_w - 14.0).clamp(120.0, READING_MAX_W);
     let content_max_w = if show_gutter {
         READING_MAX_W + GUTTER_W + GUTTER_GAP
     } else {
@@ -1032,6 +1029,7 @@ fn show_markdown_preview_inner(
                     .estimated_row_height(46.0)
                     .fill()
                     .scrollbar(Scrollbar::Auto)
+                    .scrollbar_gutter()
                     .show(|ui, vis_pos| {
                         let idx = visible_indices[vis_pos];
                         let block = &blocks[idx];
@@ -1039,12 +1037,17 @@ fn show_markdown_preview_inner(
                         let pb = if vis_pos + 1 == vis_len { 64.0 } else { 7.0 };
                         ui.column()
                             .w_fill()
+                            .min_w(0)
                             .px(h_pad)
                             .pt(pt)
                             .pb(pb)
                             .items_center()
                             .children(|ui| {
-                                ui.column().w_fill().max_w(content_max_w).children(|ui| {
+                                ui.column()
+                                    .w_fill()
+                                    .min_w(0)
+                                    .max_w(content_max_w)
+                                    .children(|ui| {
                                     let _ = render_preview_block(
                                         idx,
                                         block,
@@ -1080,9 +1083,11 @@ fn show_markdown_preview_inner(
                     .fill()
                     .min_w(0)
                     .scrollbar(Scrollbar::Auto)
+                    .scrollbar_gutter()
                     .children(|ui| {
                         ui.column()
                             .w_fill()
+                            .min_w(0)
                             .pt(26)
                             .pb(64)
                             .px(h_pad)
@@ -1090,6 +1095,7 @@ fn show_markdown_preview_inner(
                             .children(|ui| {
                                 ui.column()
                                     .w_fill()
+                                    .min_w(0)
                                     .max_w(content_max_w)
                                     .gap(14)
                                     .children(|ui| {
@@ -1160,16 +1166,22 @@ fn show_markdown_preview_inner(
                     file.md_active_heading.or_else(|| headings.first().map(|h| h.3)),
                     &mut file.md_toc_open,
                     &mut file.md_jump_line,
+                    outer_w,
+                    pane_h,
                     &colors,
                     ui,
                 );
             }
         });
 
-    if outer_resp.rect().w > 80.0 {
-        ui.local_mut(("md_preview_w", path_hash), || 680.0_f32, |w| {
-            *w = outer_resp.rect().w;
+    let measured_h = outer_resp.rect().h;
+    if measured_h > 40.0 && (measured_h - stored_h).abs() > 0.5 {
+        ui.local_mut(("md_preview_h", path_hash), || measured_h, |h| {
+            *h = measured_h;
         });
+        if file.md_toc_open {
+            ui.request_repaint();
+        }
     }
 
     if readonly {
@@ -1660,7 +1672,7 @@ fn render_table_block(
         }
     };
     let (col_widths, needs_hscroll) =
-        compute_table_column_widths(col_mins, col_maxs, avail_table_w.max(200.0));
+        compute_table_column_widths(col_mins, col_maxs, avail_table_w.max(120.0));
     let total_w: f32 = col_widths.iter().sum::<f32>() + 2.0;
     let to_align = |c: usize| match aligns.get(c).copied().unwrap_or(TableAlign::None) {
         TableAlign::None | TableAlign::Left => Align::Start,
@@ -1777,6 +1789,7 @@ fn render_table_block(
     let (_, outer_resp) = ui
         .row()
         .w_fill()
+        .min_w(0)
         .items_start()
         .gap(if show_gutter { GUTTER_GAP } else { 0.0 })
         .children_with_response(|ui| {
@@ -2225,11 +2238,14 @@ fn render_inline_block_editor(
 }
 
 /// Renders Winc's far-left floating TOC indicator bars & expandable outline card.
+#[allow(clippy::too_many_arguments)]
 fn render_floating_toc(
     headings: &[(u8, String, String, usize)],
     active_line: Option<usize>,
     toc_open: &mut bool,
     jump_line: &mut Option<usize>,
+    pane_w: f32,
+    pane_h: f32,
     colors: &WincMdColors,
     ui: &mut Ui<'_>,
 ) {
@@ -2256,21 +2272,31 @@ fn render_floating_toc(
         } else {
             Color::hex(0xffffff)
         };
+        let hover_bg = if colors.is_dark {
+            Color::hex(0x283040)
+        } else {
+            Color::hex(0xeff2f8)
+        };
+        let toc_w = 232.0_f32.min((pane_w - 24.0).max(160.0));
+        let toc_max_h = (pane_h - 40.0).clamp(160.0, 440.0);
+        let scroll_max_h = (toc_max_h - 48.0).max(96.0);
         ui.column()
             .absolute()
             .left(12)
             .top(18)
-            .w(232)
-            .max_h(440)
+            .w(toc_w)
+            .max_h(toc_max_h)
             .rounded(8)
             .bg(card_bg)
             .border(1.0, colors.table_frame)
             .shadow(14, 4, Color::hex(0x000000).alpha(if colors.is_dark { 0.35 } else { 0.10 }))
             .p(8)
             .gap(4)
+            .overflow_hidden()
             .children(|ui| {
                 ui.row()
                     .w_fill()
+                    .min_w(0)
                     .justify_between()
                     .items_center()
                     .px(4)
@@ -2298,29 +2324,52 @@ fn render_floating_toc(
 
                 ui.scroll()
                     .w_fill()
-                    .max_h(380)
+                    .min_w(0)
+                    .max_h(scroll_max_h)
                     .scrollbar(Scrollbar::Auto)
+                    .scrollbar_gutter()
                     .children(|ui| {
-                        ui.column().w_fill().gap(1).children(|ui| {
+                        ui.column().w_fill().min_w(0).gap(1).children(|ui| {
                             for (idx, (level, title, _, line)) in headings.iter().enumerate() {
                                 let depth = level.saturating_sub(top_level).min(3);
                                 let is_cur = active_idx == Some(idx);
                                 let indent = f32::from(depth) * 12.0;
-                                let mut btn_theme = ui.theme();
-                                btn_theme.foreground = if is_cur {
-                                    colors.accent
-                                } else {
-                                    colors.muted
-                                };
-                                btn_theme.font_size = 12.5;
-                                ui.row().w_fill().pl(indent).children(|ui| {
-                                    let clicked = ui.with_theme(btn_theme, |ui| {
-                                        ui.button(title.as_str())
-                                            .small()
-                                            .ghost()
-                                            .w_fill()
-                                            .clicked()
-                                    });
+                                let text_col = if is_cur { colors.accent } else { colors.muted };
+                                ui.key(("md_toc_item", *line, idx), |ui| {
+                                    let mut clicked = false;
+                                    let mut hovered = false;
+                                    ui.stack()
+                                        .w_fill()
+                                        .min_w(0)
+                                        .h(26)
+                                        .rounded(5)
+                                        .overflow_hidden()
+                                        .hover(|s| s.bg(hover_bg))
+                                        .children(|ui| {
+                                            ui.row()
+                                                .fill()
+                                                .min_w(0)
+                                                .pl(6.0 + indent)
+                                                .pr(6)
+                                                .items_center()
+                                                .overflow_hidden()
+                                                .children(|ui| {
+                                                    ui.text(title.as_str())
+                                                        .text_size(12.5)
+                                                        .text_color(text_col)
+                                                        .truncate();
+                                                });
+                                            let hit = ui
+                                                .canvas(cpui::Sizing::FILL, cpui::Sizing::FILL)
+                                                .aria_role(cpui::accesskit::Role::Button)
+                                                .aria_label(title.as_str())
+                                                .paint(|_| {});
+                                            hovered = hit.hovered();
+                                            clicked = hit.clicked();
+                                        });
+                                    if hovered {
+                                        ui.set_cursor(CursorIcon::Pointer);
+                                    }
                                     if clicked {
                                         *jump_line = Some(*line);
                                     }
@@ -2331,9 +2380,12 @@ fn render_floating_toc(
             });
     } else {
         // Compact Winc TOC dash strip on the far left (exact look from screenshot!)
+        let max_bars = (((pane_h - 52.0).max(32.0) - 12.0) / 8.0)
+            .floor()
+            .clamp(3.0, 28.0) as usize;
         let bars: Vec<(f32, Color, f32)> = headings
             .iter()
-            .take(28)
+            .take(max_bars)
             .enumerate()
             .map(|(i, (level, _, _, _))| {
                 let depth = level.saturating_sub(top_level).min(2);

@@ -367,7 +367,7 @@ pub fn show_find_bar(
     let bar_w = FIND_BAR_WIDTH
         .min((avail_w - 28.0).max(200.0))
         .min((avail_w - 16.0).max(160.0));
-    let narrow = avail_w < 360.0;
+    let narrow = bar_w < 430.0;
 
     let mut out = FindBarOutcome::default();
     let esc_pressed = ui.take_key(Key::Escape);
@@ -391,6 +391,8 @@ pub fn show_find_bar(
         .top(8)
         .right(14)
         .w(bar_w)
+        .min_w(0)
+        .max_h(160)
         .px(8)
         .py(6)
         .gap(6)
@@ -398,9 +400,10 @@ pub fn show_find_bar(
         .bg(popup_bg)
         .border(1.0, border_col)
         .shadow_md()
+        .overflow_hidden()
         .children(|ui| {
             // Row 1: [▸/▾] [Find Input ...] (plus inline controls when wide, or close button when narrow)
-            ui.row().w_fill().gap(4).items_center().children(|ui| {
+            ui.row().w_fill().min_w(0).gap(4).items_center().children(|ui| {
                 if !read_only {
                     let expand_icon = if replace_open {
                         IconName::ChevronDown
@@ -424,13 +427,14 @@ pub fn show_find_bar(
                     }
                 }
 
-                let find_resp = ui
-                    .text_input(&mut file.find.query)
-                    .placeholder("查找")
-                    .small()
-                    .w_fill()
-                    .aria_label("文件内查找")
-                    .response();
+                let find_resp = ui.row().w_fill().min_w(0).children(|ui| {
+                    ui.text_input(&mut file.find.query)
+                        .placeholder("查找")
+                        .small()
+                        .w_fill()
+                        .aria_label("文件内查找")
+                        .response()
+                });
 
                 if file.find.pending_focus_find {
                     file.find.pending_focus_find = false;
@@ -575,7 +579,7 @@ pub fn show_find_bar(
 
             // Narrow split row 2: wrapped option pills + match count + prev/next navigation
             if narrow {
-                ui.row().w_fill().gap(4).items_center().children(|ui| {
+                ui.row().w_fill().min_w(0).gap(4).items_center().children(|ui| {
                     if show_search_toggle_pill(
                         ui,
                         &mut file.find.case_sensitive,
@@ -665,17 +669,19 @@ pub fn show_find_bar(
             if replace_open {
                 ui.row()
                     .w_fill()
+                    .min_w(0)
                     .pl(if narrow { 0 } else { 26 })
                     .gap(4)
                     .items_center()
                     .children(|ui| {
-                    let rep_resp = ui
-                        .text_input(&mut file.find.replacement)
-                        .placeholder("替换为")
-                        .small()
-                        .w_fill()
-                        .aria_label("文件内替换")
-                        .response();
+                    let rep_resp = ui.row().w_fill().min_w(0).children(|ui| {
+                        ui.text_input(&mut file.find.replacement)
+                            .placeholder("替换为")
+                            .small()
+                            .w_fill()
+                            .aria_label("文件内替换")
+                            .response()
+                    });
                     if file.find.pending_focus_replace {
                         file.find.pending_focus_replace = false;
                         ui.focus(&rep_resp);
