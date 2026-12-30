@@ -13263,6 +13263,149 @@ export function onEvent(ev, payload) {
     assert!(h.find(Role::Button, "创建并开始测绘").is_none());
 }
 
+#[test]
+fn repeater_and_fuzzer_browser_tab_picker_supports_auto_origin_and_plan_a_b_switch() {
+    use floatsuite_app::state::{
+        BrowserPickerStyle, BrowserTargetSelection, RepeaterMode, RepeaterSendMode,
+        normalize_url_origin,
+    };
+    use floatsuite_core::browser_cdp::CdpTarget;
+
+    assert_eq!(
+        normalize_url_origin("HTTP://Example.COM:80/api/v1?x=1").as_deref(),
+        Some("http://example.com")
+    );
+    assert_eq!(
+        normalize_url_origin("https://example.com:443/").as_deref(),
+        Some("https://example.com")
+    );
+    assert_eq!(
+        normalize_url_origin("http://10.66.66.2:32780/login").as_deref(),
+        Some("http://10.66.66.2:32780")
+    );
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let req_path = dir.path().join("login.http");
+    fs::write(
+        &req_path,
+        "### target: http://10.66.66.2:32780\nGET /login HTTP/1.1\nHost: 10.66.66.2:32780\n\n",
+    )
+    .expect("write login.http");
+
+    let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+    // Simulate Chrome connected with Bing selected in console.browser, plus a matching target tab.
+    app.browser_console.connected = true;
+    app.browser_console.cdp_http_url = "http://127.0.0.1:60608".to_owned();
+    app.browser_console.targets = vec![
+        CdpTarget {
+            id: "tab-bing".to_owned(),
+            target_type: "page".to_owned(),
+            title: "Microsoft Bing".to_owned(),
+            url: "https://cn.bing.com/".to_owned(),
+            ws_debugger_url: "ws://127.0.0.1:60608/devtools/page/tab-bing".to_owned(),
+        },
+        CdpTarget {
+            id: "tab-app".to_owned(),
+            target_type: "page".to_owned(),
+            title: "Login Page".to_owned(),
+            url: "http://10.66.66.2:32780/login".to_owned(),
+            ws_debugger_url: "ws://127.0.0.1:60608/devtools/page/tab-app".to_owned(),
+        },
+    ];
+    app.browser_console.selected_target_id = Some("tab-bing".to_owned());
+
+    let mut h = Harness::with(Setup::new().size(1280, 820), app);
+    h.app.open_repeater_file(req_path);
+    let rep_id = *h.app.repeaters.keys().next().expect("repeater id");
+    {
+        let rep = h.app.repeaters.get_mut(&rep_id).unwrap();
+        rep.scheme = "http".to_owned();
+        rep.send_mode = RepeaterSendMode::BrowserConsole;
+    }
+    h.frame();
+
+    // 1) AutoOrigin automatically resolves to the same-origin `Login Page` tab even though
+    //    `console.browser` is focused on Bing.
+    let resolved = h.app.resolve_browser_target_for_origin(
+        &BrowserTargetSelection::AutoOrigin,
+        Some("http://10.66.66.2:32780"),
+    );
+    assert!(resolved.origin_matched);
+    assert_eq!(
+        resolved.target.as_ref().map(|t| t.id.as_str()),
+        Some("tab-app")
+    );
+
+    // 2) Plan A (SinglePill): no second pill yet; dropdown embeds tab list + switch to Plan B.
+    assert_eq!(
+        h.app.browser_console.picker_style,
+        BrowserPickerStyle::SinglePill
+    );
+    assert!(h.find(Role::Button, "选择目标浏览器标签页").is_none());
+    h.click(Role::Button, "切换 Repeater 发包通道");
+    h.frame();
+    assert!(
+        h.find(Role::MenuItem, "✓ 自动匹配同源（已命中：Login Page）")
+            .is_some(),
+        "rep=({}:{}:{}), connected={}, native_item={}, bc_item={}, open_item={}",
+        h.app.repeaters[&rep_id].scheme,
+        h.app.repeaters[&rep_id].host,
+        h.app.repeaters[&rep_id].port,
+        h.app.browser_console.connected,
+        h.find(Role::MenuItem, "直连发包（Rust HTTP）").is_some(),
+        h.find(Role::MenuItem, "✓ 经 Browser Console（复用页面 Cookie / JS 签名）").is_some(),
+        h.find(Role::MenuItem, "打开 console.browser（已连接）").is_some(),
+    );
+    assert!(
+        h.find(Role::MenuItem, "• Login Page · 10.66.66.2:32780 [同源]")
+            .is_some()
+    );
+    h.click(Role::MenuItem, "体验方案 B：切换为双胶囊样式");
+    h.frame();
+
+    // 3) Plan B (DualPill): dedicated second pill appears and lets the user pin Bing directly.
+    assert_eq!(
+        h.app.browser_console.picker_style,
+        BrowserPickerStyle::DualPill
+    );
+    assert!(h.find(Role::Button, "选择目标浏览器标签页").is_some());
+    h.click(Role::Button, "选择目标浏览器标签页");
+    h.frame();
+    h.click(Role::MenuItem, "Microsoft Bing · cn.bing.com");
+    h.frame();
+    assert_eq!(
+        h.app.repeaters[&rep_id].browser_target,
+        BrowserTargetSelection::Pinned("tab-bing".to_owned())
+    );
+
+    // 4) Cross-origin `Failed to fetch` renders recovery action to switch to same-origin tab.
+    {
+        let rep = h.app.repeaters.get_mut(&rep_id).unwrap();
+        rep.error = Some("TypeError: Failed to fetch".to_owned());
+        rep.error_is_send = true;
+    }
+    h.frame();
+    assert!(h.find(Role::Button, "切到同源标签页并重发").is_some());
+
+    // 5) Fuzzer Browser Fetch mode shares Plan B dual pill and can toggle back to Plan A.
+    {
+        let rep = h.app.repeaters.get_mut(&rep_id).unwrap();
+        rep.mode = RepeaterMode::Fuzzer;
+        rep.fuzz.send_mode = floatsuite_app::backend::FuzzerSendMode::BrowserFetch;
+    }
+    h.frame();
+    assert!(h.find(Role::Button, "选择目标浏览器标签页").is_some());
+    h.click(Role::Button, "选择目标浏览器标签页");
+    h.frame();
+    h.click(Role::MenuItem, "切换为单胶囊样式（方案 A）");
+    h.frame();
+    assert_eq!(
+        h.app.browser_console.picker_style,
+        BrowserPickerStyle::SinglePill
+    );
+    assert!(h.find(Role::Button, "选择目标浏览器标签页").is_none());
+}
+
 
 
 

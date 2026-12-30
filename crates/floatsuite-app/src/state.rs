@@ -1726,12 +1726,172 @@ pub enum RepeaterSendMode {
     BrowserConsole,
 }
 
+/// Which connected browser tab a Repeater / Fuzzer uses when sending via Browser Console.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum BrowserTargetSelection {
+    /// Automatically match a connected tab whose `scheme://host:port` matches the request target.
+    #[default]
+    AutoOrigin,
+    /// Explicitly pinned to a specific CDP target ID (for multi-account or intentional CORS tests).
+    Pinned(String),
+}
+
+/// Toolbar layout style for the Repeater / Fuzzer browser transport & tab selector (A/B preview).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BrowserPickerStyle {
+    /// Plan A: single compact pill combining transport + live same-origin tab status.
+    #[default]
+    SinglePill,
+    /// Plan B: dual pills — transport mode + dedicated target tab picker when in browser mode.
+    DualPill,
+}
+
+/// Result of resolving which CDP browser tab will execute a request for a given origin.
+#[derive(Debug, Clone)]
+pub struct ResolvedBrowserTarget {
+    pub connected: bool,
+    pub req_origin: Option<String>,
+    /// Target that will actually execute the request right now.
+    pub target: Option<floatsuite_core::browser_cdp::CdpTarget>,
+    /// Whether `target`'s origin matches `req_origin`.
+    pub origin_matched: bool,
+    /// Any connected tab matching `req_origin` (even if the user pinned a different tab).
+    pub same_origin_candidate: Option<floatsuite_core::browser_cdp::CdpTarget>,
+}
+
+/// Extracts canonical lowercase `scheme://host[:port]` origin from a URL (stripping `:80`/`:443`).
+pub fn normalize_url_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let (scheme_raw, rest) = trimmed.split_once("://")?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?.trim();
+    if authority.is_empty() {
+        return None;
+    }
+    // Strip optional userinfo (`user:pass@`).
+    let hostport = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let (host_part, port_part) = if let Some(after_bracket) = hostport.strip_prefix('[') {
+        let (ipv6, tail) = after_bracket.split_once(']')?;
+        let port = tail.strip_prefix(':').unwrap_or("");
+        (format!("[{}]", ipv6.to_ascii_lowercase()), port)
+    } else if let Some((h, p)) = hostport.rsplit_once(':') {
+        (h.to_ascii_lowercase(), p)
+    } else {
+        (hostport.to_ascii_lowercase(), "")
+    };
+    if host_part.is_empty() {
+        return None;
+    }
+    let port_num: Option<u16> = if port_part.is_empty() {
+        None
+    } else {
+        port_part.parse::<u16>().ok()
+    };
+    let omit_port = matches!(
+        (scheme.as_str(), port_num),
+        ("http", None | Some(80)) | ("https", None | Some(443))
+    );
+    if omit_port {
+        Some(format!("{scheme}://{host_part}"))
+    } else {
+        port_num.map(|p| format!("{scheme}://{host_part}:{p}"))
+    }
+}
+
+/// Formats Repeater/Fuzzer `(scheme, host, port)` fields into a canonical origin string.
+pub fn format_endpoint_origin(scheme: &str, host: &str, port: &str) -> Option<String> {
+    let s = scheme.trim().to_ascii_lowercase();
+    let h = host.trim();
+    if (s != "http" && s != "https") || h.is_empty() {
+        return None;
+    }
+    let host_fmt = if h.contains(':') && !h.starts_with('[') {
+        format!("[{h}]")
+    } else {
+        h.to_owned()
+    };
+    let p = port.trim();
+    let candidate = if p.is_empty() {
+        format!("{s}://{host_fmt}")
+    } else {
+        format!("{s}://{host_fmt}:{p}")
+    };
+    normalize_url_origin(&candidate)
+}
+
+/// Formats a validated [`TargetEndpoint`] into a canonical origin string.
+pub fn format_target_origin(target: &TargetEndpoint) -> String {
+    format_endpoint_origin(&target.scheme, &target.host, &target.port.to_string())
+        .unwrap_or_else(|| format!("{}://{}:{}", target.scheme, target.host, target.port))
+}
+
+/// Pure target-tab resolution shared by send execution and UI status indicators.
+pub fn resolve_browser_target_in_list(
+    connected: bool,
+    targets: &[floatsuite_core::browser_cdp::CdpTarget],
+    selected_console_id: Option<&str>,
+    selection: &BrowserTargetSelection,
+    req_origin: Option<&str>,
+) -> ResolvedBrowserTarget {
+    if !connected {
+        return ResolvedBrowserTarget {
+            connected: false,
+            req_origin: req_origin.map(str::to_owned),
+            target: None,
+            origin_matched: false,
+            same_origin_candidate: None,
+        };
+    }
+    let usable = |t: &&floatsuite_core::browser_cdp::CdpTarget| !t.ws_debugger_url.trim().is_empty();
+    let matches_origin = |t: &floatsuite_core::browser_cdp::CdpTarget| -> bool {
+        req_origin.is_some_and(|want| normalize_url_origin(&t.url).as_deref() == Some(want))
+    };
+
+    let selected_console = selected_console_id
+        .and_then(|id| targets.iter().find(|t| t.id == id && usable(t)))
+        .or_else(|| targets.iter().find(|t| usable(t)));
+
+    let same_origin_candidate = selected_console
+        .filter(|t| matches_origin(t))
+        .or_else(|| targets.iter().find(|t| usable(t) && matches_origin(t)))
+        .cloned();
+
+    let target = match selection {
+        BrowserTargetSelection::AutoOrigin => same_origin_candidate
+            .clone()
+            .or_else(|| selected_console.cloned()),
+        BrowserTargetSelection::Pinned(id) => targets
+            .iter()
+            .find(|t| t.id == *id && usable(t))
+            .cloned()
+            .or_else(|| same_origin_candidate.clone())
+            .or_else(|| selected_console.cloned()),
+    };
+
+    let origin_matched = target.as_ref().is_some_and(matches_origin);
+
+    ResolvedBrowserTarget {
+        connected: true,
+        req_origin: req_origin.map(str::to_owned),
+        target,
+        origin_matched,
+        same_origin_candidate,
+    }
+}
+
 /// State for an open `.http` Repeater tab.
 #[derive(Debug, Clone)]
 pub struct RepeaterTabState {
     pub path: Option<PathBuf>,
     pub mode: RepeaterMode,
     pub send_mode: RepeaterSendMode,
+    pub browser_target: BrowserTargetSelection,
     pub fuzz: RepeaterFuzzState,
     pub scheme: String,
     pub host: String,
@@ -1792,6 +1952,7 @@ impl RepeaterTabState {
             path,
             mode: RepeaterMode::Repeater,
             send_mode: RepeaterSendMode::Native,
+            browser_target: BrowserTargetSelection::AutoOrigin,
             fuzz: RepeaterFuzzState::default(),
             scheme: doc.target.scheme.clone(),
             host: doc.target.host.clone(),
@@ -1841,6 +2002,7 @@ impl RepeaterTabState {
             path: Some(path),
             mode: RepeaterMode::Repeater,
             send_mode: RepeaterSendMode::Native,
+            browser_target: BrowserTargetSelection::AutoOrigin,
             fuzz: RepeaterFuzzState::default(),
             scheme: String::new(),
             host: String::new(),
@@ -3534,6 +3696,7 @@ pub struct BrowserConsoleState {
     pub eval_busy: bool,
     pub nav_busy: bool,
     pub last_error: Option<String>,
+    pub picker_style: BrowserPickerStyle,
 }
 
 impl Default for BrowserConsoleState {
@@ -3568,6 +3731,7 @@ impl Default for BrowserConsoleState {
             eval_busy: false,
             nav_busy: false,
             last_error: None,
+            picker_style: BrowserPickerStyle::SinglePill,
         }
     }
 }
@@ -6875,6 +7039,43 @@ impl FloatSuiteApp {
             let drain = self.browser_console.entries.len() - 400;
             self.browser_console.entries.drain(0..drain);
         }
+    }
+
+    /// Resolves which connected browser tab should execute a request targeting `req_origin`.
+    pub fn resolve_browser_target_for_origin(
+        &self,
+        selection: &BrowserTargetSelection,
+        req_origin: Option<&str>,
+    ) -> ResolvedBrowserTarget {
+        resolve_browser_target_in_list(
+            self.browser_console.connected && !self.browser_console.cdp_http_url.is_empty(),
+            &self.browser_console.targets,
+            self.browser_console.selected_target_id.as_deref(),
+            selection,
+            req_origin,
+        )
+    }
+
+    /// Returns `(cdp_http_url, ws_debugger_url, target_title)` resolved for `selection` + `req_origin`.
+    pub fn browser_console_ws_for_origin(
+        &self,
+        selection: &BrowserTargetSelection,
+        req_origin: Option<&str>,
+    ) -> Option<(String, String, String)> {
+        let resolved = self.resolve_browser_target_for_origin(selection, req_origin);
+        let target = resolved.target?;
+        let title = if !target.title.trim().is_empty() {
+            target.title
+        } else if !target.url.trim().is_empty() {
+            target.url
+        } else {
+            target.id
+        };
+        Some((
+            self.browser_console.cdp_http_url.clone(),
+            target.ws_debugger_url,
+            title,
+        ))
     }
 
     /// Returns the active `(cdp_http_url, ws_debugger_url, target_title)` if connected.
@@ -17385,7 +17586,7 @@ impl FloatSuiteApp {
             self.auto_save_repeater_tab(tab_id, rep_id, false);
         }
         let strict_tls = self.proxy.strict_upstream_tls;
-        let (target, raw_wire, method, send_mode, tab_title) = {
+        let (target, raw_wire, method, send_mode, browser_target, tab_title) = {
             let Some(rep) = self.repeaters.get_mut(&rep_id) else {
                 return;
             };
@@ -17417,7 +17618,14 @@ impl FloatSuiteApp {
                 .and_then(|p| p.file_name())
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| format!("request-{rep_id}.http"));
-            (target, raw_wire, method, rep.send_mode, title)
+            (
+                target,
+                raw_wire,
+                method,
+                rep.send_mode,
+                rep.browser_target.clone(),
+                title,
+            )
         };
         let send_id = match send_mode {
             RepeaterSendMode::Native => self.backend.send_repeater(
@@ -17432,7 +17640,9 @@ impl FloatSuiteApp {
                 },
             ),
             RepeaterSendMode::BrowserConsole => {
-                let Some((_cdp, ws_url, target_title)) = self.browser_console_active_ws_and_title()
+                let req_origin = format_target_origin(&target);
+                let Some((_cdp, ws_url, target_title)) =
+                    self.browser_console_ws_for_origin(&browser_target, Some(&req_origin))
                 else {
                     if let Some(rep) = self.repeaters.get_mut(&rep_id) {
                         rep.error = Some(
@@ -17606,24 +17816,34 @@ impl FloatSuiteApp {
             rep.fuzz.status = FuzzRunStatus::Running;
             rep.fuzz.stage = FuzzViewStage::Results;
             let send_mode = rep.fuzz.send_mode;
+            let browser_target = rep.browser_target.clone();
             let tab_title = rep
                 .path
                 .as_deref()
                 .and_then(|p| p.file_name())
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| format!("request-{rep_id}.http"));
-            (template_text, mode, sets, config, send_mode, tab_title)
+            (
+                template_text,
+                mode,
+                sets,
+                config,
+                send_mode,
+                browser_target,
+                tab_title,
+            )
         };
 
-        let (template_text, mode, sets, config, send_mode, tab_title) = prepared;
+        let (template_text, mode, sets, config, send_mode, browser_target, tab_title) = prepared;
         let run_id = match send_mode {
             crate::backend::FuzzerSendMode::Native => self
                 .backend
                 .start_fuzz(rep_id, template_text, mode, sets, ws_root, config),
             crate::backend::FuzzerSendMode::BrowserFetch
             | crate::backend::FuzzerSendMode::BrowserDomXss => {
+                let req_origin = format_target_origin(&config.target);
                 let Some((cdp_http_url, ws_url, target_title)) =
-                    self.browser_console_active_ws_and_title()
+                    self.browser_console_ws_for_origin(&browser_target, Some(&req_origin))
                 else {
                     if let Some(rep) = self.repeaters.get_mut(&rep_id) {
                         rep.fuzz.status = FuzzRunStatus::Idle;

@@ -12,8 +12,9 @@ use floatsuite_plugin::ActionTarget;
 
 use crate::file_dialog::DialogPurpose;
 use crate::state::{
-    FloatSuiteApp, FuzzConfigTab, FuzzRunStatus, FuzzViewStage, PayloadViewMode,
-    RepeaterFuzzState, RepeaterMode, RepeaterTabState,
+    BrowserPickerStyle, BrowserTargetSelection, FloatSuiteApp, FuzzConfigTab, FuzzRunStatus,
+    FuzzViewStage, PayloadViewMode, RepeaterFuzzState, RepeaterMode, RepeaterTabState,
+    format_endpoint_origin,
 };
 use crate::views::file_editor::{
     AiContextAction, show_ai_context_submenu, show_http_pane_canvas,
@@ -21,7 +22,11 @@ use crate::views::file_editor::{
 };
 use crate::views::proxy::{DownstreamMenuSnapshot, show_downstream_forward_menu};
 use crate::views::plugin_menu::{PluginMenuInvocation, show_plugin_menu_items};
-use crate::views::repeater::{show_bar_divider, show_target_address_group};
+use crate::views::repeater::{
+    BrowserPickerAction, BrowserPickerSnapshot, short_target_display_name, show_bar_divider,
+    show_browser_target_menu_items, show_dual_browser_target_pill, show_target_address_group,
+    tinted_outline_theme,
+};
 use crate::views::response_render::{
     RenderContextMenu, RenderViewAction, RenderViewConfig, show_rendered_response,
 };
@@ -53,8 +58,7 @@ enum FuzzViewAction {
     Pause,
     Resume,
     Stop,
-    OpenBrowserConsole,
-    OpenBrowserConsolePreScript,
+    BrowserPicker(BrowserPickerAction),
     ClearResults,
     CopyCsv,
     AskAiGeneratePayloads,
@@ -186,20 +190,7 @@ pub fn show_repeater_fuzzer_view(
     let rep_plugin_actions = app.plugin_actions_for_target(ActionTarget::Repeater);
     let resp_plugin_actions = app.plugin_actions_for_target(ActionTarget::RepeaterResponse);
     let downstream_menu = DownstreamMenuSnapshot::from_rules(&app.proxy.rules);
-    let browser_console_connected = app.browser_console.connected;
-    let browser_console_pre_enabled = app.browser_console.pre_request_enabled;
-    let browser_console_target_label = app
-        .browser_console
-        .selected_target()
-        .map(|tg| {
-            let s = if !tg.title.trim().is_empty() {
-                tg.title.trim()
-            } else {
-                tg.url.trim()
-            };
-            s.chars().take(24).collect::<String>()
-        })
-        .unwrap_or_default();
+    let browser_snap = BrowserPickerSnapshot::capture(app);
     let mut webview_slot = None;
     let mut dropdown_open = false;
     let clipboard = &app.clipboard;
@@ -209,6 +200,8 @@ pub fn show_repeater_fuzzer_view(
     };
 
     let base_url = rep.active_base_url();
+    let req_origin = format_endpoint_origin(&rep.scheme, &rep.host, &rep.port);
+    let resolved_browser = browser_snap.resolve(&rep.browser_target, req_origin.as_deref());
     let parse_failed = rep.parse_failed;
     let inline_editable = rep.is_inline_editable();
     let mut edited = false;
@@ -357,114 +350,223 @@ pub fn show_repeater_fuzzer_view(
                     }
                 }
 
-                // Self-explanatory Fuzzer execution transport switcher
-                let fuzz_mode_label = match rep.fuzz.send_mode {
-                    crate::backend::FuzzerSendMode::Native => "直连并发 ▾",
-                    crate::backend::FuzzerSendMode::BrowserFetch if browser_console_connected => {
-                        "Browser Fetch ● ▾"
-                    }
-                    crate::backend::FuzzerSendMode::BrowserFetch => "Browser Fetch ○ ▾",
-                    crate::backend::FuzzerSendMode::BrowserDomXss if browser_console_connected => {
-                        "Browser DOM-XSS ● ▾"
-                    }
-                    crate::backend::FuzzerSendMode::BrowserDomXss => "Browser DOM-XSS ○ ▾",
-                };
-                let fuzz_mode_tip = match rep.fuzz.send_mode {
-                    crate::backend::FuzzerSendMode::Native => {
-                        "当前为直连并发发包（最高性能）。点击可切换 Browser Fetch（带登录态/签名）或 Browser DOM-XSS"
-                            .to_owned()
-                    }
-                    crate::backend::FuzzerSendMode::BrowserFetch => format!(
-                        "当前经 Browser Fetch 并发发包（{} · 前置签名: {}）",
-                        if browser_console_connected {
-                            if browser_console_target_label.is_empty() {
-                                "已连接浏览器"
-                            } else {
-                                browser_console_target_label.as_str()
+                // Self-explanatory Fuzzer execution transport switcher (Plan A / Plan B)
+                let picker_style = browser_snap.picker_style;
+                let (fuzz_mode_label, fuzz_mode_tone, fuzz_mode_icon, fuzz_mode_tip) =
+                    match rep.fuzz.send_mode {
+                        crate::backend::FuzzerSendMode::Native => (
+                            "直连并发 ▾".to_owned(),
+                            None,
+                            None,
+                            "当前为直连并发发包（最高性能）。点击可切换 Browser Fetch（带登录态/签名）或 Browser DOM-XSS"
+                                .to_owned(),
+                        ),
+                        crate::backend::FuzzerSendMode::BrowserFetch => match picker_style {
+                            BrowserPickerStyle::SinglePill => {
+                                if !resolved_browser.connected {
+                                    (
+                                        "Fetch · 未连接 ▾".to_owned(),
+                                        None,
+                                        Some(IconName::Globe),
+                                        "已选 Browser Fetch 模式，但尚未连接浏览器。点击下拉打开 console.browser 启动浏览器"
+                                            .to_owned(),
+                                    )
+                                } else if resolved_browser.origin_matched {
+                                    let tab_name = resolved_browser
+                                        .target
+                                        .as_ref()
+                                        .map(|tg| short_target_display_name(tg, 14))
+                                        .unwrap_or_else(|| "已匹配".to_owned());
+                                    (
+                                        format!("Fetch · {tab_name} ▾"),
+                                        Some(Tone::Success),
+                                        Some(IconName::Globe),
+                                        format!(
+                                            "Browser Fetch 并发发包（已匹配同源：{} · 前置签名: {}）",
+                                            resolved_browser
+                                                .target
+                                                .as_ref()
+                                                .map(|tg| tg.url.as_str())
+                                                .unwrap_or(""),
+                                            if browser_snap.pre_enabled {
+                                                "已开启"
+                                            } else {
+                                                "未开启"
+                                            }
+                                        ),
+                                    )
+                                } else {
+                                    (
+                                        "Fetch · 跨源 ▾".to_owned(),
+                                        Some(Tone::Warning),
+                                        Some(IconName::Globe),
+                                        format!(
+                                            "当前浏览器未命中同源标签页（目标 {}），Browser Fetch 可能被 CORS/混合内容拦截",
+                                            req_origin.as_deref().unwrap_or("未知")
+                                        ),
+                                    )
+                                }
                             }
-                        } else {
-                            "未连接浏览器"
+                            BrowserPickerStyle::DualPill => {
+                                let tone = if !resolved_browser.connected {
+                                    None
+                                } else if resolved_browser.origin_matched {
+                                    Some(Tone::Success)
+                                } else {
+                                    Some(Tone::Warning)
+                                };
+                                (
+                                    "Browser Fetch ▾".to_owned(),
+                                    tone,
+                                    Some(IconName::Globe),
+                                    "当前为 Browser Fetch 模式，可在右侧标签选择器切换目标标签页"
+                                        .to_owned(),
+                                )
+                            }
                         },
-                        if browser_console_pre_enabled {
-                            "已开启"
-                        } else {
-                            "未开启"
+                        crate::backend::FuzzerSendMode::BrowserDomXss => {
+                            if resolved_browser.connected {
+                                (
+                                    "DOM-XSS · 已连接 ▾".to_owned(),
+                                    Some(Tone::Success),
+                                    Some(IconName::Globe),
+                                    "当前为 Browser DOM-XSS 模式：每个 Payload 在临时标签页真实渲染并捕获 alert/confirm/prompt 与 JS 异常"
+                                        .to_owned(),
+                                )
+                            } else {
+                                (
+                                    "DOM-XSS · 未连接 ▾".to_owned(),
+                                    None,
+                                    Some(IconName::Globe),
+                                    "已选 Browser DOM-XSS 模式，但尚未连接浏览器。请先打开 console.browser 启动浏览器"
+                                        .to_owned(),
+                                )
+                            }
                         }
-                    ),
-                    crate::backend::FuzzerSendMode::BrowserDomXss => {
-                        "当前为 Browser DOM-XSS 模式：每个 Payload 在临时标签页真实渲染并捕获 alert/confirm/prompt 与 JS 异常"
-                            .to_owned()
+                    };
+                let fuzz_theme = tinted_outline_theme(&t, fuzz_mode_tone);
+                let fuzz_mode_btn = ui.with_theme(fuzz_theme, |ui| {
+                    let mut b = ui
+                        .button(fuzz_mode_label)
+                        .small()
+                        .outline()
+                        .disabled(is_active)
+                        .aria_label("切换 Fuzzer 发包模式")
+                        .tooltip(fuzz_mode_tip);
+                    if let Some(ic) = fuzz_mode_icon {
+                        b = b.icon(ic);
                     }
-                };
-                let fuzz_mode_btn = ui
-                    .button(fuzz_mode_label)
-                    .small()
-                    .outline()
-                    .disabled(is_active)
-                    .aria_label("切换 Fuzzer 发包模式")
-                    .tooltip(fuzz_mode_tip)
-                    .response();
+                    b.response()
+                });
                 ui.dropdown_menu(&fuzz_mode_btn).children(|ui| {
                     dropdown_open = true;
-                    let is_native = rep.fuzz.send_mode == crate::backend::FuzzerSendMode::Native;
-                    if ui
-                        .menu_item(if is_native {
-                            "✓ 直连并发发包（最高性能）"
-                        } else {
-                            "直连并发发包（最高性能）"
-                        })
-                        .icon(IconName::Zap)
-                        .clicked()
-                    {
-                        rep.fuzz.send_mode = crate::backend::FuzzerSendMode::Native;
-                    }
-                    let is_bf = rep.fuzz.send_mode == crate::backend::FuzzerSendMode::BrowserFetch;
-                    if ui
-                        .menu_item(if is_bf {
-                            "✓ Browser Fetch（页面内 fetch + 前置签名脚本）"
-                        } else {
-                            "Browser Fetch（页面内 fetch + 前置签名脚本）"
-                        })
-                        .icon(IconName::FileCode)
-                        .clicked()
-                    {
-                        rep.fuzz.send_mode = crate::backend::FuzzerSendMode::BrowserFetch;
-                    }
-                    let is_dom =
-                        rep.fuzz.send_mode == crate::backend::FuzzerSendMode::BrowserDomXss;
-                    if ui
-                        .menu_item(if is_dom {
-                            "✓ Browser DOM-XSS（临时页导航捕获 alert/JS 异常）"
-                        } else {
-                            "Browser DOM-XSS（临时页导航捕获 alert/JS 异常）"
-                        })
-                        .icon(IconName::Globe)
-                        .clicked()
-                    {
-                        rep.fuzz.send_mode = crate::backend::FuzzerSendMode::BrowserDomXss;
-                    }
-                    ui.menu_separator();
-                    let pre_item = if browser_console_pre_enabled {
-                        "配置前置签名脚本（已开启 ●）…"
-                    } else {
-                        "配置前置签名脚本（未开启）…"
-                    };
-                    if ui.menu_item(pre_item).icon(IconName::FileCode).clicked() {
-                        action = Some(FuzzViewAction::OpenBrowserConsolePreScript);
-                    }
-                    let console_item = if browser_console_connected {
-                        if browser_console_target_label.is_empty() {
-                            "打开 console.browser（已连接）".to_owned()
-                        } else {
-                            format!("打开 console.browser（● {browser_console_target_label}）")
+                    ui.with_theme(t, |ui| {
+                        let is_native =
+                            rep.fuzz.send_mode == crate::backend::FuzzerSendMode::Native;
+                        if ui
+                            .menu_item(if is_native {
+                                "✓ 直连并发发包（最高性能）"
+                            } else {
+                                "直连并发发包（最高性能）"
+                            })
+                            .icon(IconName::Zap)
+                            .clicked()
+                        {
+                            rep.fuzz.send_mode = crate::backend::FuzzerSendMode::Native;
                         }
-                    } else {
-                        "打开 console.browser（未连接）…".to_owned()
-                    };
-                    if ui.menu_item(console_item).icon(IconName::Terminal).clicked() {
-                        action = Some(FuzzViewAction::OpenBrowserConsole);
-                    }
+                        let is_bf =
+                            rep.fuzz.send_mode == crate::backend::FuzzerSendMode::BrowserFetch;
+                        if ui
+                            .menu_item(if is_bf {
+                                "✓ Browser Fetch（页面内 fetch + 前置签名脚本）"
+                            } else {
+                                "Browser Fetch（页面内 fetch + 前置签名脚本）"
+                            })
+                            .icon(IconName::FileCode)
+                            .clicked()
+                        {
+                            rep.fuzz.send_mode = crate::backend::FuzzerSendMode::BrowserFetch;
+                        }
+                        let is_dom =
+                            rep.fuzz.send_mode == crate::backend::FuzzerSendMode::BrowserDomXss;
+                        if ui
+                            .menu_item(if is_dom {
+                                "✓ Browser DOM-XSS（临时页导航捕获 alert/JS 异常）"
+                            } else {
+                                "Browser DOM-XSS（临时页导航捕获 alert/JS 异常）"
+                            })
+                            .icon(IconName::Globe)
+                            .clicked()
+                        {
+                            rep.fuzz.send_mode = crate::backend::FuzzerSendMode::BrowserDomXss;
+                        }
+
+                        if picker_style == BrowserPickerStyle::SinglePill
+                            && resolved_browser.connected
+                        {
+                            ui.menu_separator();
+                            if let Some(ba) = show_browser_target_menu_items(
+                                ui,
+                                &browser_snap,
+                                &rep.browser_target,
+                                &resolved_browser,
+                            ) {
+                                action = Some(FuzzViewAction::BrowserPicker(ba));
+                            }
+                        }
+
+                        ui.menu_separator();
+                        let pre_item = if browser_snap.pre_enabled {
+                            "配置前置签名脚本（已开启）…"
+                        } else {
+                            "配置前置签名脚本（未开启）…"
+                        };
+                        if ui.menu_item(pre_item).icon(IconName::FileCode).clicked() {
+                            action = Some(FuzzViewAction::BrowserPicker(
+                                BrowserPickerAction::OpenPreScript,
+                            ));
+                        }
+                        let console_item = if resolved_browser.connected {
+                            "打开 console.browser（已连接）"
+                        } else {
+                            "打开 console.browser（未连接）…"
+                        };
+                        if ui.menu_item(console_item).icon(IconName::Terminal).clicked() {
+                            action = Some(FuzzViewAction::BrowserPicker(
+                                BrowserPickerAction::OpenConsole,
+                            ));
+                        }
+                        let (style_label, next_style) = match picker_style {
+                            BrowserPickerStyle::SinglePill => (
+                                "体验方案 B：切换为双胶囊样式",
+                                BrowserPickerStyle::DualPill,
+                            ),
+                            BrowserPickerStyle::DualPill => (
+                                "体验方案 A：切换为单胶囊样式",
+                                BrowserPickerStyle::SinglePill,
+                            ),
+                        };
+                        if ui.menu_item(style_label).icon(IconName::Settings).clicked() {
+                            action = Some(FuzzViewAction::BrowserPicker(
+                                BrowserPickerAction::SetPickerStyle(next_style),
+                            ));
+                        }
+                    });
                 });
+
+                if picker_style == BrowserPickerStyle::DualPill
+                    && rep.fuzz.send_mode == crate::backend::FuzzerSendMode::BrowserFetch
+                    && let Some(ba) = show_dual_browser_target_pill(
+                        ui,
+                        &browser_snap,
+                        &rep.browser_target,
+                        &resolved_browser,
+                        is_active,
+                        &mut dropdown_open,
+                    )
+                {
+                    action = Some(FuzzViewAction::BrowserPicker(ba));
+                }
 
                 show_bar_divider(ui);
 
@@ -2314,8 +2416,28 @@ pub fn show_repeater_fuzzer_view(
             FuzzViewAction::Pause => app.pause_repeater_fuzz(rep_id),
             FuzzViewAction::Resume => app.resume_repeater_fuzz(rep_id),
             FuzzViewAction::Stop => app.stop_repeater_fuzz(rep_id),
-            FuzzViewAction::OpenBrowserConsole => app.open_browser_console_tab(),
-            FuzzViewAction::OpenBrowserConsolePreScript => app.open_browser_console_pre_script(),
+            FuzzViewAction::BrowserPicker(ba) => match ba {
+                BrowserPickerAction::SetSelection(sel) => {
+                    if let Some(rep) = app.repeaters.get_mut(&rep_id) {
+                        rep.browser_target = sel;
+                    }
+                }
+                BrowserPickerAction::SetPickerStyle(style) => {
+                    app.browser_console.picker_style = style;
+                }
+                BrowserPickerAction::OpenOriginInBrowser(origin) => {
+                    if let Some(rep) = app.repeaters.get_mut(&rep_id) {
+                        rep.browser_target = BrowserTargetSelection::AutoOrigin;
+                    }
+                    app.browser_console_new_tab(Some(origin.clone()));
+                    app.set_status_message(format!(
+                        "已在浏览器打开同源标签页：{origin}（就绪后即可开始 Fuzz）"
+                    ));
+                }
+                BrowserPickerAction::RefreshTargets => app.browser_console_refresh_targets(),
+                BrowserPickerAction::OpenPreScript => app.open_browser_console_pre_script(),
+                BrowserPickerAction::OpenConsole => app.open_browser_console_tab(),
+            },
             FuzzViewAction::ClearResults => app.clear_repeater_fuzz_results(rep_id),
             FuzzViewAction::CopyCsv => {
                 if let Some(csv) = csv_to_copy {
