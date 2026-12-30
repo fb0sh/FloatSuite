@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>FloatSuite · A1</title>
+  <defs>
+    <linearGradient id="A1tile" x1="200" y1="70" x2="779" y2="972" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#2b2c32"/>
+      <stop offset="1" stop-color="#0b0b0e"/>
+    </linearGradient>
+    <linearGradient id="A1white" x1="465" y1="250" x2="510" y2="790" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#e3e5ed"/>
+    </linearGradient>
+    <linearGradient id="A1grey" x1="388" y1="314" x2="439" y2="493" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#7c86ab"/>
+      <stop offset="1" stop-color="#edf2ff"/>
+    </linearGradient>
+    <linearGradient id="A1blue" x1="683" y1="449" x2="453" y2="643" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#76abff"/>
+      <stop offset="1" stop-color="#4746fe"/>
+    </linearGradient>
+    <linearGradient id="A1sky" x1="763" y1="248" x2="458" y2="406" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#8ecaff"/>
+      <stop offset="1" stop-color="#3e60fc"/>
+    </linearGradient>
+  </defs>
+  <rect x="52" y="52" width="920" height="920" rx="223" fill="url(#A1tile)"/>
+  <g transform="translate(10 11)">
+    <path fill="url(#A1grey)" d="M327 384C357 292 415 244 519 244L503 390L446 555L277 542Z"/>
+    <path fill="url(#A1sky)" d="M327 384C357 292 415 244 519 244H776C816 244 827 264 813 305C795 361 749 390 692 390H503C449 315 353 303 327 384Z"/>
+    <path fill="url(#A1blue)" d="M330 604L494 459H667C702 459 718 482 703 524C684 580 636 604 571 604Z"/>
+    <path fill="url(#A1white)" d="M203 709C243 657 249 621 277 542C296 488 350 459 429 459H576C510 467 473 513 443 604C411 701 375 784 266 784H222C180 784 173 748 203 709Z"/>
+  </g>
+</svg>

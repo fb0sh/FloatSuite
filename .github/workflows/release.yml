@@ -77,9 +77,12 @@ jobs:
           mkdir -p dist
           bin="target/${{ matrix.target }}/release/floatsuite-app"
           ls -lh "$bin"
-          cp "$bin" "dist/floatsuite"
-          chmod +x "dist/floatsuite"
-          tar -czf "${{ matrix.asset }}.tar.gz" -C dist floatsuite
+          bash .github/scripts/package-unix.sh "$RUNNER_OS" "$bin" dist
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            plutil -lint dist/FloatSuite.app/Contents/Info.plist
+            iconutil -c iconset dist/FloatSuite.app/Contents/Resources/floatsuite.icns -o "$RUNNER_TEMP/FloatSuite.iconset"
+          fi
+          tar -czf "${{ matrix.asset }}.tar.gz" -C dist .
           ls -lh "${{ matrix.asset }}.tar.gz"
 
       - name: Package Windows archive
@@ -89,6 +92,9 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $bin = "target/${{ matrix.target }}/release/floatsuite-app.exe"
           Get-Item $bin | Format-List Name, Length
+          $icon = [System.Drawing.Icon]::ExtractAssociatedIcon((Resolve-Path $bin).Path)
+          if ($null -eq $icon) { throw "Missing FloatSuite executable icon" }
+          $icon.Dispose()
           Copy-Item $bin "dist/floatsuite.exe"
           Compress-Archive -Path "dist/floatsuite.exe" -DestinationPath "${{ matrix.asset }}.zip" -Force
           Get-Item "${{ matrix.asset }}.zip" | Format-List Name, Length

@@ -11,6 +11,11 @@ fn main() -> Result<(), cpui::Error> {
         .themes(build_theme(ThemeMode::Light), build_theme(ThemeMode::Dark))
         .keymap(build_keymap());
 
+    let options = match cpui::Bitmap::from_png(include_bytes!("../../../assets/icons/png/128.png")) {
+        Ok(icon) => options.icon(icon),
+        Err(_) => options,
+    };
+
     #[cfg(target_os = "macos")]
     let options = options.integrated_title_bar(true);
     #[cfg(not(target_os = "macos"))]

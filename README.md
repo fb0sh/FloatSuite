@@ -1,3 +1,5 @@
+<img src="assets/icons/png/128.png" width="64" height="64" alt="FloatSuite" />
+
 # FloatSuite
 
 轻量级、原生 Rust 构建的 **Winc 风格 HTTP/HTTPS 抓包与浏览器协同调试 IDE**，基于纯 CPU 光栅化 GUI 框架 [`cpui`](https://github.com/DEEIX-AI/cpui)（`0.4.3`）打造。
@@ -124,6 +126,20 @@ FloatSuite/
 cargo run -p floatsuite-app
 cargo build --release -p floatsuite-app
 ```
+
+### 桌面图标与发布包
+
+- Windows 解压后直接运行 `floatsuite.exe`，程序内嵌多尺寸图标。
+- macOS 将 `FloatSuite.app` 移入「应用程序」。压缩包根目录保留命令行入口 `floatsuite`。
+- Linux 可直接运行 `./floatsuite`。如需应用菜单入口，在解压目录执行以下命令，并确保 `~/.local/bin` 位于桌面会话的 PATH 中。
+
+```bash
+install -Dm755 floatsuite ~/.local/bin/floatsuite
+mkdir -p ~/.local/share
+cp -R share/. ~/.local/share/
+```
+
+图标源文件和配色见[品牌规范](assets/branding/BRAND.md)。
 
 ### 配置客户端抓包
 
