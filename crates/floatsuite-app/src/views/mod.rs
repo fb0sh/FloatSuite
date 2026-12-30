@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 use cpui::accesskit::Role;
 use cpui::{
-    Color, CursorIcon, FileDialog, IconName, Key, Motion, Rect, Scrollbar, Sizing, Tone, Ui,
+    Color, CursorIcon, FileDialog, IconName, Key, Motion, Place, Rect, Scrollbar, Sizing, Tone, Ui,
 };
 
 use crate::actions::{Cmd, cmd_shortcut_label};
@@ -56,6 +56,9 @@ const MIN_RIGHT_PANE_WIDTH: f32 = 320.0;
 /// Minimum width of the right-side AI assistant panel in logical pixels.
 const MIN_AI_PANEL_WIDTH: f32 = 280.0;
 
+/// Horizontal drag distance in logical pixels before a tab press enters reorder drag mode.
+const TAB_DRAG_THRESHOLD_PX: f32 = 6.0;
+
 fn min_sidebar_width(chrome: TopBarChrome) -> f32 {
     // Base minimum keeps `[FS] name ∨` and toolbar icons legible; on macOS / left-button chrome
     // also reserve room for traffic lights + collapse button + `[Files|Search|Modules]` pill.
@@ -67,8 +70,77 @@ fn min_sidebar_width(chrome: TopBarChrome) -> f32 {
     chrome_min.max(196.0).round()
 }
 
-fn max_sidebar_width(window_width: f32, min_w: f32) -> f32 {
-    (window_width - 2.0 * ISLAND_MARGIN - ISLAND_GAP - MIN_RIGHT_PANE_WIDTH).max(min_w)
+fn max_sidebar_width(window_width: f32, min_w: f32, ai_panel_visible: bool) -> f32 {
+    let ai_taken = if ai_panel_visible {
+        MIN_AI_PANEL_WIDTH + ISLAND_GAP
+    } else {
+        0.0
+    };
+    (window_width - 2.0 * ISLAND_MARGIN - ISLAND_GAP - ai_taken - MIN_RIGHT_PANE_WIDTH).max(min_w)
+}
+
+/// Computes non-mutating display widths `(sidebar_w, ai_w)` so the center workspace card always
+/// preserves `>= MIN_RIGHT_PANE_WIDTH` (320px) whenever the window can accommodate it, without
+/// overwriting the user's saved panel widths.
+fn compute_mutual_panel_widths(
+    win_w: f32,
+    sidebar_active: bool,
+    sidebar_width: f32,
+    min_sb: f32,
+    ai_active: bool,
+    ai_width: f32,
+    min_ai: f32,
+) -> (f32, f32) {
+    match (sidebar_active, ai_active) {
+        (false, false) => (sidebar_width.max(min_sb).round(), ai_width.max(min_ai).round()),
+        (true, false) => {
+            let budget =
+                (win_w - 2.0 * ISLAND_MARGIN - ISLAND_GAP - MIN_RIGHT_PANE_WIDTH).max(0.0);
+            let sb = if budget >= min_sb {
+                sidebar_width.clamp(min_sb, budget).round()
+            } else {
+                budget.floor().max(0.0)
+            };
+            (sb, ai_width.max(min_ai).round())
+        }
+        (false, true) => {
+            let budget =
+                (win_w - 2.0 * ISLAND_MARGIN - ISLAND_GAP - MIN_RIGHT_PANE_WIDTH).max(0.0);
+            let ai = if budget >= min_ai {
+                ai_width.clamp(min_ai, budget).round()
+            } else {
+                budget.floor().max(0.0)
+            };
+            (sidebar_width.max(min_sb).round(), ai)
+        }
+        (true, true) => {
+            let both_budget =
+                (win_w - 2.0 * ISLAND_MARGIN - 2.0 * ISLAND_GAP - MIN_RIGHT_PANE_WIDTH).max(0.0);
+            let want_sb = sidebar_width.max(min_sb);
+            let want_ai = ai_width.max(min_ai);
+            if want_sb + want_ai <= both_budget {
+                (want_sb.round(), want_ai.round())
+            } else if min_sb + min_ai <= both_budget {
+                let surplus = both_budget - min_sb - min_ai;
+                let excess_sb = (want_sb - min_sb).max(0.0);
+                let excess_ai = (want_ai - min_ai).max(0.0);
+                let total_excess = excess_sb + excess_ai;
+                let sb = if total_excess > 0.0 {
+                    (min_sb + surplus * (excess_sb / total_excess)).floor()
+                } else {
+                    min_sb.floor()
+                };
+                let ai = (both_budget - sb).clamp(min_ai, want_ai).floor();
+                (sb, ai)
+            } else {
+                let min_sum = (min_sb + min_ai).max(1.0);
+                let scale = (both_budget / min_sum).clamp(0.0, 1.0);
+                let sb = (min_sb * scale).floor().max(0.0);
+                let ai = (both_budget - sb).floor().max(0.0);
+                (sb, ai)
+            }
+        }
+    }
 }
 
 /// Outer cool-neutral window frame color matching Winc's floating-card shell (`#E8EBF0`).
@@ -250,6 +322,7 @@ pub(crate) fn path_name_cow(path: &std::path::Path) -> std::borrow::Cow<'_, str>
 
 enum TabBarAction {
     Activate(u64),
+    Reorder { tab_id: u64, target_slot: usize },
     Close(u64),
     CloseOthers(u64),
     CloseUnpinned,
@@ -362,10 +435,11 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let chrome = compute_top_bar_chrome(ui);
     let (win_w, _) = ui.window_size();
     let min_w = min_sidebar_width(chrome);
-    let max_w = max_sidebar_width(win_w, min_w);
+    let max_w = max_sidebar_width(win_w, min_w, app.ai_panel_visible);
 
     // Winc `Drag::Splitter` behavior:
-    // - Smooth integer-pixel resize between `min_w` and `win_w - 320`
+    // - Smooth integer-pixel resize between `min_w` and `max_w` (reserving >=320px center pane
+    //   plus the right AI panel's minimum width when open)
     // - Dragging below `min_w / 2` auto-collapses the sidebar (preserving pre-drag width for reopen)
     // - Dragging back right past `min_w / 2` in the same unbroken drag reopens the sidebar
     if let Some(drag) = app.sidebar_drag {
@@ -393,13 +467,14 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
     // Right-side AI assistant panel: mirrors the left sidebar's drag/collapse/animation model.
     let ai_min_w = MIN_AI_PANEL_WIDTH;
-    let left_taken = if app.sidebar_visible {
-        app.sidebar_width.clamp(min_w, max_w).round() + ISLAND_GAP
+    let left_min_taken = if app.sidebar_visible {
+        min_w + ISLAND_GAP
     } else {
         0.0
     };
-    let ai_max_w = (win_w - 2.0 * ISLAND_MARGIN - left_taken - ISLAND_GAP - MIN_RIGHT_PANE_WIDTH)
-        .max(ai_min_w);
+    let ai_max_w =
+        (win_w - 2.0 * ISLAND_MARGIN - left_min_taken - ISLAND_GAP - MIN_RIGHT_PANE_WIDTH)
+            .max(ai_min_w);
     if let Some(drag) = app.ai_panel_drag {
         let input = ui.input();
         if !input.down || input.released || input.cancel {
@@ -432,7 +507,6 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             Motion::new(SIDEBAR_MOTION_SECS).ease_out(),
         )
         .clamp(0.0, 1.0);
-    let clamped_w = app.sidebar_width.clamp(min_w, max_w).round();
     let ai_target = if app.ai_panel_visible { 1.0 } else { 0.0 };
     let ai_progress = ui
         .animate_with(
@@ -441,7 +515,15 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             Motion::new(SIDEBAR_MOTION_SECS).ease_out(),
         )
         .clamp(0.0, 1.0);
-    let ai_clamped_w = app.ai_panel_width.clamp(ai_min_w, ai_max_w).round();
+    let (clamped_w, ai_clamped_w) = compute_mutual_panel_widths(
+        win_w,
+        app.sidebar_visible || sidebar_progress > 0.001,
+        app.sidebar_width,
+        min_w,
+        app.ai_panel_visible || ai_progress > 0.001,
+        app.ai_panel_width,
+        ai_min_w,
+    );
     let mut ai_action: Option<ai_sidebar::AiSidebarAction> = None;
 
     let sidebar_visible_w = if app.sidebar_visible && sidebar_progress >= 0.999 {
@@ -485,7 +567,11 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             .canvas(ISLAND_GAP, Sizing::FILL)
                             .aria_role(Role::Splitter)
                             .aria_label("侧栏宽度分隔条")
-                            .aria_range(f64::from(clamped_w), f64::from(min_w), f64::from(max_w))
+                            .aria_range(
+                                f64::from(clamped_w),
+                                f64::from(min_w.min(clamped_w)),
+                                f64::from(max_w.max(clamped_w)),
+                            )
                             .track_pointer()
                             .paint(|_| {});
                         ui.grab(&splitter);
@@ -558,8 +644,8 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             .aria_label("AI 面板宽度分隔条")
                             .aria_range(
                                 f64::from(ai_clamped_w),
-                                f64::from(ai_min_w),
-                                f64::from(ai_max_w),
+                                f64::from(ai_min_w.min(ai_clamped_w)),
+                                f64::from(ai_max_w.max(ai_clamped_w)),
                             )
                             .track_pointer()
                             .paint(|_| {});
@@ -673,6 +759,8 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         || ui.is_dialog_open("rename_tab_modal")
         || ui.is_dialog_open("delete_tree_entry")
         || ui.is_dialog_open("reset_settings_section_confirm")
+        || ui.is_dialog_open("global_replace_confirm")
+        || ui.is_dialog_open("clear_history")
         || app.sidebar_modal.is_some()
         || app.sidebar_drag.is_some()
         || app.bottom_terminal_drag.is_some()
@@ -1321,16 +1409,20 @@ fn show_restricted_workspace_banner(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let mut trust_clicked = false;
     ui.row()
         .w_fill()
+        .min_w(0)
         .h(34)
         .px(12)
         .gap(8)
         .items_center()
+        .overflow_hidden()
         .bg(banner_bg)
         .children(|ui| {
             ui.icon(IconName::Shield).size(14).text_color(t.warning);
-            ui.text("受限模式 · 当前工作区尚未信任，插件已停用")
-                .text_size(12.0);
-            ui.spacer();
+            ui.row().w_fill().min_w(0).overflow_hidden().children(|ui| {
+                ui.text("受限模式 · 当前工作区尚未信任，插件已停用")
+                    .text_size(12.0)
+                    .truncate();
+            });
             if ui
                 .button("信任此工作区")
                 .icon(IconName::Shield)
@@ -1348,6 +1440,103 @@ fn show_restricted_workspace_banner(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct TabDragState {
+    tab_id: u64,
+    pinned: bool,
+    start_x: f32,
+    dragging: bool,
+}
+
+fn compute_tab_drop_slot(
+    pointer_x: f32,
+    drag_tab_id: u64,
+    drag_pinned: bool,
+    pinned_count: usize,
+    tab_rects: &[(usize, u64, Rect)],
+) -> Option<usize> {
+    let total = tab_rects.len();
+    let (group_start, group_end) = if drag_pinned {
+        (0, pinned_count.min(total))
+    } else {
+        (pinned_count.min(total), total)
+    };
+    if group_end.saturating_sub(group_start) <= 1 {
+        return None;
+    }
+    let src_idx = tab_rects.iter().find_map(|&(idx, id, _)| (id == drag_tab_id).then_some(idx))?;
+    if src_idx < group_start || src_idx >= group_end {
+        return None;
+    }
+    let mut slot = group_end;
+    for &(idx, _, rect) in &tab_rects[group_start..group_end] {
+        let mid_x = rect.x + rect.w * 0.5;
+        if pointer_x < mid_x {
+            slot = idx;
+            break;
+        }
+    }
+    if slot == src_idx || slot == src_idx + 1 {
+        None
+    } else {
+        Some(slot)
+    }
+}
+
+fn compute_tab_drop_indicator_x(
+    slot: usize,
+    drag_pinned: bool,
+    pinned_count: usize,
+    tab_rects: &[(usize, u64, Rect)],
+    strip_rect: Rect,
+) -> Option<f32> {
+    let total = tab_rects.len();
+    let (group_start, group_end) = if drag_pinned {
+        (0, pinned_count.min(total))
+    } else {
+        (pinned_count.min(total), total)
+    };
+    if group_start >= group_end || slot < group_start || slot > group_end {
+        return None;
+    }
+    let raw_x = if slot == group_start {
+        tab_rects[group_start].2.x - 2.0
+    } else if slot == group_end {
+        let last = tab_rects[group_end - 1].2;
+        last.x + last.w + 1.0
+    } else {
+        let prev = tab_rects[slot - 1].2;
+        let next = tab_rects[slot].2;
+        (prev.x + prev.w + next.x) * 0.5 - 1.0
+    };
+    let min_x = strip_rect.x;
+    let max_x = (strip_rect.x + strip_rect.w - 2.0).max(min_x);
+    Some(raw_x.round().clamp(min_x, max_x))
+}
+
+fn reorder_tab_to_slot(tabs: &mut Vec<crate::state::TabEntry>, tab_id: u64, target_slot: usize) {
+    let Some(src_idx) = tabs.iter().position(|t| t.id == tab_id) else {
+        return;
+    };
+    let pinned_count = tabs.iter().take_while(|t| t.pinned).count();
+    let (group_start, group_end) = if tabs[src_idx].pinned {
+        (0, pinned_count)
+    } else {
+        (pinned_count, tabs.len())
+    };
+    let clamped_slot = target_slot.clamp(group_start, group_end);
+    if clamped_slot == src_idx || clamped_slot == src_idx + 1 {
+        return;
+    }
+    let tab = tabs.remove(src_idx);
+    let insert_idx = if src_idx < clamped_slot {
+        clamped_slot - 1
+    } else {
+        clamped_slot
+    };
+    tabs.insert(insert_idx, tab);
+}
+
 fn show_tab_bar(
     app: &mut FloatSuiteApp,
     chrome: TopBarChrome,
@@ -1362,6 +1551,39 @@ fn show_tab_bar(
     let ws_history_db = app.workspace.as_ref().map(|ws| ws.history_db_path());
     let mut action: Option<TabBarAction> = None;
     let mut menu_open = false;
+
+    let input_down = ui.input().down;
+    let input_pressed = ui.input().pressed;
+    let input_released = ui.input().released;
+    let input_cancel = ui.input().cancel;
+    let ptr_now = ui.pointer();
+
+    let mut drag_state = ui.local("tab_bar_drag", || None::<TabDragState>);
+    let mut drag_was_active_on_release = false;
+    let mut pending_drop: Option<(u64, bool, f32)> = None;
+    if let Some(mut st) = drag_state {
+        let tab_still_exists = app.tabs.iter().any(|tab| tab.id == st.tab_id);
+        if !tab_still_exists || input_cancel || (st.dragging && ui.take_key(Key::Escape)) {
+            drag_state = None;
+        } else if !input_down || input_released {
+            let end_x = ptr_now.map(|(x, _)| x).unwrap_or(st.start_x);
+            if st.dragging || (end_x - st.start_x).abs() >= TAB_DRAG_THRESHOLD_PX {
+                drag_was_active_on_release = true;
+                pending_drop = Some((st.tab_id, st.pinned, end_x));
+            }
+            drag_state = None;
+        } else if let Some((px, _)) = ptr_now {
+            if !st.dragging && (px - st.start_x).abs() >= TAB_DRAG_THRESHOLD_PX {
+                st.dragging = true;
+            }
+            drag_state = Some(st);
+        }
+    }
+    let active_dragging_tab = drag_state.filter(|st| st.dragging).map(|st| st.tab_id);
+    let suppress_tab_click = active_dragging_tab.is_some() || drag_was_active_on_release;
+    let pinned_count = app.tabs.iter().take_while(|t| t.pinned).count();
+    let mut tab_rects: Vec<(usize, u64, Rect)> = Vec::with_capacity(app.tabs.len());
+    let mut strip_rect = Rect::new(0.0, 0.0, 0.0, 0.0);
 
     ui.row()
         .w_fill()
@@ -1465,6 +1687,7 @@ fn show_tab_bar(
                                 // Hover state comes from the previous frame's pill hit area, so
                                 // hovering anywhere in `[icon title ×]` reveals the close button.
                                 let tab_hovered = ui.local(("tab_pill_hover", tab_id), || false);
+                                let is_dragged = active_dragging_tab == Some(tab_id);
                                 let tab_bg = if is_active {
                                     tab_active_fill
                                 } else if tab_hovered {
@@ -1483,6 +1706,7 @@ fn show_tab_bar(
                                     .items_center()
                                     .rounded(8)
                                     .bg(tab_bg)
+                                    .when(is_dragged, |r| r.opacity(0.65))
                                     .children_with_response(|ui| {
                                         let mut label_theme = ui.theme();
                                         label_theme.foreground = if is_active {
@@ -1512,11 +1736,23 @@ fn show_tab_bar(
                                                 })
                                             });
                                         label_hovered = tab_resp.hovered();
+                                        if tab_resp.pressed()
+                                            && input_pressed
+                                            && drag_state.is_none()
+                                            && let Some((px, _)) = ptr_now
+                                        {
+                                            drag_state = Some(TabDragState {
+                                                tab_id,
+                                                pinned: is_pinned,
+                                                start_x: px,
+                                                dragging: false,
+                                            });
+                                        }
                                         if tab_resp.middle_clicked() && !is_pinned {
                                             action = Some(TabBarAction::Close(tab_id));
-                                        } else if tab_resp.double_clicked() {
+                                        } else if !suppress_tab_click && tab_resp.double_clicked() {
                                             action = Some(TabBarAction::PromptRename(tab_id));
-                                        } else if tab_resp.clicked() {
+                                        } else if !suppress_tab_click && tab_resp.clicked() {
                                             action = Some(TabBarAction::Activate(tab_id));
                                         }
                                         ui.context_menu(&tab_resp).children(|ui| {
@@ -1654,6 +1890,7 @@ fn show_tab_bar(
                                 ui.local_mut(("tab_pill_hover", tab_id), || false, |h| {
                                     *h = pill_resp.hovered() || label_hovered || trail_hovered;
                                 });
+                                tab_rects.push((index, tab_id, pill_resp.rect()));
                                 if pill_resp.middle_clicked() && !is_pinned && action.is_none() {
                                     action = Some(TabBarAction::Close(tab_id));
                                 }
@@ -1672,6 +1909,7 @@ fn show_tab_bar(
                         }
                     });
                 });
+            strip_rect = strip_resp.rect();
             // Overflow detection has one frame of latency (layout metrics arrive after the
             // strip lays out), with hysteresis so the ``⌄`` button does not flicker.
             if let Some(metrics) = ui.scroll_metrics(&strip_resp) {
@@ -1872,6 +2110,40 @@ fn show_tab_bar(
             show_window_controls(ui);
         });
 
+    ui.local_mut("tab_bar_drag", || None::<TabDragState>, |slot| {
+        *slot = drag_state;
+    });
+
+    if let Some((drag_tab_id, drag_pinned, end_x)) = pending_drop {
+        if let Some(target_slot) =
+            compute_tab_drop_slot(end_x, drag_tab_id, drag_pinned, pinned_count, &tab_rects)
+        {
+            action = Some(TabBarAction::Reorder {
+                tab_id: drag_tab_id,
+                target_slot,
+            });
+        }
+    } else if let Some(st) = drag_state
+        && st.dragging
+    {
+        ui.set_cursor(CursorIcon::Grabbing);
+        if let Some((px, _)) = ptr_now
+            && let Some(slot) =
+                compute_tab_drop_slot(px, st.tab_id, st.pinned, pinned_count, &tab_rects)
+            && let Some(line_x) =
+                compute_tab_drop_indicator_x(slot, st.pinned, pinned_count, &tab_rects, strip_rect)
+        {
+            let line_y = strip_rect.y + 5.0;
+            let line_h = (strip_rect.h - 10.0).max(16.0);
+            ui.overlay(Place::At(line_x, line_y))
+                .w(2)
+                .h(line_h)
+                .rounded(1)
+                .bg(t.accent)
+                .children(|_| {});
+        }
+    }
+
     if menu_open {
         app.preview_webview_obscured = true;
     }
@@ -1879,6 +2151,10 @@ fn show_tab_bar(
     if let Some(act) = action {
         match act {
             TabBarAction::Activate(id) => app.activate_tab(id),
+            TabBarAction::Reorder {
+                tab_id,
+                target_slot,
+            } => reorder_tab_to_slot(&mut app.tabs, tab_id, target_slot),
             TabBarAction::Close(id) => app.request_close_tab(id),
             TabBarAction::CloseOthers(id) => app.request_close_other_tabs(id),
             TabBarAction::CloseUnpinned => app.request_close_unpinned_tabs(),
@@ -2301,6 +2577,7 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 TabBarAction::ToggleSidebar => app.sidebar_visible = !app.sidebar_visible,
                 TabBarAction::ToggleBottomTerminal => app.toggle_bottom_terminal(),
                 TabBarAction::Activate(_)
+                | TabBarAction::Reorder { .. }
                 | TabBarAction::Close(_)
                 | TabBarAction::CloseOthers(_)
                 | TabBarAction::CloseUnpinned
@@ -3046,13 +3323,19 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let notice_unread = app.notices.unread_count();
     let notice_total = app.notices.items.len();
 
+    let (win_w, _) = ui.window_size();
+    let compact_footer = win_w < 860.0;
+    let show_secondary_editor_metrics = win_w >= 980.0;
+
     // Seamless Winc footer sitting directly on the outer shell tray (no harsh divider line)
     ui.row()
         .w_fill()
+        .min_w(0)
         .h(26)
-        .px(12)
-        .gap(8)
+        .px(if compact_footer { 8 } else { 12 })
+        .gap(if compact_footer { 4 } else { 8 })
         .items_center()
+        .overflow_hidden()
         .bg(outer_bg)
         .children(|ui| {
             let addr_label = app
@@ -3212,22 +3495,30 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             });
 
             if let Some((Some((line, col, eol, lang)), _)) = &active_file_meta {
-                ui.row().gap(10).items_center().children(|ui| {
-                    ui.text(format_args!("{line}:{col}"))
-                        .text_size(11.5)
-                        .muted()
-                        .tabular_nums(true);
-                    ui.text(*eol).text_size(11.5).muted();
-                    ui.text("UTF-8").text_size(11.5).muted();
-                    ui.text("空格: 2").text_size(11.5).muted();
-                    ui.text(*lang).text_size(11.5).muted();
-                });
+                ui.row()
+                    .gap(if show_secondary_editor_metrics { 10 } else { 6 })
+                    .items_center()
+                    .children(|ui| {
+                        ui.text(format_args!("{line}:{col}"))
+                            .text_size(11.5)
+                            .muted()
+                            .tabular_nums(true);
+                        if show_secondary_editor_metrics {
+                            ui.text(*eol).text_size(11.5).muted();
+                            ui.text("UTF-8").text_size(11.5).muted();
+                            ui.text("空格: 2").text_size(11.5).muted();
+                        }
+                        if win_w >= 860.0 {
+                            ui.text(*lang).text_size(11.5).muted();
+                        }
+                    });
             }
 
             ui.with_theme(footer_theme, |ui| {
                 let ca_btn = ui
                     .button("CA 证书")
                     .icon(IconName::Shield)
+                    .when(compact_footer, |b| b.icon_only().tooltip("导出 CA 证书"))
                     .ghost()
                     .small()
                     .aria_label("导出 CA 证书")

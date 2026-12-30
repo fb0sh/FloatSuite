@@ -209,48 +209,82 @@ pub fn show_sqlite_viewer(
 
     ui.column().fill().min_w(0).bg(t.background).children(|ui| {
         // Slim Winc top bar
+        let bar_avail_w = ui.available_width();
+        let compact_bar = bar_avail_w < 480.0;
+        let show_top_badges = bar_avail_w >= 520.0;
         ui.row()
             .w_fill()
             .min_w(0)
             .h(36)
-            .px(12)
-            .gap(8)
+            .px(if compact_bar { 8 } else { 12 })
+            .gap(if compact_bar { 6 } else { 8 })
             .items_center()
             .overflow_hidden()
             .bg(t.background)
             .children(|ui| {
+                let full_path_tip = path.display().to_string();
                 ui.row()
                     .w_fill()
                     .min_w(0)
-                    .gap(8)
+                    .gap(if compact_bar { 5 } else { 8 })
                     .items_center()
                     .overflow_hidden()
                     .children(|ui| {
                         ui.icon(IconName::Database).size(14).text_color(t.accent);
-                        ui.row().min_w(0).gap(4).items_center().children(|ui| {
-                            if let Some(prefix) = scope_prefix.as_deref() {
-                                ui.text(prefix).text_size(12.0).muted();
+                        ui.row()
+                            .min_w(0)
+                            .gap(4)
+                            .items_center()
+                            .overflow_hidden()
+                            .children(|ui| {
+                                if bar_avail_w >= 540.0
+                                    && let Some(prefix) = scope_prefix.as_deref()
+                                {
+                                    ui.row()
+                                        .min_w(0)
+                                        .max_w(200)
+                                        .overflow_hidden()
+                                        .children(|ui| {
+                                            ui.text(prefix)
+                                                .text_size(12.0)
+                                                .muted()
+                                                .truncate()
+                                                .tooltip(full_path_tip.as_str());
+                                        });
+                                }
+                                ui.row().min_w(0).overflow_hidden().children(|ui| {
+                                    ui.text(display_name.as_str())
+                                        .text_size(12.5)
+                                        .truncate()
+                                        .tooltip(full_path_tip.as_str());
+                                });
+                            });
+                        if show_top_badges {
+                            ui.badge("只读").tone(Tone::Neutral);
+                            if let Some(s) = schema.as_ref() {
+                                ui.text(format_byte_size(s.file_size_bytes))
+                                    .text_size(11.0)
+                                    .tabular_nums(true)
+                                    .muted();
                             }
-                            ui.text(display_name.as_str())
-                                .text_size(12.5)
-                                .truncate();
-                        });
-                        ui.badge("只读").tone(Tone::Neutral);
-                        if let Some(s) = schema.as_ref() {
-                            ui.text(format_byte_size(s.file_size_bytes))
-                                .text_size(11.0)
-                                .tabular_nums(true)
-                                .muted();
                         }
                     });
 
-                let avail_w = ui.available_width();
                 if mode == SqliteViewMode::Data && selected_table.is_some() {
+                    let search_w = if bar_avail_w < 460.0 {
+                        84
+                    } else if bar_avail_w < 560.0 {
+                        110
+                    } else if bar_avail_w < 760.0 {
+                        136
+                    } else {
+                        190
+                    };
                     let search_resp = ui
                         .text_input(search_input)
                         .placeholder("搜索表内文本…")
                         .small()
-                        .w(if avail_w < 760.0 { 136 } else { 190 })
+                        .w(search_w)
                         .aria_label("SQLite 搜索框")
                         .response();
                     if search_resp.changed() {
@@ -369,7 +403,14 @@ pub fn show_sqlite_viewer(
                 .filter(|tb| is_sqlite_system_table(&tb.name))
                 .collect();
 
-            let rail_w = if ui.available_width() < 780.0 { 196 } else { 248 };
+            let split_avail_w = ui.available_width();
+            let rail_w = if split_avail_w < 560.0 {
+                140
+            } else if split_avail_w < 780.0 {
+                196
+            } else {
+                248
+            };
             ui.scroll()
                 .w(rail_w)
                 .h_fill()
@@ -458,113 +499,207 @@ pub fn show_sqlite_viewer(
                             });
                             return;
                         };
+                        let schema_avail_w = ui.available_width();
+                        let (type_w, nn_w, pk_w) = if schema_avail_w < 320.0 {
+                            (64, 44, 34)
+                        } else if schema_avail_w < 440.0 {
+                            (92, 56, 44)
+                        } else {
+                            (140, 80, 64)
+                        };
+                        let compact_schema = schema_avail_w < 360.0;
                         ui.scroll()
                             .fill()
                             .min_w(0)
-                            .p(16)
+                            .p(if compact_schema { 10 } else { 16 })
                             .scrollbar_gutter()
                             .children(|ui| {
                                 ui.column().w_fill().min_w(0).max_w(860).gap(14).children(|ui| {
-                                    ui.row().w_fill().items_center().gap(8).children(|ui| {
-                                        ui.text(tbl.name.as_str()).text_size(14.5).mono();
-                                        ui.badge(match tbl.kind {
-                                            SqliteObjectKind::Table => "TABLE",
-                                            SqliteObjectKind::View => "VIEW",
-                                        })
-                                        .tone(Tone::Accent);
-                                        if let Some(cnt) = tbl.row_count {
-                                            ui.text(format_args!("{cnt} 行"))
-                                                .text_size(11.5)
-                                                .tabular_nums(true)
-                                                .muted();
-                                        }
-                                        ui.spacer();
-                                        if !tbl.sql.is_empty()
-                                            && ui
-                                                .button("复制 DDL")
-                                                .icon(IconName::Copy)
-                                                .small()
-                                                .outline()
-                                                .clicked()
-                                        {
-                                            action = Some(SqliteViewerAction::CopyText(
-                                                tbl.sql.clone(),
-                                                "已复制建表 DDL",
-                                            ));
-                                        }
-                                    });
+                                    ui.row()
+                                        .w_fill()
+                                        .min_w(0)
+                                        .items_center()
+                                        .gap(8)
+                                        .overflow_hidden()
+                                        .children(|ui| {
+                                            ui.row()
+                                                .w_fill()
+                                                .min_w(0)
+                                                .items_center()
+                                                .gap(6)
+                                                .overflow_hidden()
+                                                .children(|ui| {
+                                                    ui.row()
+                                                        .min_w(0)
+                                                        .overflow_hidden()
+                                                        .children(|ui| {
+                                                            ui.text(tbl.name.as_str())
+                                                                .text_size(14.5)
+                                                                .mono()
+                                                                .truncate()
+                                                                .tooltip(tbl.name.as_str());
+                                                        });
+                                                    if !compact_schema {
+                                                        ui.badge(match tbl.kind {
+                                                            SqliteObjectKind::Table => "TABLE",
+                                                            SqliteObjectKind::View => "VIEW",
+                                                        })
+                                                        .tone(Tone::Accent);
+                                                        if let Some(cnt) = tbl.row_count {
+                                                            ui.text(format_args!("{cnt} 行"))
+                                                                .text_size(11.5)
+                                                                .tabular_nums(true)
+                                                                .muted();
+                                                        }
+                                                    }
+                                                });
+                                            if !tbl.sql.is_empty()
+                                                && ui
+                                                    .button("复制 DDL")
+                                                    .icon(IconName::Copy)
+                                                    .when(compact_schema, |b| {
+                                                        b.icon_only().tooltip("复制 DDL")
+                                                    })
+                                                    .small()
+                                                    .outline()
+                                                    .aria_label("复制建表 DDL")
+                                                    .clicked()
+                                            {
+                                                action = Some(SqliteViewerAction::CopyText(
+                                                    tbl.sql.clone(),
+                                                    "已复制建表 DDL",
+                                                ));
+                                            }
+                                        });
 
                                     // Column definitions table
                                     ui.column()
                                         .w_fill()
+                                        .min_w(0)
                                         .rounded(8)
                                         .border(1, t.border)
+                                        .overflow_hidden()
                                         .children(|ui| {
                                             ui.row()
                                                 .w_fill()
+                                                .min_w(0)
                                                 .h(28)
-                                                .px(10)
-                                                .gap(8)
+                                                .px(if compact_schema { 6 } else { 10 })
+                                                .gap(if compact_schema { 4 } else { 8 })
                                                 .items_center()
+                                                .overflow_hidden()
                                                 .rounded_t(7)
                                                 .bg(hdr_bg)
                                                 .children(|ui| {
-                                                    ui.row().w_fill().min_w(0).children(|ui| {
-                                                        ui.text("列名").text_size(11.5).muted();
-                                                    });
-                                                    ui.row().w(140).children(|ui| {
-                                                        ui.text("类型").text_size(11.5).muted();
-                                                    });
-                                                    ui.row().w(80).children(|ui| {
-                                                        ui.text("非空").text_size(11.5).muted();
-                                                    });
-                                                    ui.row().w(64).children(|ui| {
-                                                        ui.text("主键").text_size(11.5).muted();
-                                                    });
+                                                    ui.row()
+                                                        .w_fill()
+                                                        .min_w(0)
+                                                        .overflow_hidden()
+                                                        .children(|ui| {
+                                                            ui.text("列名")
+                                                                .text_size(11.5)
+                                                                .muted()
+                                                                .truncate();
+                                                        });
+                                                    ui.row()
+                                                        .w(type_w)
+                                                        .min_w(0)
+                                                        .overflow_hidden()
+                                                        .children(|ui| {
+                                                            ui.text("类型")
+                                                                .text_size(11.5)
+                                                                .muted()
+                                                                .truncate();
+                                                        });
+                                                    ui.row()
+                                                        .w(nn_w)
+                                                        .min_w(0)
+                                                        .overflow_hidden()
+                                                        .children(|ui| {
+                                                            ui.text("非空")
+                                                                .text_size(11.5)
+                                                                .muted()
+                                                                .truncate();
+                                                        });
+                                                    ui.row()
+                                                        .w(pk_w)
+                                                        .min_w(0)
+                                                        .overflow_hidden()
+                                                        .children(|ui| {
+                                                            ui.text("主键")
+                                                                .text_size(11.5)
+                                                                .muted()
+                                                                .truncate();
+                                                        });
                                                 });
                                             for col in &tbl.columns {
                                                 ui.separator();
                                                 ui.row()
                                                     .w_fill()
-                                                    .px(10)
+                                                    .min_w(0)
+                                                    .px(if compact_schema { 6 } else { 10 })
                                                     .py(6)
-                                                    .gap(8)
+                                                    .gap(if compact_schema { 4 } else { 8 })
                                                     .items_center()
+                                                    .overflow_hidden()
                                                     .children(|ui| {
-                                                        ui.row().w_fill().min_w(0).children(|ui| {
-                                                            ui.text(col.name.as_str())
-                                                                .text_size(12.0)
+                                                        ui.row()
+                                                            .w_fill()
+                                                            .min_w(0)
+                                                            .overflow_hidden()
+                                                            .children(|ui| {
+                                                                ui.text(col.name.as_str())
+                                                                    .text_size(12.0)
+                                                                    .mono()
+                                                                    .truncate();
+                                                            });
+                                                        ui.row()
+                                                            .w(type_w)
+                                                            .min_w(0)
+                                                            .overflow_hidden()
+                                                            .children(|ui| {
+                                                                ui.text(if col.decl_type.is_empty() {
+                                                                    "ANY"
+                                                                } else {
+                                                                    col.decl_type.as_str()
+                                                                })
+                                                                .text_size(11.5)
                                                                 .mono()
+                                                                .muted()
                                                                 .truncate();
-                                                        });
-                                                        ui.row().w(140).children(|ui| {
-                                                            ui.text(if col.decl_type.is_empty() {
-                                                                "ANY"
-                                                            } else {
-                                                                col.decl_type.as_str()
-                                                            })
-                                                            .text_size(11.5)
-                                                            .mono()
-                                                            .muted();
-                                                        });
-                                                        ui.row().w(80).children(|ui| {
-                                                            ui.text(if col.not_null {
-                                                                "NOT NULL"
-                                                            } else {
-                                                                "-"
-                                                            })
-                                                            .text_size(11.5)
-                                                            .muted();
-                                                        });
-                                                        ui.row().w(64).children(|ui| {
-                                                            if col.primary_key {
-                                                                ui.badge("PK").tone(Tone::Accent);
-                                                            } else {
-                                                                ui.text("-")
-                                                                    .text_size(11.5)
-                                                                    .muted();
-                                                            }
-                                                        });
+                                                            });
+                                                        ui.row()
+                                                            .w(nn_w)
+                                                            .min_w(0)
+                                                            .overflow_hidden()
+                                                            .children(|ui| {
+                                                                ui.text(if col.not_null {
+                                                                    if compact_schema {
+                                                                        "NN"
+                                                                    } else {
+                                                                        "NOT NULL"
+                                                                    }
+                                                                } else {
+                                                                    "-"
+                                                                })
+                                                                .text_size(11.5)
+                                                                .muted()
+                                                                .truncate();
+                                                            });
+                                                        ui.row()
+                                                            .w(pk_w)
+                                                            .min_w(0)
+                                                            .overflow_hidden()
+                                                            .children(|ui| {
+                                                                if col.primary_key {
+                                                                    ui.badge("PK")
+                                                                        .tone(Tone::Accent);
+                                                                } else {
+                                                                    ui.text("-")
+                                                                        .text_size(11.5)
+                                                                        .muted();
+                                                                }
+                                                            });
                                                     });
                                             }
                                         });
@@ -618,34 +753,41 @@ pub fn show_sqlite_viewer(
                                 < total_rows;
 
                         // Sub-toolbar: table name + pagination (directly on card bg per Winc no-grey-bar rule)
+                        let data_bar_w = ui.available_width();
                         ui.row()
                             .w_fill()
                             .min_w(0)
                             .h(30)
                             .px(10)
-                            .gap(8)
+                            .gap(6)
                             .items_center()
+                            .overflow_hidden()
                             .bg(t.background)
                             .children(|ui| {
                                 ui.row()
+                                    .w_fill()
                                     .min_w(0)
-                                    .max_w(360)
+                                    .gap(6)
+                                    .items_center()
                                     .overflow_hidden()
                                     .children(|ui| {
-                                        ui.text(page.table.as_str())
-                                            .text_size(12.0)
-                                            .mono()
-                                            .truncate()
-                                            .tooltip(page.table.as_str());
+                                        ui.row().min_w(0).overflow_hidden().children(|ui| {
+                                            ui.text(page.table.as_str())
+                                                .text_size(12.0)
+                                                .mono()
+                                                .truncate()
+                                                .tooltip(page.table.as_str());
+                                        });
+                                        if data_bar_w >= 260.0 {
+                                            ui.text(format_args!("共 {total_rows} 行"))
+                                                .text_size(11.5)
+                                                .tabular_nums(true)
+                                                .muted();
+                                        }
+                                        if loading {
+                                            ui.spinner();
+                                        }
                                     });
-                                ui.text(format_args!("共 {total_rows} 行"))
-                                    .text_size(11.5)
-                                    .tabular_nums(true)
-                                    .muted();
-                                if loading {
-                                    ui.spinner();
-                                }
-                                ui.spacer();
                                 with_chrome_icons(ui, |ui| {
                                     if ui
                                         .button("上一页")

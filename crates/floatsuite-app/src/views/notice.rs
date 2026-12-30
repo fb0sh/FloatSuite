@@ -165,7 +165,7 @@ pub fn show_notice_overlay(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     app.expire_notice_popups();
 
     let now = Instant::now();
-    let (win_w, _) = ui.window_size();
+    let (win_w, win_h) = ui.window_size();
     let is_dark = ui.theme().is_dark();
     let mut ui_action: Option<NoticeUiAction> = None;
 
@@ -175,6 +175,7 @@ pub fn show_notice_overlay(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             return;
         }
         let panel_w = (win_w - 20.0).clamp(260.0, 388.0);
+        let panel_max_h = (win_h - 48.0).clamp(120.0, 468.0);
         let unread = app.notices.unread_count();
         let dnd = app.notices.do_not_disturb;
         render_notice_panel(
@@ -182,6 +183,7 @@ pub fn show_notice_overlay(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             unread,
             dnd,
             panel_w,
+            panel_max_h,
             is_dark,
             ui,
             &mut ui_action,
@@ -293,11 +295,13 @@ fn render_floating_popup_stack(
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_notice_panel(
     items: &VecDeque<NoticeItem>,
     unread: usize,
     dnd: bool,
     panel_w: f32,
+    panel_max_h: f32,
     is_dark: bool,
     ui: &mut Ui<'_>,
     action: &mut Option<NoticeUiAction>,
@@ -306,6 +310,7 @@ fn render_notice_panel(
     let border = card_border(is_dark);
     let shadow = card_shadow(is_dark);
     let unread_row_bg = t.accent.alpha(if is_dark { 0.10 } else { 0.05 });
+    let scroll_max_h = (panel_max_h - 58.0).clamp(80.0, 410.0);
 
     // Transparent full-window outside-click backdrop sits behind the panel so clicking anywhere
     // outside dismisses the Notice Center without leaking the click into lower workbench panes.
@@ -324,7 +329,7 @@ fn render_notice_panel(
         .right(10)
         .bottom(34)
         .w(panel_w)
-        .max_h(468)
+        .max_h(panel_max_h)
         .bg(t.background)
         .rounded(12)
         .border(1.0, border)
@@ -441,8 +446,8 @@ fn render_notice_panel(
                 } else {
                     t.muted.alpha(0.70)
                 };
-                ui.scroll().w_fill().max_h(410).children(|ui| {
-                    ui.column().w_fill().children(|ui| {
+                ui.scroll().w_fill().max_h(scroll_max_h).children(|ui| {
+                    ui.column().w_fill().min_w(0).children(|ui| {
                         for (idx, item) in items.iter().enumerate() {
                             if idx > 0 {
                                 ui.separator();
@@ -454,6 +459,7 @@ fn render_notice_panel(
                                 let (_, row_resp) = ui
                                     .column()
                                     .w_fill()
+                                    .min_w(0)
                                     .px(12)
                                     .py(10)
                                     .gap(6)
@@ -496,6 +502,7 @@ fn render_notice_card_content(
     // Header row: [unread dot?] + tone icon + title + optional badge + source/time + close button
     ui.row()
         .w_fill()
+        .min_w(0)
         .gap(6)
         .items_center()
         .children(|ui| {
@@ -505,10 +512,11 @@ fn render_notice_card_content(
                 });
             }
             ui.icon(icon).size(13).text_color(accent);
-            ui.text(format_args!("{}", item.title))
-                .text_size(12.5)
-                .truncate()
-                .w_fill();
+            ui.row().w_fill().min_w(0).overflow_hidden().children(|ui| {
+                ui.text(format_args!("{}", item.title))
+                    .text_size(12.5)
+                    .truncate();
+            });
 
             if let Some(badge) = item.badge.as_deref() {
                 ui.row()
@@ -526,9 +534,12 @@ fn render_notice_card_content(
             }
 
             if !item.source_label.is_empty() && item.source_label != item.title {
-                ui.text(format_args!("{}", item.source_label))
-                    .text_size(10.5)
-                    .muted();
+                ui.row().max_w(100).min_w(0).overflow_hidden().children(|ui| {
+                    ui.text(format_args!("{}", item.source_label))
+                        .text_size(10.5)
+                        .muted()
+                        .truncate();
+                });
             }
             if !is_popup && !item.timestamp_label.is_empty() {
                 ui.text(format_args!("{}", item.timestamp_label))

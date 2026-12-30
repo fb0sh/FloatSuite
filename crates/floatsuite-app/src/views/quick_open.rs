@@ -175,7 +175,7 @@ pub fn show_navigation_overlays(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 fn show_quick_open(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
     let is_dark = t.is_dark();
-    let (win_w, _) = ui.window_size();
+    let (win_w, win_h) = ui.window_size();
     let card_w = 520.0_f32.min((win_w - 32.0).max(280.0));
     let left_x = ((win_w - card_w) * 0.5).max(16.0).round();
     let popup_bg = if is_dark {
@@ -299,12 +299,16 @@ fn show_quick_open(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         }
     });
 
-    let visible_rows = ranked.len().min(10);
+    let top_y = if win_h < 360.0 { 36.0 } else { 52.0 };
+    // Reserve top offset + card chrome (~58px) + bottom status bar (26px) + breathing margin (12px).
+    let list_budget_h = (win_h - top_y - 96.0).max(28.0);
+    let max_rows = ((list_budget_h / 28.0).floor().max(1.0) as usize).clamp(1, 10);
+    let visible_rows = ranked.len().min(max_rows);
     let list_h = (visible_rows as f32) * 28.0;
 
     ui.column()
         .absolute()
-        .top(52)
+        .top(top_y)
         .left(left_x)
         .w(card_w)
         .p(8)
@@ -312,6 +316,7 @@ fn show_quick_open(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         .rounded(10)
         .bg(popup_bg)
         .border(1.0, border_col)
+        .overflow_hidden()
         .shadow_lg()
         .children(|ui| {
             ui.row().w_fill().gap(6).items_center().children(|ui| {
@@ -376,8 +381,10 @@ fn show_quick_open(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             let mut hit_clicked = false;
                             ui.stack()
                                 .w_fill()
+                                .min_w(0)
                                 .h(28)
                                 .rounded(6)
+                                .overflow_hidden()
                                 .bg(if is_sel {
                                     sel_bg
                                 } else {
@@ -387,21 +394,40 @@ fn show_quick_open(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                 .children(|ui| {
                                     ui.row()
                                         .fill()
+                                        .min_w(0)
+                                        .overflow_hidden()
                                         .px(8)
                                         .gap(6)
                                         .items_center()
                                         .children(|ui| {
                                             ui.icon(icon).size(14).text_color(chrome_icon(is_dark));
-                                            ui.text(format_args!("{}", entry.title))
-                                                .text_size(12.5);
-                                            if !entry.subtitle.is_empty() {
-                                                ui.text(format_args!("{}", entry.subtitle))
-                                                    .text_size(11.5)
-                                                    .muted()
-                                                    .truncate();
-                                            }
+                                            ui.row()
+                                                .w_fill()
+                                                .min_w(0)
+                                                .gap(6)
+                                                .items_center()
+                                                .overflow_hidden()
+                                                .children(|ui| {
+                                                    ui.text(format_args!("{}", entry.title))
+                                                        .text_size(12.5)
+                                                        .truncate();
+                                                    if !entry.subtitle.is_empty() {
+                                                        ui.row()
+                                                            .w_fill()
+                                                            .min_w(0)
+                                                            .overflow_hidden()
+                                                            .children(|ui| {
+                                                                ui.text(format_args!(
+                                                                    "{}",
+                                                                    entry.subtitle
+                                                                ))
+                                                                .text_size(11.5)
+                                                                .muted()
+                                                                .truncate();
+                                                            });
+                                                    }
+                                                });
                                             if let Some(badge) = entry.badge {
-                                                ui.spacer();
                                                 ui.row()
                                                     .px(5)
                                                     .h(16)

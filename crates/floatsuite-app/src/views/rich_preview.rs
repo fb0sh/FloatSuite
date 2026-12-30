@@ -330,19 +330,36 @@ pub fn show_rich_file_preview(
         RichPreviewPayload::Binary { .. } => "预览",
     };
 
-    ui.column().fill().bg(t.background).children(|ui| {
+    ui.column().fill().min_w(0).bg(t.background).children(|ui| {
         // 1) Slim Winc action header directly on `t.background` (no grey background bar).
-        ui.row()
+        // Uses wrapping `ui.flow()` so zoom / SHA-256 / open buttons never slice off narrow panes.
+        let top_avail_w = ui.available_width();
+        let meta_max_w = (top_avail_w - 40.0).clamp(120.0, 320.0);
+        ui.flow()
             .w_fill()
-            .h(40)
-            .px(16)
-            .gap(10)
+            .min_w(0)
+            .min_h(40)
+            .px(14)
+            .py(6)
+            .gap_x(8)
+            .gap_y(5)
             .items_center()
             .children(|ui| {
-                ui.icon(header_icon).size(15).text_color(t.accent);
-                ui.row().min_w(0).overflow_hidden().children(|ui| {
-                    ui.text(&summary_meta).text_size(12.0).truncate();
-                });
+                ui.row()
+                    .min_w(0)
+                    .max_w(meta_max_w)
+                    .gap(6)
+                    .items_center()
+                    .overflow_hidden()
+                    .children(|ui| {
+                        ui.icon(header_icon).size(15).text_color(t.accent);
+                        ui.row().min_w(0).overflow_hidden().children(|ui| {
+                            ui.text(&summary_meta)
+                                .text_size(12.0)
+                                .truncate()
+                                .tooltip(summary_meta.as_str());
+                        });
+                    });
 
                 // Sub-view mode segmented switcher
                 let seg_bg = t.accent.alpha(if is_dark { 0.22 } else { 0.12 });
@@ -381,7 +398,16 @@ pub fn show_rich_file_preview(
                     }
                 });
 
-                ui.spacer();
+                let wide_single_row = if matches!(preview.payload, RichPreviewPayload::Image { .. })
+                    && preview.view_tab == RichPreviewSubView::Primary
+                {
+                    top_avail_w >= 920.0
+                } else {
+                    top_avail_w >= 720.0
+                };
+                if wide_single_row {
+                    ui.spacer();
+                }
 
                 // Image zoom buttons when viewing Image
                 if matches!(preview.payload, RichPreviewPayload::Image { .. })
@@ -474,13 +500,15 @@ pub fn show_rich_file_preview(
                             ((fw * s).round().max(16.0), (fh * s).round().max(16.0))
                         }
                     };
+                    let inner_min_w = (ui.available_width() - 48.0).max(160.0);
                     ui.scroll()
                         .fill()
+                        .both_axes()
                         .p(24)
                         .scrollbar(Scrollbar::Auto)
                         .children(|ui| {
                             ui.column()
-                                .w_fill()
+                                .min_w(inner_min_w)
                                 .items_center()
                                 .gap(12)
                                 .children(|ui| {
@@ -602,17 +630,21 @@ fn show_archive_tree_body(
     let mut expand_all = false;
     let mut collapse_all = false;
 
-    ui.column().fill().children(|ui| {
+    ui.column().fill().min_w(0).children(|ui| {
         // Sub-toolbar directly on `t.background` (Winc zero grey bar rule)
-        ui.row()
+        let archive_bar_w = ui.available_width();
+        let filter_w = if archive_bar_w < 540.0 { 160 } else { 260 };
+        ui.flow()
             .w_fill()
-            .px(16)
-            .py(8)
-            .gap(10)
+            .min_w(0)
+            .px(14)
+            .py(7)
+            .gap_x(8)
+            .gap_y(5)
             .items_center()
             .children(|ui| {
                 ui.text_input(filter)
-                    .w(280)
+                    .w(filter_w)
                     .placeholder("过滤归档内文件路径…")
                     .aria_label("过滤归档内文件路径");
                 if is_searching {
@@ -636,7 +668,9 @@ fn show_archive_tree_body(
                         .muted();
                 }
 
-                ui.spacer();
+                if archive_bar_w >= 720.0 {
+                    ui.spacer();
+                }
 
                 if let Some(sel) = selected_path.as_deref()
                     && ui
@@ -1004,26 +1038,31 @@ fn show_archive_tree_body(
 
 fn show_hex_dump_body(preview: &RichFilePreview, ui: &mut Ui<'_>) {
     let t = ui.theme();
-    ui.column().fill().children(|ui| {
+    ui.column().fill().min_w(0).children(|ui| {
         ui.row()
             .w_fill()
-            .px(16)
+            .min_w(0)
+            .px(14)
             .py(7)
-            .gap(12)
+            .gap(10)
             .items_center()
+            .overflow_hidden()
             .children(|ui| {
-                if let Some(hash) = preview.sha256.as_deref() {
-                    ui.text(format_args!("SHA-256: {hash}"))
-                        .text_size(11.0)
-                        .mono()
-                        .muted()
-                        .selectable();
-                } else {
-                    ui.text("大文件快速模式（跳过全量 SHA-256）")
-                        .text_size(11.0)
-                        .muted();
-                }
-                ui.spacer();
+                ui.row().w_fill().min_w(0).overflow_hidden().children(|ui| {
+                    if let Some(hash) = preview.sha256.as_deref() {
+                        ui.text(format_args!("SHA-256: {hash}"))
+                            .text_size(11.0)
+                            .mono()
+                            .muted()
+                            .truncate()
+                            .tooltip(format_args!("SHA-256: {hash}"));
+                    } else {
+                        ui.text("大文件快速模式（跳过全量 SHA-256）")
+                            .text_size(11.0)
+                            .muted()
+                            .truncate();
+                    }
+                });
                 if preview.hex_truncated {
                     ui.text("仅展示前 64 KiB 十六进制数据")
                         .text_size(11.0)
@@ -1038,32 +1077,68 @@ fn show_hex_dump_body(preview: &RichFilePreview, ui: &mut Ui<'_>) {
             });
         } else {
             let row_count = preview.hex_rows.len();
-            ui.list(row_count)
-                .fill()
-                .row_height(22.0)
-                .scrollbar(Scrollbar::Auto)
-                .show(|ui, idx| {
-                    let row = &preview.hex_rows[idx];
-                    ui.row()
-                        .w_fill()
-                        .h(22)
-                        .px(16)
-                        .gap(14)
-                        .items_center()
-                        .hover(|s| s.bg(t.muted))
-                        .children(|ui| {
-                            ui.text(format_args!("{:08x}", row.offset))
-                                .text_size(12.0)
-                                .mono()
-                                .text_color(t.accent);
-                            ui.text(&row.hex_left).text_size(12.0).mono();
-                            ui.text(&row.hex_right).text_size(12.0).mono();
-                            ui.text(&row.ascii)
-                                .text_size(12.0)
-                                .mono()
-                                .muted();
-                        });
-                });
+            let hex_avail_w = ui.available_width();
+            let hex_content_w = hex_avail_w.max(620.0);
+            if hex_avail_w < 620.0 {
+                ui.scroll()
+                    .flex_row()
+                    .fill()
+                    .min_w(0)
+                    .scrollbar(Scrollbar::Auto)
+                    .children(|ui| {
+                        ui.list(row_count)
+                            .w(hex_content_w)
+                            .h_fill()
+                            .row_height(22.0)
+                            .scrollbar(Scrollbar::Auto)
+                            .show(|ui, idx| {
+                                let row = &preview.hex_rows[idx];
+                                ui.row()
+                                    .w(hex_content_w)
+                                    .h(22)
+                                    .px(14)
+                                    .gap(14)
+                                    .items_center()
+                                    .hover(|s| s.bg(t.muted))
+                                    .children(|ui| {
+                                        ui.text(format_args!("{:08x}", row.offset))
+                                            .text_size(12.0)
+                                            .mono()
+                                            .text_color(t.accent);
+                                        ui.text(&row.hex_left).text_size(12.0).mono();
+                                        ui.text(&row.hex_right).text_size(12.0).mono();
+                                        ui.text(&row.ascii).text_size(12.0).mono().muted();
+                                    });
+                            });
+                    });
+            } else {
+                ui.list(row_count)
+                    .fill()
+                    .row_height(22.0)
+                    .scrollbar(Scrollbar::Auto)
+                    .show(|ui, idx| {
+                        let row = &preview.hex_rows[idx];
+                        ui.row()
+                            .w_fill()
+                            .h(22)
+                            .px(16)
+                            .gap(14)
+                            .items_center()
+                            .hover(|s| s.bg(t.muted))
+                            .children(|ui| {
+                                ui.text(format_args!("{:08x}", row.offset))
+                                    .text_size(12.0)
+                                    .mono()
+                                    .text_color(t.accent);
+                                ui.text(&row.hex_left).text_size(12.0).mono();
+                                ui.text(&row.hex_right).text_size(12.0).mono();
+                                ui.text(&row.ascii)
+                                    .text_size(12.0)
+                                    .mono()
+                                    .muted();
+                            });
+                    });
+            }
         }
     });
 }
@@ -1084,16 +1159,19 @@ fn show_strings_body(
             .filter(|(_, s)| s.to_ascii_lowercase().contains(&query))
             .collect()
     };
-    ui.column().fill().children(|ui| {
-        ui.row()
+    ui.column().fill().min_w(0).children(|ui| {
+        let str_bar_w = ui.available_width();
+        ui.flow()
             .w_fill()
-            .px(16)
-            .py(8)
-            .gap(10)
+            .min_w(0)
+            .px(14)
+            .py(7)
+            .gap_x(8)
+            .gap_y(5)
             .items_center()
             .children(|ui| {
                 ui.text_input(&mut preview.filter)
-                    .w(280)
+                    .w(if str_bar_w < 500.0 { 160 } else { 260 })
                     .placeholder("搜索可打印字符串（长度 ≥ 4）…")
                     .aria_label("搜索二进制字符串");
                 ui.text(format_args!(
