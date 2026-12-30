@@ -741,6 +741,25 @@ pub struct PluginPagePopupGuard {
     pub suppress_until_release: bool,
 }
 
+/// Soft upper bounds for dynamic per-item UI-state maps inside [`PluginPageState`] so long
+/// sessions with dynamically generated plugin node IDs cannot grow memory unboundedly.
+pub const MAX_PLUGIN_PAGE_VALUES: usize = 512;
+pub const MAX_PLUGIN_PAGE_UI_MAP_ENTRIES: usize = 512;
+pub const MAX_PLUGIN_PAGE_MULTI_ROW_IDS: usize = 4_096;
+pub const MAX_PLUGIN_PAGE_OVERLAYS: usize = 128;
+
+fn cap_string_hashmap<V>(map: &mut HashMap<String, V>, max_entries: usize) {
+    if map.len() <= max_entries {
+        return;
+    }
+    let excess = map.len() - max_entries;
+    let mut keys: Vec<String> = map.keys().cloned().collect();
+    keys.sort_unstable();
+    for key in keys.into_iter().take(excess) {
+        map.remove(&key);
+    }
+}
+
 /// Cached asynchronous render snapshot & local interactive control values for one plugin page.
 #[derive(Debug, Clone, Default)]
 pub struct PluginPageState {
@@ -768,6 +787,48 @@ pub struct PluginPageState {
     pub rendered_reload_gen: u64,
     pub rendered_state_rev: u64,
     pub latest_state_rev: u64,
+}
+
+impl PluginPageState {
+    /// Bounds all dynamic UI-state maps safely without disturbing open overlays or normal pages.
+    pub fn prune_and_cap_maps(&mut self) {
+        cap_string_hashmap(&mut self.values, MAX_PLUGIN_PAGE_VALUES);
+        cap_string_hashmap(&mut self.split_sizes, MAX_PLUGIN_PAGE_UI_MAP_ENTRIES);
+        cap_string_hashmap(&mut self.collapse_open, MAX_PLUGIN_PAGE_UI_MAP_ENTRIES);
+        cap_string_hashmap(&mut self.http_modes, MAX_PLUGIN_PAGE_UI_MAP_ENTRIES);
+        cap_string_hashmap(&mut self.selected_rows, MAX_PLUGIN_PAGE_UI_MAP_ENTRIES);
+        cap_string_hashmap(&mut self.table_sorts, MAX_PLUGIN_PAGE_UI_MAP_ENTRIES);
+        cap_string_hashmap(&mut self.tree_expanded, MAX_PLUGIN_PAGE_UI_MAP_ENTRIES);
+        cap_string_hashmap(
+            &mut self.selected_rows_multi,
+            MAX_PLUGIN_PAGE_UI_MAP_ENTRIES,
+        );
+        for set in self.selected_rows_multi.values_mut() {
+            while set.len() > MAX_PLUGIN_PAGE_MULTI_ROW_IDS {
+                let _ = set.pop_first();
+            }
+        }
+        if self.overlays.len() > MAX_PLUGIN_PAGE_OVERLAYS {
+            let cur_seq = self.page_render_seq;
+            self.overlays.retain(|_, track| {
+                track.host_open
+                    || track.dismissed_at_seq.is_some_and(|seq| seq >= cur_seq)
+            });
+            if self.overlays.len() > MAX_PLUGIN_PAGE_OVERLAYS {
+                let excess = self.overlays.len() - MAX_PLUGIN_PAGE_OVERLAYS;
+                let mut closed_keys: Vec<String> = self
+                    .overlays
+                    .iter()
+                    .filter(|(_, track)| !track.host_open)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                closed_keys.sort_unstable();
+                for key in closed_keys.into_iter().take(excess) {
+                    self.overlays.remove(&key);
+                }
+            }
+        }
+    }
 }
 
 /// Kind of sidebar directory that renders a dedicated rich view on click instead of expanding.
@@ -5053,6 +5114,29 @@ impl FloatSuiteApp {
         self.backend.update_proxy_rules(self.proxy.rules.clone());
         self.backend
             .apply_plugin_runtime_config(effective.plugin_runtime.clone());
+        let default_bc = floatsuite_core::workspace::BrowserConsoleWorkspaceFile::default();
+        self.browser_console.tunnel_running = false;
+        self.browser_console.tunnel_starting = false;
+        self.browser_console.tunnel_bound_addr = None;
+        self.browser_console.tunnel_last_error = None;
+        self.browser_console.tunnel_gen = self.backend.browser_tunnel_gen();
+        self.browser_console.tunnel_request_count = 0;
+        self.browser_console.tunnel_addr_input = default_bc.tunnel_addr;
+        self.browser_console.tunnel_transport = default_bc.tunnel_transport;
+        self.browser_console.tunnel_header_trigger = default_bc.tunnel_header_trigger;
+        self.browser_console.tunnel_use_pre_request = default_bc.tunnel_use_pre_request;
+        self.browser_console.pre_request_enabled = default_bc.pre_request_enabled;
+        self.browser_console.pre_request_js = default_bc.pre_request_js;
+        self.browser_console.pre_request_expanded = false;
+        self.browser_console.pre_request_editor = FileTabState::new(
+            PathBuf::from("pre_request.js"),
+            String::new(),
+            None,
+            false,
+        );
+        self.browser_console.cdp_url_input = "http://127.0.0.1:9222".to_owned();
+        self.browser_console.snippets = default_bc.snippets;
+
         self.sync_plugin_ai_config();
         self.sync_plugin_browser_config();
         self.proxy.strict_upstream_tls = effective.strict_upstream_tls;
@@ -5128,6 +5212,7 @@ impl FloatSuiteApp {
                 .collect();
 
         self.workspace = Some(ws);
+        self.refresh_browser_console_file();
         if let Ok(g_tree) = self.global_dir.scan_tree() {
             self.global_tree = g_tree;
         }
@@ -7497,7 +7582,6 @@ impl FloatSuiteApp {
 
     /// Focuses or creates the singleton `console.browser` interactive CDP Browser Console tab.
     pub fn open_browser_console_tab(&mut self) {
-        self.refresh_browser_console_file();
         self.browser_console.focus_js_input = true;
         if let Some(tab) = self.tabs.iter().find(|t| t.kind == TabKind::BrowserConsole) {
             self.active_tab_id = Some(tab.id);
@@ -7698,6 +7782,7 @@ impl FloatSuiteApp {
         self.browser_console.connected = false;
         self.browser_console.connecting = false;
         self.browser_console.managed_moli = false;
+        self.browser_console.eval_busy = false;
         self.browser_console.nav_busy = false;
         self.browser_console.cdp_http_url.clear();
         self.browser_console.browser_product.clear();
@@ -7861,16 +7946,41 @@ impl FloatSuiteApp {
                 .drain(0..drain)
                 .map(|e| e.id)
                 .collect();
-            for old_id in drained_ids {
-                self.browser_console.expanded_entries.remove(&old_id);
-                let detail_id = old_id | (1u64 << 63);
-                self.browser_console
-                    .stream_wrap_cache
-                    .retain(|(id, _), _| *id != old_id && *id != detail_id);
-                self.browser_console
-                    .stream_entry_cache
-                    .retain(|(id, _), _| *id != old_id);
+            let min_live_id = self
+                .browser_console
+                .entries
+                .first()
+                .map(|e| e.id)
+                .unwrap_or(u64::MAX);
+            for old_id in &drained_ids {
+                self.browser_console.expanded_entries.remove(old_id);
+                self.browser_console.stream_json_cache.remove(old_id);
             }
+            self.browser_console.stream_wrap_cache.retain(|(id, _), _| {
+                let raw_id = *id & !(1u64 << 63);
+                raw_id >= min_live_id
+            });
+            self.browser_console
+                .stream_entry_cache
+                .retain(|(id, _), _| *id >= min_live_id);
+            if !self.browser_console.expanded_json_paths.is_empty() {
+                self.browser_console.expanded_json_paths.retain(|key| {
+                    key.split_once(':')
+                        .and_then(|(id_str, _)| id_str.parse::<u64>().ok())
+                        .is_none_or(|id| id >= min_live_id)
+                });
+            }
+        }
+        if self.browser_console.stream_json_cache.len() > 512 {
+            let min_live_id = self
+                .browser_console
+                .entries
+                .first()
+                .map(|e| e.id)
+                .unwrap_or(u64::MAX);
+            self.browser_console
+                .stream_json_cache
+                .retain(|id, _| *id >= min_live_id);
         }
         self.browser_console.entries_rev = self.browser_console.entries_rev.wrapping_add(1);
     }
@@ -9246,6 +9356,7 @@ impl FloatSuiteApp {
     fn build_plugin_ui_context(&mut self, plugin_id: &str) -> PluginUiContext {
         let workspace_name = self.workspace.as_ref().map(|ws| ws.name.clone());
         let entry = self.plugin_pages.entry(plugin_id.to_owned()).or_default();
+        entry.prune_and_cap_maps();
         if entry.mount_id == 0 {
             entry.mount_id = 1;
             entry.is_mounted = true;
@@ -9392,7 +9503,10 @@ impl FloatSuiteApp {
         if let Some(entry) = self.plugin_pages.get_mut(plugin_id) {
             entry.values.clear();
             entry.selected_rows.clear();
+            entry.selected_rows_multi.clear();
             entry.collapse_open.clear();
+            entry.http_modes.clear();
+            entry.tree_expanded.clear();
         }
         self.request_plugin_page_render(plugin_id);
     }
@@ -9854,6 +9968,29 @@ impl FloatSuiteApp {
             self.backend
                 .apply_plugin_runtime_config(next.plugin_runtime.clone());
         }
+        let default_bc = floatsuite_core::workspace::BrowserConsoleWorkspaceFile::default();
+        self.browser_console.tunnel_running = false;
+        self.browser_console.tunnel_starting = false;
+        self.browser_console.tunnel_bound_addr = None;
+        self.browser_console.tunnel_last_error = None;
+        self.browser_console.tunnel_gen = self.backend.browser_tunnel_gen();
+        self.browser_console.tunnel_request_count = 0;
+        self.browser_console.tunnel_addr_input = default_bc.tunnel_addr;
+        self.browser_console.tunnel_transport = default_bc.tunnel_transport;
+        self.browser_console.tunnel_header_trigger = default_bc.tunnel_header_trigger;
+        self.browser_console.tunnel_use_pre_request = default_bc.tunnel_use_pre_request;
+        self.browser_console.pre_request_enabled = default_bc.pre_request_enabled;
+        self.browser_console.pre_request_js = default_bc.pre_request_js;
+        self.browser_console.pre_request_expanded = false;
+        self.browser_console.pre_request_editor = FileTabState::new(
+            PathBuf::from("pre_request.js"),
+            String::new(),
+            None,
+            false,
+        );
+        self.browser_console.cdp_url_input = "http://127.0.0.1:9222".to_owned();
+        self.browser_console.snippets = default_bc.snippets;
+
         self.sync_plugin_ai_config();
         self.sync_plugin_browser_config();
         if keymap_changed {
@@ -10332,6 +10469,29 @@ impl FloatSuiteApp {
             .save_ai_config()
             .map_err(|err| format!("保存 ai.toml 失败: {err}"))?;
         self.global_config_fingerprint = self.global_dir.config_mtime_fingerprint();
+        let default_bc = floatsuite_core::workspace::BrowserConsoleWorkspaceFile::default();
+        self.browser_console.tunnel_running = false;
+        self.browser_console.tunnel_starting = false;
+        self.browser_console.tunnel_bound_addr = None;
+        self.browser_console.tunnel_last_error = None;
+        self.browser_console.tunnel_gen = self.backend.browser_tunnel_gen();
+        self.browser_console.tunnel_request_count = 0;
+        self.browser_console.tunnel_addr_input = default_bc.tunnel_addr;
+        self.browser_console.tunnel_transport = default_bc.tunnel_transport;
+        self.browser_console.tunnel_header_trigger = default_bc.tunnel_header_trigger;
+        self.browser_console.tunnel_use_pre_request = default_bc.tunnel_use_pre_request;
+        self.browser_console.pre_request_enabled = default_bc.pre_request_enabled;
+        self.browser_console.pre_request_js = default_bc.pre_request_js;
+        self.browser_console.pre_request_expanded = false;
+        self.browser_console.pre_request_editor = FileTabState::new(
+            PathBuf::from("pre_request.js"),
+            String::new(),
+            None,
+            false,
+        );
+        self.browser_console.cdp_url_input = "http://127.0.0.1:9222".to_owned();
+        self.browser_console.snippets = default_bc.snippets;
+
         self.sync_plugin_ai_config();
         self.sync_plugin_browser_config();
         Ok(())
@@ -21759,6 +21919,10 @@ impl FloatSuiteApp {
                     done,
                 } => {
                     if request_id == self.ai.request_id {
+                        // Reset per-round raw token accumulator on tool-call round transitions
+                        // so a round that omits `usage.completion_tokens` cannot skew the next
+                        // round's `tok/s` calibration ratio.
+                        self.ai.stream_speed.round_raw_tokens = 0.0;
                         let mut checkpoint = false;
                         if let Some(msg) = self.ai.messages.last_mut()
                             && msg.role == AiRole::Assistant
@@ -22580,7 +22744,30 @@ impl FloatSuiteApp {
                                 let count = models.len();
                                 self.ai.models = models;
                                 self.ai.models_error = None;
-                                self.sync_plugin_ai_config();
+                                let default_bc = floatsuite_core::workspace::BrowserConsoleWorkspaceFile::default();
+        self.browser_console.tunnel_running = false;
+        self.browser_console.tunnel_starting = false;
+        self.browser_console.tunnel_bound_addr = None;
+        self.browser_console.tunnel_last_error = None;
+        self.browser_console.tunnel_gen = self.backend.browser_tunnel_gen();
+        self.browser_console.tunnel_request_count = 0;
+        self.browser_console.tunnel_addr_input = default_bc.tunnel_addr;
+        self.browser_console.tunnel_transport = default_bc.tunnel_transport;
+        self.browser_console.tunnel_header_trigger = default_bc.tunnel_header_trigger;
+        self.browser_console.tunnel_use_pre_request = default_bc.tunnel_use_pre_request;
+        self.browser_console.pre_request_enabled = default_bc.pre_request_enabled;
+        self.browser_console.pre_request_js = default_bc.pre_request_js;
+        self.browser_console.pre_request_expanded = false;
+        self.browser_console.pre_request_editor = FileTabState::new(
+            PathBuf::from("pre_request.js"),
+            String::new(),
+            None,
+            false,
+        );
+        self.browser_console.cdp_url_input = "http://127.0.0.1:9222".to_owned();
+        self.browser_console.snippets = default_bc.snippets;
+
+        self.sync_plugin_ai_config();
         self.sync_plugin_browser_config();
                                 self.ai.settings_draft.test_status = AiConnectionTestStatus::Ok {
                                     model_count: count,
@@ -22637,7 +22824,30 @@ impl FloatSuiteApp {
                             Ok(models) => {
                                 self.ai.models = models;
                                 self.ai.models_error = None;
-                                self.sync_plugin_ai_config();
+                                let default_bc = floatsuite_core::workspace::BrowserConsoleWorkspaceFile::default();
+        self.browser_console.tunnel_running = false;
+        self.browser_console.tunnel_starting = false;
+        self.browser_console.tunnel_bound_addr = None;
+        self.browser_console.tunnel_last_error = None;
+        self.browser_console.tunnel_gen = self.backend.browser_tunnel_gen();
+        self.browser_console.tunnel_request_count = 0;
+        self.browser_console.tunnel_addr_input = default_bc.tunnel_addr;
+        self.browser_console.tunnel_transport = default_bc.tunnel_transport;
+        self.browser_console.tunnel_header_trigger = default_bc.tunnel_header_trigger;
+        self.browser_console.tunnel_use_pre_request = default_bc.tunnel_use_pre_request;
+        self.browser_console.pre_request_enabled = default_bc.pre_request_enabled;
+        self.browser_console.pre_request_js = default_bc.pre_request_js;
+        self.browser_console.pre_request_expanded = false;
+        self.browser_console.pre_request_editor = FileTabState::new(
+            PathBuf::from("pre_request.js"),
+            String::new(),
+            None,
+            false,
+        );
+        self.browser_console.cdp_url_input = "http://127.0.0.1:9222".to_owned();
+        self.browser_console.snippets = default_bc.snippets;
+
+        self.sync_plugin_ai_config();
         self.sync_plugin_browser_config();
                             }
                             Err(err) => {
@@ -22790,12 +23000,16 @@ impl FloatSuiteApp {
                     }
                 }
                 BackendEvent::BrowserConsoleEvalFinished {
+                    session_gen,
                     source,
                     source_label,
                     target_title,
                     code,
                     result,
                 } => {
+                    if session_gen != self.browser_console.session_gen {
+                        continue;
+                    }
                     if source == crate::backend::BrowserConsoleSource::Manual {
                         self.browser_console.eval_busy = false;
                         // Re-query runtime globals/properties after manual eval so newly defined
@@ -22980,7 +23194,7 @@ impl FloatSuiteApp {
                     self.browser_console.tunnel_running = false;
                     self.browser_console.tunnel_bound_addr = None;
                 }
-                BackendEvent::BrowserTunnelError { tunnel_gen, error } => {
+                BackendEvent::BrowserTunnelStartFailed { tunnel_gen, error } => {
                     if tunnel_gen != self.browser_console.tunnel_gen {
                         continue;
                     }
@@ -22989,6 +23203,13 @@ impl FloatSuiteApp {
                     self.browser_console.tunnel_bound_addr = None;
                     self.browser_console.tunnel_last_error = Some(error.clone());
                     self.set_status_message(format!("Browser Tunnel 启动失败：{error}"));
+                }
+                BackendEvent::BrowserTunnelRuntimeError { tunnel_gen, error } => {
+                    if tunnel_gen != self.browser_console.tunnel_gen {
+                        continue;
+                    }
+                    self.browser_console.tunnel_last_error = Some(error.clone());
+                    self.set_status_message(format!("Browser Tunnel 错误：{error}"));
                 }
                 BackendEvent::GlobalConfigMtimeChecked {
                     fingerprint,
@@ -23231,6 +23452,7 @@ impl FloatSuiteApp {
                                 entry.error = Some(err);
                             }
                         }
+                        entry.prune_and_cap_maps();
                     }
                     self.ensure_active_plugin_page_fresh();
                 }
@@ -23277,6 +23499,7 @@ impl FloatSuiteApp {
                                     }
                                     entry.error = None;
                                 }
+                                entry.prune_and_cap_maps();
                                 pending_effects = Some(outcome.effects);
                             }
                             Err(err) => {

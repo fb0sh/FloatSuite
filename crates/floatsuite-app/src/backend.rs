@@ -243,7 +243,7 @@ pub fn format_cdp_http_detail(
             out.push('\n');
             let preview: String = r.body.chars().take(8192).collect();
             out.push_str(&preview);
-            if r.body.chars().count() > 8192 {
+            if r.body.chars().nth(8192).is_some() {
                 out.push_str("\n…（响应体超过 8 KB，点击「跳转」可在 Repeater 中查看完整响应）");
             }
         }
@@ -735,6 +735,7 @@ pub enum BackendEvent {
     },
     /// Evaluating JavaScript in the active browser tab finished.
     BrowserConsoleEvalFinished {
+        session_gen: u64,
         source: BrowserConsoleSource,
         source_label: String,
         target_title: String,
@@ -765,8 +766,13 @@ pub enum BackendEvent {
     BrowserTunnelStopped {
         tunnel_gen: u64,
     },
-    /// Dedicated Browser Tunnel listener failed to start or encountered a runtime error.
-    BrowserTunnelError {
+    /// Dedicated Browser Tunnel listener failed to bind/start.
+    BrowserTunnelStartFailed {
+        tunnel_gen: u64,
+        error: String,
+    },
+    /// Dedicated Browser Tunnel encountered a non-fatal runtime error while still listening.
+    BrowserTunnelRuntimeError {
         tunnel_gen: u64,
         error: String,
     },
@@ -2085,6 +2091,31 @@ async fn cancellable_retry_sleep(
     }
 }
 
+fn merge_round_usage(acc: &mut Option<AiUsageReport>, incoming: AiUsageReport) {
+    match acc {
+        None => *acc = Some(incoming),
+        Some(prev) => {
+            if incoming.prompt_tokens.is_some() {
+                prev.prompt_tokens = incoming.prompt_tokens;
+            }
+            if incoming.completion_tokens.is_some() {
+                prev.completion_tokens = incoming.completion_tokens;
+            }
+            if incoming.cached_prompt_tokens.is_some() {
+                prev.cached_prompt_tokens = incoming.cached_prompt_tokens;
+            }
+            if incoming.cache_write_tokens.is_some() {
+                prev.cache_write_tokens = incoming.cache_write_tokens;
+            }
+            let sum = prev
+                .prompt_tokens
+                .unwrap_or(0)
+                .saturating_add(prev.completion_tokens.unwrap_or(0));
+            prev.total_tokens = prev.total_tokens.max(incoming.total_tokens).max(sum);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_ai_chat_round_async<F, U>(
     cfg: &AiChatConfig,
@@ -2176,6 +2207,7 @@ where
     let mut round_reasoning = String::new();
     let mut tool_acc: BTreeMap<usize, AiToolCallRequest> = BTreeMap::new();
     let mut finish_reason: Option<String> = None;
+    let mut latest_round_usage: Option<AiUsageReport> = None;
 
     // Bridge external `cancel_rx` with a local abort signal so an oversized non-SSE payload
     // (> 16 MiB) aborts immediately without buffering unbounded memory.
@@ -2213,7 +2245,7 @@ where
                     match parse_sse_event_line(&line) {
                         Ok(Some(frame)) => {
                             if let Some(usage) = frame.usage {
-                                on_usage(usage);
+                                merge_round_usage(&mut latest_round_usage, usage);
                             }
                             if let Some(fr) = frame.finish_reason {
                                 finish_reason = Some(fr);
@@ -2299,7 +2331,7 @@ where
             match parse_sse_event_line(&last_line) {
                 Ok(Some(frame)) => {
                     if let Some(usage) = frame.usage {
-                        on_usage(usage);
+                        merge_round_usage(&mut latest_round_usage, usage);
                     }
                     if let Some(fr) = frame.finish_reason {
                         finish_reason = Some(fr);
@@ -2327,6 +2359,9 @@ where
         if !saw_any_delta && tool_calls.is_empty() {
             return Err((false, None, "AI 流式接口未返回有效内容".to_owned()));
         }
+        if let Some(usage) = latest_round_usage.take() {
+            on_usage(usage);
+        }
         return Ok(AiSingleRoundOutcome {
             content: round_content,
             reasoning: round_reasoning,
@@ -2349,7 +2384,7 @@ where
             match parse_sse_event_line(line) {
                 Ok(Some(frame)) => {
                     if let Some(usage) = frame.usage {
-                        on_usage(usage);
+                        merge_round_usage(&mut latest_round_usage, usage);
                     }
                     if let Some(fr) = frame.finish_reason {
                         finish_reason = Some(fr);
@@ -2375,6 +2410,9 @@ where
         }
         let tool_calls = finalize_tool_calls(tool_acc);
         if any || !tool_calls.is_empty() {
+            if let Some(usage) = latest_round_usage.take() {
+                on_usage(usage);
+            }
             return Ok(AiSingleRoundOutcome {
                 content: round_content,
                 reasoning: round_reasoning,
@@ -3532,7 +3570,7 @@ async fn run_browser_tunnel_actor(
                         }
                         if let ProxyEvent::Error(err) = ev {
                             let _ = ev_tx_fwd.send(RawBackendEvent::Other(
-                                BackendEvent::BrowserTunnelError {
+                                BackendEvent::BrowserTunnelRuntimeError {
                                     tunnel_gen: generation,
                                     error: err,
                                 },
@@ -3572,7 +3610,7 @@ async fn run_browser_tunnel_actor(
                     }
                     Err(err) => {
                         let _ = event_tx.send(RawBackendEvent::Other(
-                            BackendEvent::BrowserTunnelError {
+                            BackendEvent::BrowserTunnelStartFailed {
                                 tunnel_gen: generation,
                                 error: err.to_string(),
                             },
@@ -3588,10 +3626,66 @@ async fn run_browser_tunnel_actor(
     }
 }
 
+const UNMATCHED_ORIGIN_REFRESH_TTL: Duration = Duration::from_secs(2);
+
+fn is_cdp_ws_connect_error(err: &str) -> bool {
+    err.contains("WebSocket")
+        || err.contains("CDP 端点")
+        || err.contains("No such target")
+        || err.contains("Target closed")
+        || err.contains("Session closed")
+}
+
+fn update_active_cdp_targets(
+    active_cdp: &Arc<RwLock<ActiveCdpSession>>,
+    cdp_http_url: &str,
+    live_targets: &[CdpTarget],
+) {
+    let mut guard = active_cdp
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    if guard.cdp_http_url.as_deref() != Some(cdp_http_url) {
+        return;
+    }
+    guard.targets = live_targets.to_vec();
+    let selected_still_present = guard
+        .selected_target_id
+        .as_deref()
+        .and_then(|id| live_targets.iter().find(|t| t.id == id));
+    let chosen = selected_still_present.or_else(|| live_targets.first());
+    if let Some(t) = chosen {
+        guard.selected_target_id = Some(t.id.clone());
+        guard.selected_target_ws_url = Some(t.ws_debugger_url.clone());
+        guard.selected_target_title = if !t.title.trim().is_empty() {
+            t.title.clone()
+        } else if !t.url.trim().is_empty() {
+            t.url.clone()
+        } else {
+            t.id.clone()
+        };
+    } else {
+        guard.selected_target_id = None;
+        guard.selected_target_ws_url = None;
+        guard.selected_target_title.clear();
+    }
+}
+
+fn target_ws_and_title(t: CdpTarget) -> (String, String) {
+    let title = if !t.title.trim().is_empty() {
+        t.title
+    } else if !t.url.trim().is_empty() {
+        t.url
+    } else {
+        t.id
+    };
+    (t.ws_debugger_url, title)
+}
+
 struct AppBrowserRelay {
     active_cdp: Arc<RwLock<ActiveCdpSession>>,
     tunnel_cfg: Arc<RwLock<BrowserTunnelRuntimeConfig>>,
     log_sink: Arc<dyn Fn(BrowserConsoleEntry) + Send + Sync>,
+    last_targets_refresh: Arc<Mutex<Option<(String, Instant)>>>,
 }
 
 impl AppBrowserRelay {
@@ -3675,6 +3769,7 @@ impl ProxyBrowserRelay for AppBrowserRelay {
         let active_cdp = Arc::clone(&self.active_cdp);
         let tunnel_cfg = Arc::clone(&self.tunnel_cfg);
         let log_sink = Arc::clone(&self.log_sink);
+        let last_targets_refresh = Arc::clone(&self.last_targets_refresh);
 
         Box::pin(async move {
             let session = active_cdp
@@ -3739,33 +3834,52 @@ impl ProxyBrowserRelay for AppBrowserRelay {
                 req_origin.as_deref(),
             );
             // If cached tabs did not include a same-origin page (or cache is empty), refresh live
-            // targets once so newly opened tabs in the browser are matched automatically.
-            if (!resolved.origin_matched || resolved.target.is_none())
-                && let Ok(live_targets) =
+            // targets (throttled to 2s when falling back on unmatched origins) and write back to
+            // `active_cdp.targets` so subsequent requests reuse the fresh list.
+            let mut used_live_refresh = false;
+            let should_refresh = if resolved.target.is_none() {
+                true
+            } else if !resolved.origin_matched {
+                let guard = last_targets_refresh
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                !matches!(
+                    guard.as_ref(),
+                    Some((prev_url, prev_at))
+                        if prev_url == &cdp_http_url
+                            && prev_at.elapsed() < UNMATCHED_ORIGIN_REFRESH_TTL
+                )
+            } else {
+                false
+            };
+            if should_refresh {
+                {
+                    let mut guard = last_targets_refresh
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    *guard = Some((cdp_http_url.clone(), Instant::now()));
+                }
+                if let Ok(live_targets) =
                     cdp_list_targets(&cdp_http_url, Duration::from_secs(2)).await
-                && !live_targets.is_empty()
-            {
-                let live_resolved = crate::state::resolve_browser_target_in_list(
-                    true,
-                    &live_targets,
-                    session.selected_target_id.as_deref(),
-                    &crate::state::BrowserTargetSelection::AutoOrigin,
-                    req_origin.as_deref(),
-                );
-                if live_resolved.origin_matched || resolved.target.is_none() {
-                    resolved = live_resolved;
+                    && !live_targets.is_empty()
+                {
+                    update_active_cdp_targets(&active_cdp, &cdp_http_url, &live_targets);
+                    let live_resolved = crate::state::resolve_browser_target_in_list(
+                        true,
+                        &live_targets,
+                        session.selected_target_id.as_deref(),
+                        &crate::state::BrowserTargetSelection::AutoOrigin,
+                        req_origin.as_deref(),
+                    );
+                    if live_resolved.target.is_some() {
+                        resolved = live_resolved;
+                        used_live_refresh = true;
+                    }
                 }
             }
 
-            let (ws_url, target_title) = if let Some(t) = resolved.target {
-                let title = if !t.title.trim().is_empty() {
-                    t.title
-                } else if !t.url.trim().is_empty() {
-                    t.url
-                } else {
-                    t.id
-                };
-                (t.ws_debugger_url, title)
+            let (mut ws_url, mut target_title) = if let Some(t) = resolved.target {
+                target_ws_and_title(t)
             } else if let Some(ws) = session
                 .selected_target_ws_url
                 .filter(|s| !s.trim().is_empty())
@@ -3803,9 +3917,49 @@ impl ProxyBrowserRelay for AppBrowserRelay {
                 None
             };
 
-            let res =
+            let mut res =
                 cdp_fetch_in_page(&ws_url, &spec, pre_script.as_deref(), Duration::from_secs(30))
                     .await;
+            // If we connected via a cached target WS URL and the connection/handshake failed
+            // (e.g. tab was closed), refresh live targets once and retry on a live target.
+            if !used_live_refresh
+                && !res.ok
+                && res.error.as_deref().is_some_and(is_cdp_ws_connect_error)
+            {
+                {
+                    let mut guard = last_targets_refresh
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    *guard = Some((cdp_http_url.clone(), Instant::now()));
+                }
+                if let Ok(live_targets) =
+                    cdp_list_targets(&cdp_http_url, Duration::from_secs(2)).await
+                    && !live_targets.is_empty()
+                {
+                    update_active_cdp_targets(&active_cdp, &cdp_http_url, &live_targets);
+                    let live_resolved = crate::state::resolve_browser_target_in_list(
+                        true,
+                        &live_targets,
+                        session.selected_target_id.as_deref(),
+                        &crate::state::BrowserTargetSelection::AutoOrigin,
+                        req_origin.as_deref(),
+                    );
+                    if let Some(t) = live_resolved.target {
+                        let (new_ws_url, new_title) = target_ws_and_title(t);
+                        if !new_ws_url.is_empty() && new_ws_url != ws_url {
+                            ws_url = new_ws_url;
+                            target_title = new_title;
+                            res = cdp_fetch_in_page(
+                                &ws_url,
+                                &spec,
+                                pre_script.as_deref(),
+                                Duration::from_secs(30),
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
             let logs: Vec<String> = res
                 .console_logs
                 .iter()
@@ -3813,18 +3967,18 @@ impl ProxyBrowserRelay for AppBrowserRelay {
                 .collect();
 
             if res.ok {
+                let detail = format_cdp_http_detail(&spec, &target_title, Some(&res), None);
                 let body_bytes = if let Some(b64) =
                     res.body_base64.as_deref().filter(|s| !s.is_empty())
                 {
                     use base64::Engine as _;
                     base64::engine::general_purpose::STANDARD
                         .decode(b64)
-                        .unwrap_or_else(|_| res.body.as_bytes().to_vec())
+                        .unwrap_or_else(|_| res.body.into_bytes())
                 } else {
-                    res.body.as_bytes().to_vec()
+                    res.body.into_bytes()
                 };
                 let summary_body_len = body_bytes.len();
-                let detail = format_cdp_http_detail(&spec, &target_title, Some(&res), None);
                 log_sink(BrowserConsoleEntry {
                     id: 0,
                     timestamp_ms: now_unix_ms(),
@@ -4205,6 +4359,7 @@ pub struct BackendBridge {
     config_mtime_checking: Arc<AtomicBool>,
     active_cdp: Arc<RwLock<ActiveCdpSession>>,
     browser_tunnel_cfg: Arc<RwLock<BrowserTunnelRuntimeConfig>>,
+    browser_relay_last_refresh: Arc<Mutex<Option<(String, Instant)>>>,
     browser_tunnel_actor_tx: mpsc::UnboundedSender<BrowserTunnelActorCmd>,
     browser_tunnel_latest_gen: Arc<AtomicU64>,
     browser_tunnel_gen: u64,
@@ -4336,6 +4491,7 @@ impl BackendBridge {
             config_mtime_checking: Arc::new(AtomicBool::new(false)),
             active_cdp: Arc::new(RwLock::new(ActiveCdpSession::default())),
             browser_tunnel_cfg: Arc::new(RwLock::new(BrowserTunnelRuntimeConfig::default())),
+            browser_relay_last_refresh: Arc::new(Mutex::new(None)),
             browser_tunnel_actor_tx,
             browser_tunnel_latest_gen,
             browser_tunnel_gen: 0,
@@ -4352,6 +4508,11 @@ impl BackendBridge {
     /// Returns the current Browser Console connection generation token.
     pub fn browser_console_gen(&self) -> u64 {
         self.browser_console_gen.load(Ordering::Acquire)
+    }
+
+    /// Returns the current Browser Tunnel generation token.
+    pub fn browser_tunnel_gen(&self) -> u64 {
+        self.browser_tunnel_gen
     }
 
     /// Performs a non-blocking `mtime` check for `~/.floatsuite/config/*.toml` on the background
@@ -4642,6 +4803,7 @@ impl BackendBridge {
             active_cdp: Arc::clone(&self.active_cdp),
             tunnel_cfg: Arc::clone(&self.browser_tunnel_cfg),
             log_sink: self.browser_console_log_sink(),
+            last_targets_refresh: Arc::clone(&self.browser_relay_last_refresh),
         })
     }
 
@@ -4706,6 +4868,16 @@ impl BackendBridge {
             .browser_console_gen
             .fetch_add(1, Ordering::AcqRel)
             .saturating_add(1);
+        if !managed_moli {
+            let orphaned = self
+                .managed_moli
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(moli) = orphaned {
+                self.runtime.spawn_blocking(move || drop(moli));
+            }
+        }
         let gen_counter = Arc::clone(&self.browser_console_gen);
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
@@ -4980,6 +5152,7 @@ impl BackendBridge {
         source_label: String,
         target_title: String,
     ) {
+        let session_gen = self.browser_console_gen();
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
         self.runtime.spawn(async move {
@@ -4991,6 +5164,7 @@ impl BackendBridge {
             };
             let _ = event_tx.send(RawBackendEvent::Other(
                 BackendEvent::BrowserConsoleEvalFinished {
+                    session_gen,
                     source,
                     source_label,
                     target_title,
@@ -6372,6 +6546,7 @@ impl BackendBridge {
         }
         self.cancel_ai_chat();
         self.stop_proxy();
+        self.stop_browser_tunnel();
         self.desired_intercept = false;
         self.history_cancel.store(true, Ordering::Release);
         for (_, (_, cancel_tx)) in self.repeater_cancels.drain() {
@@ -7204,8 +7379,48 @@ impl BackendBridge {
                 _ => config.concurrency.clamp(1, 8),
             };
             let sem = Arc::new(tokio::sync::Semaphore::new(max_conc));
+            let pending: Arc<Mutex<Vec<FuzzResultItem>>> = Arc::new(Mutex::new(Vec::new()));
             let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let flusher_done = Arc::new(AtomicBool::new(false));
             let dom_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+            // Periodic 50ms coalesced batch flusher matching native `start_fuzz`.
+            let flush_pending = Arc::clone(&pending);
+            let flush_completed = Arc::clone(&completed);
+            let flush_done = Arc::clone(&flusher_done);
+            let flush_tx = event_tx.clone();
+            let flush_wake = Arc::clone(&wake);
+            let flusher = tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_millis(50));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    interval.tick().await;
+                    if flush_done.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let batch = {
+                        let mut guard = flush_pending
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        if guard.is_empty() {
+                            continue;
+                        }
+                        std::mem::take(&mut *guard)
+                    };
+                    let comp = flush_completed.load(Ordering::Relaxed);
+                    let _ = flush_tx.send(RawBackendEvent::Other(BackendEvent::FuzzBatch {
+                        rep_id,
+                        run_id,
+                        items: batch,
+                        total,
+                        completed: comp,
+                        finished: false,
+                        error: None,
+                    }));
+                    flush_wake();
+                }
+            });
+
             let mut join_set = tokio::task::JoinSet::new();
 
             for index in 0..total {
@@ -7246,6 +7461,7 @@ impl BackendBridge {
                 let timeout = Duration::from_millis(config.timeout_ms.max(1000));
                 let tx_item = event_tx.clone();
                 let wake_item = Arc::clone(&wake);
+                let pending_c = Arc::clone(&pending);
                 let comp_c = Arc::clone(&completed);
                 let hits_c = Arc::clone(&dom_hits);
 
@@ -7458,21 +7674,41 @@ impl BackendBridge {
                         },
                     };
                     let comp = comp_c.fetch_add(1, Ordering::Relaxed) + 1;
-                    let _ = tx_item.send(RawBackendEvent::Other(BackendEvent::FuzzBatch {
-                        rep_id,
-                        run_id,
-                        items: vec![item],
-                        total,
-                        completed: comp,
-                        finished: false,
-                        error: None,
-                    }));
-                    wake_item();
+                    let immediate_batch = {
+                        let mut guard = pending_c
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        guard.push(item);
+                        if guard.len() >= 32 {
+                            Some(std::mem::take(&mut *guard))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(batch) = immediate_batch {
+                        let _ = tx_item.send(RawBackendEvent::Other(BackendEvent::FuzzBatch {
+                            rep_id,
+                            run_id,
+                            items: batch,
+                            total,
+                            completed: comp,
+                            finished: false,
+                            error: None,
+                        }));
+                        wake_item();
+                    }
                 });
             }
 
             while join_set.join_next().await.is_some() {}
 
+            flusher_done.store(true, Ordering::Release);
+            flusher.abort();
+
+            let remaining = {
+                let mut guard = pending.lock().unwrap_or_else(PoisonError::into_inner);
+                std::mem::take(&mut *guard)
+            };
             let final_comp = completed.load(Ordering::Relaxed);
             let hits = dom_hits.load(Ordering::Relaxed);
             let summary_res = if send_mode == FuzzerSendMode::BrowserDomXss {
@@ -7507,7 +7743,7 @@ impl BackendBridge {
             let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::FuzzBatch {
                 rep_id,
                 run_id,
-                items: Vec::new(),
+                items: remaining,
                 total,
                 completed: final_comp,
                 finished: true,
@@ -9485,5 +9721,624 @@ mod tests {
         assert_eq!(r3.cache_write_tokens, Some(2_000));
         assert_eq!(r3.completion_tokens, Some(250));
         assert_eq!(r3.total_tokens, 20_250);
+    }
+
+    #[test]
+    fn send_ai_chat_round_emits_usage_once_on_per_chunk_sse_usage() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock ai");
+        let port = listener.local_addr().expect("addr").port();
+        let srv = std::thread::spawn(move || {
+            for round in 0..2usize {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let resp = if round == 0 {
+                    // Cumulative usage emitted on EVERY SSE chunk (Gemini / vLLM style).
+                    concat!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":10,\"total_tokens\":1010,\"prompt_tokens_details\":{\"cached_tokens\":800}}}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"world\"}}],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":25,\"total_tokens\":1025,\"prompt_tokens_details\":{\"cached_tokens\":800}}}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"!\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":42,\"total_tokens\":1042,\"prompt_tokens_details\":{\"cached_tokens\":800}}}\n\n",
+                        "data: [DONE]\n\n"
+                    )
+                } else {
+                    // Split usage chunks (prompt/cache in first chunk, completion in last chunk).
+                    concat!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Part 1\"}}],\"usage\":{\"prompt_tokens\":2000,\"prompt_tokens_details\":{\"cached_tokens\":1500}}}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\" Part 2\"},\"finish_reason\":\"stop\"}],\"usage\":{\"completion_tokens\":60}}\n\n",
+                        "data: [DONE]\n\n"
+                    )
+                };
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let cfg = AiChatConfig {
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            api_key: String::new(),
+            model: "test-model".to_owned(),
+            max_tokens: 0,
+            temperature: None,
+            reasoning_effort: String::new(),
+            max_tool_rounds: 0,
+            auto_compact_percent: 80,
+            context_limit_tokens: Some(128_000),
+        };
+        let msgs = vec![serde_json::json!({"role": "user", "content": "hi"})];
+        let opts = AiRoundPayloadOpts::for_agent_loop(false);
+        let (_tx, cancel_rx) = watch::channel(false);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+
+        // Round 0: 3 cumulative usage chunks -> emitted ONCE with final totals.
+        let mut usages_0 = Vec::new();
+        let mut delta_0 = |_: String, _: String, _: f32| {};
+        let mut on_usage_0 = |u: AiUsageReport| usages_0.push(u);
+        let out_0 = rt
+            .block_on(send_ai_chat_round_async(
+                &cfg,
+                &msgs,
+                &opts,
+                &[],
+                0,
+                None,
+                cancel_rx.clone(),
+                &mut delta_0,
+                &mut on_usage_0,
+            ))
+            .expect("round 0 ok");
+        assert_eq!(out_0.content, "Hello world!");
+        assert_eq!(usages_0.len(), 1, "on_usage must fire exactly once per round");
+        assert_eq!(usages_0[0].prompt_tokens, Some(1000));
+        assert_eq!(usages_0[0].cached_prompt_tokens, Some(800));
+        assert_eq!(usages_0[0].completion_tokens, Some(42));
+        assert_eq!(usages_0[0].total_tokens, 1042);
+
+        // Round 1: split usage chunks -> merged and emitted ONCE.
+        let mut usages_1 = Vec::new();
+        let mut delta_1 = |_: String, _: String, _: f32| {};
+        let mut on_usage_1 = |u: AiUsageReport| usages_1.push(u);
+        let out_1 = rt
+            .block_on(send_ai_chat_round_async(
+                &cfg,
+                &msgs,
+                &opts,
+                &[],
+                0,
+                None,
+                cancel_rx,
+                &mut delta_1,
+                &mut on_usage_1,
+            ))
+            .expect("round 1 ok");
+        assert_eq!(out_1.content, "Part 1 Part 2");
+        assert_eq!(usages_1.len(), 1, "split SSE usage must merge into one emit");
+        assert_eq!(usages_1[0].prompt_tokens, Some(2000));
+        assert_eq!(usages_1[0].cached_prompt_tokens, Some(1500));
+        assert_eq!(usages_1[0].completion_tokens, Some(60));
+        assert_eq!(usages_1[0].total_tokens, 2060);
+
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn close_workspace_stops_running_browser_tunnel() {
+        let cfg_dir = tempfile::tempdir().expect("temp config dir");
+        let ws_dir = tempfile::tempdir().expect("temp ws dir");
+        let ws = Workspace::open(ws_dir.path().to_path_buf()).expect("open ws");
+
+        let mut bridge = BackendBridge::new(cfg_dir.path().to_path_buf());
+        bridge.open_workspace_store(&ws).expect("open store");
+        let tunnel_gen = bridge
+            .start_browser_tunnel("127.0.0.1:0".to_owned())
+            .expect("start browser tunnel");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut bound_addr = None;
+        while bound_addr.is_none() {
+            assert!(Instant::now() < deadline, "timed out waiting for tunnel start");
+            for ev in bridge.drain_events() {
+                if let BackendEvent::BrowserTunnelStarted {
+                    tunnel_gen: g,
+                    listen_addr,
+                } = ev
+                    && g == tunnel_gen
+                {
+                    bound_addr = Some(listen_addr);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let addr = bound_addr.expect("bound tunnel addr");
+        assert!(
+            std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok(),
+            "tunnel listener must accept connections while running"
+        );
+
+        bridge.close_workspace();
+        assert_ne!(
+            bridge.browser_tunnel_gen(),
+            tunnel_gen,
+            "close_workspace must stop browser tunnel and bump tunnel_gen"
+        );
+
+        let stop_deadline = Instant::now() + Duration::from_secs(3);
+        let mut stopped = false;
+        while Instant::now() < stop_deadline {
+            if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_err() {
+                stopped = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            stopped,
+            "Browser Tunnel listener on {addr} must be closed by BackendBridge::close_workspace()"
+        );
+    }
+
+    #[test]
+    fn format_cdp_http_detail_truncates_past_8192_chars() {
+        let spec = CdpHttpFetchSpec {
+            method: "GET".to_owned(),
+            url: "https://example.com/api".to_owned(),
+            headers: Vec::new(),
+            body: None,
+            body_base64: None,
+            transport: CdpHttpTransport::Fetch,
+        };
+        let exact_body = "中".repeat(8192);
+        let res_exact = CdpHttpFetchResult {
+            ok: true,
+            status: 200,
+            status_text: "OK".to_owned(),
+            url: spec.url.clone(),
+            headers: Vec::new(),
+            body: exact_body,
+            body_base64: None,
+            skipped_headers: Vec::new(),
+            console_logs: Vec::new(),
+            elapsed_ms: 5,
+            error: None,
+        };
+        let detail_exact = format_cdp_http_detail(&spec, "Tab", Some(&res_exact), None);
+        assert!(
+            !detail_exact.contains("响应体超过 8 KB"),
+            "exactly 8192 chars must not show truncation notice"
+        );
+
+        let over_body = "中".repeat(8193);
+        let res_over = CdpHttpFetchResult {
+            body: over_body,
+            ..res_exact
+        };
+        let detail_over = format_cdp_http_detail(&spec, "Tab", Some(&res_over), None);
+        assert!(
+            detail_over.contains("响应体超过 8 KB"),
+            "8193 chars must show truncation notice"
+        );
+    }
+
+    fn sha1_digest_for_test(input: &[u8]) -> [u8; 20] {
+        let mut h: [u32; 5] = [
+            0x6745_2301,
+            0xEFCD_AB89,
+            0x98BA_DCFE,
+            0x1032_5476,
+            0xC3D2_E1F0,
+        ];
+        let mut msg = input.to_vec();
+        let bit_len = (msg.len() as u64) * 8;
+        msg.push(0x80);
+        while msg.len() % 64 != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in msg.chunks_exact(64) {
+            let mut w = [0u32; 80];
+            for i in 0..16 {
+                w[i] = u32::from_be_bytes([
+                    chunk[4 * i],
+                    chunk[4 * i + 1],
+                    chunk[4 * i + 2],
+                    chunk[4 * i + 3],
+                ]);
+            }
+            for i in 16..80 {
+                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+            }
+            let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+            for (i, &wi) in w.iter().enumerate() {
+                let (f, k) = match i {
+                    0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
+                    20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                    _ => (b ^ c ^ d, 0xCA62_C1D6),
+                };
+                let temp = a
+                    .rotate_left(5)
+                    .wrapping_add(f)
+                    .wrapping_add(e)
+                    .wrapping_add(k)
+                    .wrapping_add(wi);
+                e = d;
+                d = c;
+                c = b.rotate_left(30);
+                b = a;
+                a = temp;
+            }
+            h[0] = h[0].wrapping_add(a);
+            h[1] = h[1].wrapping_add(b);
+            h[2] = h[2].wrapping_add(c);
+            h[3] = h[3].wrapping_add(d);
+            h[4] = h[4].wrapping_add(e);
+        }
+        let mut out = [0u8; 20];
+        for (i, word) in h.iter().enumerate() {
+            out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    fn ws_read_client_text_frame(stream: &mut std::net::TcpStream) -> Option<String> {
+        use std::io::Read as _;
+        let mut hdr = [0u8; 2];
+        stream.read_exact(&mut hdr).ok()?;
+        let masked = (hdr[1] & 0x80) != 0;
+        let len7 = (hdr[1] & 0x7F) as usize;
+        let payload_len = if len7 < 126 {
+            len7
+        } else if len7 == 126 {
+            let mut ext = [0u8; 2];
+            stream.read_exact(&mut ext).ok()?;
+            u16::from_be_bytes(ext) as usize
+        } else {
+            let mut ext = [0u8; 8];
+            stream.read_exact(&mut ext).ok()?;
+            u64::from_be_bytes(ext) as usize
+        };
+        let mut mask = [0u8; 4];
+        if masked {
+            stream.read_exact(&mut mask).ok()?;
+        }
+        let mut payload = vec![0u8; payload_len];
+        stream.read_exact(&mut payload).ok()?;
+        if masked {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= mask[i % 4];
+            }
+        }
+        String::from_utf8(payload).ok()
+    }
+
+    fn ws_write_server_text_frame(stream: &mut std::net::TcpStream, text: &str) {
+        use std::io::Write as _;
+        let bytes = text.as_bytes();
+        let mut frame = Vec::with_capacity(bytes.len() + 10);
+        frame.push(0x81);
+        if bytes.len() < 126 {
+            frame.push(bytes.len() as u8);
+        } else if bytes.len() <= 65_535 {
+            frame.push(126);
+            frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+        } else {
+            frame.push(127);
+            frame.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(bytes);
+        let _ = stream.write_all(&frame);
+        let _ = stream.flush();
+    }
+
+    #[test]
+    fn app_browser_relay_updates_cache_throttles_unmatched_and_retries_dead_ws() {
+        use base64::Engine as _;
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock cdp");
+        let port = listener.local_addr().expect("addr").port();
+        let list_hits = Arc::new(AtomicUsize::new(0));
+        let ws_hits = Arc::new(Mutex::new(Vec::<String>::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let list_hits_srv = Arc::clone(&list_hits);
+        let ws_hits_srv = Arc::clone(&ws_hits);
+        let stop_srv = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            while !stop_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                        let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                        let mut req_line = String::new();
+                        if reader.read_line(&mut req_line).is_err() {
+                            continue;
+                        }
+                        let path = req_line
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("/")
+                            .to_owned();
+                        let mut ws_key = String::new();
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0
+                                || line == "\r\n"
+                                || line == "\n"
+                            {
+                                break;
+                            }
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("sec-websocket-key")
+                            {
+                                ws_key = v.trim().to_owned();
+                            }
+                        }
+                        let mut stream = reader.into_inner();
+                        if path == "/json/list" {
+                            list_hits_srv.fetch_add(1, Ordering::Relaxed);
+                            let body = format!(
+                                r#"[{{"id":"T2","type":"page","title":"Live C","url":"https://c.example/","webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/page/T2"}}]"#
+                            );
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        } else if path == "/devtools/page/T1" {
+                            ws_hits_srv.lock().expect("ws_hits").push(path);
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                            let _ = stream.flush();
+                        } else if path == "/devtools/page/T2" {
+                            ws_hits_srv.lock().expect("ws_hits").push(path);
+                            let digest = sha1_digest_for_test(
+                                format!("{ws_key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
+                            );
+                            let accept = base64::engine::general_purpose::STANDARD.encode(digest);
+                            let hs = format!(
+                                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                            );
+                            let _ = stream.write_all(hs.as_bytes());
+                            let _ = stream.flush();
+                            while let Some(msg) = ws_read_client_text_frame(&mut stream) {
+                                let Ok(doc) = serde_json::from_str::<serde_json::Value>(&msg)
+                                else {
+                                    break;
+                                };
+                                let id = doc.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                                let method = doc
+                                    .get("method")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                if method == "Runtime.evaluate" {
+                                    let reply = serde_json::json!({
+                                        "id": id,
+                                        "result": {
+                                            "result": {
+                                                "type": "object",
+                                                "value": {
+                                                    "status": 200,
+                                                    "statusText": "OK",
+                                                    "url": "https://b.example/api",
+                                                    "headers": [["content-type", "text/plain"]],
+                                                    "body": "relay-ok"
+                                                }
+                                            }
+                                        }
+                                    });
+                                    ws_write_server_text_frame(&mut stream, &reply.to_string());
+                                    break;
+                                } else {
+                                    let reply = serde_json::json!({"id": id, "result": {}});
+                                    ws_write_server_text_frame(&mut stream, &reply.to_string());
+                                }
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let cdp_http_url = format!("http://127.0.0.1:{port}");
+        let stale_t1 = CdpTarget {
+            id: "T1".to_owned(),
+            target_type: "page".to_owned(),
+            title: "Stale A".to_owned(),
+            url: "https://a.example/".to_owned(),
+            ws_debugger_url: format!("ws://127.0.0.1:{port}/devtools/page/T1"),
+        };
+        let active_cdp = Arc::new(RwLock::new(ActiveCdpSession {
+            cdp_http_url: Some(cdp_http_url.clone()),
+            selected_target_id: Some("T1".to_owned()),
+            selected_target_ws_url: Some(stale_t1.ws_debugger_url.clone()),
+            selected_target_title: "Stale A".to_owned(),
+            engine_label: "Mock".to_owned(),
+            targets: vec![stale_t1.clone()],
+            pre_request_enabled: false,
+            pre_request_js: String::new(),
+        }));
+        let relay = AppBrowserRelay {
+            active_cdp: Arc::clone(&active_cdp),
+            tunnel_cfg: Arc::new(RwLock::new(BrowserTunnelRuntimeConfig::default())),
+            log_sink: Arc::new(|_| {}),
+            last_targets_refresh: Arc::new(Mutex::new(None)),
+        };
+
+        let make_req = |host: &str| BrowserRelayRequest {
+            target: TargetEndpoint {
+                scheme: "https".to_owned(),
+                host: host.to_owned(),
+                port: 443,
+            },
+            method: "GET".to_owned(),
+            origin_target: "/api".to_owned(),
+            raw_head: format!("GET /api HTTP/1.1\r\nHost: {host}").into_bytes(),
+            body: Vec::new(),
+            transport_override: None,
+            via_dedicated_tunnel: true,
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+
+        // 1) Unmatched origin (`b.example`) while cache has dead `T1`:
+        //    must refresh `/json/list`, unconditionally pick live `T2` over stale `T1`,
+        //    write `[T2]` back into `active_cdp.targets`, and succeed!
+        let r1 = rt
+            .block_on(relay.relay(make_req("b.example")))
+            .expect("unmatched origin must prefer live T2 over stale T1");
+        assert_eq!(r1.status, 200);
+        assert_eq!(r1.body, b"relay-ok");
+        assert_eq!(list_hits.load(Ordering::Relaxed), 1);
+        {
+            let guard = active_cdp.read().expect("read active_cdp");
+            assert_eq!(guard.targets.len(), 1);
+            assert_eq!(guard.targets[0].id, "T2");
+        }
+
+        // 2) Second unmatched origin (`d.example`) immediately after:
+        //    must hit the 2s throttle and skip `/json/list`!
+        let r2 = rt
+            .block_on(relay.relay(make_req("d.example")))
+            .expect("second unmatched origin uses cached T2");
+        assert_eq!(r2.status, 200);
+        assert_eq!(
+            list_hits.load(Ordering::Relaxed),
+            1,
+            "unmatched-origin live refresh must be throttled within 2s TTL"
+        );
+
+        // 3) Stale cached origin match (`a.example` -> dead `T1` WS 404):
+        //    initial attempt tries cached `T1`, fails WS handshake, refreshes `/json/list`,
+        //    updates `active_cdp.targets` to `[T2]`, and retries once on `T2`!
+        {
+            let mut guard = active_cdp.write().expect("write active_cdp");
+            guard.targets = vec![stale_t1];
+            guard.selected_target_id = Some("T1".to_owned());
+        }
+        let r3 = rt
+            .block_on(relay.relay(make_req("a.example")))
+            .expect("dead cached WS URL must refresh targets once and retry on live T2");
+        assert_eq!(r3.status, 200);
+        assert_eq!(r3.body, b"relay-ok");
+        assert_eq!(list_hits.load(Ordering::Relaxed), 2);
+        {
+            let guard = active_cdp.read().expect("read active_cdp");
+            assert_eq!(guard.targets.len(), 1);
+            assert_eq!(guard.targets[0].id, "T2");
+        }
+        let hits = ws_hits.lock().expect("ws_hits").clone();
+        assert!(
+            hits.iter().any(|p| p == "/devtools/page/T1"),
+            "retry scenario must have attempted cached T1 first"
+        );
+        assert_eq!(
+            hits.iter().filter(|p| p.as_str() == "/devtools/page/T2").count(),
+            3
+        );
+
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn start_fuzz_via_browser_console_coalesces_batches() {
+        let cfg_dir = tempfile::tempdir().expect("temp config dir");
+        let mut bridge = BackendBridge::new(cfg_dir.path().to_path_buf());
+        let payloads: Vec<String> = (0..12).map(|i| format!("p{i}")).collect();
+        let set = PayloadSetConfig {
+            kind: floatsuite_core::fuzzer::PayloadSourceKind::List,
+            list_text: payloads.join("\n"),
+            ..PayloadSetConfig::default()
+        };
+        let cfg = FuzzRunConfig {
+            target: TargetEndpoint {
+                scheme: "http".to_owned(),
+                host: "127.0.0.1".to_owned(),
+                port: 80,
+            },
+            concurrency: 8,
+            delay_ms: 0,
+            timeout_ms: 1000,
+            auto_content_length: true,
+            grep_pattern: String::new(),
+            grep_regex: false,
+            strict_tls: false,
+            upstream_rules: None,
+            max_capture_bytes: floatsuite_core::fuzzer::DEFAULT_FUZZ_MAX_CAPTURE_BYTES,
+        };
+        let run_id = bridge.start_fuzz_via_browser_console(
+            77,
+            "fuzz.http".to_owned(),
+            FuzzerSendMode::BrowserFetch,
+            "http://127.0.0.1:1".to_owned(),
+            "not-a-valid-ws-url".to_owned(),
+            "Test Tab".to_owned(),
+            None,
+            "GET /item?id=§1§ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".to_owned(),
+            AttackMode::Sniper,
+            vec![set],
+            None,
+            cfg,
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut total_items = 0usize;
+        let mut non_empty_batches = 0usize;
+        let mut finished = false;
+        while !finished {
+            assert!(Instant::now() < deadline, "timed out waiting for browser fuzz");
+            for ev in bridge.drain_events() {
+                if let BackendEvent::FuzzBatch {
+                    rep_id: 77,
+                    run_id: rid,
+                    items,
+                    total,
+                    completed,
+                    finished: done,
+                    ..
+                } = ev
+                    && rid == run_id
+                {
+                    if !items.is_empty() {
+                        non_empty_batches += 1;
+                        total_items += items.len();
+                    }
+                    if done {
+                        assert_eq!(total, 12);
+                        assert_eq!(completed, 12);
+                        finished = true;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(total_items, 12, "all 12 fuzz results must be delivered");
+        assert!(
+            non_empty_batches < 12,
+            "browser console fuzzer must coalesce batches instead of emitting 12 single-item events (got {non_empty_batches})"
+        );
     }
 }

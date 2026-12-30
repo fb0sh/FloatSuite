@@ -700,3 +700,374 @@ fn browser_console_split_js_editor_selection_execution_caret_completion_and_devt
     h.frame();
     assert!(!h.app.browser_console.focus_stream_filter);
 }
+
+#[test]
+fn workspace_switch_resets_browser_tunnel_and_loads_new_console_browser_config() {
+    use floatsuite_core::workspace::{BrowserConsoleWorkspaceFile, Workspace};
+
+    let ws_a = tempfile::tempdir().expect("ws_a");
+    let ws_b = tempfile::tempdir().expect("ws_b");
+    let ws_c = tempfile::tempdir().expect("ws_c");
+
+    {
+        let wa = Workspace::open(ws_a.path().to_path_buf()).expect("open ws_a");
+        wa.save_console_browser_config(&BrowserConsoleWorkspaceFile {
+            cdp_url: "http://127.0.0.1:9331".to_owned(),
+            pre_request_enabled: true,
+            pre_request_js: "// WS_A_SIGNER".to_owned(),
+            tunnel_addr: "127.0.0.1:9801".to_owned(),
+            tunnel_transport: CdpHttpTransport::Xhr,
+            tunnel_header_trigger: false,
+            tunnel_use_pre_request: false,
+            snippets: Vec::new(),
+        })
+        .expect("save ws_a console.browser");
+    }
+    {
+        let wb = Workspace::open(ws_b.path().to_path_buf()).expect("open ws_b");
+        wb.save_console_browser_config(&BrowserConsoleWorkspaceFile {
+            cdp_url: "http://127.0.0.1:9332".to_owned(),
+            pre_request_enabled: false,
+            pre_request_js: "// WS_B_SIGNER".to_owned(),
+            tunnel_addr: "127.0.0.1:9802".to_owned(),
+            tunnel_transport: CdpHttpTransport::Fetch,
+            tunnel_header_trigger: true,
+            tunnel_use_pre_request: true,
+            snippets: Vec::new(),
+        })
+        .expect("save ws_b console.browser");
+    }
+
+    let mut app = FloatSuiteApp::new_headless_for_test(Some(ws_a.path().to_path_buf()));
+    assert_eq!(app.browser_console.cdp_url_input, "http://127.0.0.1:9331");
+    assert!(app.browser_console.pre_request_enabled);
+    assert_eq!(app.browser_console.pre_request_js, "// WS_A_SIGNER");
+    assert_eq!(app.browser_console.tunnel_addr_input, "127.0.0.1:9801");
+    assert_eq!(app.browser_console.tunnel_transport, CdpHttpTransport::Xhr);
+
+    // Simulate active tunnel in Workspace A before switching to Workspace B.
+    app.browser_console.tunnel_running = true;
+    app.browser_console.tunnel_bound_addr = Some("127.0.0.1:9801".to_owned());
+    app.browser_console.tunnel_last_error = Some("stale error".to_owned());
+
+    app.open_workspace(ws_b.path().to_path_buf())
+        .expect("switch to ws_b");
+    assert!(!app.browser_console.tunnel_running);
+    assert!(!app.browser_console.tunnel_starting);
+    assert!(app.browser_console.tunnel_bound_addr.is_none());
+    assert!(app.browser_console.tunnel_last_error.is_none());
+    assert_eq!(app.browser_console.cdp_url_input, "http://127.0.0.1:9332");
+    assert!(!app.browser_console.pre_request_enabled);
+    assert_eq!(app.browser_console.pre_request_js, "// WS_B_SIGNER");
+    assert_eq!(app.browser_console.tunnel_addr_input, "127.0.0.1:9802");
+    assert_eq!(app.browser_console.tunnel_transport, CdpHttpTransport::Fetch);
+
+    // Switch to Workspace C (fresh defaults): Workspace B's cdp_url/pre_request_js must not leak.
+    app.open_workspace(ws_c.path().to_path_buf())
+        .expect("switch to ws_c");
+    assert_eq!(app.browser_console.cdp_url_input, "http://127.0.0.1:9222");
+    assert!(!app.browser_console.pre_request_enabled);
+    assert_ne!(app.browser_console.pre_request_js, "// WS_B_SIGNER");
+    assert_eq!(
+        app.browser_console.tunnel_addr_input,
+        BrowserConsoleWorkspaceFile::default().tunnel_addr
+    );
+}
+
+#[test]
+fn browser_tunnel_runtime_error_preserves_running_state_unlike_start_failed() {
+    let mut app = FloatSuiteApp::new_headless_for_test(None);
+    app.browser_console.tunnel_gen = 7;
+    app.browser_console.tunnel_starting = true;
+
+    app.backend
+        .push_backend_event(BackendEvent::BrowserTunnelStarted {
+            tunnel_gen: 7,
+            listen_addr: "127.0.0.1:8081".parse().expect("addr"),
+        });
+    app.process_backend_events();
+    assert!(app.browser_console.tunnel_running);
+    assert_eq!(
+        app.browser_console.tunnel_bound_addr.as_deref(),
+        Some("127.0.0.1:8081")
+    );
+
+    // Runtime error must NOT falsely mark active listener stopped.
+    app.backend
+        .push_backend_event(BackendEvent::BrowserTunnelRuntimeError {
+            tunnel_gen: 7,
+            error: "transient TLS accept error".to_owned(),
+        });
+    app.process_backend_events();
+    assert!(
+        app.browser_console.tunnel_running,
+        "BrowserTunnelRuntimeError must preserve tunnel_running = true"
+    );
+    assert_eq!(
+        app.browser_console.tunnel_bound_addr.as_deref(),
+        Some("127.0.0.1:8081")
+    );
+    assert_eq!(
+        app.browser_console.tunnel_last_error.as_deref(),
+        Some("transient TLS accept error")
+    );
+
+    // Start failure MUST mark stopped and clear bound_addr.
+    app.backend
+        .push_backend_event(BackendEvent::BrowserTunnelStartFailed {
+            tunnel_gen: 7,
+            error: "address already in use".to_owned(),
+        });
+    app.process_backend_events();
+    assert!(!app.browser_console.tunnel_running);
+    assert!(!app.browser_console.tunnel_starting);
+    assert!(app.browser_console.tunnel_bound_addr.is_none());
+    assert_eq!(
+        app.browser_console.tunnel_last_error.as_deref(),
+        Some("address already in use")
+    );
+}
+
+#[test]
+fn browser_console_eval_session_gen_and_disconnect_reset_eval_busy() {
+    use floatsuite_core::browser_cdp::CdpEvalResult;
+
+    let mut app = FloatSuiteApp::new_headless_for_test(None);
+    app.browser_console.connected = true;
+    app.browser_console.eval_busy = true;
+    app.browser_console_disconnect();
+    assert!(
+        !app.browser_console.eval_busy,
+        "browser_console_disconnect must clear eval_busy"
+    );
+
+    let live_gen = app.browser_console.session_gen;
+    app.browser_console.connected = true;
+    app.browser_console.eval_busy = true;
+
+    // Stale generation eval completion must be ignored completely.
+    app.backend
+        .push_backend_event(BackendEvent::BrowserConsoleEvalFinished {
+            session_gen: live_gen.saturating_sub(1),
+            source: BrowserConsoleSource::Manual,
+            source_label: "手动".to_owned(),
+            target_title: "Old Tab".to_owned(),
+            code: "old()".to_owned(),
+            result: Err("stale timeout".to_owned()),
+        });
+    app.process_backend_events();
+    assert!(
+        app.browser_console.eval_busy,
+        "stale BrowserConsoleEvalFinished must not clear active eval_busy"
+    );
+    assert!(app.browser_console.entries.is_empty());
+    assert!(app.browser_console.last_error.is_none());
+
+    // Current generation eval completion clears eval_busy and appends the entry.
+    app.backend
+        .push_backend_event(BackendEvent::BrowserConsoleEvalFinished {
+            session_gen: live_gen,
+            source: BrowserConsoleSource::Manual,
+            source_label: "手动".to_owned(),
+            target_title: "Live Tab".to_owned(),
+            code: "1 + 1".to_owned(),
+            result: Ok(CdpEvalResult {
+                ok: true,
+                value_json: Some(serde_json::json!(2)),
+                value_text: "2".to_owned(),
+                value_type: "number".to_owned(),
+                console_logs: Vec::new(),
+                dialogs: Vec::new(),
+                exception: None,
+                elapsed_ms: 4,
+            }),
+        });
+    app.process_backend_events();
+    assert!(!app.browser_console.eval_busy);
+    assert_eq!(app.browser_console.entries.len(), 1);
+    assert_eq!(app.browser_console.entries[0].result_text, "2");
+}
+
+#[test]
+fn open_browser_console_tab_preserves_unsaved_pre_request_and_tunnel_edits() {
+    let ws = tempfile::tempdir().expect("ws");
+    let mut app = FloatSuiteApp::new_headless_for_test(Some(ws.path().to_path_buf()));
+
+    app.browser_console.pre_request_enabled = true;
+    app.browser_console.pre_request_js = "// UNSAVED_LOCAL_EDIT".to_owned();
+    app.browser_console.tunnel_addr_input = "127.0.0.1:9999".to_owned();
+    app.browser_console.cdp_url_input = "http://127.0.0.1:9444".to_owned();
+
+    app.open_browser_console_tab();
+    app.open_browser_console_pre_script();
+
+    assert!(app.browser_console.pre_request_enabled);
+    assert_eq!(app.browser_console.pre_request_js, "// UNSAVED_LOCAL_EDIT");
+    assert_eq!(app.browser_console.tunnel_addr_input, "127.0.0.1:9999");
+    assert_eq!(app.browser_console.cdp_url_input, "http://127.0.0.1:9444");
+}
+
+#[test]
+fn browser_console_push_entry_evicts_stream_json_cache_and_expanded_json_paths() {
+    let mut app = FloatSuiteApp::new_headless_for_test(None);
+
+    for i in 1..=405u64 {
+        app.browser_console_push_entry(BrowserConsoleEntry {
+            id: 0,
+            timestamp_ms: 1_700_000_000_000 + i,
+            source: BrowserConsoleSource::Manual,
+            source_label: "手动".to_owned(),
+            target_title: "Tab".to_owned(),
+            code_or_summary: format!("expr_{i}"),
+            result_text: format!("{{\"i\":{i}}}"),
+            value_type: "object".to_owned(),
+            console_logs: Vec::new(),
+            dialogs: Vec::new(),
+            ok: true,
+            elapsed_ms: 1,
+            detail_text: None,
+            replay_js: None,
+            jump_target: None,
+        });
+        if i <= 5 || i >= 400 {
+            app.browser_console
+                .stream_json_cache
+                .insert(i, Some(Arc::new(serde_json::json!({"i": i}))));
+            app.browser_console
+                .expanded_json_paths
+                .insert(format!("{i}:$.nested"));
+        }
+    }
+
+    assert_eq!(app.browser_console.entries.len(), 400);
+    for old_id in 1..=5u64 {
+        assert!(
+            !app.browser_console.stream_json_cache.contains_key(&old_id),
+            "drained entry {old_id} must be evicted from stream_json_cache"
+        );
+        assert!(
+            !app.browser_console
+                .expanded_json_paths
+                .contains(&format!("{old_id}:$.nested")),
+            "drained entry {old_id} must be evicted from expanded_json_paths"
+        );
+    }
+    for live_id in 400..=405u64 {
+        assert!(app.browser_console.stream_json_cache.contains_key(&live_id));
+        assert!(
+            app.browser_console
+                .expanded_json_paths
+                .contains(&format!("{live_id}:$.nested"))
+        );
+    }
+}
+
+#[test]
+fn plugin_page_state_caps_dynamic_maps_and_preserves_open_overlays() {
+    use floatsuite_app::state::{
+        MAX_PLUGIN_PAGE_MULTI_ROW_IDS, MAX_PLUGIN_PAGE_OVERLAYS, MAX_PLUGIN_PAGE_UI_MAP_ENTRIES,
+        MAX_PLUGIN_PAGE_VALUES, PluginOverlayTrack, PluginPageState,
+    };
+    use floatsuite_plugin::PluginUiHttpMode;
+    use std::collections::BTreeSet;
+
+    let mut st = PluginPageState {
+        page_render_seq: 10,
+        ..PluginPageState::default()
+    };
+    for i in 0..700usize {
+        let key = format!("k_{i:04}");
+        st.values.insert(key.clone(), serde_json::json!(i));
+        st.split_sizes.insert(key.clone(), 200.0);
+        st.collapse_open.insert(key.clone(), true);
+        st.http_modes.insert(key.clone(), PluginUiHttpMode::Raw);
+        st.selected_rows.insert(key.clone(), key.clone());
+        st.table_sorts.insert(key.clone(), ("col".to_owned(), true));
+        st.tree_expanded.insert(key.clone(), true);
+        st.selected_rows_multi
+            .insert(key, BTreeSet::from([format!("r_{i}")]));
+    }
+    let big_set: BTreeSet<String> = (0..(MAX_PLUGIN_PAGE_MULTI_ROW_IDS + 200))
+        .map(|i| format!("row_{i:06}"))
+        .collect();
+    st.selected_rows_multi.insert("zzz_live_table".to_owned(), big_set);
+
+    for i in 0..(MAX_PLUGIN_PAGE_OVERLAYS + 40) {
+        let is_open = i == 0 || i == 1;
+        st.overlays.insert(
+            format!("ov_{i:04}"),
+            PluginOverlayTrack {
+                host_open: is_open,
+                dismissed_at_seq: (!is_open).then_some(5),
+                is_drawer: true,
+                node_id: format!("ov_{i:04}"),
+                close_event: None,
+            },
+        );
+    }
+
+    st.prune_and_cap_maps();
+
+    assert_eq!(st.values.len(), MAX_PLUGIN_PAGE_VALUES);
+    assert_eq!(st.split_sizes.len(), MAX_PLUGIN_PAGE_UI_MAP_ENTRIES);
+    assert_eq!(st.collapse_open.len(), MAX_PLUGIN_PAGE_UI_MAP_ENTRIES);
+    assert_eq!(st.http_modes.len(), MAX_PLUGIN_PAGE_UI_MAP_ENTRIES);
+    assert_eq!(st.selected_rows.len(), MAX_PLUGIN_PAGE_UI_MAP_ENTRIES);
+    assert_eq!(st.table_sorts.len(), MAX_PLUGIN_PAGE_UI_MAP_ENTRIES);
+    assert_eq!(st.tree_expanded.len(), MAX_PLUGIN_PAGE_UI_MAP_ENTRIES);
+    assert_eq!(st.selected_rows_multi.len(), MAX_PLUGIN_PAGE_UI_MAP_ENTRIES);
+    assert_eq!(
+        st.selected_rows_multi["zzz_live_table"].len(),
+        MAX_PLUGIN_PAGE_MULTI_ROW_IDS
+    );
+    assert!(st.overlays.len() <= MAX_PLUGIN_PAGE_OVERLAYS);
+    assert!(
+        st.overlays.get("ov_0000").is_some_and(|t| t.host_open)
+            && st.overlays.get("ov_0001").is_some_and(|t| t.host_open),
+        "currently open overlays must never be evicted"
+    );
+}
+
+#[test]
+fn ai_tool_call_event_resets_round_raw_tokens_before_next_round_calibration() {
+    use floatsuite_app::backend::AiUsageReport;
+
+    let mut app = FloatSuiteApp::new_headless_for_test(None);
+    let req_id = app.ai.request_id;
+    app.ai.stream_speed.round_raw_tokens = 250.0;
+
+    // Tool-call transition clears round_raw_tokens so uncalibrated tool round cannot skew next round.
+    app.backend.push_backend_event(BackendEvent::AiToolCallEvent {
+        request_id: req_id,
+        call_id: "c1".to_owned(),
+        name: "read_file".to_owned(),
+        summary: "read a.txt".to_owned(),
+        output_preview: String::new(),
+        output_detail: String::new(),
+        ok: true,
+        done: false,
+    });
+    app.process_backend_events();
+    assert_eq!(app.ai.stream_speed.round_raw_tokens, 0.0);
+
+    // Stream ~40 raw tokens in round 2 and calibrate once with real completion_tokens=40.
+    app.ai.stream_speed.round_raw_tokens = 40.0;
+    app.backend.push_backend_event(BackendEvent::AiChatUsage {
+        request_id: req_id,
+        usage: AiUsageReport {
+            total_tokens: 1040,
+            prompt_tokens: Some(1000),
+            completion_tokens: Some(40),
+            cached_prompt_tokens: Some(750),
+            cache_write_tokens: None,
+        },
+    });
+    app.process_backend_events();
+    assert!(
+        (app.ai.stream_speed.calibration_factor - 1.0).abs() < 1e-6,
+        "expected calibration_factor ~1.0, got {}",
+        app.ai.stream_speed.calibration_factor
+    );
+    assert_eq!(app.ai.session_prompt_tokens, 1000);
+    assert_eq!(app.ai.session_cached_tokens, 750);
+}
