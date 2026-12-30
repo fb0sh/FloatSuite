@@ -1381,8 +1381,14 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         }
     }
 
+    let split_find_open = layout_mode == BrowserConsoleLayoutMode::Split
+        && match editor_tab {
+            BrowserConsoleEditorTab::Script => app.browser_console.script_editor.find.open,
+            BrowserConsoleEditorTab::PreRequest => app.browser_console.pre_request_editor.find.open,
+        };
     let popup_open = script_editor_active
         && selected_script.is_none()
+        && !split_find_open
         && !completion_dismissed
         && app.browser_console.completion_memo_replace_start.is_some()
         && !app.browser_console.completion_memo_items.is_empty();
@@ -1812,11 +1818,16 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
                             ui.column().w(1).h(16).bg(divider_color).children(|_| {});
 
-                            ui.text_input(&mut app.browser_console.stream_filter_text)
-                                .placeholder("筛选器")
-                                .w(filter_w)
-                                .aria_label("筛选控制台输出")
-                                .response();
+                            let filter_resp =
+                                ui.text_input(&mut app.browser_console.stream_filter_text)
+                                    .placeholder("筛选器")
+                                    .w(filter_w)
+                                    .aria_label("筛选控制台输出")
+                                    .response();
+                            if app.browser_console.focus_stream_filter {
+                                ui.focus(&filter_resp);
+                                app.browser_console.focus_stream_filter = false;
+                            }
                             if !app.browser_console.stream_filter_text.is_empty()
                                 && ui
                                     .button("×")

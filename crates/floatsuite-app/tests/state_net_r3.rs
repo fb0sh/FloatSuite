@@ -668,4 +668,35 @@ fn browser_console_split_js_editor_selection_execution_caret_completion_and_devt
         cached_ptr, cached_ptr_2,
         "parsed JSON Arc must be reused on steady frames with zero re-parsing"
     );
+
+    // 4) In-editor Find / Replace (`⌘F`/`⌘H`) & Go-to-Line (`⌘G`) work in Split mode!
+    h.app.trigger_find_in_active_pane(true);
+    h.frame();
+    assert!(
+        h.app.browser_console.script_editor.find.open
+            && h.app.browser_console.script_editor.find.replace_open,
+        "⌘F / ⌘H must open the floating Winc Find & Replace bar inside Split JS editor"
+    );
+    assert!(
+        h.find(Role::TextInput, "文件内查找").is_some()
+            && h.find(Role::TextInput, "文件内替换").is_some(),
+        "floating Winc Find & Replace bar inputs must render inside console.browser Split editor"
+    );
+    h.app.browser_console.script_editor.find.open = false;
+    h.app.open_goto_line();
+    assert_eq!(h.app.goto_line.total_lines, 3);
+    h.app.goto_line.input = "3".to_owned();
+    h.app.commit_goto_line();
+    assert_eq!(
+        h.app.browser_console.script_editor.cursor,
+        "const a = 1;\ndocument.cookie\n".len(),
+        "⌘G Go-to-Line must jump caret to line 3 of Split JS editor"
+    );
+
+    // 5) In Console stream mode, `⌘F` focuses the stream filter input!
+    h.app.browser_console.layout_mode = BrowserConsoleLayoutMode::Console;
+    h.app.trigger_find_in_active_pane(false);
+    assert!(h.app.browser_console.focus_stream_filter);
+    h.frame();
+    assert!(!h.app.browser_console.focus_stream_filter);
 }

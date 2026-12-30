@@ -3994,6 +3994,7 @@ pub struct BrowserConsoleState {
     pub js_history: Vec<String>,
     pub js_history_idx: Option<usize>,
     pub focus_js_input: bool,
+    pub focus_stream_filter: bool,
     pub move_caret_to_end: bool,
     pub auto_scroll_bottom: bool,
     pub expanded_entries: std::collections::HashSet<u64>,
@@ -4099,6 +4100,7 @@ impl Default for BrowserConsoleState {
             js_history: Vec::new(),
             js_history_idx: None,
             focus_js_input: false,
+            focus_stream_filter: false,
             move_caret_to_end: false,
             auto_scroll_bottom: false,
             expanded_entries: std::collections::HashSet::new(),
@@ -19591,6 +19593,22 @@ impl FloatSuiteApp {
                     )
                 }
             }
+            TabKind::BrowserConsole
+                if self.browser_console.layout_mode == BrowserConsoleLayoutMode::Split =>
+            {
+                match self.browser_console.editor_tab {
+                    BrowserConsoleEditorTab::Script => extract(
+                        &self.browser_console.js_input,
+                        self.browser_console.script_editor.anchor,
+                        self.browser_console.script_editor.cursor,
+                    ),
+                    BrowserConsoleEditorTab::PreRequest => extract(
+                        &self.browser_console.pre_request_js,
+                        self.browser_console.pre_request_editor.anchor,
+                        self.browser_console.pre_request_editor.cursor,
+                    ),
+                }
+            }
             _ => None,
         }
     }
@@ -19693,6 +19711,20 @@ impl FloatSuiteApp {
                     }
                 }
             }
+            TabKind::BrowserConsole
+                if self.browser_console.layout_mode == BrowserConsoleLayoutMode::Split =>
+            {
+                match self.browser_console.editor_tab {
+                    BrowserConsoleEditorTab::Script => {
+                        self.browser_console.pre_request_editor.find.open = false;
+                        Some((&mut self.browser_console.script_editor, false))
+                    }
+                    BrowserConsoleEditorTab::PreRequest => {
+                        self.browser_console.script_editor.find.open = false;
+                        Some((&mut self.browser_console.pre_request_editor, false))
+                    }
+                }
+            }
             _ => None,
         }
     }
@@ -19700,6 +19732,14 @@ impl FloatSuiteApp {
     /// Opens (or re-focuses) the floating Find / Replace bar in the active editor or HTTP pane.
     pub fn trigger_find_in_active_pane(&mut self, open_replace: bool) {
         let Some((editor, read_only)) = self.active_find_target_mut() else {
+            let is_console_stream = self
+                .active_tab_id
+                .and_then(|id| self.tabs.iter().find(|t| t.id == id))
+                .is_some_and(|t| t.kind == TabKind::BrowserConsole)
+                && self.browser_console.layout_mode == BrowserConsoleLayoutMode::Console;
+            if is_console_stream {
+                self.browser_console.focus_stream_filter = true;
+            }
             return;
         };
         let was_open = editor.find.open;
@@ -20639,6 +20679,22 @@ impl FloatSuiteApp {
                     None
                 }
             }
+            TabKind::BrowserConsole
+                if self.browser_console.layout_mode == BrowserConsoleLayoutMode::Split =>
+            {
+                let (ed, text) = match self.browser_console.editor_tab {
+                    BrowserConsoleEditorTab::Script => (
+                        &self.browser_console.script_editor,
+                        self.browser_console.js_input.as_str(),
+                    ),
+                    BrowserConsoleEditorTab::PreRequest => (
+                        &self.browser_console.pre_request_editor,
+                        self.browser_console.pre_request_js.as_str(),
+                    ),
+                };
+                let lines = text.bytes().filter(|&b| b == b'\n').count() + 1;
+                Some((ed.scroll_y, ed.cursor, ed.anchor, lines))
+            }
             _ => None,
         }
     }
@@ -20760,6 +20816,24 @@ impl FloatSuiteApp {
                     apply(&mut self.history.resp_canvas, &self.history.resp_inspector_text);
                 } else {
                     apply(&mut self.history.req_canvas, &self.history.req_inspector_text);
+                }
+            }
+            TabKind::BrowserConsole
+                if self.browser_console.layout_mode == BrowserConsoleLayoutMode::Split =>
+            {
+                match self.browser_console.editor_tab {
+                    BrowserConsoleEditorTab::Script => {
+                        apply(
+                            &mut self.browser_console.script_editor,
+                            &self.browser_console.js_input,
+                        );
+                    }
+                    BrowserConsoleEditorTab::PreRequest => {
+                        apply(
+                            &mut self.browser_console.pre_request_editor,
+                            &self.browser_console.pre_request_js,
+                        );
+                    }
                 }
             }
             _ => {}
