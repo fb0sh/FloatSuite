@@ -32,7 +32,7 @@ use rquickjs::function::Opt;
 use rquickjs::{Array, Ctx, Function, Object, Result, Value};
 use rustls::pki_types::ServerName;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
@@ -2165,68 +2165,577 @@ async fn execute_http_spec(
     res
 }
 
-/// Raw HTTP response returned by [`execute_plugin_ai_http_post`].
-pub(crate) struct AiHttpPostResponse {
-    pub status: u16,
-    pub content_type: String,
-    pub body: String,
+/// Incremental HTTP response events emitted by [`spawn_plugin_ai_http_post_stream`].
+pub(crate) enum AiStreamEvent {
+    Head { status: u16, content_type: String },
+    BodyChunk(Vec<u8>),
+    Done,
+    Error(String),
 }
 
-/// Executes an internal OpenAI-compatible HTTP `POST` on behalf of `floatsuite.ai.*`, reusing
-/// FloatSuite's TLS, decompression, upstream proxy rules, and cooperative cancellation without
-/// recording LLM API traffic into the user's capture History.
-pub(crate) async fn execute_plugin_ai_http_post(
-    url: &str,
+async fn read_header_block_cancellable<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> std::result::Result<Vec<u8>, String> {
+    let mut head = Vec::with_capacity(1024);
+    let mut line = Vec::with_capacity(256);
+    loop {
+        line.clear();
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err("AI 请求超时（等待响应头）".to_owned());
+        }
+        let n = tokio::select! {
+            biased;
+            () = async {
+                while !*cancel_rx.borrow_and_update() {
+                    if cancel_rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            } => return Err("operation cancelled".to_owned()),
+            res = tokio::time::timeout(rem, reader.read_until(b'\n', &mut line)) => {
+                match res {
+                    Ok(Ok(n)) => n,
+                    Ok(Err(e)) => return Err(format!("read error: {e}")),
+                    Err(_) => return Err("AI 请求超时（等待响应头）".to_owned()),
+                }
+            }
+        };
+        if n == 0 {
+            return Err("read error: unexpected EOF while reading response headers".to_owned());
+        }
+        head.extend_from_slice(&line);
+        if head.len() > 128 * 1024 {
+            return Err("read error: response headers too large".to_owned());
+        }
+        if line == b"\r\n" || line == b"\n" {
+            return Ok(head);
+        }
+    }
+}
+
+async fn read_stream_chunk_cancellable<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    deadline: Instant,
+    idle: Duration,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> std::result::Result<Vec<u8>, String> {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err("AI 请求超时".to_owned());
+    }
+    let step_timeout = rem.min(idle);
+    let data = tokio::select! {
+        biased;
+        () = async {
+            while !*cancel_rx.borrow_and_update() {
+                if cancel_rx.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        } => return Err("operation cancelled".to_owned()),
+        res = tokio::time::timeout(step_timeout, reader.fill_buf()) => {
+            match res {
+                Ok(Ok(buf)) => {
+                    let v = buf.to_vec();
+                    let len = v.len();
+                    reader.consume(len);
+                    v
+                }
+                Ok(Err(e)) => return Err(format!("read error: {e}")),
+                Err(_) => return Err("AI 流式响应超时".to_owned()),
+            }
+        }
+    };
+    Ok(data)
+}
+
+async fn read_exact_stream_cancellable<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    mut remaining: usize,
+    deadline: Instant,
+    idle: Duration,
+    cancel_rx: &mut watch::Receiver<bool>,
+    mut on_chunk: impl FnMut(Vec<u8>) -> bool,
+) -> std::result::Result<(), String> {
+    while remaining > 0 {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err("AI 请求超时".to_owned());
+        }
+        let step_timeout = rem.min(idle);
+        let chunk = tokio::select! {
+            biased;
+            () = async {
+                while !*cancel_rx.borrow_and_update() {
+                    if cancel_rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            } => return Err("operation cancelled".to_owned()),
+            res = tokio::time::timeout(step_timeout, reader.fill_buf()) => {
+                match res {
+                    Ok(Ok(buf)) => {
+                        if buf.is_empty() {
+                            return Ok(());
+                        }
+                        let take = buf.len().min(remaining);
+                        let v = buf[..take].to_vec();
+                        reader.consume(take);
+                        v
+                    }
+                    Ok(Err(e)) => return Err(format!("read error: {e}")),
+                    Err(_) => return Err("AI 流式响应超时".to_owned()),
+                }
+            }
+        };
+        remaining = remaining.saturating_sub(chunk.len());
+        if !on_chunk(chunk) {
+            return Err("operation cancelled".to_owned());
+        }
+    }
+    Ok(())
+}
+
+async fn read_line_cancellable<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    deadline: Instant,
+    idle: Duration,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> std::result::Result<Option<Vec<u8>>, String> {
+    let mut line = Vec::with_capacity(64);
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err("AI 请求超时".to_owned());
+    }
+    let step_timeout = rem.min(idle);
+    let n = tokio::select! {
+        biased;
+        () = async {
+            while !*cancel_rx.borrow_and_update() {
+                if cancel_rx.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        } => return Err("operation cancelled".to_owned()),
+        res = tokio::time::timeout(step_timeout, reader.read_until(b'\n', &mut line)) => {
+            match res {
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) => return Err(format!("read error: {e}")),
+                Err(_) => return Err("AI 流式响应超时".to_owned()),
+            }
+        }
+    };
+    if n == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(line))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_http_response_body<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    status: u16,
+    content_type: String,
+    is_chunked: bool,
+    content_length: Option<usize>,
+    content_encoding: Option<String>,
+    deadline: Instant,
+    idle: Duration,
+    cancel_rx: &mut watch::Receiver<bool>,
+    tx: &crossbeam_channel::Sender<AiStreamEvent>,
+) -> std::result::Result<(), String> {
+    let max_body_bytes: usize = 16 * 1024 * 1024;
+    if tx.send(AiStreamEvent::Head { status, content_type }).is_err() {
+        return Err("operation cancelled".to_owned());
+    }
+
+    let needs_decompress = content_encoding
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|e| !e.is_empty() && !e.eq_ignore_ascii_case("identity"));
+
+    let mut total_read: usize = 0;
+    let mut compressed_buf: Vec<u8> = Vec::new();
+    let mut emit = |chunk: Vec<u8>| -> bool {
+        if chunk.is_empty() {
+            return true;
+        }
+        total_read = total_read.saturating_add(chunk.len());
+        if total_read > max_body_bytes {
+            return false;
+        }
+        if needs_decompress {
+            compressed_buf.extend_from_slice(&chunk);
+            true
+        } else {
+            tx.send(AiStreamEvent::BodyChunk(chunk)).is_ok()
+        }
+    };
+
+    if is_chunked {
+        loop {
+            let Some(size_line) = read_line_cancellable(reader, deadline, idle, cancel_rx).await?
+            else {
+                break;
+            };
+            let size_str = String::from_utf8_lossy(&size_line);
+            let hex_part = size_str
+                .trim()
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if hex_part.is_empty() {
+                continue;
+            }
+            let Ok(chunk_size) = usize::from_str_radix(hex_part, 16) else {
+                return Err(format!("invalid chunk size in AI stream: {hex_part}"));
+            };
+            if chunk_size == 0 {
+                // Consume optional trailing headers until blank line.
+                while let Some(trailer) =
+                    read_line_cancellable(reader, deadline, idle, cancel_rx).await?
+                {
+                    if trailer == b"\r\n" || trailer == b"\n" {
+                        break;
+                    }
+                }
+                break;
+            }
+            read_exact_stream_cancellable(reader, chunk_size, deadline, idle, cancel_rx, &mut emit)
+                .await?;
+            // Consume CRLF after chunk payload.
+            let _ = read_line_cancellable(reader, deadline, idle, cancel_rx).await?;
+        }
+    } else if let Some(len) = content_length {
+        read_exact_stream_cancellable(reader, len, deadline, idle, cancel_rx, &mut emit).await?;
+    } else {
+        loop {
+            let chunk = read_stream_chunk_cancellable(reader, deadline, idle, cancel_rx).await?;
+            if chunk.is_empty() {
+                break;
+            }
+            if !emit(chunk) {
+                return Err("operation cancelled".to_owned());
+            }
+        }
+    }
+
+    if needs_decompress && !compressed_buf.is_empty() {
+        let decoded = floatsuite_core::http_wire::decompress_body_prefix(
+            &compressed_buf,
+            content_encoding.as_deref(),
+            max_body_bytes,
+        )
+        .unwrap_or(compressed_buf);
+        let _ = tx.send(AiStreamEvent::BodyChunk(decoded));
+    }
+
+    let _ = tx.send(AiStreamEvent::Done);
+    Ok(())
+}
+
+struct ParsedStreamHead {
+    status: u16,
+    content_type: String,
+    is_chunked: bool,
+    content_length: Option<usize>,
+    content_encoding: Option<String>,
+    location: Option<String>,
+}
+
+fn parse_stream_response_head(raw_head: &[u8]) -> std::result::Result<ParsedStreamHead, String> {
+    let text = String::from_utf8_lossy(raw_head);
+    let mut lines = text.lines();
+    let status_line = lines
+        .next()
+        .ok_or_else(|| "AI 响应缺少 HTTP 状态行".to_owned())?;
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| format!("AI 响应状态行无效: {status_line}"))?;
+
+    let mut content_type = String::new();
+    let mut is_chunked = false;
+    let mut content_length = None;
+    let mut content_encoding = None;
+    let mut location = None;
+
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key.eq_ignore_ascii_case("content-type") {
+            content_type = val.to_owned();
+        } else if key.eq_ignore_ascii_case("transfer-encoding") {
+            if val.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
+            }
+        } else if key.eq_ignore_ascii_case("content-length") {
+            if let Ok(n) = val.parse::<usize>() {
+                content_length = Some(n);
+            }
+        } else if key.eq_ignore_ascii_case("content-encoding") {
+            content_encoding = Some(val.to_owned());
+        } else if key.eq_ignore_ascii_case("location") {
+            location = Some(val.to_owned());
+        }
+    }
+
+    Ok(ParsedStreamHead {
+        status,
+        content_type,
+        is_chunked,
+        content_length,
+        content_encoding,
+        location,
+    })
+}
+
+/// Spawns a streaming OpenAI-compatible HTTP `POST` on the shared Tokio runtime, pushing response
+/// headers and incremental decoded body chunks to `tx` immediately as bytes arrive over the wire.
+///
+/// Reuses FloatSuite's TLS, upstream proxy rules, redirects, and cooperative cancellation without
+/// recording LLM traffic into capture History.
+pub(crate) fn spawn_plugin_ai_http_post_stream(
+    url: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
     timeout: Duration,
     cancel: Arc<AtomicBool>,
     state: PluginStateStore,
-) -> std::result::Result<AiHttpPostResponse, String> {
-    let parsed = parse_http_url(url)?;
-    let timeout_ms = timeout.as_millis().clamp(1, u64::MAX as u128) as u64;
-    let idle_ms = timeout_ms.min(180_000);
-    let spec = HttpRequestSpec {
-        kind: HttpRequestKind::Structured {
-            url: parsed,
-            method: "POST".to_owned(),
-            headers,
-            body,
-            auto_content_length: true,
-        },
-        timeout_ms,
-        read_idle_timeout_ms: Some(idle_ms),
-        follow_redirects: true,
-        max_redirects: 5,
-        insecure: false,
-        sni: None,
-        connect_host: None,
-        record_to_history: false,
-        history_tags: Vec::new(),
-        proxy: ProxySpec::Upstream,
-        fallback_plain_http: false,
-        bypass_host_overrides: false,
-        decompress: true,
-        max_response_bytes: 16 * 1024 * 1024,
-        retries: 0,
-        retry_delay_ms: 0,
-        throw_on_error: true,
-    };
-    let resp = execute_http_spec(spec, timeout, cancel, state)
-        .await
-        .map_err(|f| f.message)?;
-    let content_type = resp
-        .headers_list
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-        .map(|(_, v)| v.clone())
-        .unwrap_or_default();
-    let body = String::from_utf8_lossy(&resp.body_bytes).into_owned();
-    Ok(AiHttpPostResponse {
-        status: resp.status,
-        content_type,
-        body,
-    })
+) -> crossbeam_channel::Receiver<AiStreamEvent> {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    shared_tokio_runtime().spawn(async move {
+        let res = run_plugin_ai_http_post_stream(url, headers, body, timeout, cancel, state, &tx).await;
+        if let Err(err) = res {
+            let _ = tx.send(AiStreamEvent::Error(err));
+        }
+    });
+    rx
+}
+
+async fn run_plugin_ai_http_post_stream(
+    initial_url: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    timeout: Duration,
+    cancel: Arc<AtomicBool>,
+    state: PluginStateStore,
+    tx: &crossbeam_channel::Sender<AiStreamEvent>,
+) -> std::result::Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    let idle = timeout.min(Duration::from_secs(180));
+    let (mut cancel_rx, stop_poller) = spawn_cancel_bridge(cancel);
+    let rules = state.network_rules();
+    let mut current_url = parse_http_url(&initial_url)?;
+
+    let result = async {
+        for _hop in 0..=5 {
+            if *cancel_rx.borrow() {
+                return Err("operation cancelled".to_owned());
+            }
+            let target = TargetEndpoint {
+                scheme: current_url.scheme.clone(),
+                host: current_url.host.clone(),
+                port: current_url.port,
+            };
+            let use_tls = target.scheme.eq_ignore_ascii_case("https");
+            let transport =
+                resolve_transport(&target, &ProxySpec::Upstream, &rules, false, None);
+            let absolute_target = matches!(transport, ResolvedTransport::HttpProxyPlain { .. });
+            let mut req_headers = headers.clone();
+            if !req_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
+            {
+                req_headers.push(("Accept-Encoding".to_owned(), "identity".to_owned()));
+            }
+            let mut wire = build_structured_wire(
+                &current_url,
+                "POST",
+                &req_headers,
+                &body,
+                true,
+                absolute_target,
+                None,
+            );
+            if let ResolvedTransport::HttpProxyPlain {
+                ref username,
+                ref password,
+                ..
+            } = transport
+                && let Some(auth_val) = format_proxy_authorization_basic(username, password)
+                && !raw_wire_has_header(&wire, "proxy-authorization")
+            {
+                wire = inject_header_into_raw_wire(&wire, "Proxy-Authorization", &auth_val);
+            }
+
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err("AI 请求超时".to_owned());
+            }
+            let rules_ref = &rules;
+            let connect_fut = async {
+                match transport {
+                    ResolvedTransport::Direct {
+                        dial_host,
+                        use_host_overrides,
+                    } => connect_direct_with_overrides(
+                        &dial_host,
+                        target.port,
+                        use_host_overrides.then_some(rules_ref),
+                    )
+                    .await
+                    .map_err(|e| format!("connect error: {e}")),
+                    ResolvedTransport::HttpProxyPlain {
+                        proxy_host,
+                        proxy_port,
+                        ..
+                    } => {
+                        let clean = strip_ipv6_brackets(&proxy_host);
+                        TcpStream::connect((clean, proxy_port))
+                            .await
+                            .map_err(|e| format!("HTTP proxy connect error: {e}"))
+                    }
+                    ResolvedTransport::HttpProxyConnect {
+                        proxy_host,
+                        proxy_port,
+                        username,
+                        password,
+                        ..
+                    } => connect_via_http_proxy_direct(
+                        &target.host,
+                        target.port,
+                        &proxy_host,
+                        proxy_port,
+                        &username,
+                        &password,
+                    )
+                    .await
+                    .map_err(|e| format!("HTTP proxy CONNECT error: {e}")),
+                    ResolvedTransport::Socks5 {
+                        proxy_host,
+                        proxy_port,
+                        username,
+                        password,
+                    } => connect_via_socks5_direct(
+                        &target.host,
+                        target.port,
+                        &proxy_host,
+                        proxy_port,
+                        &username,
+                        &password,
+                    )
+                    .await
+                    .map_err(|e| format!("SOCKS5 proxy error: {e}")),
+                }
+            };
+
+            let tcp = tokio::select! {
+                biased;
+                () = async {
+                    while !*cancel_rx.borrow_and_update() {
+                        if cancel_rx.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                } => return Err("operation cancelled".to_owned()),
+                res = tokio::time::timeout(rem, connect_fut) => {
+                    match res {
+                        Ok(Ok(s)) => s,
+                        Ok(Err(e)) => return Err(e),
+                        Err(_) => return Err("AI 连接超时".to_owned()),
+                    }
+                }
+            };
+            let _ = tcp.set_nodelay(true);
+
+            if use_tls {
+                let sni = strip_ipv6_brackets(&target.host).to_owned();
+                let server_name = ServerName::try_from(sni.clone())
+                    .map_err(|e| format!("TLS error: invalid SNI '{sni}': {e}"))?;
+                let connector = TlsConnector::from(build_tls_client_config(true));
+                let rem_tls = deadline.saturating_duration_since(Instant::now());
+                let mut tls = tokio::time::timeout(rem_tls, connector.connect(server_name, tcp))
+                    .await
+                    .map_err(|_| "AI TLS 握手超时".to_owned())?
+                    .map_err(|e| format!("TLS handshake error ({sni}): {e}"))?;
+                tls.write_all(&wire)
+                    .await
+                    .map_err(|e| format!("write error: {e}"))?;
+                tls.flush().await.map_err(|e| format!("flush error: {e}"))?;
+                let mut reader = BufReader::new(tls);
+                let raw_head =
+                    read_header_block_cancellable(&mut reader, deadline, &mut cancel_rx).await?;
+                let head = parse_stream_response_head(&raw_head)?;
+                if matches!(head.status, 301 | 302 | 307 | 308)
+                    && let Some(ref loc) = head.location
+                {
+                    current_url = resolve_redirect_url(&current_url, loc)?;
+                    continue;
+                }
+                return stream_http_response_body(
+                    &mut reader,
+                    head.status,
+                    head.content_type,
+                    head.is_chunked,
+                    head.content_length,
+                    head.content_encoding,
+                    deadline,
+                    idle,
+                    &mut cancel_rx,
+                    tx,
+                )
+                .await;
+            } else {
+                let mut tcp = tcp;
+                tcp.write_all(&wire)
+                    .await
+                    .map_err(|e| format!("write error: {e}"))?;
+                tcp.flush().await.map_err(|e| format!("flush error: {e}"))?;
+                let mut reader = BufReader::new(tcp);
+                let raw_head =
+                    read_header_block_cancellable(&mut reader, deadline, &mut cancel_rx).await?;
+                let head = parse_stream_response_head(&raw_head)?;
+                if matches!(head.status, 301 | 302 | 307 | 308)
+                    && let Some(ref loc) = head.location
+                {
+                    current_url = resolve_redirect_url(&current_url, loc)?;
+                    continue;
+                }
+                return stream_http_response_body(
+                    &mut reader,
+                    head.status,
+                    head.content_type,
+                    head.is_chunked,
+                    head.content_length,
+                    head.content_encoding,
+                    deadline,
+                    idle,
+                    &mut cancel_rx,
+                    tx,
+                )
+                .await;
+            }
+        }
+        Err("AI 请求重定向次数过多".to_owned())
+    }
+    .await;
+
+    stop_poller.store(true, Ordering::Release);
+    result
 }
 
 async fn execute_http_spec_with_retries(

@@ -23,7 +23,7 @@ use serde_json::{Value as JsonValue, json};
 use crate::host_api::{
     ActiveInvocationContext, HookKind, PluginAiHostConfig, PluginStateStore, throw_err,
 };
-use crate::net_api::{execute_plugin_ai_http_post, shared_tokio_runtime};
+use crate::net_api::{AiStreamEvent, spawn_plugin_ai_http_post_stream};
 
 const DEFAULT_AI_TIMEOUT_MS: u64 = 120_000;
 const MAX_AI_TIMEOUT_MS: u64 = 600_000;
@@ -632,8 +632,210 @@ struct CompatFlags {
     send_temperature: bool,
 }
 
-fn execute_ai_chat_raw(
+/// Incremental UTF-8-safe SSE line splitter that yields complete lines without corrupting
+/// multi-byte UTF-8 sequences split across TCP chunks.
+#[derive(Default)]
+struct IncrementalSseDecoder {
+    pending: Vec<u8>,
+}
+
+impl IncrementalSseDecoder {
+    fn push(&mut self, bytes: &[u8]) -> Vec<String> {
+        self.pending.extend_from_slice(bytes);
+        let mut lines = Vec::new();
+        while let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = self.pending.drain(..=pos).collect();
+            let s = String::from_utf8_lossy(&line_bytes).into_owned();
+            lines.push(s);
+        }
+        lines
+    }
+
+    fn finish(&mut self) -> Option<String> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let rest = std::mem::take(&mut self.pending);
+        Some(String::from_utf8_lossy(&rest).into_owned())
+    }
+}
+
+fn invoke_js_delta<'js>(
+    ctx: &Ctx<'js>,
+    on_delta: Option<&Function<'js>>,
+    kind: &str,
+    delta: &str,
+    content: &str,
+    reasoning: &str,
+    model: &str,
+) {
+    let Some(cb) = on_delta else {
+        return;
+    };
+    if delta.is_empty() {
+        return;
+    }
+    let payload = json!({
+        "type": kind,
+        "delta": delta,
+        "content": content,
+        "reasoning": reasoning,
+        "model": model,
+    });
+    if let Ok(text) = serde_json::to_string(&payload)
+        && let Ok(js_val) = ctx.json_parse(text)
+    {
+        let _ = cb.call::<_, Value<'js>>((js_val,));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_sse_line<'js>(
+    ctx: &Ctx<'js>,
+    raw_line: &str,
+    out: &mut ParsedAiCompletion,
+    tool_acc: &mut Vec<ParsedToolCall>,
+    parsed_any_chunk: &mut bool,
+    on_delta: Option<&Function<'js>>,
+) -> std::result::Result<(), String> {
+    let line = raw_line.trim();
+    if line.is_empty() || line.starts_with(':') || line.starts_with("event:") {
+        return Ok(());
+    }
+    let Some(data) = line.strip_prefix("data:") else {
+        return Ok(());
+    };
+    let data = data.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return Ok(());
+    }
+    let Ok(chunk) = serde_json::from_str::<JsonValue>(data) else {
+        return Ok(());
+    };
+    *parsed_any_chunk = true;
+    if let Some(err) = chunk.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(JsonValue::as_str)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| err.to_string());
+        return Err(format!("AI 流式返回错误: {msg}"));
+    }
+    if let Some(m) = chunk.get("model").and_then(JsonValue::as_str)
+        && !m.trim().is_empty()
+    {
+        out.model = m.trim().to_owned();
+    }
+    if let Some(u) = chunk.get("usage")
+        && u.is_object()
+    {
+        apply_usage(out, u);
+    }
+    let Some(choice) = chunk
+        .get("choices")
+        .and_then(JsonValue::as_array)
+        .and_then(|arr| arr.first())
+    else {
+        return Ok(());
+    };
+    if let Some(fr) = choice.get("finish_reason").and_then(JsonValue::as_str)
+        && !fr.is_empty()
+    {
+        out.finish_reason = fr.to_owned();
+    }
+    let delta = choice.get("delta").or_else(|| choice.get("message"));
+    if let Some(d) = delta {
+        let r = extract_reasoning_text(d);
+        if !r.is_empty() {
+            out.reasoning.push_str(&r);
+            invoke_js_delta(
+                ctx,
+                on_delta,
+                "reasoning",
+                &r,
+                &out.content,
+                &out.reasoning,
+                &out.model,
+            );
+        }
+        let text = extract_content_text(d.get("content"));
+        if !text.is_empty() {
+            out.content.push_str(&text);
+            invoke_js_delta(
+                ctx,
+                on_delta,
+                "content",
+                &text,
+                &out.content,
+                &out.reasoning,
+                &out.model,
+            );
+        }
+        if let Some(tcs) = d.get("tool_calls").and_then(JsonValue::as_array) {
+            for (pos, tc) in tcs.iter().enumerate() {
+                let idx = tc
+                    .get("index")
+                    .and_then(JsonValue::as_u64)
+                    .map(|n| n as usize)
+                    .unwrap_or(pos);
+                if idx >= tool_acc.len() {
+                    tool_acc.resize_with(idx + 1, ParsedToolCall::default);
+                }
+                let slot = &mut tool_acc[idx];
+                if let Some(id) = tc.get("id").and_then(JsonValue::as_str)
+                    && !id.is_empty()
+                {
+                    slot.id = id.to_owned();
+                }
+                if let Some(func) = tc.get("function") {
+                    if let Some(name) = func.get("name").and_then(JsonValue::as_str)
+                        && !name.is_empty()
+                    {
+                        slot.name.push_str(name);
+                    }
+                    if let Some(args) = func.get("arguments").and_then(JsonValue::as_str) {
+                        slot.arguments.push_str(args);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn finalize_streamed_completion(
+    mut out: ParsedAiCompletion,
+    tool_acc: Vec<ParsedToolCall>,
+) -> ParsedAiCompletion {
+    for (i, tc) in tool_acc.into_iter().enumerate() {
+        if tc.name.is_empty() && tc.arguments.is_empty() {
+            continue;
+        }
+        let id = if tc.id.is_empty() {
+            format!("call_{}", i + 1)
+        } else {
+            tc.id
+        };
+        out.tool_calls.push(ParsedToolCall {
+            id,
+            name: tc.name,
+            arguments: tc.arguments,
+        });
+    }
+    if out.finish_reason.is_empty() {
+        out.finish_reason = if out.tool_calls.is_empty() {
+            "stop".to_owned()
+        } else {
+            "tool_calls".to_owned()
+        };
+    }
+    out
+}
+
+fn execute_ai_chat_raw<'js>(
+    ctx: &Ctx<'js>,
     opts: &JsonValue,
+    on_delta: Option<&Function<'js>>,
     inv: &ActiveInvocationContext,
     state: &PluginStateStore,
 ) -> std::result::Result<JsonValue, String> {
@@ -730,6 +932,28 @@ fn execute_ai_chat_raw(
                 completion_tokens: 32,
                 total_tokens: 96,
             };
+            if !comp.reasoning.is_empty() {
+                invoke_js_delta(
+                    ctx,
+                    on_delta,
+                    "reasoning",
+                    &comp.reasoning,
+                    "",
+                    &comp.reasoning,
+                    &comp.model,
+                );
+            }
+            if !comp.content.is_empty() {
+                invoke_js_delta(
+                    ctx,
+                    on_delta,
+                    "content",
+                    &comp.content,
+                    &comp.content,
+                    &comp.reasoning,
+                    &comp.model,
+                );
+            }
             return Ok(completion_to_json_value(comp, elapsed_ms));
         }
         let default_content = if normalize_response_format(opts.get("responseFormat")).is_some() {
@@ -747,6 +971,17 @@ fn execute_ai_chat_raw(
             completion_tokens: 8,
             total_tokens: 24,
         };
+        if !comp.content.is_empty() {
+            invoke_js_delta(
+                ctx,
+                on_delta,
+                "content",
+                &comp.content,
+                &comp.content,
+                "",
+                &comp.model,
+            );
+        }
         return Ok(completion_to_json_value(comp, elapsed_ms));
     }
 
@@ -929,16 +1164,88 @@ fn execute_ai_chat_raw(
         let body_bytes = serde_json::to_vec(&payload)
             .map_err(|e| format!("序列化 AI 请求失败: {e}"))?;
 
-        let resp = match shared_tokio_runtime().block_on(execute_plugin_ai_http_post(
-            &endpoint_url,
+        let rx = spawn_plugin_ai_http_post_stream(
+            endpoint_url.clone(),
             headers.clone(),
             body_bytes,
             rem,
             cancel.clone(),
             state.clone(),
-        )) {
-            Ok(r) => r,
-            Err(err) => {
+        );
+
+        let mut status: Option<u16> = None;
+        let mut content_type = String::new();
+        let mut raw_body = Vec::new();
+        let mut sse_decoder = IncrementalSseDecoder::default();
+        let mut streamed_out = ParsedAiCompletion {
+            model: wire_model.clone(),
+            ..Default::default()
+        };
+        let mut tool_acc: Vec<ParsedToolCall> = Vec::new();
+        let mut parsed_any_sse = false;
+        let mut stream_err: Option<String> = None;
+
+        while let Ok(ev) = rx.recv() {
+            match ev {
+                AiStreamEvent::Head {
+                    status: st_code,
+                    content_type: ct,
+                } => {
+                    status = Some(st_code);
+                    content_type = ct;
+                }
+                AiStreamEvent::BodyChunk(bytes) => {
+                    raw_body.extend_from_slice(&bytes);
+                    if status.is_some_and(|s| (200..300).contains(&s)) {
+                        for line in sse_decoder.push(&bytes) {
+                            if let Err(e) = apply_sse_line(
+                                ctx,
+                                &line,
+                                &mut streamed_out,
+                                &mut tool_acc,
+                                &mut parsed_any_sse,
+                                on_delta,
+                            ) {
+                                stream_err = Some(e);
+                                break;
+                            }
+                        }
+                        if stream_err.is_some() {
+                            break;
+                        }
+                    }
+                }
+                AiStreamEvent::Done => break,
+                AiStreamEvent::Error(e) => {
+                    stream_err = Some(e);
+                    break;
+                }
+            }
+        }
+
+        if let Some(err) = stream_err {
+            if throw_on_error {
+                return Err(err);
+            }
+            return Ok(error_result_json(
+                &wire_model,
+                started.elapsed().as_millis() as u64,
+                err,
+            ));
+        }
+
+        let resp_status = status.unwrap_or(0);
+        if (200..300).contains(&resp_status) {
+            if let Some(tail) = sse_decoder.finish()
+                && let Err(err) = apply_sse_line(
+                    ctx,
+                    &tail,
+                    &mut streamed_out,
+                    &mut tool_acc,
+                    &mut parsed_any_sse,
+                    on_delta,
+                )
+            {
                 if throw_on_error {
                     return Err(err);
                 }
@@ -948,14 +1255,43 @@ fn execute_ai_chat_raw(
                     err,
                 ));
             }
-        };
-
-        if (200..300).contains(&resp.status) {
-            return match parse_openai_chat_response(&resp.content_type, &resp.body, &wire_model) {
-                Ok(comp) => Ok(completion_to_json_value(
+            if parsed_any_sse {
+                let comp = finalize_streamed_completion(streamed_out, tool_acc);
+                return Ok(completion_to_json_value(
                     comp,
                     started.elapsed().as_millis() as u64,
-                )),
+                ));
+            }
+            let body_text = String::from_utf8_lossy(&raw_body);
+            return match parse_openai_chat_response(&content_type, &body_text, &wire_model) {
+                Ok(comp) => {
+                    if !comp.reasoning.is_empty() {
+                        invoke_js_delta(
+                            ctx,
+                            on_delta,
+                            "reasoning",
+                            &comp.reasoning,
+                            "",
+                            &comp.reasoning,
+                            &comp.model,
+                        );
+                    }
+                    if !comp.content.is_empty() {
+                        invoke_js_delta(
+                            ctx,
+                            on_delta,
+                            "content",
+                            &comp.content,
+                            &comp.content,
+                            &comp.reasoning,
+                            &comp.model,
+                        );
+                    }
+                    Ok(completion_to_json_value(
+                        comp,
+                        started.elapsed().as_millis() as u64,
+                    ))
+                }
                 Err(err) => {
                     if throw_on_error {
                         Err(err)
@@ -970,9 +1306,10 @@ fn execute_ai_chat_raw(
             };
         }
 
+        let resp_body_text = String::from_utf8_lossy(&raw_body);
         // Compatibility retries for OpenAI-compatible gateways that reject optional fields on 400.
-        if resp.status == 400 && attempt < 3 {
-            let low = resp.body.to_ascii_lowercase();
+        if resp_status == 400 && attempt < 3 {
+            let low = resp_body_text.to_ascii_lowercase();
             let mut adjusted = false;
             if !compat.use_max_completion_tokens
                 && max_tokens > 0
@@ -1002,7 +1339,7 @@ fn execute_ai_chat_raw(
             }
         }
 
-        let err = extract_http_error_message(resp.status, &resp.body);
+        let err = extract_http_error_message(resp_status, &resp_body_text);
         if throw_on_error {
             return Err(err);
         }
@@ -1087,7 +1424,10 @@ pub(crate) fn install_ai_api<'js>(
             "_chatRaw",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, opts_val: Opt<Value<'js>>| -> Result<Value<'js>> {
+                move |ctx: Ctx<'js>,
+                      opts_val: Opt<Value<'js>>,
+                      on_delta_val: Opt<Value<'js>>|
+                      -> Result<Value<'js>> {
                     let opts_json = match opts_val.0 {
                         Some(v) if !v.is_undefined() && !v.is_null() => {
                             let s = ctx
@@ -1099,8 +1439,10 @@ pub(crate) fn install_ai_api<'js>(
                         }
                         _ => JsonValue::Object(serde_json::Map::new()),
                     };
-                    let out = execute_ai_chat_raw(&opts_json, &inv, &st)
-                        .map_err(|e| throw_err(&ctx, e))?;
+                    let on_delta_fn = on_delta_val.0.and_then(|v| v.into_function());
+                    let out =
+                        execute_ai_chat_raw(&ctx, &opts_json, on_delta_fn.as_ref(), &inv, &st)
+                            .map_err(|e| throw_err(&ctx, e))?;
                     let text = serde_json::to_string(&out)
                         .map_err(|e| throw_err(&ctx, e.to_string()))?;
                     ctx.json_parse(text)
@@ -1400,5 +1742,170 @@ mod tests {
         );
         assert_eq!(parsed["res"]["toolHistory"].as_array().unwrap().len(), 1);
         assert_eq!(parsed["res"]["toolHistory"][0]["name"], "fetch_js");
+    }
+
+    #[test]
+    fn ai_agent_streams_chunked_sse_deltas_in_realtime_and_emits_tool_result_steps() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind streaming sse server");
+        let addr = listener.local_addr().expect("local_addr");
+        let server_handle = thread::spawn(move || {
+            for round in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                // Drain request headers + body.
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut content_len = 0usize;
+                let mut head_end = None;
+                loop {
+                    let n = stream.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if head_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        head_end = Some(pos + 4);
+                        let head = String::from_utf8_lossy(&buf[..pos]);
+                        for line in head.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = head_end
+                        && buf.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.flush().unwrap();
+
+                let write_chunk = |s: &mut std::net::TcpStream, payload: &[u8]| {
+                    let hdr = format!("{:x}\r\n", payload.len());
+                    s.write_all(hdr.as_bytes()).unwrap();
+                    s.write_all(payload).unwrap();
+                    s.write_all(b"\r\n").unwrap();
+                    s.flush().unwrap();
+                };
+
+                if round == 0 {
+                    // Split a multi-byte UTF-8 SSE line right in the middle of a Chinese char across chunks!
+                    let full_r = "data: {\"model\":\"stream-m\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"分析入口脚本\"}}]}\n\n".as_bytes();
+                    let mid = full_r.len() - 18;
+                    write_chunk(&mut stream, &full_r[..mid]);
+                    thread::sleep(std::time::Duration::from_millis(25));
+                    write_chunk(&mut stream, &full_r[mid..]);
+                    thread::sleep(std::time::Duration::from_millis(25));
+                    write_chunk(
+                        &mut stream,
+                        b"data: {\"model\":\"stream-m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read_chunk\",\"arguments\":\"{\\\"file\\\":\\\"app.js\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+                    );
+                } else {
+                    write_chunk(
+                        &mut stream,
+                        b"data: {\"model\":\"stream-m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"{\\\"apis\\\":[\"}}]}\n\n",
+                    );
+                    thread::sleep(std::time::Duration::from_millis(25));
+                    write_chunk(
+                        &mut stream,
+                        b"data: {\"model\":\"stream-m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\\\"/v1/login\\\"]}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                    );
+                }
+                stream.write_all(b"0\r\n\r\n").unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let state = PluginStateStore::new();
+        state.set_ai_config(PluginAiHostConfig {
+            base_url: format!("http://{addr}/v1"),
+            api_key: "sk-stream-test".to_owned(),
+            model: "stream-m".to_owned(),
+            ..Default::default()
+        });
+
+        let out: String = run_js_with_state(
+            state,
+            HookKind::Task,
+            15_000,
+            r#"
+            const deltas = [];
+            const phases = [];
+            let toolResultSeen = null;
+            const res = floatsuite.ai.agent({
+              prompt: "测绘",
+              outputFormat: "json",
+              tools: [
+                {
+                  name: "read_chunk",
+                  description: "read chunk",
+                  execute(args) {
+                    return { file: args.file, snippet: "POST /v1/login" };
+                  },
+                },
+              ],
+              onDelta(ev) {
+                deltas.push({ step: ev.step, type: ev.type, delta: ev.delta, t: Date.now() });
+              },
+              onStep(info) {
+                phases.push(info.phase);
+                if (info.phase === "tool_result") {
+                  toolResultSeen = {
+                    toolName: info.toolName,
+                    toolOk: info.toolOk,
+                    preview: info.resultPreview,
+                  };
+                }
+              },
+            });
+            JSON.stringify({ res, deltas, phases, toolResultSeen });
+            "#,
+        )
+        .expect("streaming agent test must succeed");
+        server_handle.join().expect("server thread");
+
+        let parsed: JsonValue = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["res"]["ok"], true);
+        assert_eq!(parsed["res"]["data"]["apis"][0], "/v1/login");
+
+        let deltas = parsed["deltas"].as_array().unwrap();
+        assert_eq!(deltas.len(), 3, "must receive 1 reasoning + 2 incremental content deltas: {deltas:?}");
+        assert_eq!(deltas[0]["step"], 1);
+        assert_eq!(deltas[0]["type"], "reasoning");
+        assert_eq!(deltas[0]["delta"], "分析入口脚本");
+        assert_eq!(deltas[1]["step"], 2);
+        assert_eq!(deltas[1]["type"], "content");
+        assert_eq!(deltas[1]["delta"], "{\"apis\":[");
+        assert_eq!(deltas[2]["step"], 2);
+        assert_eq!(deltas[2]["delta"], "\"/v1/login\"]}");
+        // Verify incremental timing: second content chunk arrived at least 15ms after first chunk!
+        let dt = deltas[2]["t"].as_i64().unwrap() - deltas[1]["t"].as_i64().unwrap();
+        assert!(dt >= 15, "deltas must fire incrementally while streaming, got dt={dt}ms");
+
+        let phases: Vec<&str> = parsed["phases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(JsonValue::as_str)
+            .collect();
+        assert_eq!(
+            phases,
+            vec!["llm", "llm_done", "tool", "tool_result", "llm", "llm_done", "done"]
+        );
+        assert_eq!(parsed["toolResultSeen"]["toolName"], "read_chunk");
+        assert_eq!(parsed["toolResultSeen"]["toolOk"], true);
+        assert!(
+            parsed["toolResultSeen"]["preview"]
+                .as_str()
+                .unwrap()
+                .contains("/v1/login")
+        );
     }
 }

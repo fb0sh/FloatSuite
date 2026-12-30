@@ -519,14 +519,16 @@ export function onSearch(query, ctx) {
 - **模型调用（禁止在 `render` / `onRequest` / `onResponse` / `onSearch` 中调用；强烈推荐在 `onTask` 中执行，自动继承任务取消信号与超时预算）**：
   - 通用配置覆盖字段（均可省略，省略则继承用户全局/模型 Profile 配置）：`{ model?, reasoning?, temperature?, maxTokens?, timeoutMs?, throwOnError? }`。若 `model` 匹配用户在 `ai.toml` 中配置的 `[[models]]`（按 `id` 或 `name`），会自动继承该 Profile 的 `max_output_tokens` 与 `reasoning_levels` API 映射值；400 参数差异（`max_tokens` ↔ `max_completion_tokens`、`stream_options`、`reasoning_effort`、`response_format`、`temperature`）由宿主自动兼容重试。
   - **`floatsuite.ai.chat(opts)`**（也支持简写 `chat(prompt, opts?)`）：
-    - 参数：`{ system?, prompt?, messages?, tools?, toolChoice?, responseFormat?: "json" | object, model?, reasoning?, temperature?, maxTokens?, timeoutMs?, throwOnError? }`
+    - 参数：`{ system?, prompt?, messages?, tools?, toolChoice?, responseFormat?: "json" | object, model?, reasoning?, temperature?, maxTokens?, timeoutMs?, throwOnError?, onDelta?(ev) }`
+    - **实时流式输出 `onDelta(ev)`**：底层按 SSE 增量解码，每收到思考/正文 token 立即回调 `ev = { type: "reasoning" | "content", delta, content, reasoning, model }`（非流式网关或 `DryRun` 也会回落派发一次 `onDelta`）。
     - 返回：`{ ok, content, reasoning, toolCalls: [{ id, name, arguments, parsedArgs }], finishReason, model, usage: { promptTokens, completionTokens, totalTokens }, elapsedMs, error }`
   - **`floatsuite.ai.json(opts)`**（结构化 JSON 抽取，自动启用 JSON 模式、剥离 Markdown 代码围栏并内置格式自修复重试）：
     - 参数：同 `chat` + `{ schema?, schemaName?, strict?, retries?: 1 }`
     - 返回：`{ ok, data, raw, reasoning, model, usage, elapsedMs, error }`
-  - **`floatsuite.ai.agent(opts)`**（在 `onTask` 内运行自主多步 Tool-Calling Agent 循环，工具在插件自身沙箱内执行）：
+  - **`floatsuite.ai.agent(opts)`**（在 `onTask` 内运行自主多步 Tool-Calling Agent 循环，工具在插件自身沙箱内执行，支持**逐 token 实时流式输出 + 全生命周期步骤回调**）：
     - 参数：
       ```js
+      let lastPaint = 0;
       floatsuite.ai.agent({
         model, reasoning, temperature, maxTokens, timeoutMs,
         system: "你是 Web JS 逆向与后端 API 测绘专家...",
@@ -547,12 +549,37 @@ export function onSearch(query, ctx) {
             },
           },
         ],
+        // 实时逐 token 回调（配合 floatsuite.cache + ui.refresh 实现零磁盘 IO 打字机展示）
+        onDelta(ev) {
+          // ev = { step, maxSteps, type: "reasoning"|"content", delta, content, reasoning, model }
+          floatsuite.cache.set("live_stream", {
+            step: ev.step,
+            reasoning: ev.reasoning,
+            content: ev.content,
+          }, 300000);
+          const now = Date.now();
+          if (now - lastPaint >= 120) {
+            lastPaint = now;
+            floatsuite.ui.refresh();
+          }
+        },
+        // 全阶段步骤回调：phase = "llm" | "llm_done" | "tool" | "tool_result" | "done"
         onStep(info) {
-          // info = { step, maxSteps, phase: "llm"|"tool"|"done", toolName?, toolArgs?, contentPreview?, usage }
-          task.progress(info.step, info.maxSteps, info.toolName ? `调用 ${info.toolName}` : `第 ${info.step} 轮分析`);
+          if (info.phase === "tool") {
+            task.progress(info.step, info.maxSteps, `调用 ${info.toolName}`);
+          } else if (info.phase === "tool_result") {
+            task.log(`${info.toolName} (${info.elapsedMs}ms): ${info.toolOk ? "OK" : "ERR"}`);
+          }
+          floatsuite.ui.refresh();
         },
       })
       ```
+    - `onStep(info)` 各阶段字段：
+      - `"llm"`：`{ step, maxSteps, phase, usage }`
+      - `"llm_done"`：`{ step, maxSteps, phase, content, reasoning, toolCallCount, finishReason, model, usage }`
+      - `"tool"`：`{ step, maxSteps, phase, toolCallId, toolName, toolArgs, usage }`
+      - `"tool_result"`：`{ step, maxSteps, phase, toolCallId, toolName, toolArgs, toolOk, resultPreview, elapsedMs, usage }`
+      - `"done"`：`{ step, maxSteps, phase, content, contentPreview, reasoning, usage }`
     - 返回：`{ ok, content, data, reasoning, steps, toolHistory: [{ step, name, arguments, resultPreview, ok, elapsedMs }], messages, usage, model, stoppedReason: "completed"|"max_steps"|"token_budget"|"cancelled"|"error", error }`
   - **`floatsuite.ai.extractJson(text)`**：纯工具函数，从任意文本/代码块中提取并解析首个合法 JSON，返回 `{ ok, data, error }`。
 - **离线校验（`check_plugin`）**：在 `DryRun` 沙箱中 `floatsuite.ai.*` 不会发真实请求；配合 `check_plugin` 的 `test_ai: [{ model?, match?, content?, json?, reasoning?, toolCalls?, error? }]`（按 FIFO 顺序消费）与 `test_http`，可完整离线回归 `ai.json` 与多步 `ai.agent` 工具循环。

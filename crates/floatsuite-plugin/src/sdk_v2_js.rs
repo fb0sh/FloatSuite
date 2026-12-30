@@ -2086,8 +2086,13 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
     };
 
     fs.ai.chat = function (input, extra) {
-      const req = normalizeChatOptions(input, extra);
-      return fs.ai._chatRaw(req);
+      const merged =
+        typeof input === "string"
+          ? Object.assign({ prompt: input }, extra || {})
+          : Object.assign({}, input || {}, extra || {});
+      const onDelta = typeof merged.onDelta === "function" ? merged.onDelta : undefined;
+      const req = normalizeChatOptions(merged);
+      return fs.ai._chatRaw(req, onDelta);
     };
 
     fs.ai.json = function (input, extra) {
@@ -2124,8 +2129,9 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
       let lastRes = null;
       let lastParseErr = "AI 输出不包含合法 JSON";
 
+      const onDelta = typeof opts.onDelta === "function" ? opts.onDelta : undefined;
       for (let attempt = 0; attempt <= retries; attempt++) {
-        const res = fs.ai._chatRaw(Object.assign({}, baseReq, { messages }));
+        const res = fs.ai._chatRaw(Object.assign({}, baseReq, { messages }), onDelta);
         lastRes = res;
         addUsage(usage, res.usage);
         if (!res.ok) {
@@ -2192,6 +2198,7 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
       );
       const outputFormat = String(opts.outputFormat || "text").toLowerCase();
       const onStep = typeof opts.onStep === "function" ? opts.onStep : null;
+      const onDelta = typeof opts.onDelta === "function" ? opts.onDelta : null;
 
       const rawTools = Array.isArray(opts.tools) ? opts.tools : [];
       const toolMap = new Map();
@@ -2257,7 +2264,7 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
         };
       }
 
-      function callLlm(includeTools, extraRf) {
+      function callLlm(includeTools, extraRf, currentStep) {
         const req = {
           messages,
           throwOnError: false,
@@ -2278,7 +2285,19 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
           req.toolChoice = opts.toolChoice !== undefined ? opts.toolChoice : "auto";
         }
         if (extraRf !== undefined) req.responseFormat = extraRf;
-        return fs.ai._chatRaw(req);
+        const deltaWrapper = onDelta
+          ? function (ev) {
+              try {
+                onDelta(
+                  Object.assign({}, ev, {
+                    step: currentStep,
+                    maxSteps,
+                  })
+                );
+              } catch (_) {}
+            }
+          : undefined;
+        return fs.ai._chatRaw(req, deltaWrapper);
       }
 
       for (let step = 1; step <= maxSteps; step++) {
@@ -2292,7 +2311,7 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
         steps = step;
         emitStep({ step, maxSteps, phase: "llm", usage: Object.assign({}, usage) });
 
-        const res = callLlm(true, undefined);
+        const res = callLlm(true, undefined, step);
         addUsage(usage, res.usage);
         if (res.model) lastModel = res.model;
         if (res.reasoning) allReasoning.push(res.reasoning);
@@ -2303,6 +2322,17 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
         }
 
         const toolCalls = Array.isArray(res.toolCalls) ? res.toolCalls : [];
+        emitStep({
+          step,
+          maxSteps,
+          phase: "llm_done",
+          content: res.content || "",
+          reasoning: res.reasoning || "",
+          toolCallCount: toolCalls.length,
+          finishReason: res.finishReason || "",
+          model: lastModel,
+          usage: Object.assign({}, usage),
+        });
         if (toolCalls.length === 0) {
           finalContent = res.content || "";
           messages.push({ role: "assistant", content: finalContent });
@@ -2325,7 +2355,8 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
                         schema: opts.schema,
                       },
                     }
-                  : "json"
+                  : "json",
+                step
               );
               addUsage(usage, fixRes.usage);
               if (fixRes.ok) {
@@ -2343,7 +2374,9 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
             step,
             maxSteps,
             phase: "done",
+            content: finalContent,
             contentPreview: finalContent.slice(0, 200),
+            reasoning: allReasoning.join("\n\n"),
             usage: Object.assign({}, usage),
           });
           return buildResult(true, "completed", null, parsedData);
@@ -2374,6 +2407,7 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
             step,
             maxSteps,
             phase: "tool",
+            toolCallId: tc.id,
             toolName: tc.name,
             toolArgs: tc.parsedArgs || {},
             usage: Object.assign({}, usage),
@@ -2395,13 +2429,26 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
             }
           }
           const contentStr = truncateToolOutput(toolOut, maxToolResultChars);
+          const toolElapsed = Date.now() - toolStarted;
           toolHistory.push({
             step,
             name: tc.name,
             arguments: tc.parsedArgs || {},
             resultPreview: contentStr.slice(0, 400),
             ok: toolOk,
-            elapsedMs: Date.now() - toolStarted,
+            elapsedMs: toolElapsed,
+          });
+          emitStep({
+            step,
+            maxSteps,
+            phase: "tool_result",
+            toolCallId: tc.id,
+            toolName: tc.name,
+            toolArgs: tc.parsedArgs || {},
+            toolOk,
+            resultPreview: contentStr.slice(0, 400),
+            elapsedMs: toolElapsed,
+            usage: Object.assign({}, usage),
           });
           messages.push({
             role: "tool",
@@ -2421,7 +2468,7 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
               ? "已达到最大工具调用步数，请立即基于目前已收集的证据整理最终结果，仅输出合法 JSON。"
               : "已达到最大工具调用步数，请立即基于目前已收集的证据给出完整的最终总结。",
         });
-        const finalRes = callLlm(false, outputFormat === "json" ? "json" : undefined);
+        const finalRes = callLlm(false, outputFormat === "json" ? "json" : undefined, maxSteps);
         addUsage(usage, finalRes.usage);
         if (finalRes.ok) {
           finalContent = finalRes.content || "";
