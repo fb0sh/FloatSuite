@@ -5640,6 +5640,7 @@ fn build_tls_obj<'js>(
                     out.set("notAfter", "")?;
                     out.set("selfSigned", false)?;
                     out.set("chainLength", 1i32)?;
+                    out.set("derBase64", "")?;
                     out.set("durationMs", 0.0)?;
                     return Ok(out.into_value());
                 }

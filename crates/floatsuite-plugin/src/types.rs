@@ -948,14 +948,17 @@ pub enum PluginUiHttpMode {
 pub struct PluginUiMenuItem {
     #[serde(default)]
     pub id: String,
+    #[serde(default, deserialize_with = "deserialize_string_lenient")]
     pub label: String,
+    #[serde(default)]
+    pub icon: Option<String>,
     #[serde(default)]
     pub payload: serde_json::Value,
     #[serde(default)]
     pub danger: bool,
     #[serde(default)]
     pub disabled: bool,
-    #[serde(default, rename = "separatorBefore")]
+    #[serde(default, rename = "separatorBefore", alias = "separator")]
     pub separator_before: bool,
     #[serde(default)]
     pub children: Vec<PluginUiMenuItem>,
@@ -1140,7 +1143,9 @@ pub struct PluginUiStepItem {
 /// Option inside a declarative `toggleGroup` node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginUiToggleOption {
+    #[serde(default, deserialize_with = "deserialize_string_lenient")]
     pub value: String,
+    #[serde(default, deserialize_with = "deserialize_string_lenient")]
     pub label: String,
     #[serde(default)]
     pub icon: Option<String>,
@@ -1380,10 +1385,12 @@ fn flatten_cell_array(
     Ok(())
 }
 
-/// Option item shared by `select` and `segmented` plugin UI controls.
+/// Option item shared by `select`, `segmented`, `radioGroup`, and `combobox` plugin UI controls.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginUiOption {
+    #[serde(default, deserialize_with = "deserialize_string_lenient")]
     pub value: String,
+    #[serde(default, deserialize_with = "deserialize_string_lenient")]
     pub label: String,
 }
 
@@ -1403,6 +1410,75 @@ where
 {
     let val = serde_json::Value::deserialize(deserializer)?;
     Ok(json_value_to_lenient_string(val))
+}
+
+fn deserialize_opt_f64_lenient<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    match val {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Number(n) => Ok(n.as_f64().filter(|f| f.is_finite())),
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(trimmed.parse::<f64>().ok().filter(|f| f.is_finite()))
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+fn deserialize_vec_string_lenient<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    match val {
+        serde_json::Value::Null => Ok(Vec::new()),
+        serde_json::Value::Array(arr) => Ok(arr
+            .into_iter()
+            .filter(|v| !v.is_null())
+            .map(json_value_to_lenient_string)
+            .collect()),
+        other => {
+            let s = json_value_to_lenient_string(other);
+            if s.is_empty() {
+                Ok(Vec::new())
+            } else {
+                Ok(vec![s])
+            }
+        }
+    }
+}
+
+fn deserialize_opt_vec_string_lenient<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    match val {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Array(arr) => Ok(Some(
+            arr.into_iter()
+                .filter(|v| !v.is_null())
+                .map(json_value_to_lenient_string)
+                .collect(),
+        )),
+        other => {
+            let s = json_value_to_lenient_string(other);
+            if s.is_empty() {
+                Ok(Some(Vec::new()))
+            } else {
+                Ok(Some(vec![s]))
+            }
+        }
+    }
 }
 
 fn deserialize_opt_string_lenient<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
@@ -1943,8 +2019,12 @@ pub enum PluginUiNode {
         compact: bool,
         #[serde(default)]
         selectable: PluginUiTableSelectionMode,
-        #[serde(default, rename = "selectedIds")]
-        selected_ids: Vec<String>,
+        #[serde(
+            default,
+            rename = "selectedIds",
+            deserialize_with = "deserialize_opt_vec_string_lenient"
+        )]
+        selected_ids: Option<Vec<String>>,
         #[serde(default, rename = "doubleClickEvent")]
         double_click_event: Option<String>,
         #[serde(default, rename = "sortEvent")]
@@ -2879,8 +2959,12 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 compact: bool,
                 #[serde(default)]
                 selectable: PluginUiTableSelectionMode,
-                #[serde(default, rename = "selectedIds")]
-                selected_ids: Vec<String>,
+                #[serde(
+                    default,
+                    rename = "selectedIds",
+                    deserialize_with = "deserialize_opt_vec_string_lenient"
+                )]
+                selected_ids: Option<Vec<String>>,
                 #[serde(default, rename = "doubleClickEvent", alias = "onDoubleClick")]
                 double_click_event: Option<String>,
                 #[serde(default, rename = "sortEvent", alias = "onSort")]
@@ -2996,9 +3080,12 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 id: String,
                 #[serde(default)]
                 label: Option<String>,
-                value: f64,
-                min: f64,
-                max: f64,
+                #[serde(default, deserialize_with = "deserialize_opt_f64_lenient")]
+                value: Option<f64>,
+                #[serde(default, deserialize_with = "deserialize_opt_f64_lenient")]
+                min: Option<f64>,
+                #[serde(default, deserialize_with = "deserialize_opt_f64_lenient")]
+                max: Option<f64>,
                 #[serde(default)]
                 step: Option<f64>,
                 #[serde(default)]
@@ -3242,9 +3329,12 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 id: String,
                 #[serde(default)]
                 label: Option<String>,
-                value: f64,
-                min: f64,
-                max: f64,
+                #[serde(default, deserialize_with = "deserialize_opt_f64_lenient")]
+                value: Option<f64>,
+                #[serde(default, deserialize_with = "deserialize_opt_f64_lenient")]
+                min: Option<f64>,
+                #[serde(default, deserialize_with = "deserialize_opt_f64_lenient")]
+                max: Option<f64>,
                 #[serde(default)]
                 step: Option<f64>,
                 #[serde(default)]
@@ -3264,7 +3354,7 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 label: Option<String>,
                 #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
                 value: Option<String>,
-                #[serde(default)]
+                #[serde(default, deserialize_with = "deserialize_vec_string_lenient")]
                 values: Vec<String>,
                 #[serde(default)]
                 multiple: bool,
@@ -3286,7 +3376,7 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 label: Option<String>,
                 #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
                 value: Option<String>,
-                #[serde(default)]
+                #[serde(default, deserialize_with = "deserialize_vec_string_lenient")]
                 values: Vec<String>,
                 #[serde(default)]
                 multiple: bool,
@@ -3304,10 +3394,14 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 id: String,
                 #[serde(default)]
                 label: Option<String>,
-                low: f64,
-                high: f64,
-                min: f64,
-                max: f64,
+                #[serde(default, deserialize_with = "deserialize_opt_f64_lenient")]
+                low: Option<f64>,
+                #[serde(default, deserialize_with = "deserialize_opt_f64_lenient")]
+                high: Option<f64>,
+                #[serde(default, deserialize_with = "deserialize_opt_f64_lenient")]
+                min: Option<f64>,
+                #[serde(default, deserialize_with = "deserialize_opt_f64_lenient")]
+                max: Option<f64>,
                 #[serde(default)]
                 step: Option<f64>,
                 #[serde(default)]
@@ -3362,11 +3456,11 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 id: String,
                 #[serde(default)]
                 label: Option<String>,
-                #[serde(default)]
+                #[serde(default, deserialize_with = "deserialize_string_lenient")]
                 value: String,
                 #[serde(default)]
                 alpha: bool,
-                #[serde(default)]
+                #[serde(default, deserialize_with = "deserialize_vec_string_lenient")]
                 presets: Vec<String>,
                 #[serde(default, alias = "changeEvent", alias = "onChange")]
                 event: Option<String>,
@@ -3882,17 +3976,22 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 suffix,
                 event,
                 state_key,
-            } => Self::Slider {
-                id,
-                label,
-                value,
-                min,
-                max,
-                step,
-                suffix,
-                event,
-                state_key: state_key.filter(|s| !s.trim().is_empty()),
-            },
+            } => {
+                let min_v = min.unwrap_or(0.0);
+                let max_v = max.unwrap_or(100.0);
+                let val_v = value.unwrap_or(min_v);
+                Self::Slider {
+                    id,
+                    label,
+                    value: val_v,
+                    min: min_v,
+                    max: max_v,
+                    step,
+                    suffix,
+                    event,
+                    state_key: state_key.filter(|s| !s.trim().is_empty()),
+                }
+            }
             RawNode::RadioGroup {
                 id,
                 label,
@@ -4154,19 +4253,24 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 width,
                 event,
                 state_key,
-            } => Self::NumberInput {
-                id,
-                label,
-                value,
-                min,
-                max,
-                step,
-                decimals,
-                no_steppers,
-                width,
-                event,
-                state_key: state_key.filter(|s| !s.trim().is_empty()),
-            },
+            } => {
+                let min_v = min.unwrap_or(0.0);
+                let max_v = max.unwrap_or(100_000.0);
+                let val_v = value.unwrap_or(min_v);
+                Self::NumberInput {
+                    id,
+                    label,
+                    value: val_v,
+                    min: min_v,
+                    max: max_v,
+                    step,
+                    decimals,
+                    no_steppers,
+                    width,
+                    event,
+                    state_key: state_key.filter(|s| !s.trim().is_empty()),
+                }
+            }
             RawNode::Combobox {
                 id,
                 label,
@@ -4222,18 +4326,24 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 suffix,
                 event,
                 state_key,
-            } => Self::RangeSlider {
-                id,
-                label,
-                low,
-                high,
-                min,
-                max,
-                step,
-                suffix,
-                event,
-                state_key: state_key.filter(|s| !s.trim().is_empty()),
-            },
+            } => {
+                let min_v = min.unwrap_or(0.0);
+                let max_v = max.unwrap_or(100.0);
+                let low_v = low.unwrap_or(min_v);
+                let high_v = high.unwrap_or(max_v);
+                Self::RangeSlider {
+                    id,
+                    label,
+                    low: low_v,
+                    high: high_v,
+                    min: min_v,
+                    max: max_v,
+                    step,
+                    suffix,
+                    event,
+                    state_key: state_key.filter(|s| !s.trim().is_empty()),
+                }
+            }
             RawNode::DatePicker {
                 id,
                 label,

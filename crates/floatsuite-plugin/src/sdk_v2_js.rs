@@ -1178,10 +1178,15 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
     return Object.assign({ type: "input", id: String(id) }, opts || {});
   };
 
+  function normalizeOptionItem(opt) {
+    if (opt === null || opt === undefined) return { value: "", label: "" };
+    if (typeof opt === "object") return opt;
+    const s = String(opt);
+    return { value: s, label: s };
+  }
+
   ui.select = function select(id, options, opts) {
-    const normalized = (options || []).map((opt) =>
-      typeof opt === "string" ? { value: opt, label: opt } : opt
-    );
+    const normalized = (options || []).map(normalizeOptionItem);
     return Object.assign(
       { type: "select", id: String(id), options: normalized },
       opts || {}
@@ -1189,9 +1194,7 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
   };
 
   ui.segmented = function segmented(id, options, opts) {
-    const normalized = (options || []).map((opt) =>
-      typeof opt === "string" ? { value: opt, label: opt } : opt
-    );
+    const normalized = (options || []).map(normalizeOptionItem);
     return Object.assign(
       { type: "segmented", id: String(id), options: normalized },
       opts || {}
@@ -1207,14 +1210,17 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
   };
 
   ui.slider = function slider(id, opts) {
-    const o = Object.assign({ min: 0, max: 100, value: 0 }, opts || {});
-    return Object.assign({ type: "slider", id: String(id) }, o);
+    const raw = opts || {};
+    const min = Number.isFinite(Number(raw.min)) && raw.min !== null && raw.min !== "" ? Number(raw.min) : 0;
+    const max = Number.isFinite(Number(raw.max)) && raw.max !== null && raw.max !== "" ? Number(raw.max) : 100;
+    const value = raw.value !== undefined && raw.value !== null && Number.isFinite(Number(raw.value))
+      ? Number(raw.value)
+      : min;
+    return Object.assign({ type: "slider", id: String(id) }, raw, { min, max, value });
   };
 
   ui.radioGroup = function radioGroup(id, options, opts) {
-    const normalized = (options || []).map((opt) =>
-      typeof opt === "string" ? { value: opt, label: opt } : opt
-    );
+    const normalized = (options || []).map(normalizeOptionItem);
     return Object.assign(
       { type: "radioGroup", id: String(id), options: normalized },
       opts || {}
@@ -1329,7 +1335,14 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
   };
 
   ui.tabs = function tabs(id, items, opts) {
-    return Object.assign({ type: "tabs", id: String(id), items: items || [] }, opts || {});
+    const normalized = (items || [])
+      .filter((it) => it && typeof it === "object")
+      .map((it, idx) =>
+        Object.assign({ id: String(it.id ?? idx), label: String(it.label ?? it.title ?? "") }, it, {
+          children: compactNodes(it.children || []),
+        })
+      );
+    return Object.assign({ type: "tabs", id: String(id), items: normalized }, opts || {});
   };
 
   ui.scroll = function scroll(children, opts) {
@@ -1416,14 +1429,17 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
   };
 
   ui.numberInput = function numberInput(id, opts) {
-    const o = Object.assign({ min: 0, max: 100000, value: 0 }, opts || {});
-    return Object.assign({ type: "numberInput", id: String(id) }, o);
+    const raw = opts || {};
+    const min = Number.isFinite(Number(raw.min)) && raw.min !== null && raw.min !== "" ? Number(raw.min) : 0;
+    const max = Number.isFinite(Number(raw.max)) && raw.max !== null && raw.max !== "" ? Number(raw.max) : 100000;
+    const value = raw.value !== undefined && raw.value !== null && Number.isFinite(Number(raw.value))
+      ? Number(raw.value)
+      : min;
+    return Object.assign({ type: "numberInput", id: String(id) }, raw, { min, max, value });
   };
 
   ui.combobox = function combobox(id, options, opts) {
-    const normalized = (options || []).map((opt) =>
-      typeof opt === "string" ? { value: opt, label: opt } : opt
-    );
+    const normalized = (options || []).map(normalizeOptionItem);
     return Object.assign(
       { type: "combobox", id: String(id), options: normalized },
       opts || {}
@@ -1431,9 +1447,7 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
   };
 
   ui.toggleGroup = function toggleGroup(id, options, opts) {
-    const normalized = (options || []).map((opt) =>
-      typeof opt === "string" ? { value: opt, label: opt } : opt
-    );
+    const normalized = (options || []).map(normalizeOptionItem);
     return Object.assign(
       { type: "toggleGroup", id: String(id), options: normalized },
       opts || {}
@@ -1441,8 +1455,16 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
   };
 
   ui.rangeSlider = function rangeSlider(id, opts) {
-    const o = Object.assign({ min: 0, max: 100, low: 0, high: 100 }, opts || {});
-    return Object.assign({ type: "rangeSlider", id: String(id) }, o);
+    const raw = opts || {};
+    const min = Number.isFinite(Number(raw.min)) && raw.min !== null && raw.min !== "" ? Number(raw.min) : 0;
+    const max = Number.isFinite(Number(raw.max)) && raw.max !== null && raw.max !== "" ? Number(raw.max) : 100;
+    const low = raw.low !== undefined && raw.low !== null && Number.isFinite(Number(raw.low))
+      ? Number(raw.low)
+      : min;
+    const high = raw.high !== undefined && raw.high !== null && Number.isFinite(Number(raw.high))
+      ? Number(raw.high)
+      : max;
+    return Object.assign({ type: "rangeSlider", id: String(id) }, raw, { min, max, low, high });
   };
 
   ui.datePicker = function datePicker(id, opts) {

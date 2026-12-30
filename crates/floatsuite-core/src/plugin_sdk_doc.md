@@ -246,8 +246,8 @@ export function render(ctx) {
     ? db.query("SELECT host, status, title FROM hits ORDER BY updated_at DESC LIMIT 100")
     : [];
   return ui.page({
-    title: manifest.name,
-    subtitle: manifest.description,
+    title: ctx.plugin.name,
+    subtitle: ctx.plugin.description,
     layout: "full",
     body: [
       ui.row([
@@ -277,11 +277,12 @@ export function render(ctx) {
 }
 
 export function onEvent(eventId, payload, ctx) {
+  const db = hitsDb();
   if (eventId === "clear_all") {
-    hitsTable().clear();
+    db.exec("DELETE FROM hits");
     ctx.notify("已清空全部记录", "success");
   } else if (eventId === "del_row" && payload?.host) {
-    hitsTable().delete({ host: payload.host });
+    db.exec("DELETE FROM hits WHERE host = ?", [payload.host]);
   } else if (eventId === "open_rep" && payload?.host) {
     floatsuite.repeater.open({ url: `https://${payload.host}/robots.txt` });
   }
@@ -289,10 +290,14 @@ export function onEvent(eventId, payload, ctx) {
 
 // 接入 FloatSuite 统一全局搜索（250ms 纯只读预算，可查 state/records/db）
 export function onSearch(query, ctx) {
+  const db = hitsDb();
+  if (!db.tables().includes("hits")) return [];
   const q = query.toLowerCase();
-  return hitsTable()
-    .find({ orderBy: "updated_at DESC", limit: ctx.limit || 20 })
+  const limit = Math.max(1, Number(ctx.limit || 20));
+  return db
+    .query("SELECT host, status, title FROM hits ORDER BY updated_at DESC LIMIT ?", [limit * 3])
     .filter((r) => String(r.host).toLowerCase().includes(q) || String(r.title || "").toLowerCase().includes(q))
+    .slice(0, limit)
     .map((r) => ({
       title: `${r.host} [${r.status}]`,
       subtitle: "指纹探测结果",
@@ -363,7 +368,7 @@ export function onSearch(query, ctx) {
       （也可直接修改 `ctx.request` 后返回 `{ replaceRepeater: ctx.request }` / `{ replaceProxy: ctx.request }`。）
     - **`openRepeater`**（新建并打开 `.http` Repeater 标签页，缺省字段自动继承 `ctx.request`）：
       `{ scheme?, host?, port?, method?, path?, query?, headers?, body?, bodyBytes?, name? }`
-    - **`saveFile`**（写入工作区文件）：`{ path, content?, bytes?, overwrite?, open? }`
+    - **`saveFile`**（写入工作区文件）：`{ path, content?, bytes?, overwrite?, open? }`（同时兼容别名 `relativePath`；`openFile` 同样兼容 `path` / `relativePath`）
   - `render(ctx)` 表格行及 `card`/`box`/`code`/`httpView` 支持 `contextMenu`（多级子菜单）与 `context`（自动注入发送到 Repeater/AI/终端/History/cURL 及其他插件右键动作；其中 `httpView` 即使省略 `context` 也会自动从 `raw` / `method` / `path` / `status` / `headers` / `body` 合成报文上下文，右键即可发送到 Repeater 或交给其他插件处理）。
 - **`async` 钩子支持**：`onAction` / `onEvent` / `onTask`（及短耗时 `onRequest` / `onResponse`）均支持 `export async function ...` 与 `await fetch(...)`；QuickJS 会自动排空微任务队列并解包最终返回值。
 

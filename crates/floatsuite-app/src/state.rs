@@ -731,6 +731,16 @@ pub struct PluginOverlayTrack {
     pub close_event: Option<String>,
 }
 
+/// Frame-scoped popup guard stored on [`PluginPageState`] so child popups (`Combobox`,
+/// `DatePicker`, `ColorPicker`, `Popover`, `ContextMenu`, `Dialog`) and outer scoped drawers
+/// always share the exact same state regardless of `cpui` `ui.local` parent-scope hashing.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PluginPagePopupGuard {
+    pub overlay_open_this_frame: bool,
+    pub native_popup_armed: bool,
+    pub suppress_until_release: bool,
+}
+
 /// Cached asynchronous render snapshot & local interactive control values for one plugin page.
 #[derive(Debug, Clone, Default)]
 pub struct PluginPageState {
@@ -743,6 +753,9 @@ pub struct PluginPageState {
     pub table_sorts: HashMap<String, (String, bool)>,
     pub tree_expanded: HashMap<String, bool>,
     pub overlays: HashMap<String, PluginOverlayTrack>,
+    pub popup_guard: PluginPagePopupGuard,
+    pub tabs_bottom: Option<f32>,
+    pub last_page_rect: cpui::Rect,
     pub page: Option<PluginUiPage>,
     pub page_render_seq: u64,
     pub mount_id: u64,

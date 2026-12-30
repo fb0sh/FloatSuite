@@ -573,6 +573,16 @@ pub fn check_plugin_source(
                     report.warnings.push(
                         "render(ctx) 包含交互控件（button/switch/select/input 等），但未导出 export function onEvent(eventId, payload, ctx)".to_owned(),
                     );
+                } else if compiled.has_event_hook {
+                    for w in analyze_unwired_ui_events(
+                        &page,
+                        &compiled.source,
+                        compiled.bundle_dir.as_deref(),
+                    ) {
+                        if !report.warnings.contains(&w) {
+                            report.warnings.push(w);
+                        }
+                    }
                 }
                 for w in analyze_plugin_ui_layout(&page, &compiled.manifest.name) {
                     if !report.warnings.contains(&w) {
@@ -2279,7 +2289,12 @@ fn has_overlay_inside_tabs_or_scroll(page: &PluginUiPage) -> bool {
 fn has_interactive_controls(page: &PluginUiPage) -> bool {
     fn check(node: &PluginUiNode) -> bool {
         match node {
-            PluginUiNode::StateBound { node, .. } => check(node),
+            PluginUiNode::StateBound { node, .. } => match node.as_ref() {
+                PluginUiNode::Select { event, .. } | PluginUiNode::Segmented { event, .. } => {
+                    event.is_some()
+                }
+                other => check(other),
+            },
             PluginUiNode::Button { .. } => true,
             PluginUiNode::Link { event, .. } | PluginUiNode::Stat { event, .. } => {
                 event.is_some()
@@ -2290,6 +2305,7 @@ fn has_interactive_controls(page: &PluginUiPage) -> bool {
                 change_event,
                 ..
             } => state_key.is_none() || submit_event.is_some() || change_event.is_some(),
+            PluginUiNode::Select { .. } | PluginUiNode::Segmented { .. } => true,
             PluginUiNode::Switch {
                 state_key, event, ..
             }
@@ -2329,9 +2345,7 @@ fn has_interactive_controls(page: &PluginUiPage) -> bool {
             | PluginUiNode::Reorderable {
                 state_key, event, ..
             } => state_key.is_none() || event.is_some(),
-            PluginUiNode::Select { .. }
-            | PluginUiNode::Segmented { .. }
-            | PluginUiNode::Dropdown { .. } => true,
+            PluginUiNode::Dropdown { .. } => true,
             PluginUiNode::Breadcrumb { items, event, .. } => {
                 event.is_some() || items.iter().any(|i| i.event.is_some())
             }
@@ -2422,6 +2436,491 @@ fn has_interactive_controls(page: &PluginUiPage) -> bool {
         }
     }
     page.body.iter().any(check)
+}
+
+fn collect_menu_event_ids(items: &[crate::types::PluginUiMenuItem], out: &mut Vec<String>) {
+    for item in items {
+        if item.children.is_empty() {
+            let id = item.id.trim();
+            if !id.is_empty() && !out.iter().any(|e| e == id) {
+                out.push(id.to_owned());
+            }
+        } else {
+            collect_menu_event_ids(&item.children, out);
+        }
+    }
+}
+
+fn collect_bound_event_ids(page: &PluginUiPage) -> Vec<String> {
+    fn push_opt(opt: &Option<String>, out: &mut Vec<String>) {
+        if let Some(s) = opt.as_deref().map(str::trim)
+            && !s.is_empty()
+            && !out.iter().any(|e| e == s)
+        {
+            out.push(s.to_owned());
+        }
+    }
+    fn walk(node: &PluginUiNode, out: &mut Vec<String>) {
+        match node {
+            PluginUiNode::StateBound { node, .. } => walk(node, out),
+            PluginUiNode::Button { id, event, .. } => {
+                let eid = event.as_deref().unwrap_or(id.as_str()).trim();
+                if !eid.is_empty() && !out.iter().any(|e| e == eid) {
+                    out.push(eid.to_owned());
+                }
+            }
+            PluginUiNode::Link { event, .. } | PluginUiNode::Stat { event, .. } => {
+                push_opt(event, out);
+            }
+            PluginUiNode::Input {
+                submit_event,
+                change_event,
+                ..
+            } => {
+                push_opt(submit_event, out);
+                push_opt(change_event, out);
+            }
+            PluginUiNode::Switch { event, .. }
+            | PluginUiNode::Checkbox { event, .. }
+            | PluginUiNode::Slider { event, .. }
+            | PluginUiNode::RadioGroup { event, .. }
+            | PluginUiNode::Select { event, .. }
+            | PluginUiNode::Segmented { event, .. }
+            | PluginUiNode::NumberInput { event, .. }
+            | PluginUiNode::Combobox { event, .. }
+            | PluginUiNode::ToggleGroup { event, .. }
+            | PluginUiNode::RangeSlider { event, .. }
+            | PluginUiNode::DatePicker { event, .. }
+            | PluginUiNode::TimeInput { event, .. }
+            | PluginUiNode::ColorPicker { event, .. }
+            | PluginUiNode::Pagination { event, .. } => {
+                push_opt(event, out);
+            }
+            PluginUiNode::Dropdown { items, .. } => {
+                collect_menu_event_ids(items, out);
+            }
+            PluginUiNode::Breadcrumb { items, event, .. } => {
+                push_opt(event, out);
+                for it in items {
+                    push_opt(&it.event, out);
+                }
+            }
+            PluginUiNode::Tree { select_event, .. } => {
+                push_opt(select_event, out);
+            }
+            PluginUiNode::BarChart { items, .. } => {
+                for it in items {
+                    push_opt(&it.event, out);
+                }
+            }
+            PluginUiNode::Dialog {
+                close_event,
+                body,
+                footer,
+                ..
+            }
+            | PluginUiNode::Drawer {
+                close_event,
+                body,
+                footer,
+                ..
+            } => {
+                push_opt(close_event, out);
+                for c in body.iter().chain(footer.iter()) {
+                    walk(c, out);
+                }
+            }
+            PluginUiNode::Table {
+                rows,
+                select_event,
+                double_click_event,
+                sort_event,
+                ..
+            } => {
+                push_opt(select_event, out);
+                push_opt(double_click_event, out);
+                push_opt(sort_event, out);
+                for r in rows {
+                    for act in r.all_actions() {
+                        let aid = act.id.trim();
+                        if !aid.is_empty() && !out.iter().any(|e| e == aid) {
+                            out.push(aid.to_owned());
+                        }
+                    }
+                    collect_menu_event_ids(&r.context_menu, out);
+                    for cell in r.cells.values() {
+                        if let crate::types::PluginUiCellValue::Nodes(nodes) = cell {
+                            for c in nodes {
+                                walk(c, out);
+                            }
+                        }
+                    }
+                }
+            }
+            PluginUiNode::Kv { items } => {
+                for it in items {
+                    if let crate::types::PluginUiCellValue::Nodes(nodes) = &it.value {
+                        for c in nodes {
+                            walk(c, out);
+                        }
+                    }
+                }
+            }
+            PluginUiNode::Card {
+                children,
+                context_menu,
+                event,
+                ..
+            }
+            | PluginUiNode::Container {
+                children,
+                context_menu,
+                event,
+                ..
+            } => {
+                push_opt(event, out);
+                collect_menu_event_ids(context_menu, out);
+                for c in children {
+                    walk(c, out);
+                }
+            }
+            PluginUiNode::Code { context_menu, .. }
+            | PluginUiNode::HttpView { context_menu, .. } => {
+                collect_menu_event_ids(context_menu, out);
+            }
+            PluginUiNode::Column { children, .. }
+            | PluginUiNode::Row { children, .. }
+            | PluginUiNode::Flow { children, .. }
+            | PluginUiNode::Grid { children, .. }
+            | PluginUiNode::Scroll { children, .. }
+            | PluginUiNode::Collapse { children, .. }
+            | PluginUiNode::Popover { children, .. } => {
+                for c in children {
+                    walk(c, out);
+                }
+            }
+            PluginUiNode::Split { first, second, .. } => {
+                for c in first.iter().chain(second.iter()) {
+                    walk(c, out);
+                }
+            }
+            PluginUiNode::HoverCard {
+                trigger, children, ..
+            } => {
+                for c in trigger.iter().chain(children.iter()) {
+                    walk(c, out);
+                }
+            }
+            PluginUiNode::Tabs { items, event, .. } => {
+                push_opt(event, out);
+                for tab in items {
+                    for c in &tab.children {
+                        walk(c, out);
+                    }
+                }
+            }
+            PluginUiNode::Accordion { items, event, .. } => {
+                push_opt(event, out);
+                for it in items {
+                    for c in &it.children {
+                        walk(c, out);
+                    }
+                }
+            }
+            PluginUiNode::Reorderable { items, event, .. } => {
+                push_opt(event, out);
+                for it in items {
+                    for c in &it.children {
+                        walk(c, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for node in &page.body {
+        walk(node, &mut out);
+    }
+    out
+}
+
+fn strip_js_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    let mut in_quote: Option<u8> = None;
+    let mut in_line = false;
+    let mut in_block = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_line {
+            if b == b'\n' {
+                in_line = false;
+                out.push('\n');
+            }
+            i += 1;
+            continue;
+        }
+        if in_block {
+            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                in_block = false;
+                i += 2;
+            } else {
+                if b == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                let ch_end = (i + 2).min(bytes.len());
+                if let Ok(s) = std::str::from_utf8(&bytes[i..ch_end]) {
+                    out.push_str(s);
+                }
+                i = ch_end;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            let ch = src[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'/' {
+                in_line = true;
+                i += 2;
+                continue;
+            }
+            if bytes[i + 1] == b'*' {
+                in_block = true;
+                i += 2;
+                continue;
+            }
+        }
+        if b == b'"' || b == b'\'' || b == b'`' {
+            in_quote = Some(b);
+        }
+        let ch = src[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn collect_plugin_js_corpus(entry_source: &str, bundle_dir: Option<&std::path::Path>) -> String {
+    let mut combined = String::with_capacity(entry_source.len() + 4096);
+    combined.push_str(&strip_js_comments(entry_source));
+    let Some(dir) = bundle_dir else {
+        return combined;
+    };
+    let mut stack = vec![dir.to_path_buf()];
+    let mut files_read = 0usize;
+    let mut bytes_read = 0usize;
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            if files_read >= 32 || bytes_read >= 512 * 1024 {
+                break;
+            }
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if p.is_dir() {
+                if !matches!(name.as_str(), "node_modules" | "data" | ".git") {
+                    stack.push(p);
+                }
+            } else if matches!(
+                p.extension().and_then(|e| e.to_str()),
+                Some("js" | "mjs" | "cjs")
+            ) && let Ok(text) = std::fs::read_to_string(&p)
+            {
+                if text == entry_source {
+                    continue;
+                }
+                bytes_read += text.len();
+                files_read += 1;
+                combined.push('\n');
+                combined.push_str(&strip_js_comments(&text));
+            }
+        }
+    }
+    combined
+}
+
+fn is_js_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn count_whole_word(haystack: &str, word: &str) -> usize {
+    if word.is_empty() {
+        return 0;
+    }
+    let hb = haystack.as_bytes();
+    let mut count = 0usize;
+    let mut pos = 0usize;
+    while let Some(rel) = haystack[pos..].find(word) {
+        let start = pos + rel;
+        let end = start + word.len();
+        let left_ok = start == 0 || !is_js_ident_byte(hb[start - 1]);
+        let right_ok = end == hb.len() || !is_js_ident_byte(hb[end]);
+        if left_ok && right_ok {
+            count += 1;
+        }
+        pos = end;
+    }
+    count
+}
+
+fn is_event_id_wired_in_js(corpus: &str, event_id: &str) -> bool {
+    let double_q = format!("\"{event_id}\"");
+    let single_q = format!("'{event_id}'");
+    let backtick_q = format!("`{event_id}`");
+    let mut direct_hits = corpus.matches(&double_q).count()
+        + corpus.matches(&single_q).count()
+        + corpus.matches(&backtick_q).count();
+
+    // Dispatch-table property key or shorthand method: `evt_name:` or `evt_name(`
+    if event_id.bytes().all(is_js_ident_byte) {
+        let key_colon = format!("{event_id}:");
+        let hb = corpus.as_bytes();
+        let mut pos = 0usize;
+        while let Some(rel) = corpus[pos..].find(&key_colon) {
+            let start = pos + rel;
+            let left_ok = start == 0 || !is_js_ident_byte(hb[start - 1]);
+            if left_ok {
+                direct_hits += 1;
+            }
+            pos = start + key_colon.len();
+        }
+    }
+    if direct_hits >= 2 {
+        return true;
+    }
+
+    // Constant alias pattern:
+    // - `const EVT_SAVE = "save_cfg"` (literal appears once, const ident used >= 3x total)
+    // - `const EVENTS = { SAVE: "save_cfg" }` (accessed via `.SAVE` elsewhere, never DSL prop keys like `event:`)
+    if direct_hits == 1 {
+        let needle = if corpus.contains(&double_q) {
+            &double_q
+        } else if corpus.contains(&single_q) {
+            &single_q
+        } else {
+            &backtick_q
+        };
+        if let Some(pos) = corpus.find(needle) {
+            let line_start = corpus[..pos].rfind('\n').map_or(0, |i| i + 1);
+            let before = corpus[line_start..pos].trim_end();
+            if let Some(lhs) = before.strip_suffix('=') {
+                let ident: String = lhs
+                    .trim_end()
+                    .chars()
+                    .rev()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                if !ident.is_empty() && count_whole_word(corpus, &ident) >= 3 {
+                    return true;
+                }
+            } else if let Some(lhs) = before.strip_suffix(':') {
+                let ident: String = lhs
+                    .trim_end()
+                    .chars()
+                    .rev()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                let is_dsl_prop = matches!(
+                    ident.as_str(),
+                    "id" | "event"
+                        | "closeEvent"
+                        | "selectEvent"
+                        | "changeEvent"
+                        | "submitEvent"
+                        | "sortEvent"
+                        | "doubleClickEvent"
+                        | "action"
+                );
+                if !ident.is_empty()
+                    && !is_dsl_prop
+                    && corpus.contains(&format!(".{ident}"))
+                    && count_whole_word(corpus, &ident) >= 3
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Dynamic prefix dispatch (e.g. `del:42` matched by `eventId.startsWith("del:")` or `` `del:${id}` ``)
+    for (idx, ch) in event_id.char_indices() {
+        if matches!(ch, ':' | '-' | '_' | '.' | '/') && idx >= 1 {
+            let prefix = &event_id[..idx + ch.len_utf8()];
+            let p_dq = format!("\"{prefix}\"");
+            let p_sq = format!("'{prefix}'");
+            let p_bt = format!("`{prefix}");
+            let p_re = format!("/^{prefix}");
+            let hits = corpus.matches(&p_dq).count()
+                + corpus.matches(&p_sq).count()
+                + corpus.matches(&p_bt).count()
+                + corpus.matches(&p_re).count();
+            if hits >= 2 {
+                return true;
+            }
+            if hits == 1
+                && (corpus.contains(&format!("startsWith({p_dq})"))
+                    || corpus.contains(&format!("startsWith({p_sq})"))
+                    || corpus.contains(&p_re))
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Scans bound event IDs in `page` against the plugin's JS sources and warns when an event ID
+/// appears to have no handler reference (catching typos and forgotten `onEvent` branches).
+fn analyze_unwired_ui_events(
+    page: &PluginUiPage,
+    entry_source: &str,
+    bundle_dir: Option<&std::path::Path>,
+) -> Vec<String> {
+    let event_ids = collect_bound_event_ids(page);
+    if event_ids.is_empty() {
+        return Vec::new();
+    }
+    let corpus = collect_plugin_js_corpus(entry_source, bundle_dir);
+    let unwired: Vec<String> = event_ids
+        .into_iter()
+        .filter(|eid| !is_event_id_wired_in_js(&corpus, eid))
+        .collect();
+    if unwired.is_empty() {
+        return Vec::new();
+    }
+    let preview: Vec<&str> = unwired.iter().take(8).map(String::as_str).collect();
+    let suffix = if unwired.len() > 8 {
+        format!(" 等共 {} 个", unwired.len())
+    } else {
+        String::new()
+    };
+    vec![format!(
+        "疑似未接线事件: [{}]{} 仅在 UI 声明中出现，未在 onEvent/处理表中找到匹配分支或前缀分发，请确认是否漏接线或拼写错误",
+        preview.join(", "),
+        suffix
+    )]
 }
 
 fn snapshot_logs(logs: &Arc<Mutex<Vec<PluginLogEntry>>>) -> Vec<PluginLogEntry> {
@@ -3660,5 +4159,152 @@ export function onTask(name, payload, task) {
             .as_ref()
             .expect("post_hook_render_check");
         assert_eq!(post.table_row_counts, vec![1]);
+    }
+
+    #[test]
+    fn check_plugin_warns_on_unwired_ui_events_and_allows_constants_and_prefixes() {
+        let src = r#"
+const ui = floatsuite.ui;
+export const manifest = { id: "unwired-evt-test", name: "Unwired Event Test" };
+const EVT_REFRESH = "do_refresh";
+export function render() {
+  return ui.page({
+    title: "Test",
+    body: [
+      ui.button("btn_ok", "Wired", { event: EVT_REFRESH }),
+      ui.button("btn_pfx", "Delete", { event: "del:row_42" }),
+      ui.button("btn_typo", "Broken", { event: "totally_unwired_evt" }),
+      ui.select("sel_bound", ["a", "b"], { stateKey: "sel_key" }),
+    ]
+  });
+}
+export function onEvent(id) {
+  if (id === EVT_REFRESH) return { refresh: true };
+  if (id.startsWith("del:")) return { refresh: true };
+  return {};
+}
+"#;
+        let rep = check_plugin_source(
+            PathBuf::from("unwired-evt-test.plugin/index.js"),
+            src.to_owned(),
+            PluginCheckOptions::default(),
+        );
+        assert!(rep.ok, "unwired events should be warnings, not errors: {rep:?}");
+        assert!(
+            rep.warnings.iter().any(|w| w.contains("totally_unwired_evt")),
+            "expected warning for unwired event 'totally_unwired_evt', got: {:?}",
+            rep.warnings
+        );
+        assert!(
+            !rep.warnings.iter().any(|w| w.contains("do_refresh")),
+            "constant-wired event must not warn: {:?}",
+            rep.warnings
+        );
+        assert!(
+            !rep.warnings.iter().any(|w| w.contains("del:row_42")),
+            "prefix-wired event must not warn: {:?}",
+            rep.warnings
+        );
+    }
+
+    #[test]
+    fn check_plugin_statekey_select_and_segmented_do_not_false_warn_missing_on_event() {
+        let src = r#"
+const ui = floatsuite.ui;
+export const manifest = { id: "statekey-sel-test", name: "StateKey Sel Test" };
+export function render() {
+  return ui.page({
+    title: "StateKey Only",
+    body: [
+      ui.select("page_size", [10, 25, 50], { stateKey: "pageSize" }),
+      ui.segmented("mode_seg", ["fast", "deep"], { stateKey: "scanMode" }),
+    ]
+  });
+}
+"#;
+        let rep = check_plugin_source(
+            PathBuf::from("statekey-sel-test.plugin/index.js"),
+            src.to_owned(),
+            PluginCheckOptions::default(),
+        );
+        assert!(rep.ok, "must render cleanly with numeric options: {rep:?}");
+        assert!(
+            !rep.warnings.iter().any(|w| w.contains("onEvent")),
+            "stateKey-only Select/Segmented must not warn about missing onEvent: {:?}",
+            rep.warnings
+        );
+    }
+
+    #[test]
+    fn check_plugin_sdk_contract_parity_fixes() {
+        let src = r#"
+const ui = floatsuite.ui;
+export const manifest = { id: "parity-fixes", name: "Parity Fixes" };
+export function render() {
+  // P0 #2: undefined/null min/max/value on slider, numberInput, rangeSlider
+  // P0 #3: falsy tab entries & children in ui.tabs
+  // P0 #4: history.query statusClass "2xx"
+  // P0 #5: terminal.run({ run: false })
+  // P0 #6: reorderable stateKey hydration
+  // P0 #7: menu item icon & separator alias
+  // P2 #20: tls.certInfo derBase64 field
+  const hist = floatsuite.history.query({ statusClass: "2xx", limit: 5 });
+  return ui.page({
+    title: "Parity",
+    body: [
+      ui.text("hist=" + hist.length),
+      ui.slider("sl", { min: undefined, max: undefined, value: undefined }),
+      ui.numberInput("ni", { min: undefined, max: undefined, value: null }),
+      ui.rangeSlider("rs", { min: undefined, max: undefined, low: undefined, high: null }),
+      ui.tabs("t1", [
+        null,
+        { id: "a", label: "Tab A", children: [false, ui.text("Inside A"), null] },
+      ]),
+      ui.dropdown("dd", "菜单", [
+        { id: "ev_save", label: "保存", icon: "save", separator: true }
+      ]),
+      ui.reorderable("ord", [
+        { id: "first", label: "One" },
+        { id: "second", label: "Two" }
+      ], { stateKey: "ord_key" }),
+      ui.table(
+        [{ key: "k", title: "K" }],
+        [{ id: "r1", cells: { k: "v1" } }],
+        { id: "tbl", selectable: "multi", selectedIds: [] }
+      ),
+    ]
+  });
+}
+export function onEvent(id) {
+  if (id === "ev_save") {
+    const term = floatsuite.terminal.run("echo hi", { run: false });
+    const cert = floatsuite.tls.certInfo("example.com", 443);
+    if (!term || typeof cert.derBase64 !== "string") {
+      throw new Error("missing derBase64 or term stub");
+    }
+    return {
+      saveFile: { path: "reports/out.txt", content: "hello" },
+      openFile: { path: "reports/out.txt" },
+    };
+  }
+  return {};
+}
+"#;
+        let rep = check_plugin_source(
+            PathBuf::from("parity-fixes.plugin/index.js"),
+            src.to_owned(),
+            PluginCheckOptions {
+                test_event: Some(PluginCheckEvent {
+                    event_id: "ev_save".to_owned(),
+                    payload: serde_json::json!({}),
+                    values: HashMap::new(),
+                }),
+                ..Default::default()
+            },
+        );
+        assert!(rep.ok, "parity fixes plugin must pass check_plugin: {rep:?}");
+        let ev_chk = rep.event_check.as_ref().expect("event_check");
+        assert!(ev_chk.ok, "ev_save must succeed: {ev_chk:?}");
+        assert!(ev_chk.has_save_file, "saveFile with `path` alias must be recognized");
     }
 }

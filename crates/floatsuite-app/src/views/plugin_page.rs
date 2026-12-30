@@ -322,32 +322,13 @@ struct CachedCrossPluginActions {
     actions: Arc<Vec<ResolvedPluginMenuAction>>,
 }
 
-#[derive(Debug, Default, Clone, Copy)]
-struct PagePopupGuard {
-    overlay_open_this_frame: bool,
-    native_popup_armed: bool,
-    suppress_until_release: bool,
+fn mark_page_overlay_open(page_state: &mut PluginPageState) {
+    page_state.popup_guard.overlay_open_this_frame = true;
 }
 
-fn mark_page_overlay_open(ui: &mut Ui<'_>, plugin_id: &str) {
-    ui.local_mut(
-        ("ppage_popup_guard", plugin_id),
-        PagePopupGuard::default,
-        |g| {
-            g.overlay_open_this_frame = true;
-        },
-    );
-}
-
-fn arm_native_popup_guard(ui: &mut Ui<'_>, plugin_id: &str) {
-    ui.local_mut(
-        ("ppage_popup_guard", plugin_id),
-        PagePopupGuard::default,
-        |g| {
-            g.overlay_open_this_frame = true;
-            g.native_popup_armed = true;
-        },
-    );
+fn arm_native_popup_guard(page_state: &mut PluginPageState) {
+    page_state.popup_guard.overlay_open_this_frame = true;
+    page_state.popup_guard.native_popup_armed = true;
 }
 
 enum PluginPageAction {
@@ -520,7 +501,6 @@ pub fn show_plugin_bundle_tab(
             .px(12)
             .gap(8)
             .items_center()
-            .overflow_hidden()
             .bg(t.background)
             .children(|ui| {
                 let icon_color = match plugin_info.as_ref() {
@@ -538,7 +518,6 @@ pub fn show_plugin_bundle_tab(
                     .min_w(0)
                     .gap(6)
                     .items_center()
-                    .overflow_hidden()
                     .children(|ui| {
                         ui.icon(IconName::Plug).size(14).text_color(icon_color);
                         ui.text(format_args!("{header_name}"))
@@ -1270,23 +1249,14 @@ fn show_declarative_page(
     ui: &mut Ui<'_>,
     out_action: &mut Option<PluginPageAction>,
 ) {
-    ui.local_mut(
-        ("ppage_tabs_bottom", rctx.plugin_id),
-        || Option::<f32>::None,
-        |slot| *slot = None,
-    );
+    page_state.tabs_bottom = None;
     let pointer_pressed_now = ui.input().pressed;
-    ui.local_mut(
-        ("ppage_popup_guard", rctx.plugin_id),
-        PagePopupGuard::default,
-        |g| {
-            g.overlay_open_this_frame = false;
-            if !pointer_pressed_now {
-                g.suppress_until_release = false;
-            }
-        },
-    );
-    let mut top_scoped_drawers: Vec<(u64, &PluginUiNode)> = Vec::new();
+    page_state.popup_guard.overlay_open_this_frame = false;
+    if !pointer_pressed_now {
+        page_state.popup_guard.suppress_until_release = false;
+    }
+    let mut top_drawers: Vec<(u64, &PluginUiNode)> = Vec::new();
+    let mut top_dialogs: Vec<(u64, &PluginUiNode)> = Vec::new();
     let (_, page_resp) = ui
         .column()
         .fill()
@@ -1315,8 +1285,12 @@ fn show_declarative_page(
                                     for (idx, node) in page.body.iter().enumerate() {
                                         let root_hash =
                                             mix_node_hash(NODE_HASH_ROOT_SEED, TAG_ROOT, idx);
-                                        if is_scoped_drawer(node) {
-                                            top_scoped_drawers.push((root_hash, node));
+                                        if matches!(node, PluginUiNode::Drawer { .. }) {
+                                            top_drawers.push((root_hash, node));
+                                            continue;
+                                        }
+                                        if matches!(node, PluginUiNode::Dialog { .. }) {
+                                            top_dialogs.push((root_hash, node));
                                             continue;
                                         }
                                         ui.key(("pnode", rctx.plugin_id, idx), |ui| {
@@ -1352,8 +1326,12 @@ fn show_declarative_page(
                         } else {
                             for (idx, node) in page.body.iter().enumerate() {
                                 let root_hash = mix_node_hash(NODE_HASH_ROOT_SEED, TAG_ROOT, idx);
-                                if is_scoped_drawer(node) {
-                                    top_scoped_drawers.push((root_hash, node));
+                                if matches!(node, PluginUiNode::Drawer { .. }) {
+                                    top_drawers.push((root_hash, node));
+                                    continue;
+                                }
+                                if matches!(node, PluginUiNode::Dialog { .. }) {
+                                    top_dialogs.push((root_hash, node));
                                     continue;
                                 }
                                 ui.key(("pnode_full", rctx.plugin_id, idx), |ui| {
@@ -1375,22 +1353,55 @@ fn show_declarative_page(
 
     let page_rect = page_resp.rect();
     if page_rect.w > 1.0 && page_rect.h > 1.0 {
-        ui.local_mut(("ppage_rect", rctx.plugin_id), cpui::Rect::default, |r| {
-            *r = page_rect;
+        page_state.last_page_rect = page_rect;
+    }
+
+    // If any top-level modal dialog is currently active, let the dialog own `Escape` so
+    // an underlying drawer never steals the keypress.
+    let cur_seq = page_state.page_render_seq;
+    let has_open_top_dialog = top_dialogs.iter().any(|(_, node)| {
+        if let PluginUiNode::Dialog { id, open: true, .. } = node {
+            let track_key = format!("dialog:{id}");
+            page_state
+                .overlays
+                .get(&track_key)
+                .map(|tr| tr.host_open || tr.dismissed_at_seq != Some(cur_seq))
+                .unwrap_or(true)
+        } else {
+            false
+        }
+    });
+
+    for (root_hash, drawer_node) in top_drawers {
+        ui.key(("pscoped_drw", rctx.plugin_id, root_hash), |ui| {
+            let scoped = is_scoped_drawer(drawer_node);
+            let target_rect = if scoped {
+                page_rect
+            } else {
+                let (win_w, win_h) = ui.window_size();
+                let eff_w = if win_w > 100.0 { win_w } else { page_rect.w.max(1280.0) };
+                let eff_h = if win_h > 100.0 { win_h } else { page_rect.h.max(800.0) };
+                cpui::Rect::new(0.0, 0.0, eff_w, eff_h)
+            };
+            render_scoped_drawer(
+                rctx,
+                root_hash,
+                drawer_node,
+                if scoped { Some(&page_resp) } else { None },
+                target_rect,
+                has_open_top_dialog,
+                page_state,
+                ui,
+                out_action,
+            );
         });
     }
 
-    for (root_hash, drawer_node) in top_scoped_drawers {
-        render_scoped_drawer(
-            rctx,
-            root_hash,
-            drawer_node,
-            Some(&page_resp),
-            page_rect,
-            page_state,
-            ui,
-            out_action,
-        );
+    // Render top-level modal dialogs AFTER drawers so modal dialogs always paint above drawers.
+    for (root_hash, dialog_node) in top_dialogs {
+        ui.key(("ptop_dlg", rctx.plugin_id, root_hash), |ui| {
+            render_node(rctx, root_hash, true, dialog_node, page_state, ui, out_action);
+        });
     }
 }
 
@@ -1401,6 +1412,7 @@ fn render_scoped_drawer(
     node: &PluginUiNode,
     page_anchor: Option<&cpui::Response>,
     page_rect: cpui::Rect,
+    suppress_escape: bool,
     page_state: &mut PluginPageState,
     ui: &mut Ui<'_>,
     out_action: &mut Option<PluginPageAction>,
@@ -1462,7 +1474,7 @@ fn render_scoped_drawer(
         return;
     }
 
-    let tabs_bottom = ui.local(("ppage_tabs_bottom", plugin_id), || Option::<f32>::None);
+    let tabs_bottom = page_state.tabs_bottom;
     let is_floating = *attach == floatsuite_plugin::PluginUiDrawerAttach::Floating;
     let default_edge_gap = if is_floating { 12.0 } else { 0.0 };
 
@@ -1589,6 +1601,8 @@ fn render_scoped_drawer(
     } else {
         ui.overlay(panel_place)
     };
+    let outer_overlay_before = page_state.popup_guard.overlay_open_this_frame;
+    page_state.popup_guard.overlay_open_this_frame = false;
     let (_, panel_resp) = panel_box
         .w(dw)
         .h(dh)
@@ -1607,6 +1621,7 @@ fn render_scoped_drawer(
         .children_with_response(|ui| {
             ui.row()
                 .w_fill()
+                .min_w(0)
                 .items_center()
                 .justify_between()
                 .gap(8)
@@ -1652,20 +1667,28 @@ fn render_scoped_drawer(
                         for (i, child) in body.iter().enumerate() {
                             let sub = mix_node_hash(path_hash, TAG_DRAWER_BODY, i);
                             ui.key(("pndrw_b", id.as_str(), sub), |ui| {
-                                render_node(rctx, sub, false, child, page_state, ui, out_action);
+                                render_node(rctx, sub, true, child, page_state, ui, out_action);
                             });
                         }
                     });
                 });
             if !footer.is_empty() {
                 ui.separator();
+                let footer_nodes: &[PluginUiNode] = match footer.as_slice() {
+                    [PluginUiNode::Row { children, .. }] => children.as_slice(),
+                    other => other,
+                };
+                let has_spacer = footer_nodes
+                    .iter()
+                    .any(|n| matches!(n, PluginUiNode::Spacer));
                 ui.row()
                     .w_fill()
-                    .justify_end()
+                    .min_w(0)
+                    .when(!has_spacer, |r| r.justify_end())
                     .gap(8)
                     .items_center()
                     .children(|ui| {
-                        for (i, child) in footer.iter().enumerate() {
+                        for (i, child) in footer_nodes.iter().enumerate() {
                             let sub = mix_node_hash(path_hash, TAG_DRAWER_FOOTER, i);
                             ui.key(("pndrw_f", id.as_str(), sub), |ui| {
                                 render_node(rctx, sub, true, child, page_state, ui, out_action);
@@ -1675,12 +1698,21 @@ fn render_scoped_drawer(
             }
         });
 
+    let child_popup_active = page_state.popup_guard.overlay_open_this_frame
+        || page_state.popup_guard.native_popup_armed;
+    page_state.popup_guard.overlay_open_this_frame =
+        outer_overlay_before || page_state.popup_guard.overlay_open_this_frame;
+
     let mut close_reason: Option<&'static str> = None;
     if close_clicked {
         close_reason = Some("dismiss");
     } else if scrim_clicked {
         close_reason = Some("outside");
-    } else if !just_opened && ui.take_key(cpui::Key::Escape) {
+    } else if !just_opened
+        && !suppress_escape
+        && !child_popup_active
+        && ui.take_key(cpui::Key::Escape)
+    {
         close_reason = Some("escape");
     } else if !*mask && *close_on_outside_click && !just_opened && ui.input().pressed {
         let rect = panel_resp.rect();
@@ -1689,48 +1721,29 @@ fn render_scoped_drawer(
             && let Some((mx, my)) = ui.input().pointer
         {
             if !rect.contains(mx, my) {
+                let g = &mut page_state.popup_guard;
                 let blocked = out_action.is_some()
-                    || ui.local_mut(
-                        ("ppage_popup_guard", plugin_id),
-                        PagePopupGuard::default,
-                        |g| {
-                            if g.overlay_open_this_frame
-                                || g.native_popup_armed
-                                || g.suppress_until_release
-                            {
-                                g.native_popup_armed = false;
-                                g.suppress_until_release = true;
-                                true
-                            } else {
-                                false
-                            }
-                        },
-                    );
+                    || if g.overlay_open_this_frame
+                        || g.native_popup_armed
+                        || g.suppress_until_release
+                    {
+                        g.native_popup_armed = false;
+                        g.suppress_until_release = true;
+                        true
+                    } else {
+                        false
+                    };
                 if !blocked {
                     close_reason = Some("outside");
                 }
-            } else {
-                ui.local_mut(
-                    ("ppage_popup_guard", plugin_id),
-                    PagePopupGuard::default,
-                    |g| {
-                        if !g.overlay_open_this_frame {
-                            g.native_popup_armed = false;
-                        }
-                    },
-                );
+            } else if !page_state.popup_guard.overlay_open_this_frame {
+                page_state.popup_guard.native_popup_armed = false;
             }
         }
     }
 
     if let Some(reason) = close_reason {
-        ui.local_mut(
-            ("ppage_popup_guard", plugin_id),
-            PagePopupGuard::default,
-            |g| {
-                g.native_popup_armed = false;
-            },
-        );
+        page_state.popup_guard.native_popup_armed = false;
         if let Some(track) = page_state.overlays.get_mut(&track_key) {
             track.host_open = false;
             track.dismissed_at_seq = Some(cur_seq);
@@ -1796,13 +1809,18 @@ fn render_custom_menu_items(
             ui.menu_separator();
         }
         if !item.children.is_empty() && depth < MAX_PLUGIN_UI_MENU_DEPTH {
-            ui.submenu(item.label.as_str())
-                .disabled(item.disabled)
-                .children(|ui| {
-                    render_custom_menu_items(plugin_id, &item.children, depth + 1, ui, out_action);
-                });
+            let mut sm = ui.submenu(item.label.as_str()).disabled(item.disabled);
+            if let Some(ic) = item.icon.as_deref().and_then(resolve_plugin_icon) {
+                sm = sm.icon(ic);
+            }
+            sm.children(|ui| {
+                render_custom_menu_items(plugin_id, &item.children, depth + 1, ui, out_action);
+            });
         } else {
             let mut mi = ui.menu_item(item.label.as_str());
+            if let Some(ic) = item.icon.as_deref().and_then(resolve_plugin_icon) {
+                mi = mi.icon(ic);
+            }
             if item.danger {
                 mi = mi.danger();
             }
@@ -1832,6 +1850,7 @@ fn render_plugin_page_context_menu(
     resp: &cpui::Response,
     custom_items: &[PluginUiMenuItem],
     context: Option<&PluginUiItemContext>,
+    page_state: &mut PluginPageState,
     ui: &mut Ui<'_>,
     out_action: &mut Option<PluginPageAction>,
 ) {
@@ -1839,7 +1858,14 @@ fn render_plugin_page_context_menu(
         return;
     }
     ui.context_menu(resp).children(|ui| {
-        render_plugin_page_context_menu_contents(rctx, custom_items, context, ui, out_action);
+        render_plugin_page_context_menu_contents(
+            rctx,
+            custom_items,
+            context,
+            page_state,
+            ui,
+            out_action,
+        );
     });
 }
 
@@ -1847,10 +1873,11 @@ fn render_plugin_page_context_menu_contents(
     rctx: PageRenderCtx<'_>,
     custom_items: &[PluginUiMenuItem],
     context: Option<&PluginUiItemContext>,
+    page_state: &mut PluginPageState,
     ui: &mut Ui<'_>,
     out_action: &mut Option<PluginPageAction>,
 ) {
-    mark_page_overlay_open(ui, rctx.plugin_id);
+    mark_page_overlay_open(page_state);
     let has_ctx = context.is_some_and(|c| !c.is_empty());
     if !custom_items.is_empty() {
         render_custom_menu_items(rctx.plugin_id, custom_items, 1, ui, out_action);
@@ -2083,12 +2110,14 @@ fn render_node_with_state_key(
             children,
         } => {
             if *wrap {
-                ui.flow()
-                    .w_fill()
-                    .min_w(0)
-                    .gap(gap.unwrap_or(8.0))
-                    .items_center()
-                    .children(|ui| {
+                let mut fl = ui.flow().w_fill().min_w(0).gap(gap.unwrap_or(8.0));
+                fl = match align {
+                    None | Some(PluginUiAlign::Center) => fl.items_center(),
+                    Some(PluginUiAlign::Start) => fl.items_start(),
+                    Some(PluginUiAlign::End) => fl.items_end(),
+                    Some(PluginUiAlign::Stretch) => fl.items_stretch(),
+                };
+                fl.children(|ui| {
                         for (i, child) in children.iter().enumerate() {
                             let sub = mix_node_hash(path_hash, TAG_ROW, i);
                             ui.key(("prow", sub), |ui| {
@@ -2286,6 +2315,7 @@ fn render_node_with_state_key(
                 &resp,
                 context_menu,
                 context.as_ref(),
+                page_state,
                 ui,
                 out_action,
             );
@@ -2316,20 +2346,19 @@ fn render_node_with_state_key(
                 .entry(split_key.clone())
                 .or_insert_with(|| default_size.clamp(min_v, max_v))
                 .clamp(min_v, max_v);
-            let has_own_scroll = |nodes: &[PluginUiNode]| {
-                nodes.iter().any(|n| {
-                    matches!(
-                        n,
-                        PluginUiNode::Scroll { .. }
-                            | PluginUiNode::Split { .. }
-                            | PluginUiNode::Table { .. }
-                            | PluginUiNode::HttpView { .. }
-                            | PluginUiNode::Code { .. }
+            let is_self_scrolling_pane = |nodes: &[PluginUiNode]| {
+                nodes.len() == 1
+                    && matches!(
+                        nodes[0],
+                        PluginUiNode::Scroll {
+                            height: None,
+                            max_height: None,
+                            ..
+                        } | PluginUiNode::Split { .. }
                     )
-                })
             };
-            let first_scrolls = !in_centered_scroll && !has_own_scroll(first);
-            let second_scrolls = !in_centered_scroll && !has_own_scroll(second);
+            let first_scrolls = !is_self_scrolling_pane(first);
+            let second_scrolls = !is_self_scrolling_pane(second);
             let render_split_children =
                 |nodes: &[PluginUiNode],
                  tag: u64,
@@ -2353,7 +2382,7 @@ fn render_node_with_state_key(
                                             render_node(
                                                 rctx,
                                                 sub,
-                                                false,
+                                                true,
                                                 child,
                                                 page_state,
                                                 ui,
@@ -2376,7 +2405,7 @@ fn render_node_with_state_key(
                                         render_node(
                                             rctx,
                                             sub,
-                                            in_centered_scroll,
+                                            false,
                                             child,
                                             page_state,
                                             ui,
@@ -2484,7 +2513,7 @@ fn render_node_with_state_key(
                             .children(|ui| {
                                 for (t_idx, tab) in items.iter().enumerate() {
                                     let is_sel = t_idx == active_tab_idx;
-                                    ui.key(("ptab_btn", id.as_str(), tab.id.as_str()), |ui| {
+                                    ui.key(("ptab_btn", id.as_str(), tab.id.as_str(), t_idx), |ui| {
                                         let label_text = match tab
                                             .badge
                                             .as_deref()
@@ -2519,17 +2548,8 @@ fn render_node_with_state_key(
                             });
                     });
                 let tb_rect = tab_bar_resp.rect();
-                if tb_rect.h > 1.0 {
-                    let bottom_y = tb_rect.y + tb_rect.h;
-                    ui.local_mut(
-                        ("ppage_tabs_bottom", plugin_id),
-                        || Option::<f32>::None,
-                        |slot| {
-                            if slot.is_none() {
-                                *slot = Some(bottom_y);
-                            }
-                        },
-                    );
+                if tb_rect.h > 1.0 && page_state.tabs_bottom.is_none() {
+                    page_state.tabs_bottom = Some(tb_rect.y + tb_rect.h);
                 }
                 ui.separator();
                 if let Some(active_tab) = items.get(active_tab_idx) {
@@ -2675,12 +2695,33 @@ fn render_node_with_state_key(
             };
 
             let (_, resp) = if *wrap {
-                let mut el = ui.flow().gap(gap.unwrap_or(8.0)).items_center();
+                let mut el = ui.flow().gap(gap.unwrap_or(8.0));
                 if let Some(w) = *width {
                     el = el.w(w.max(0.0));
                 } else {
                     el = el.w_fill().min_w(0);
                 }
+                if let Some(mw) = *min_width {
+                    el = el.min_w(mw.max(0.0));
+                }
+                if let Some(mw) = *max_width {
+                    el = el.max_w(mw.max(24.0));
+                }
+                if let Some(h) = *height {
+                    el = el.h(h.max(0.0));
+                }
+                if let Some(mh) = *min_height {
+                    el = el.min_h(mh.max(0.0));
+                }
+                if let Some(mh) = *max_height {
+                    el = el.max_h(mh.max(24.0));
+                }
+                el = match align {
+                    None | Some(PluginUiAlign::Center) => el.items_center(),
+                    Some(PluginUiAlign::Start) => el.items_start(),
+                    Some(PluginUiAlign::End) => el.items_end(),
+                    Some(PluginUiAlign::Stretch) => el.items_stretch(),
+                };
                 if let Some(p) = *padding {
                     el = el.p(p.clamp(0.0, 48.0));
                 }
@@ -2711,7 +2752,7 @@ fn render_node_with_state_key(
                     PluginUiBoxDirection::Column => {
                         let mut el = ui.column().gap(gap.unwrap_or(8.0));
                         if *fill {
-                            el = el.fill().min_h(0);
+                            el = el.fill().min_w(0).min_h(0);
                         } else if let Some(w) = *width {
                             el = el.w(w.max(0.0));
                         } else {
@@ -2767,7 +2808,7 @@ fn render_node_with_state_key(
                     PluginUiBoxDirection::Row => {
                         let mut el = ui.row().gap(gap.unwrap_or(8.0));
                         if *fill {
-                            el = el.fill().min_h(0);
+                            el = el.fill().min_w(0).min_h(0);
                         } else if let Some(w) = *width {
                             el = el.w(w.max(0.0));
                         } else {
@@ -2849,6 +2890,7 @@ fn render_node_with_state_key(
                 &resp,
                 context_menu,
                 context.as_ref(),
+                page_state,
                 ui,
                 out_action,
             );
@@ -3131,28 +3173,45 @@ fn render_node_with_state_key(
             hint,
             tone,
         } => {
-            let pct = value.clamp(0.0, 100.0);
+            let pct = if value.is_finite() {
+                value.clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
             let label_color = (*tone != PluginUiTone::Default).then(|| tone_color(*tone, ui));
-            ui.column().w_fill().gap(4).children(|ui| {
+            ui.column().w_fill().min_w(0).gap(4).children(|ui| {
                 if label.is_some() || hint.is_some() {
-                    ui.row().w_fill().justify_between().items_center().children(|ui| {
-                        if let Some(l) = label.as_deref() {
-                            let mut lbl = ui.text(l).text_size(12.0);
-                            if let Some(c) = label_color {
-                                lbl = lbl.text_color(c);
+                    ui.row()
+                        .w_fill()
+                        .min_w(0)
+                        .justify_between()
+                        .items_center()
+                        .children(|ui| {
+                            if let Some(l) = label.as_deref() {
+                                let mut lbl = ui.text(l).text_size(12.0).truncate();
+                                if let Some(c) = label_color {
+                                    lbl = lbl.text_color(c);
+                                }
+                                let _ = lbl;
                             }
-                            let _ = lbl;
-                        }
-                        let right = hint
-                            .clone()
-                            .unwrap_or_else(|| format!("{pct:.0}%"));
-                        ui.text(right.as_str())
-                            .text_size(11.5)
-                            .tabular_nums(true)
-                            .muted();
-                    });
+                            let right = hint
+                                .clone()
+                                .unwrap_or_else(|| format!("{pct:.0}%"));
+                            ui.text(right.as_str())
+                                .text_size(11.5)
+                                .tabular_nums(true)
+                                .muted();
+                        });
                 }
-                ui.progress(f64::from(pct / 100.0));
+                if let Some(c) = label_color {
+                    let mut pt = ui.theme();
+                    pt.accent = c;
+                    ui.with_theme(pt, |ui| {
+                        ui.progress(f64::from(pct / 100.0));
+                    });
+                } else {
+                    ui.progress(f64::from(pct / 100.0));
+                }
             });
         }
         PluginUiNode::Stat {
@@ -3226,20 +3285,7 @@ fn render_node_with_state_key(
             if let Some(tl) = title.as_deref() {
                 alert = alert.title(tl);
             }
-            match tone {
-                PluginUiTone::Danger => {
-                    alert.danger();
-                }
-                PluginUiTone::Warning => {
-                    alert.warning();
-                }
-                PluginUiTone::Success => {
-                    alert.success();
-                }
-                _ => {
-                    let _ = alert;
-                }
-            }
+            let _ = alert.tone(tone_to_cpui(*tone));
         }
         PluginUiNode::Code {
             code,
@@ -3280,14 +3326,12 @@ fn render_node_with_state_key(
                         .px(9)
                         .gap(6)
                         .items_center()
-                        .overflow_hidden()
                         .rounded_t(7)
                         .bg(header_bg)
                         .children(|ui| {
                             ui.row()
                                 .w_fill()
                                 .min_w(0)
-                                .overflow_hidden()
                                 .children(|ui| {
                                     ui.text(label).text_size(11.0).mono().muted().truncate();
                                 });
@@ -3326,6 +3370,7 @@ fn render_node_with_state_key(
                 &resp,
                 context_menu,
                 context.as_ref(),
+                page_state,
                 ui,
                 out_action,
             );
@@ -3385,18 +3430,23 @@ fn render_node_with_state_key(
                                     .gap(6)
                                     .items_center()
                                     .justify_end()
-                                    .overflow_hidden()
                                     .children(|ui| {
                                         match &item.value {
                                             PluginUiCellValue::Text(s) => {
-                                                let mut val_el = ui
-                                                    .text(s.as_str())
-                                                    .text_size(12.0)
-                                                    .truncate();
-                                                if item.mono {
-                                                    val_el = val_el.mono();
-                                                }
-                                                drop(val_el);
+                                                ui.row()
+                                                    .w_fill()
+                                                    .min_w(0)
+                                                    .justify_end()
+                                                    .children(|ui| {
+                                                        let mut val_el = ui
+                                                            .text(s.as_str())
+                                                            .text_size(12.0)
+                                                            .truncate();
+                                                        if item.mono {
+                                                            val_el = val_el.mono();
+                                                        }
+                                                        drop(val_el);
+                                                    });
                                             }
                                             PluginUiCellValue::Nodes(nodes) => {
                                                 ui.flow()
@@ -3472,17 +3522,18 @@ fn render_node_with_state_key(
                 }
             };
             let is_multi = *selectable == PluginUiTableSelectionMode::Multi;
-            let active_selected: Option<String> = selected_id
-                .clone()
-                .or_else(|| page_state.selected_rows.get(tbl_key).cloned());
-            let mut active_multi: BTreeSet<String> = if !selected_ids.is_empty() {
-                selected_ids.iter().cloned().collect()
-            } else {
-                page_state
+            let active_selected: Option<String> = match selected_id.as_deref() {
+                Some("") => None,
+                Some(s) => Some(s.to_owned()),
+                None => page_state.selected_rows.get(tbl_key).cloned(),
+            };
+            let mut active_multi: BTreeSet<String> = match selected_ids.as_ref() {
+                Some(ids) => ids.iter().cloned().collect(),
+                None => page_state
                     .selected_rows_multi
                     .get(tbl_key)
                     .cloned()
-                    .unwrap_or_default()
+                    .unwrap_or_default(),
             };
             let current_sort = page_state.table_sorts.get(tbl_key).cloned();
             let mut next_sort_click: Option<String> = None;
@@ -3641,43 +3692,45 @@ fn render_node_with_state_key(
                                     }
                                 });
                             }
-                            for col in columns {
-                                let mut cell = if let Some(w) = col.width {
-                                    if compress_widths {
-                                        ui.row().w_fill().min_w(0).max_w(w).overflow_hidden()
-                                    } else {
-                                        ui.row().w(w).min_w(0).overflow_hidden()
-                                    }
-                                } else {
-                                    ui.row().w_fill().min_w(0).overflow_hidden()
-                                };
-                                cell = match col.align {
-                                    PluginUiAlign::End => cell.justify_end(),
-                                    PluginUiAlign::Center => cell.justify_center(),
-                                    _ => cell,
-                                };
-                                cell.children(|ui| {
-                                    if col.sortable {
-                                        let arrow = match current_sort.as_ref() {
-                                            Some((k, true)) if k == &col.key => " ▲",
-                                            Some((k, false)) if k == &col.key => " ▼",
-                                            _ => "",
-                                        };
-                                        if ui
-                                            .button(format_args!("{}{arrow}", col.title))
-                                            .small()
-                                            .ghost()
-                                            .aria_label(format_args!("按 {} 排序", col.title))
-                                            .clicked()
-                                        {
-                                            next_sort_click = Some(col.key.clone());
+                            for (col_idx, col) in columns.iter().enumerate() {
+                                ui.key(("ptbl_hdr", tbl_key, col.key.as_str(), col_idx), |ui| {
+                                    let mut cell = if let Some(w) = col.width {
+                                        if compress_widths {
+                                            ui.row().w_fill().min_w(0).max_w(w)
+                                        } else {
+                                            ui.row().w(w).min_w(0)
                                         }
                                     } else {
-                                        ui.text(col.title.as_str())
-                                            .text_size(11.5)
-                                            .muted()
-                                            .truncate();
-                                    }
+                                        ui.row().w_fill().min_w(0)
+                                    };
+                                    cell = match col.align {
+                                        PluginUiAlign::End => cell.justify_end(),
+                                        PluginUiAlign::Center => cell.justify_center(),
+                                        _ => cell,
+                                    };
+                                    cell.children(|ui| {
+                                        if col.sortable {
+                                            let arrow = match current_sort.as_ref() {
+                                                Some((k, true)) if k == &col.key => " ▲",
+                                                Some((k, false)) if k == &col.key => " ▼",
+                                                _ => "",
+                                            };
+                                            if ui
+                                                .button(format_args!("{}{arrow}", col.title))
+                                                .small()
+                                                .ghost()
+                                                .aria_label(format_args!("按 {} 排序", col.title))
+                                                .clicked()
+                                            {
+                                                next_sort_click = Some(col.key.clone());
+                                            }
+                                        } else {
+                                            ui.text(col.title.as_str())
+                                                .text_size(11.5)
+                                                .muted()
+                                                .truncate();
+                                        }
+                                    });
                                 });
                             }
                             if auto_trailing_actions_col {
@@ -3829,7 +3882,7 @@ fn render_node_with_state_key(
                                                         && col.key.eq_ignore_ascii_case("actions");
                                                     if is_manual_actions {
                                                         let row_actions = row.all_actions();
-                                                        let cell = if let Some(w) = col.width {
+                                                        let mut cell = if let Some(w) = col.width {
                                                             if compress_widths {
                                                                 ui.row()
                                                                     .w_fill()
@@ -3850,6 +3903,13 @@ fn render_node_with_state_key(
                                                                 .min_w(0)
                                                                 .gap(4)
                                                                 .items_center()
+                                                        };
+                                                        cell = match col.align {
+                                                            PluginUiAlign::End => cell.justify_end(),
+                                                            PluginUiAlign::Center => {
+                                                                cell.justify_center()
+                                                            }
+                                                            _ => cell,
                                                         };
                                                         cell.children(|ui| {
                                                             for (a_idx, act) in
@@ -3876,6 +3936,7 @@ fn render_node_with_state_key(
                                                                             act.confirm.as_deref(),
                                                                             &act.id,
                                                                             &act.payload,
+                                                                            page_state,
                                                                             out_action,
                                                                         );
                                                                     },
@@ -3890,20 +3951,17 @@ fn render_node_with_state_key(
                                                                 .w_fill()
                                                                 .min_w(0)
                                                                 .max_w(w)
-                                                                .overflow_hidden()
                                                                 .items_center()
                                                         } else {
                                                             ui.row()
                                                                 .w(w)
                                                                 .min_w(0)
-                                                                .overflow_hidden()
                                                                 .items_center()
                                                         }
                                                     } else {
                                                         ui.row()
                                                             .w_fill()
                                                             .min_w(0)
-                                                            .overflow_hidden()
                                                             .items_center()
                                                     };
                                                     cell = match col.align {
@@ -3957,7 +4015,6 @@ fn render_node_with_state_key(
                                                                 ui.row()
                                                                     .w_fill()
                                                                     .min_w(0)
-                                                                    .overflow_hidden()
                                                                     .gap(4)
                                                                     .items_center()
                                                                     .children(|ui| {
@@ -4029,6 +4086,7 @@ fn render_node_with_state_key(
                                                                             act.confirm.as_deref(),
                                                                             &act.id,
                                                                             &act.payload,
+                                                                            page_state,
                                                                             out_action,
                                                                         );
                                                                     },
@@ -4061,25 +4119,44 @@ fn render_node_with_state_key(
                                                 "row": table_row_plain_map(&row.cells),
                                                 "payload": row.payload,
                                             }));
-                                        } else if select_event.is_some()
-                                            && resp.clicked()
+                                        } else if resp.clicked()
                                             && out_action.is_none()
                                             && multi_changed.is_none()
                                         {
-                                            *newly_selected = Some((
-                                                row_id.to_owned(),
-                                                serde_json::json!({
-                                                    "id": row_id,
-                                                    "row": table_row_plain_map(&row.cells),
-                                                    "payload": row.payload,
-                                                }),
-                                            ));
+                                            if is_multi {
+                                                if active_multi.contains(row_id) {
+                                                    active_multi.remove(row_id);
+                                                } else {
+                                                    active_multi.insert(row_id.to_owned());
+                                                }
+                                                let ids: Vec<String> =
+                                                    active_multi.iter().cloned().collect();
+                                                *multi_changed = Some((
+                                                    row_id.to_owned(),
+                                                    serde_json::json!({
+                                                        "id": row_id,
+                                                        "selectedIds": ids,
+                                                        "row": table_row_plain_map(&row.cells),
+                                                        "payload": row.payload,
+                                                    }),
+                                                ));
+                                            } else if select_event.is_some() {
+                                                *newly_selected = Some((
+                                                    row_id.to_owned(),
+                                                    serde_json::json!({
+                                                        "id": row_id,
+                                                        "row": table_row_plain_map(&row.cells),
+                                                        "payload": row.payload,
+                                                    }),
+                                                ));
+                                            }
                                         }
                                         render_plugin_page_context_menu(
                                             rctx,
                                             &resp,
                                             &row.context_menu,
                                             row.context.as_ref(),
+                                            page_state,
                                             ui,
                                             out_action,
                                         );
@@ -4088,7 +4165,17 @@ fn render_node_with_state_key(
                             };
 
                         if let Some(mh) = *max_height {
-                            let est_row_h = if *compact { 30.0 } else { 36.0 };
+                            let has_rich_cells = rows.iter().take(visible_count).any(|r| {
+                                r.cells
+                                    .values()
+                                    .any(|c| matches!(c, PluginUiCellValue::Nodes(_)))
+                            });
+                            let est_row_h = match (*compact, has_rich_cells) {
+                                (true, false) => 30.0,
+                                (true, true) => 34.0,
+                                (false, false) => 36.0,
+                                (false, true) => 42.0,
+                            };
                             let max_h_clamped = mh.clamp(80.0, 1000.0);
                             let list_h = ((order.len() as f32) * est_row_h + 6.0)
                                 .min(max_h_clamped)
@@ -4169,6 +4256,8 @@ fn render_node_with_state_key(
             }
 
             if let Some((_, payload)) = multi_changed {
+                let ids_json = serde_json::json!(active_multi.iter().cloned().collect::<Vec<_>>());
+                page_state.values.insert(tbl_key.to_owned(), ids_json);
                 page_state
                     .selected_rows_multi
                     .insert(tbl_key.to_owned(), active_multi);
@@ -4244,6 +4333,7 @@ fn render_node_with_state_key(
                 confirm.as_deref(),
                 eff_event_id,
                 payload,
+                page_state,
                 out_action,
             );
         }
@@ -4363,7 +4453,7 @@ fn render_node_with_state_key(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(*checked);
             let mut changed = false;
-            ui.row().w_fill().min_w(0).items_center().children(|ui| {
+            ui.row().min_w(0).items_center().children(|ui| {
                 if ui
                     .switch(&mut val, label.as_str())
                     .aria_label(label.as_str())
@@ -4451,28 +4541,35 @@ fn render_node_with_state_key(
                 .unwrap_or(*value)
                 .clamp(lo, hi);
             let mut changed = false;
-            ui.column().w_fill().gap(4).children(|ui| {
-                ui.row().w_fill().justify_between().items_center().children(|ui| {
-                    if let Some(lbl) = label.as_deref() {
-                        ui.text(lbl).text_size(12.0).muted();
-                    }
-                    let val_str = if (cur.fract()).abs() < 1e-6 {
-                        format!("{:.0}{}", cur, suffix.as_deref().unwrap_or(""))
-                    } else {
-                        format!("{:.2}{}", cur, suffix.as_deref().unwrap_or(""))
-                    };
-                    ui.text(val_str.as_str())
-                        .text_size(11.5)
-                        .mono()
-                        .tabular_nums(true)
-                        .muted();
-                });
-                if ui
+            ui.column().w_fill().min_w(0).gap(4).children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .min_w(0)
+                    .justify_between()
+                    .items_center()
+                    .children(|ui| {
+                        if let Some(lbl) = label.as_deref() {
+                            ui.text(lbl).text_size(12.0).muted();
+                        }
+                        let val_str = if (cur.fract()).abs() < 1e-6 {
+                            format!("{:.0}{}", cur, suffix.as_deref().unwrap_or(""))
+                        } else {
+                            format!("{:.2}{}", cur, suffix.as_deref().unwrap_or(""))
+                        };
+                        ui.text(val_str.as_str())
+                            .text_size(11.5)
+                            .mono()
+                            .tabular_nums(true)
+                            .muted();
+                    });
+                let mut sl = ui
                     .slider(&mut cur, lo..=hi)
-                    .aria_label(label.as_deref().unwrap_or(id.as_str()))
-                    .changed()
-                {
-                    if let Some(st) = step.filter(|s| *s > 0.0) {
+                    .aria_label(label.as_deref().unwrap_or(id.as_str()));
+                if let Some(st) = step.filter(|s| s.is_finite() && *s > 0.0) {
+                    sl = sl.step(st);
+                }
+                if sl.changed() {
+                    if let Some(st) = step.filter(|s| s.is_finite() && *s > 0.0) {
                         cur = (((cur - lo) / st).round() * st + lo).clamp(lo, hi);
                     }
                     changed = true;
@@ -4517,32 +4614,36 @@ fn render_node_with_state_key(
                 })
                 .unwrap_or(options[0].value.as_str());
             let mut next_val: Option<String> = None;
-            ui.column().w_fill().gap(4).children(|ui| {
+            ui.column().w_fill().min_w(0).gap(4).children(|ui| {
                 if let Some(lbl) = label.as_deref() {
                     ui.text(lbl).text_size(12.0).muted();
                 }
                 match direction {
                     PluginUiBoxDirection::Row => {
-                        ui.flow().w_fill().gap(12).items_center().children(|ui| {
-                            for opt in options {
-                                if ui
-                                    .radio(&mut picked, opt.value.as_str(), opt.label.as_str())
-                                    .changed()
-                                {
-                                    next_val = Some(picked.to_owned());
-                                }
+                        ui.flow().w_fill().min_w(0).gap(12).items_center().children(|ui| {
+                            for (o_idx, opt) in options.iter().enumerate() {
+                                ui.key(("pradio", id.as_str(), opt.value.as_str(), o_idx), |ui| {
+                                    if ui
+                                        .radio(&mut picked, opt.value.as_str(), opt.label.as_str())
+                                        .changed()
+                                    {
+                                        next_val = Some(picked.to_owned());
+                                    }
+                                });
                             }
                         });
                     }
                     PluginUiBoxDirection::Column => {
-                        ui.column().w_fill().gap(6).children(|ui| {
-                            for opt in options {
-                                if ui
-                                    .radio(&mut picked, opt.value.as_str(), opt.label.as_str())
-                                    .changed()
-                                {
-                                    next_val = Some(picked.to_owned());
-                                }
+                        ui.column().w_fill().min_w(0).gap(6).children(|ui| {
+                            for (o_idx, opt) in options.iter().enumerate() {
+                                ui.key(("pradio", id.as_str(), opt.value.as_str(), o_idx), |ui| {
+                                    if ui
+                                        .radio(&mut picked, opt.value.as_str(), opt.label.as_str())
+                                        .changed()
+                                    {
+                                        next_val = Some(picked.to_owned());
+                                    }
+                                });
                             }
                         });
                     }
@@ -4594,7 +4695,7 @@ fn render_node_with_state_key(
                 .collect();
             let mut changed_val: Option<String> = None;
             let mut popup_interacted = false;
-            ui.column().gap(4).children(|ui| {
+            ui.column().min_w(0).gap(4).children(|ui| {
                 if let Some(lbl) = label.as_deref() {
                     ui.text(lbl).text_size(12.0).muted();
                 }
@@ -4611,7 +4712,7 @@ fn render_node_with_state_key(
                 }
             });
             if popup_interacted {
-                arm_native_popup_guard(ui, plugin_id);
+                arm_native_popup_guard(page_state);
             }
             if let Some(next_val) = changed_val {
                 page_state
@@ -4722,7 +4823,6 @@ fn render_node_with_state_key(
             if !should_show {
                 return;
             }
-            mark_page_overlay_open(ui, plugin_id);
             let (win_w, win_h) = ui.window_size();
             let eff_win_w = if win_w > 100.0 { win_w } else { 1280.0 };
             let eff_win_h = if win_h > 100.0 { win_h } else { 800.0 };
@@ -4731,7 +4831,12 @@ fn render_node_with_state_key(
             let max_dlg_w = (eff_win_w - 48.0).max(280.0);
             let dlg_w = width.unwrap_or(520.0).clamp(280.0, max_dlg_w);
             let max_dlg_h = (eff_win_h * 0.85).clamp(260.0, 860.0);
-            let body_max_h = (max_dlg_h - 128.0).max(120.0);
+            let has_subtitle = subtitle.as_deref().is_some_and(|s| !s.trim().is_empty());
+            let has_footer = !footer.is_empty();
+            let chrome_h = 92.0
+                + if has_subtitle { 22.0 } else { 0.0 }
+                + if has_footer { 58.0 } else { 0.0 };
+            let body_max_h = (max_dlg_h - chrome_h).max(120.0);
 
             let mut scrim_clicked = false;
             ui.overlay(cpui::Place::At(0.0, 0.0))
@@ -4749,6 +4854,8 @@ fn render_node_with_state_key(
                     }
                 });
 
+            let outer_overlay_before = page_state.popup_guard.overlay_open_this_frame;
+            page_state.popup_guard.overlay_open_this_frame = false;
             let mut close_clicked = false;
             ui.overlay(cpui::Place::Center)
                 .w(dlg_w)
@@ -4770,7 +4877,7 @@ fn render_node_with_state_key(
                         .children(|ui| {
                             ui.column().w_fill().min_w(0).gap(2).children(|ui| {
                                 ui.text(title.as_str()).text_size(14.5).font_semibold();
-                                if let Some(sub) = subtitle.as_deref() {
+                                if let Some(sub) = subtitle.as_deref().filter(|s| !s.trim().is_empty()) {
                                     ui.text(sub).text_size(11.5).muted();
                                 }
                             });
@@ -4835,7 +4942,10 @@ fn render_node_with_state_key(
                     }
                 });
 
-            let esc_pressed = !just_opened && ui.take_key(cpui::Key::Escape);
+            let child_popup_active = page_state.popup_guard.overlay_open_this_frame
+                || page_state.popup_guard.native_popup_armed;
+            page_state.popup_guard.overlay_open_this_frame = outer_overlay_before || true;
+            let esc_pressed = !just_opened && !child_popup_active && ui.take_key(cpui::Key::Escape);
             let dismiss_reason = if close_clicked {
                 Some("dismiss")
             } else if esc_pressed {
@@ -4846,6 +4956,7 @@ fn render_node_with_state_key(
                 None
             };
             if let Some(reason) = dismiss_reason {
+                page_state.popup_guard.native_popup_armed = false;
                 if let Some(track) = page_state.overlays.get_mut(&track_key) {
                     track.host_open = false;
                     track.dismissed_at_seq = Some(cur_seq);
@@ -4925,182 +5036,41 @@ fn render_node_with_state_key(
                 out_action,
             );
         }
-        PluginUiNode::Drawer {
-            id,
-            title,
-            subtitle,
-            open,
-            side,
-            size,
-            mask,
-            top_offset,
-            below_tabs,
-            inset,
-            attach,
-            close_on_outside_click: _,
-            close_event,
-            body,
-            footer,
-        } => {
-            if !*mask
-                || top_offset.is_some()
-                || *below_tabs
-                || inset.is_some()
-                || *attach == floatsuite_plugin::PluginUiDrawerAttach::Floating
-            {
-                let fallback_rect = ui.local(("ppage_rect", plugin_id), cpui::Rect::default);
-                render_scoped_drawer(
-                    rctx,
-                    path_hash,
-                    node,
-                    None,
-                    fallback_rect,
-                    page_state,
-                    ui,
-                    out_action,
-                );
-                return;
-            }
-            let sheet_key = format!("pdrawer:{plugin_id}:{id}");
-            let track_key = format!("drawer:{id}");
-            let cur_seq = page_state.page_render_seq;
-            {
-                let track = page_state
-                    .overlays
-                    .entry(track_key.clone())
-                    .or_insert_with(|| crate::state::PluginOverlayTrack {
-                        is_drawer: true,
-                        node_id: id.clone(),
-                        ..Default::default()
-                    });
-                track.is_drawer = true;
-                track.node_id.clone_from(id);
-                track.close_event.clone_from(close_event);
-                if *open {
-                    if !track.host_open && track.dismissed_at_seq != Some(cur_seq) {
-                        ui.open_dialog(sheet_key.as_str());
-                        track.host_open = true;
-                        track.dismissed_at_seq = None;
-                    }
+        PluginUiNode::Drawer { .. } => {
+            let scoped = is_scoped_drawer(node);
+            let target_rect = if scoped {
+                let r = page_state.last_page_rect;
+                if r.w > 1.0 && r.h > 1.0 {
+                    r
                 } else {
-                    if track.host_open || ui.is_dialog_open(sheet_key.as_str()) {
-                        ui.close_dialog(sheet_key.as_str());
-                    }
-                    track.host_open = false;
-                    track.dismissed_at_seq = None;
+                    let (win_w, win_h) = ui.window_size();
+                    cpui::Rect::new(
+                        0.0,
+                        0.0,
+                        if win_w > 100.0 { win_w } else { 1280.0 },
+                        if win_h > 100.0 { win_h } else { 800.0 },
+                    )
                 }
-            }
-
-            let mut sh = ui.sheet(sheet_key.as_str()).side(to_cpui_side(*side));
-            if let Some(sz) = *size {
-                sh = sh.size(sz.clamp(220.0, 920.0));
-            }
-            let mut close_clicked = false;
-            let has_header = !title.trim().is_empty()
-                || subtitle.as_deref().is_some_and(|s| !s.trim().is_empty());
-            sh.children(|ui| {
-                ui.column().fill().min_w(0).min_h(0).gap(10).children(|ui| {
-                    ui.row()
-                        .w_fill()
-                        .items_center()
-                        .justify_between()
-                        .gap(8)
-                        .children(|ui| {
-                            ui.column().w_fill().min_w(0).gap(2).children(|ui| {
-                                if !title.trim().is_empty() {
-                                    ui.text(title.as_str()).text_size(14.5).font_semibold();
-                                }
-                                if let Some(sub) =
-                                    subtitle.as_deref().filter(|s| !s.trim().is_empty())
-                                {
-                                    ui.text(sub).text_size(11.5).muted();
-                                }
-                            });
-                            with_chrome_icons(ui, |ui| {
-                                let aria = if title.trim().is_empty() {
-                                    format!("关闭抽屉 {id}")
-                                } else {
-                                    format!("关闭抽屉 {title}")
-                                };
-                                if ui
-                                    .button("关闭")
-                                    .icon(IconName::Close)
-                                    .icon_only()
-                                    .small()
-                                    .ghost()
-                                    .aria_label(aria.as_str())
-                                    .tooltip("关闭")
-                                    .clicked()
-                                {
-                                    close_clicked = true;
-                                }
-                            });
-                        });
-                    if has_header {
-                        ui.separator();
-                    }
-                    ui.scroll()
-                        .fill()
-                        .min_w(0)
-                        .min_h(0)
-                        .scrollbar_gutter()
-                        .children(|ui| {
-                            ui.column().w_fill().min_w(0).gap(10).children(|ui| {
-                                for (i, child) in body.iter().enumerate() {
-                                    let sub = mix_node_hash(path_hash, TAG_DRAWER_BODY, i);
-                                    ui.key(("pdrw_b", id.as_str(), sub), |ui| {
-                                        render_node(
-                                            rctx, sub, false, child, page_state, ui, out_action,
-                                        );
-                                    });
-                                }
-                            });
-                        });
-                    if !footer.is_empty() {
-                        ui.separator();
-                        ui.row()
-                            .w_fill()
-                            .justify_end()
-                            .gap(8)
-                            .items_center()
-                            .children(|ui| {
-                                for (i, child) in footer.iter().enumerate() {
-                                    let sub = mix_node_hash(path_hash, TAG_DRAWER_FOOTER, i);
-                                    ui.key(("pdrw_f", id.as_str(), sub), |ui| {
-                                        render_node(
-                                            rctx, sub, true, child, page_state, ui, out_action,
-                                        );
-                                    });
-                                }
-                            });
-                    }
-                });
-            });
-            // Check dismissal AFTER `sh.children(...)` per cpui contract (otherwise Escape &
-            // scrim clicks are missed and `prev_open` stays stuck `true` forever).
-            let dismissed_now = close_clicked || ui.dialog_dismissed(sheet_key.as_str());
-            if dismissed_now {
-                if close_clicked {
-                    ui.close_dialog(sheet_key.as_str());
-                }
-                if let Some(track) = page_state.overlays.get_mut(&track_key) {
-                    track.host_open = false;
-                    track.dismissed_at_seq = Some(cur_seq);
-                }
-                if let Some(ev) = close_event.as_deref().filter(|s| !s.trim().is_empty())
-                    && out_action.is_none()
-                {
-                    *out_action = Some(PluginPageAction::DispatchEvent {
-                        plugin_id: plugin_id.to_owned(),
-                        event_id: ev.to_owned(),
-                        payload: serde_json::json!({
-                            "id": id,
-                            "open": false,
-                            "reason": "dismiss",
-                        }),
-                    });
-                }
-            }
+            } else {
+                let (win_w, win_h) = ui.window_size();
+                cpui::Rect::new(
+                    0.0,
+                    0.0,
+                    if win_w > 100.0 { win_w } else { 1280.0 },
+                    if win_h > 100.0 { win_h } else { 800.0 },
+                )
+            };
+            render_scoped_drawer(
+                rctx,
+                path_hash,
+                node,
+                None,
+                target_rect,
+                false,
+                page_state,
+                ui,
+                out_action,
+            );
         }
         PluginUiNode::Dropdown {
             id,
@@ -5137,7 +5107,7 @@ fn render_node_with_state_key(
             if !*disabled && !items.is_empty() {
                 ui.key(("pdrop", id.as_str(), path_hash), |ui| {
                     ui.dropdown_menu(&resp).children(|ui| {
-                        mark_page_overlay_open(ui, plugin_id);
+                        mark_page_overlay_open(page_state);
                         render_custom_menu_items(plugin_id, items, 1, ui, out_action);
                     });
                 });
@@ -5184,7 +5154,7 @@ fn render_node_with_state_key(
                     pop = pop.w(w.clamp(140.0, 640.0));
                 }
                 pop.children(|ui| {
-                    mark_page_overlay_open(ui, plugin_id);
+                    mark_page_overlay_open(page_state);
                     ui.column().w_fill().min_w(0).p(6).gap(8).children(|ui| {
                         for (i, child) in children.iter().enumerate() {
                             let sub = mix_node_hash(path_hash, TAG_POPOVER, i);
@@ -5245,44 +5215,129 @@ fn render_node_with_state_key(
                 return;
             }
             if *multiple {
+                let mut open_ids: Vec<String> = match page_state.values.get(id) {
+                    Some(serde_json::Value::Array(arr)) => arr
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect(),
+                    Some(serde_json::Value::String(s)) if !s.is_empty() => vec![s.clone()],
+                    Some(serde_json::Value::Null) => Vec::new(),
+                    _ => active
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| vec![s.to_owned()])
+                        .unwrap_or_default(),
+                };
+                let mut toggled_id: Option<String> = None;
                 ui.key(("pacc_m", id.as_str(), path_hash), |ui| {
-                    ui.accordion().multiple().children(|acc| {
-                        for (idx, it) in items.iter().enumerate() {
-                            let label = match it.badge.as_deref().filter(|b| !b.is_empty()) {
-                                Some(b) => format!("{} ({b})", it.title),
-                                None => it.title.clone(),
-                            };
-                            acc.item(label.as_str()).children(|ui| {
-                                ui.column().w_fill().min_w(0).gap(8).children(|ui| {
-                                    for (ci, child) in it.children.iter().enumerate() {
-                                        let sub = mix_node_hash(
-                                            mix_node_hash(path_hash, TAG_ACCORDION, idx),
-                                            TAG_ACCORDION,
-                                            ci,
-                                        );
-                                        ui.key(("pacc_c", id.as_str(), sub), |ui| {
-                                            render_node(
-                                                rctx,
-                                                sub,
-                                                in_centered_scroll,
-                                                child,
-                                                page_state,
-                                                ui,
-                                                out_action,
-                                            );
-                                        });
-                                    }
+                    ui.column()
+                        .w_fill()
+                        .min_w(0)
+                        .rounded(8)
+                        .bg(t.background)
+                        .border(1, t.border)
+                        .children(|ui| {
+                            for (idx, it) in items.iter().enumerate() {
+                                if idx > 0 {
+                                    ui.separator();
+                                }
+                                let is_open = open_ids.iter().any(|x| x == &it.id);
+                                ui.key(("pacc_mi", id.as_str(), it.id.as_str(), idx), |ui| {
+                                    ui.column().w_fill().min_w(0).px(10).py(6).children(|ui| {
+                                        let (_, hdr_resp) = ui
+                                            .row()
+                                            .w_fill()
+                                            .min_w(0)
+                                            .gap(6)
+                                            .py(2)
+                                            .items_center()
+                                            .children_with_response(|ui| {
+                                                ui.icon(if is_open {
+                                                    IconName::ChevronDown
+                                                } else {
+                                                    IconName::ChevronRight
+                                                })
+                                                .size(13)
+                                                .text_color(t.muted_foreground);
+                                                ui.text(it.title.as_str())
+                                                    .text_size(12.5)
+                                                    .font_semibold()
+                                                    .truncate();
+                                                if let Some(b) = it
+                                                    .badge
+                                                    .as_deref()
+                                                    .filter(|b| !b.is_empty())
+                                                {
+                                                    ui.badge(b).tone(Tone::Neutral);
+                                                }
+                                            });
+                                        if hdr_resp.clicked() {
+                                            toggled_id = Some(it.id.clone());
+                                        }
+                                        if is_open {
+                                            ui.column()
+                                                .w_fill()
+                                                .min_w(0)
+                                                .pt(6)
+                                                .pb(4)
+                                                .gap(8)
+                                                .children(|ui| {
+                                                    for (ci, child) in
+                                                        it.children.iter().enumerate()
+                                                    {
+                                                        let sub = mix_node_hash(
+                                                            mix_node_hash(
+                                                                path_hash,
+                                                                TAG_ACCORDION,
+                                                                idx,
+                                                            ),
+                                                            TAG_ACCORDION,
+                                                            ci,
+                                                        );
+                                                        ui.key(("pacc_c", id.as_str(), sub), |ui| {
+                                                            render_node(
+                                                                rctx,
+                                                                sub,
+                                                                in_centered_scroll,
+                                                                child,
+                                                                page_state,
+                                                                ui,
+                                                                out_action,
+                                                            );
+                                                        });
+                                                    }
+                                                });
+                                        }
+                                    });
                                 });
-                            });
-                        }
-                    });
+                            }
+                        });
                 });
+                if let Some(tid) = toggled_id {
+                    if let Some(pos) = open_ids.iter().position(|x| x == &tid) {
+                        open_ids.remove(pos);
+                    } else {
+                        open_ids.push(tid);
+                    }
+                    let next_val = serde_json::json!(open_ids);
+                    page_state.values.insert(id.clone(), next_val.clone());
+                    if let Some(ev) = event
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .or(eff_state_key.map(|_| id.as_str()))
+                    {
+                        *out_action = Some(PluginPageAction::DispatchEvent {
+                            plugin_id: plugin_id.to_owned(),
+                            event_id: ev.to_owned(),
+                            payload: build_control_event_payload(id, next_val, eff_state_key),
+                        });
+                    }
+                }
             } else {
-                let current_active_id = page_state
-                    .values
-                    .get(id)
-                    .and_then(|v| v.as_str())
-                    .or(active.as_deref());
+                let current_active_id = match page_state.values.get(id) {
+                    Some(v) => v.as_str(),
+                    None => active.as_deref(),
+                };
                 let mut open_idx = current_active_id
                     .and_then(|cur| items.iter().position(|it| it.id == cur));
                 let before_idx = open_idx;
@@ -5478,16 +5533,20 @@ fn render_node_with_state_key(
                 .clamp(lo, hi);
             let before = cur;
             let mut changed = false;
-            ui.column()
-                .w_fill()
-                .min_w(0)
-                .when(width.is_some(), |c| c.items_start())
-                .gap(4)
-                .children(|ui| {
+            let mut col = ui.column().min_w(0).gap(4);
+            if width.is_none() {
+                col = col.w_fill();
+            } else {
+                col = col.items_start();
+            }
+            col.children(|ui| {
                     if let Some(lbl) = label.as_deref().filter(|s| !s.trim().is_empty()) {
                         ui.text(lbl).text_size(12.0).muted();
                     }
-                    let mut ni = ui.number_input(&mut cur, lo..=hi).small();
+                    let mut ni = ui
+                        .number_input(&mut cur, lo..=hi)
+                        .small()
+                        .aria_label(label.as_deref().unwrap_or(id.as_str()));
                     if let Some(st) = *step
                         && st.is_finite()
                         && st > 0.0
@@ -5541,7 +5600,11 @@ fn render_node_with_state_key(
                 .iter()
                 .map(|o| (o.value.clone(), o.label.clone()))
                 .collect();
-            ui.column().w_fill().min_w(0).gap(4).children(|ui| {
+            let mut col = ui.column().min_w(0).gap(4);
+            if width.is_none() {
+                col = col.w_fill();
+            }
+            col.children(|ui| {
                 if let Some(lbl) = label.as_deref().filter(|s| !s.trim().is_empty()) {
                     ui.text(lbl).text_size(12.0).muted();
                 }
@@ -5556,7 +5619,10 @@ fn render_node_with_state_key(
                                 .collect()
                         })
                         .unwrap_or_else(|| values.clone());
-                    let mut cb = ui.multi_combobox(&mut cur_vals, &pairs).small();
+                    let mut cb = ui
+                        .multi_combobox(&mut cur_vals, &pairs)
+                        .small()
+                        .aria_label(label.as_deref().unwrap_or(id.as_str()));
                     if let Some(ph) = placeholder.as_deref() {
                         cb = cb.placeholder(ph);
                     }
@@ -5567,7 +5633,7 @@ fn render_node_with_state_key(
                     }
                     let cb_resp = cb.response();
                     if cb_resp.pressed() || cb_resp.clicked() || cb_resp.changed() {
-                        arm_native_popup_guard(ui, plugin_id);
+                        arm_native_popup_guard(page_state);
                     }
                     if cb_resp.changed() {
                         let val = serde_json::json!(cur_vals);
@@ -5584,14 +5650,14 @@ fn render_node_with_state_key(
                         });
                     }
                 } else {
-                    let mut cur_val = page_state
-                        .values
-                        .get(id)
-                        .and_then(|v| v.as_str())
-                        .map(str::to_owned)
-                        .or_else(|| value.clone())
-                        .unwrap_or_default();
-                    let mut cb = ui.combobox(&mut cur_val, &pairs).small();
+                    let mut cur_val = match page_state.values.get(id) {
+                        Some(v) => v.as_str().unwrap_or_default().to_owned(),
+                        None => value.clone().unwrap_or_default(),
+                    };
+                    let mut cb = ui
+                        .combobox(&mut cur_val, &pairs)
+                        .small()
+                        .aria_label(label.as_deref().unwrap_or(id.as_str()));
                     if let Some(ph) = placeholder.as_deref() {
                         cb = cb.placeholder(ph);
                     }
@@ -5602,7 +5668,7 @@ fn render_node_with_state_key(
                     }
                     let cb_resp = cb.response();
                     if cb_resp.pressed() || cb_resp.clicked() {
-                        arm_native_popup_guard(ui, plugin_id);
+                        arm_native_popup_guard(page_state);
                     }
                     if cb_resp.changed() {
                         let val = serde_json::Value::String(cur_val);
@@ -5679,12 +5745,10 @@ fn render_node_with_state_key(
                         });
                     }
                 } else {
-                    let mut cur_val: Option<String> = page_state
-                        .values
-                        .get(id)
-                        .and_then(|v| v.as_str())
-                        .map(str::to_owned)
-                        .or_else(|| value.clone());
+                    let mut cur_val: Option<String> = match page_state.values.get(id) {
+                        Some(v) => v.as_str().map(str::to_owned),
+                        None => value.clone(),
+                    };
                     let mut grp = ui.toggle_group(&mut cur_val).small();
                     if *outline {
                         grp = grp.outline();
@@ -5757,12 +5821,25 @@ fn render_node_with_state_key(
                         ui.text(lbl).text_size(12.0).muted();
                     }
                     let suf = suffix.as_deref().unwrap_or("");
-                    ui.text(format_args!("{cur_low:.0}{suf} – {cur_high:.0}{suf}"))
+                    let lo_s = if cur_low.fract().abs() < 1e-6 {
+                        format!("{cur_low:.0}{suf}")
+                    } else {
+                        format!("{cur_low:.2}{suf}")
+                    };
+                    let hi_s = if cur_high.fract().abs() < 1e-6 {
+                        format!("{cur_high:.0}{suf}")
+                    } else {
+                        format!("{cur_high:.2}{suf}")
+                    };
+                    ui.text(format_args!("{lo_s} – {hi_s}"))
                         .text_size(11.5)
                         .mono()
+                        .tabular_nums(true)
                         .muted();
                 });
-                let mut rs = ui.range_slider(&mut cur_low, &mut cur_high, lo_bound..=hi_bound);
+                let mut rs = ui
+                    .range_slider(&mut cur_low, &mut cur_high, lo_bound..=hi_bound)
+                    .aria_label(label.as_deref().unwrap_or(id.as_str()));
                 if let Some(st) = *step
                     && st.is_finite()
                     && st > 0.0
@@ -5803,18 +5880,19 @@ fn render_node_with_state_key(
             state_key,
         } => {
             let eff_state_key = bound_state_key.or(state_key.as_deref());
-            let mut cur_date = page_state
-                .values
-                .get(id)
-                .and_then(|v| v.as_str())
-                .or(value.as_deref())
-                .and_then(parse_ymd_date);
+            let mut cur_date = match page_state.values.get(id) {
+                Some(v) => v.as_str(),
+                None => value.as_deref(),
+            }
+            .and_then(parse_ymd_date);
             let mut changed = false;
             ui.column().min_w(0).gap(4).children(|ui| {
                 if let Some(lbl) = label.as_deref().filter(|s| !s.trim().is_empty()) {
                     ui.text(lbl).text_size(12.0).muted();
                 }
-                let mut dp = ui.date_picker(&mut cur_date);
+                let mut dp = ui
+                    .date_picker(&mut cur_date)
+                    .aria_label(label.as_deref().unwrap_or(id.as_str()));
                 if let Some(m) = min.as_deref().and_then(parse_ymd_date) {
                     dp = dp.min(m);
                 }
@@ -5829,7 +5907,7 @@ fn render_node_with_state_key(
                 }
                 let dp_resp = dp.response();
                 if dp_resp.pressed() || dp_resp.clicked() {
-                    arm_native_popup_guard(ui, plugin_id);
+                    arm_native_popup_guard(page_state);
                 }
                 if dp_resp.changed() {
                     changed = true;
@@ -5864,18 +5942,20 @@ fn render_node_with_state_key(
             state_key,
         } => {
             let eff_state_key = bound_state_key.or(state_key.as_deref());
-            let mut cur_time = page_state
-                .values
-                .get(id)
-                .and_then(|v| v.as_str())
-                .or(value.as_deref())
-                .and_then(parse_hm_time);
+            let mut cur_time = match page_state.values.get(id) {
+                Some(v) => v.as_str(),
+                None => value.as_deref(),
+            }
+            .and_then(parse_hm_time);
             let mut changed = false;
             ui.column().min_w(0).gap(4).children(|ui| {
                 if let Some(lbl) = label.as_deref().filter(|s| !s.trim().is_empty()) {
                     ui.text(lbl).text_size(12.0).muted();
                 }
-                let mut ti = ui.time_input(&mut cur_time).small();
+                let mut ti = ui
+                    .time_input(&mut cur_time)
+                    .small()
+                    .aria_label(label.as_deref().unwrap_or(id.as_str()));
                 if let Some(m) = min.as_deref().and_then(parse_hm_time) {
                     ti = ti.min(m);
                 }
@@ -5936,7 +6016,9 @@ fn render_node_with_state_key(
                 if let Some(lbl) = label.as_deref().filter(|s| !s.trim().is_empty()) {
                     ui.text(lbl).text_size(12.0).muted();
                 }
-                let mut cp = ui.color_picker(&mut cur_color);
+                let mut cp = ui
+                    .color_picker(&mut cur_color)
+                    .aria_label(label.as_deref().unwrap_or(id.as_str()));
                 if *alpha {
                     cp = cp.alpha();
                 }
@@ -5945,7 +6027,7 @@ fn render_node_with_state_key(
                 }
                 let cp_resp = cp.response();
                 if cp_resp.pressed() || cp_resp.clicked() {
-                    arm_native_popup_guard(ui, plugin_id);
+                    arm_native_popup_guard(page_state);
                 }
                 if cp_resp.changed() {
                     changed = true;
@@ -5988,14 +6070,8 @@ fn render_node_with_state_key(
             );
             if let Some(bmp) = decoded {
                 let (bw, bh) = bmp.size();
-                let mut img = ui.image(&bmp);
-                if let Some(a) = alt.as_deref() {
-                    img = img.alt(a);
-                }
-                match (*width, *height) {
-                    (Some(w), Some(h)) => {
-                        img = img.size(w.clamp(16.0, 1200.0), h.clamp(16.0, 900.0));
-                    }
+                let (img_w, img_h) = match (*width, *height) {
+                    (Some(w), Some(h)) => (w.clamp(16.0, 1200.0), h.clamp(16.0, 900.0)),
                     (Some(w), None) => {
                         let w = w.clamp(16.0, 1200.0);
                         let h = if bw > 0 {
@@ -6003,7 +6079,7 @@ fn render_node_with_state_key(
                         } else {
                             w
                         };
-                        img = img.size(w, h);
+                        (w, h)
                     }
                     (None, Some(h)) => {
                         let h = h.clamp(16.0, 900.0);
@@ -6012,7 +6088,7 @@ fn render_node_with_state_key(
                         } else {
                             h
                         };
-                        img = img.size(w, h);
+                        (w, h)
                     }
                     (None, None) => {
                         let w = (bw as f32).clamp(16.0, 640.0);
@@ -6021,12 +6097,25 @@ fn render_node_with_state_key(
                         } else {
                             120.0
                         };
-                        img = img.size(w, h);
+                        (w, h)
                     }
-                }
-                let _ = img;
-                if let Some(rad) = *radius {
-                    let _ = rad;
+                };
+                let render_img = |ui: &mut Ui<'_>| {
+                    let mut img = ui.image(&bmp).size(img_w, img_h);
+                    if let Some(a) = alt.as_deref() {
+                        img = img.alt(a);
+                    }
+                    let _ = img;
+                };
+                if let Some(rad) = radius.filter(|r| r.is_finite() && *r > 0.0) {
+                    ui.row()
+                        .w(img_w)
+                        .h(img_h)
+                        .rounded(rad.clamp(0.0, 32.0))
+                        .overflow_hidden()
+                        .children(render_img);
+                } else {
+                    render_img(ui);
                 }
             } else {
                 ui.row()
@@ -6045,9 +6134,12 @@ fn render_node_with_state_key(
             }
         }
         PluginUiNode::Spinner { label, size } => {
-            let _ = size;
             ui.row().gap(6).items_center().children(|ui| {
-                ui.spinner();
+                let mut sp = ui.spinner();
+                if let Some(sz) = size.filter(|s| s.is_finite() && *s > 0.0) {
+                    sp = sp.size(sz.clamp(10.0, 64.0));
+                }
+                drop(sp);
                 if let Some(lbl) = label.as_deref().filter(|s| !s.trim().is_empty()) {
                     ui.text(lbl).text_size(12.0).muted();
                 }
@@ -6075,7 +6167,7 @@ fn render_node_with_state_key(
                     for i in 0..line_count {
                         let mut sk = ui.skeleton().h(h).rounded(r);
                         if i + 1 == line_count && width.is_none() {
-                            sk = sk.w(180);
+                            sk = sk.w_fill().max_w(180);
                         } else if let Some(w) = *width {
                             sk = sk.w(w.clamp(12.0, 1200.0));
                         } else {
@@ -6137,9 +6229,54 @@ fn render_node_with_state_key(
             state_key,
         } => {
             let eff_state_key = bound_state_key.or(state_key.as_deref());
-            let mut working: Vec<usize> = (0..items.len()).collect();
-            let mut reord = ui.reorderable(&mut working, |idx| items[*idx].id.clone());
-            if matches!(direction, PluginUiBoxDirection::Row) {
+            // Apply any persisted local order from `page_state.values` so reordering survives
+            // intermediate frames before async plugin re-render returns.
+            let mut working: Vec<usize> = if let Some(saved_ids) = page_state
+                .values
+                .get(id)
+                .and_then(|v| v.as_array())
+            {
+                let mut used = vec![false; items.len()];
+                let mut ordered = Vec::with_capacity(items.len());
+                for sv in saved_ids {
+                    if let Some(sid) = sv.as_str()
+                        && let Some((pos, _)) = items
+                            .iter()
+                            .enumerate()
+                            .find(|(idx, it)| !used[*idx] && it.id == sid)
+                    {
+                        used[pos] = true;
+                        ordered.push(pos);
+                    }
+                }
+                for (idx, flag) in used.iter().enumerate() {
+                    if !*flag {
+                        ordered.push(idx);
+                    }
+                }
+                ordered
+            } else {
+                (0..items.len()).collect()
+            };
+            // Precompute per-index duplicate occurrence so duplicate `it.id` values never panic
+            // `cpui::reorderable` in debug builds.
+            let mut occ_counts: HashMap<&str, usize> = HashMap::with_capacity(items.len());
+            let unique_keys: Vec<String> = items
+                .iter()
+                .map(|it| {
+                    let slot = occ_counts.entry(it.id.as_str()).or_insert(0);
+                    let occ = *slot;
+                    *slot += 1;
+                    if occ == 0 {
+                        it.id.clone()
+                    } else {
+                        format!("{}#{}", it.id, occ)
+                    }
+                })
+                .collect();
+            let is_row_dir = matches!(direction, PluginUiBoxDirection::Row);
+            let mut reord = ui.reorderable(&mut working, |idx| unique_keys[*idx].clone());
+            if is_row_dir {
                 reord = reord.row();
             } else {
                 reord = reord.w_fill();
@@ -6149,8 +6286,8 @@ fn render_node_with_state_key(
             }
             let moved = reord.show(|ui, idx, _handle| {
                 let it = &items[*idx];
-                ui.row()
-                    .w_fill()
+                let mut row = ui
+                    .row()
                     .min_w(0)
                     .px(10)
                     .py(7)
@@ -6158,39 +6295,46 @@ fn render_node_with_state_key(
                     .items_center()
                     .rounded(7)
                     .bg(t.background)
-                    .border(1, t.border)
-                    .children(|ui| {
-                        ui.icon(IconName::More)
-                            .size(12)
-                            .text_color(t.muted_foreground);
-                        if !it.children.is_empty() {
-                            ui.column().w_fill().min_w(0).gap(4).children(|ui| {
-                                for (ci, child) in it.children.iter().enumerate() {
-                                    let sub = mix_node_hash(
-                                        mix_node_hash(path_hash, TAG_REORDER, *idx),
-                                        TAG_REORDER,
-                                        ci,
+                    .border(1, t.border);
+                if !is_row_dir {
+                    row = row.w_fill();
+                }
+                row.children(|ui| {
+                    ui.icon(IconName::More)
+                        .size(12)
+                        .text_color(t.muted_foreground);
+                    if !it.children.is_empty() {
+                        ui.column().w_fill().min_w(0).gap(4).children(|ui| {
+                            for (ci, child) in it.children.iter().enumerate() {
+                                let sub = mix_node_hash(
+                                    mix_node_hash(path_hash, TAG_REORDER, *idx),
+                                    TAG_REORDER,
+                                    ci,
+                                );
+                                ui.key(("preord_c", id.as_str(), unique_keys[*idx].as_str(), ci), |ui| {
+                                    render_node(
+                                        rctx,
+                                        sub,
+                                        true,
+                                        child,
+                                        page_state,
+                                        ui,
+                                        out_action,
                                     );
-                                    ui.key(("preord_c", id.as_str(), sub), |ui| {
-                                        render_node(
-                                            rctx,
-                                            sub,
-                                            true,
-                                            child,
-                                            page_state,
-                                            ui,
-                                            out_action,
-                                        );
-                                    });
-                                }
-                            });
-                        } else {
-                            ui.text(it.label.as_deref().unwrap_or(it.id.as_str()))
-                                .text_size(12.5)
-                                .w_fill()
-                                .truncate();
+                                });
+                            }
+                        });
+                    } else {
+                        let mut lbl = ui
+                            .text(it.label.as_deref().unwrap_or(it.id.as_str()))
+                            .text_size(12.5)
+                            .truncate();
+                        if !is_row_dir {
+                            lbl = lbl.w_fill();
                         }
-                    });
+                        drop(lbl);
+                    }
+                });
             });
             if let Some((from, to)) = moved {
                 let new_ids: Vec<String> = working
@@ -6276,7 +6420,7 @@ fn render_highlighted_code_block(
         },
     );
 
-    ui.column().w_fill().px(10).py(8).children(|ui| {
+    ui.column().w_fill().min_w(0).px(10).py(8).children(|ui| {
         ui.rich_text::<()>(|rt| {
             for (line_idx, line) in code.split('\n').enumerate() {
                 if line_idx > 0 {
@@ -6478,14 +6622,12 @@ fn render_http_view_node(
             .px(10)
             .gap(8)
             .items_center()
-            .overflow_hidden()
             .rounded_t(7)
             .bg(header_bg)
             .children(|ui| {
                 ui.row()
                     .w_fill()
                     .min_w(0)
-                    .overflow_hidden()
                     .children(|ui| {
                         ui.text(label).text_size(11.5).muted().truncate();
                     });
@@ -6516,6 +6658,7 @@ fn render_http_view_node(
         let mh = max_height.unwrap_or(280.0).clamp(80.0, 1000.0);
         ui.scroll()
             .w_fill()
+            .min_w(0)
             .max_h(mh)
             .scrollbar_gutter()
             .children(|ui| match mode {
@@ -6561,10 +6704,10 @@ fn render_http_view_node(
                             ui.text("无请求/响应头").text_size(12.0).muted();
                         });
                     } else {
-                        ui.column().w_fill().p(10).gap(4).children(|ui| {
+                        ui.column().w_fill().min_w(0).p(10).gap(4).children(|ui| {
                             for (idx, (k, v)) in parsed_headers.iter().enumerate() {
                                 ui.key(("phttp_hdr", path_hash, idx), |ui| {
-                                    ui.row().w_fill().gap(8).items_start().children(|ui| {
+                                    ui.row().w_fill().min_w(0).gap(8).items_start().children(|ui| {
                                         ui.text(k.as_str())
                                             .text_size(11.5)
                                             .mono()
@@ -6604,6 +6747,7 @@ fn render_http_view_node(
                 rctx,
                 context_menu,
                 Some(&synthesized_ctx),
+                page_state,
                 ui,
                 out_action,
             );
@@ -6786,6 +6930,7 @@ fn render_plugin_button_with_confirm(
     confirm: Option<&str>,
     event_id: &str,
     payload: &serde_json::Value,
+    page_state: &mut PluginPageState,
     out_action: &mut Option<PluginPageAction>,
 ) {
     let trig = styled_plugin_button(ui, label, variant, disabled, icon, icon_only, tooltip, loading);
@@ -6806,7 +6951,7 @@ fn render_plugin_button_with_confirm(
     ui.popover(&trig)
         .side(Side::Bottom)
         .children(|ui| {
-            mark_page_overlay_open(ui, plugin_id);
+            mark_page_overlay_open(page_state);
             ui.column()
                 .w(240)
                 .p(12)
@@ -6904,7 +7049,7 @@ fn render_task_list_node(
                         ui.separator();
                         ui.column().w_fill().min_w(0).gap(4).pt(4).children(|ui| {
                             ui.row().w_fill().min_w(0).gap(8).items_center().children(|ui| {
-                                ui.row().w_fill().min_w(0).overflow_hidden().children(|ui| {
+                                ui.row().w_fill().min_w(0).children(|ui| {
                                     ui.text(task.title.as_str())
                                         .text_size(12.5)
                                         .truncate();
@@ -7104,20 +7249,38 @@ fn render_plugin_diff_node(
                 .py(6)
                 .gap(8)
                 .items_center()
-                .overflow_hidden()
                 .children(|ui| {
                     ui.icon(IconName::Compare)
                         .size(13)
                         .text_color(t.muted_foreground);
                     let hdr = title.unwrap_or("差异对比");
                     ui.text(hdr).text_size(12.0).font_semibold();
-                    if let (Some(lt), Some(rt)) = (left_title, right_title) {
-                        ui.text(format_args!("{lt} → {rt}"))
-                            .text_size(11.0)
-                            .muted()
-                            .truncate();
+                    match (
+                        left_title.map(str::trim).filter(|s| !s.is_empty()),
+                        right_title.map(str::trim).filter(|s| !s.is_empty()),
+                    ) {
+                        (Some(lt), Some(rt)) => {
+                            ui.row().w_fill().min_w(0).children(|ui| {
+                                ui.text(format_args!("{lt} → {rt}"))
+                                    .text_size(11.0)
+                                    .muted()
+                                    .truncate();
+                            });
+                        }
+                        (Some(lt), None) => {
+                            ui.row().w_fill().min_w(0).children(|ui| {
+                                ui.text(lt).text_size(11.0).muted().truncate();
+                            });
+                        }
+                        (None, Some(rt)) => {
+                            ui.row().w_fill().min_w(0).children(|ui| {
+                                ui.text(rt).text_size(11.0).muted().truncate();
+                            });
+                        }
+                        (None, None) => {
+                            ui.spacer();
+                        }
                     }
-                    ui.spacer();
                     ui.badge(format_args!("+{added}")).tone(Tone::Success);
                     ui.badge(format_args!("-{removed}")).tone(Tone::Danger);
                 });
@@ -7177,9 +7340,11 @@ fn render_plugin_tree_node(
     out_action: &mut Option<PluginPageAction>,
 ) {
     let t = ui.theme();
-    let active_sel = selected_id
-        .map(str::to_owned)
-        .or_else(|| page_state.selected_rows.get(tree_id).cloned());
+    let active_sel = match selected_id {
+        Some("") => None,
+        Some(s) => Some(s.to_owned()),
+        None => page_state.selected_rows.get(tree_id).cloned(),
+    };
     let mut picked: Option<(String, serde_json::Value)> = None;
     let mut toggled_key: Option<(String, bool)> = None;
 
@@ -7196,7 +7361,7 @@ fn render_plugin_tree_node(
         toggled_key: &mut Option<(String, bool)>,
     ) {
         let t = ui.theme();
-        for item in items {
+        for (item_idx, item) in items.iter().enumerate() {
             let exp_key = format!("{tree_id}::{}", item.id);
             let is_expanded = page_state
                 .tree_expanded
@@ -7207,7 +7372,7 @@ fn render_plugin_tree_node(
             let is_sel = active_sel == Some(item.id.as_str());
             let indent = (depth as f32) * 16.0;
             let row_bg = is_sel.then(|| t.accent.alpha(if is_dark { 0.20 } else { 0.11 }));
-            ui.key(("ptree", tree_id, item.id.as_str()), |ui| {
+            ui.key(("ptree", tree_id, depth, item.id.as_str(), item_idx), |ui| {
                 let (_, resp) = ui
                     .row()
                     .w_fill()
@@ -7308,6 +7473,7 @@ fn render_plugin_tree_node(
         .children(|ui| {
             ui.scroll()
                 .w_fill()
+                .min_w(0)
                 .max_h(mh)
                 .scrollbar_gutter()
                 .children(|ui| {
@@ -7403,21 +7569,31 @@ fn render_plugin_bar_chart_node(
                         .gap(10)
                         .items_center()
                         .children_with_response(|ui| {
-                            ui.row().w(120).overflow_hidden().children(|ui| {
+                            ui.row().w(120).min_w(0).children(|ui| {
                                 ui.text(item.label.as_str()).text_size(11.5).truncate();
                             });
-                            let bar_avail = (ui.available_width() - if show_values { 66.0 } else { 8.0 })
-                                .max(60.0);
-                            let fill_w = (bar_avail * frac).max(if item.value > 0.0 { 4.0 } else { 0.0 });
                             ui.row()
-                                .w(bar_avail)
+                                .w_fill()
+                                .min_w(0)
                                 .h(10)
                                 .rounded(5)
                                 .bg(track_bg)
                                 .overflow_hidden()
                                 .children(|ui| {
+                                    let track_w = ui.available_width().max(0.0);
+                                    let fill_w = (track_w * frac)
+                                        .max(if item.value > 0.0 && track_w > 0.0 {
+                                            4.0_f32.min(track_w)
+                                        } else {
+                                            0.0
+                                        });
                                     if fill_w > 0.0 {
-                                        ui.row().w(fill_w).h(10).rounded(5).bg(bar_color).children(|_| {});
+                                        ui.row()
+                                            .w(fill_w)
+                                            .h(10)
+                                            .rounded(5)
+                                            .bg(bar_color)
+                                            .children(|_| {});
                                     }
                                 });
                             if show_values {

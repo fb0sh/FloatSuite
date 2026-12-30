@@ -62,7 +62,7 @@
 | `ui.popover` | `ui.popover(id, label, children, opts?)` | `{ variant?, icon?, iconOnly?, width?, side?, tooltip? }`（筛选面板/快捷配置气泡） |
 | `ui.hoverCard` | `ui.hoverCard(trigger, children, opts?)` | `{ width?, side? }`（悬停预览卡片） |
 | `ui.breadcrumb` | `ui.breadcrumb(items, opts?)` | `items: [{ label, icon?, event?, payload? }]`（或字符串数组），`{ id?, event? }` |
-| `ui.pagination` | `ui.pagination(id, page, pages, opts?)` | `page`/`pages` 从 1 开始，`{ siblings?, simple?, event?, stateKey? }`；事件载荷 `{ id, value, page, stateKey? }`（`page` 与 `value` 均为 1-based 页码数值） |
+| `ui.pagination` | `ui.pagination(id, page, pages, opts?)` | `page`/`pages` 从 1 开始，`{ siblings?, simple?, event?, stateKey? }`；事件载荷 `{ id, value, page }`（`page` 与 `value` 均为 1-based 页码数值） |
 | `ui.steps` | `ui.steps(current, items, opts?)` | `current` 从 0 开始，`items: [{ title, description?, icon?, failed? }]`，`{ vertical? }` |
 
 ### 3.3 表单与输入控件

@@ -12467,11 +12467,11 @@ export function onEvent(eventId, payload, ctx) {
         h.find(Role::Label, "详情内容: APP_B").is_some()
     });
 
-    // 4) Close drawer via Escape key -> `ui.dialog_dismissed` checked AFTER `sh.children` catches it
-    //    and dispatches `closeEvent` (`reason: "dismiss"`), allowing subsequent reopens!
+    // 4) Close drawer via Escape key -> dispatches `closeEvent` with `reason: "escape"`,
+    //    allowing subsequent reopens!
     h.key(Key::Escape);
     pump_until(&mut h, Duration::from_secs(3), |h| {
-        h.find(Role::Label, "closes=dismiss,dismiss").is_some()
+        h.find(Role::Label, "closes=dismiss,escape").is_some()
             && h.find(Role::Label, "详情内容: APP_B").is_none()
     });
 
@@ -12506,7 +12506,7 @@ export function onEvent(eventId, payload, ctx) {
         h.app.poll_backend();
         h.frame();
         if h.find(Role::Label, "mount=2 first=true").is_some()
-            && h.find(Role::Label, "closes=dismiss,dismiss,page_leave")
+            && h.find(Role::Label, "closes=dismiss,escape,page_leave")
                 .is_some()
         {
             break;
@@ -12520,7 +12520,7 @@ export function onEvent(eventId, payload, ctx) {
         .collect();
     assert!(
         h.find(Role::Label, "mount=2 first=true").is_some()
-            && h.find(Role::Label, "closes=dismiss,dismiss,page_leave")
+            && h.find(Role::Label, "closes=dismiss,escape,page_leave")
                 .is_some(),
         "expected mount=2 first=true and page_leave close, got labels={labels:?}, page_state={:?}",
         h.app.plugin_pages.get("drawer-lifecycle").map(|s| (s.mount_id, s.is_mounted, s.pending_first_render, s.loading, &s.error))

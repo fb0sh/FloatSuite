@@ -285,7 +285,7 @@ export function render() {
                         max_height: Some(120.0),
                         compact: false,
                         selectable: Default::default(),
-                        selected_ids: Vec::new(),
+                        selected_ids: None,
                         double_click_event: None,
                         sort_event: None,
                     },
@@ -333,7 +333,7 @@ export function render() {
                 max_height: Some(120.0),
                 compact: false,
                 selectable: Default::default(),
-                selected_ids: Vec::new(),
+                selected_ids: None,
                 double_click_event: None,
                 sort_event: None,
             },
@@ -395,6 +395,7 @@ export function render() {
                 context_menu: vec![PluginUiMenuItem {
                     id: "grp".to_owned(),
                     label: "禁用子菜单".to_owned(),
+                    icon: None,
                     payload: serde_json::Value::Null,
                     danger: false,
                     disabled: true,
@@ -402,6 +403,7 @@ export function render() {
                     children: vec![PluginUiMenuItem {
                         id: "secret".to_owned(),
                         label: "不可点击子项".to_owned(),
+                        icon: None,
                         payload: serde_json::Value::Null,
                         danger: false,
                         disabled: false,

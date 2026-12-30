@@ -2762,11 +2762,29 @@ fn build_history_obj<'js>(
                     filter.method = Some(m);
                 }
             }
-            if let Ok(v) = obj.get::<_, Value>("statusClass")
-                && let Some(n) = v.as_int()
-                && n > 0
-            {
-                filter.status_class = Some(n as u16);
+            if let Ok(v) = obj.get::<_, Value>("statusClass") {
+                if let Some(n) = v.as_int()
+                    && n > 0
+                {
+                    let cls = if n >= 100 { n / 100 } else { n };
+                    if (1..=5).contains(&cls) {
+                        filter.status_class = Some(cls as u16);
+                    }
+                } else if let Some(st) = v.as_string() {
+                    let s = st.to_string()?;
+                    let trimmed = s.trim().to_ascii_lowercase();
+                    let digit = trimmed
+                        .strip_suffix("xx")
+                        .unwrap_or(&trimmed)
+                        .parse::<u16>()
+                        .ok()
+                        .map(|n| if n >= 100 { n / 100 } else { n });
+                    if let Some(cls) = digit
+                        && (1..=5).contains(&cls)
+                    {
+                        filter.status_class = Some(cls);
+                    }
+                }
             }
             if let Ok(v) = obj.get::<_, Value>("hideStatic")
                 && let Some(b) = v.as_bool()
@@ -3609,8 +3627,11 @@ fn build_terminal_obj<'js>(
                     Some(v) if v.is_object() => {
                         let o = v.into_object().expect("object");
                         let ex = o
-                            .get::<_, Value>("execute")?
+                            .get::<_, Value>("run")?
                             .as_bool()
+                            .or_else(|| {
+                                o.get::<_, Value>("execute").ok().and_then(|v| v.as_bool())
+                            })
                             .unwrap_or(true);
                         let nt = o
                             .get::<_, Value>("newTab")?

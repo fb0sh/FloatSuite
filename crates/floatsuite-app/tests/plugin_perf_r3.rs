@@ -732,4 +732,142 @@ export function render() {
     );
 }
 
+#[test]
+fn plugin_sdk_below_tabs_barchart_accordion_multi_and_visual_props() {
+    let dir = tempfile::tempdir().expect("temp workspace");
+    let plugin_code = r#"
+const ui = floatsuite.ui;
+
+export const manifest = {
+  id: "sdk-stabilize-r4",
+  name: "SDK Stabilize R4"
+};
+
+export function render() {
+  return ui.page({
+    title: "自定义标题",
+    subtitle: "这是一个很长的页面副标题，会把标签栏向下推超过 44px",
+    layout: "full",
+    body: [
+      ui.tabs("main_tabs", [
+        {
+          id: "t1",
+          label: "概览页签",
+          children: [
+            ui.alert("信息提示内容", { title: "Info 标题", tone: "info" }),
+            ui.spinner("加载中", { size: 18 }),
+            ui.barChart([
+              { label: "接口延迟测试", value: 100, tone: "accent" },
+              { label: "错误率", value: 35, tone: "danger" }
+            ], { title: "柱状图边界测试", showValues: true }),
+            ui.accordion("acc_m", [
+              { id: "p1", title: "多选面板一", children: [ui.text("面板一正文")] },
+              { id: "p2", title: "多选面板二", children: [ui.text("面板二正文")] }
+            ], { multiple: true, active: "p1" }),
+            ui.dropdown("dd_ico", "带图标菜单", [
+              { id: "act_1", label: "导出报告", icon: "download", separator: true }
+            ]),
+            ui.table(
+              [{ key: "name", title: "名称" }],
+              [{ id: "row_a", cells: { name: "条目 A" } }],
+              { id: "multi_tbl", selectable: "multi", selectedIds: [] }
+            ),
+          ]
+        },
+        {
+          id: "t2",
+          label: "配置页签",
+          children: [ui.text("配置内容")]
+        }
+      ]),
+      ui.drawer("below_drw", {
+        title: "标签下方抽屉",
+        open: true,
+        side: "right",
+        size: 320,
+        mask: false,
+        belowTabs: true,
+        closeEvent: "close_drw",
+        body: [ui.text("抽屉详情正文")]
+      })
+    ]
+  });
+}
+
+export function onEvent(id) {
+  if (id === "act_1" || id === "close_drw") return { refresh: true };
+  return {};
+}
+"#;
+    write_plugin_bundle(dir.path(), "sdk-stabilize-r4.plugin", plugin_code);
+
+    let mut h = Harness::with(
+        Setup::new().size(1200, 820),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.app.trust_current_workspace();
+    h.app.open_plugin_bundle_tab(
+        dir.path()
+            .join(".floatsuite/plugins/sdk-stabilize-r4.plugin"),
+    );
+
+    pump_until(&mut h, Duration::from_secs(5), |h| {
+        h.find(Role::Button, "概览页签").is_some()
+            && h.find(Role::Label, "标签下方抽屉").is_some()
+            && h.find(Role::Label, "面板一正文").is_some()
+    });
+    h.frame();
+
+    // 1. Verify `belowTabs: true` dynamically measured the tab bar bottom (via PluginPageState.tabs_bottom)
+    //    and placed the drawer strictly BELOW the tab button even with title + subtitle!
+    let tab_btn = h.find(Role::Button, "概览页签").expect("tab button").rect();
+    let drw_title = h.find(Role::Label, "标签下方抽屉").expect("drawer title").rect();
+    assert!(
+        drw_title.y >= tab_btn.y + tab_btn.h,
+        "belowTabs drawer title y={} must be >= tab button bottom {} (tabs_bottom cross-scope bug!)",
+        drw_title.y,
+        tab_btn.y + tab_btn.h
+    );
+
+    // 2. Verify BarChart value label stays within viewport right bound (no +126px overflow).
+    let val_100 = h.find(Role::Label, "100").expect("barchart value 100").rect();
+    assert!(
+        val_100.x + val_100.w <= 1200.0,
+        "BarChart value label right edge {} must fit inside window width 1200",
+        val_100.x + val_100.w
+    );
+
+    // 3. Verify controlled multiple Accordion opens second panel while keeping first open!
+    assert!(h.find(Role::Label, "面板二正文").is_none());
+    let p2_hdr = h.find(Role::Label, "多选面板二").expect("p2 hdr").rect();
+    h.click_at((p2_hdr.x + 10.0, p2_hdr.y + 6.0));
+    h.frame();
+    assert!(
+        h.find(Role::Label, "面板一正文").is_some() && h.find(Role::Label, "面板二正文").is_some(),
+        "multiple accordion must allow both p1 and p2 open simultaneously"
+    );
+
+    // 4. Verify `selectedIds: []` clears stale multi-selection on the next render.
+    {
+        let st = h
+            .app
+            .plugin_pages
+            .get_mut("sdk-stabilize-r4")
+            .expect("page state");
+        st.selected_rows_multi
+            .entry("multi_tbl".to_owned())
+            .or_default()
+            .insert("row_a".to_owned());
+    }
+    h.frame();
+    // Since the page explicitly declares `selectedIds: []`, row_a checkbox must be unchecked!
+    let cb = h.find(Role::CheckBox, "选择行 row_a").expect("row checkbox");
+    assert_ne!(
+        cb.node.toggled(),
+        Some(cpui::accesskit::Toggled::True),
+        "explicit selectedIds: [] must override stale local selected_rows_multi"
+    );
+}
+
+
 

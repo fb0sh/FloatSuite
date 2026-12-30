@@ -1182,7 +1182,36 @@ fn hydrate_node_state_keys(
                 }
             }
         }
-        PluginUiNode::Reorderable { items, .. } => {
+        PluginUiNode::Reorderable {
+            items, state_key, ..
+        } => {
+            if let Some(sk) = bound_key.or(state_key.as_deref())
+                && let Some(val) = state_store.get_ui_state(plugin_id, sk)
+                && let Some(arr) = val.as_array()
+            {
+                let saved_order: Vec<String> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                if !saved_order.is_empty() {
+                    let mut reordered = Vec::with_capacity(items.len());
+                    let mut remaining: Vec<Option<crate::types::PluginUiReorderItem>> =
+                        items.drain(..).map(Some).collect();
+                    for saved_id in &saved_order {
+                        if let Some(slot) = remaining
+                            .iter_mut()
+                            .find(|it| it.as_ref().is_some_and(|x| &x.id == saved_id))
+                            && let Some(item) = slot.take()
+                        {
+                            reordered.push(item);
+                        }
+                    }
+                    for item in remaining.into_iter().flatten() {
+                        reordered.push(item);
+                    }
+                    *items = reordered;
+                }
+            }
             for item in items {
                 for child in &mut item.children {
                     hydrate_node_state_keys(child, plugin_id, state_store, None);
@@ -2733,7 +2762,10 @@ fn parse_action_effects<'js>(
 
     let save_file = if let Ok(v) = obj.get::<_, Value>("saveFile")
         && let Some(sobj) = v.as_object()
-        && let Some(relative_path) = get_opt_string(sobj, "relativePath")?
+        && let Some(relative_path) = match get_opt_string(sobj, "relativePath")? {
+            Some(p) if !p.trim().is_empty() => Some(p),
+            _ => get_opt_string(sobj, "path")?,
+        }
     {
         let bytes = if let Ok(bv) = sobj.get::<_, Value>("bytes")
             && !bv.is_null()
@@ -2808,7 +2840,10 @@ fn parse_action_effects<'js>(
 
     let open_file = if let Ok(v) = obj.get::<_, Value>("openFile")
         && let Some(fobj) = v.as_object()
-        && let Some(relative_path) = get_opt_string(fobj, "relativePath")?
+        && let Some(relative_path) = match get_opt_string(fobj, "relativePath")? {
+            Some(p) if !p.trim().is_empty() => Some(p),
+            _ => get_opt_string(fobj, "path")?,
+        }
         && !relative_path.trim().is_empty()
     {
         Some(OpenFileSpec { relative_path })
