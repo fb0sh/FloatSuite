@@ -6,7 +6,10 @@
 //!   completions (`document.*`, `localStorage`, `location.*`, `await fetch(...)`, `$(...)`, `clear()`),
 //!   and `⌘/Ctrl+L` clears the console.
 
+use std::collections::HashSet;
+
 use cpui::{Color, FontKind, IconName, Key, Sizing, Tone, Ui};
+use floatsuite_core::browser_cdp::{CdpCompletionItem, CdpCompletionKind};
 
 use crate::backend::BrowserConsoleSource;
 use crate::state::{FloatSuiteApp, SettingsSection};
@@ -24,7 +27,12 @@ enum ConsoleAction {
     Navigate,
     RunJs(String),
     LoadIntoPrompt(String),
-    AcceptCompletion(String),
+    AcceptCompletion {
+        replace_start: usize,
+        label: String,
+    },
+    MoveCompletion(isize),
+    DismissCompletion,
     HistoryPrev,
     HistoryNext,
     SetFilter(Option<BrowserConsoleSource>),
@@ -37,58 +45,457 @@ enum ConsoleAction {
     CopyText(String),
 }
 
-/// Curated Chrome DevTools Console completions (`(snippet, short_hint)`).
-const DEVTOOLS_COMPLETIONS: &[(&str, &str)] = &[
-    ("document.cookie", "读取当前页面 Cookie"),
-    ("document.title", "当前页面标题"),
-    ("document.URL", "当前页面完整 URL"),
-    (
-        "Array.from(document.scripts).map(s => s.src).filter(Boolean)",
-        "列出页面所有外链 JS",
-    ),
-    ("Array.from(document.forms).map(f => ({ action: f.action, method: f.method }))", "列出页面表单"),
-    ("document.querySelector('')", "查找单个 DOM 元素"),
-    ("document.querySelectorAll('')", "查找全部匹配 DOM 元素"),
-    ("localStorage", "查看 localStorage"),
-    ("({ ...localStorage })", "展开全部 localStorage 键值"),
-    ("({ ...sessionStorage })", "展开全部 sessionStorage 键值"),
-    ("location.href", "当前地址栏 URL"),
-    ("location.origin", "当前站点 Origin"),
-    ("({ title: document.title, href: location.href, origin: location.origin })", "页面基础元信息"),
-    ("Object.keys(window).filter(k => !k.startsWith('webkit'))", "列出全局 window 键"),
-    (
-        "await fetch('/api/', { credentials: 'include' }).then(r => r.text())",
-        "复用登录态发送 fetch 请求",
-    ),
-    ("navigator.userAgent", "当前浏览器 User-Agent"),
-    ("$('form')", "DevTools 选择器 $()"),
-    ("$$('a[href]').map(a => a.href)", "DevTools 选择器 $$() 提取链接"),
-    ("$_", "上一次求值结果"),
-    ("clear()", "清空控制台输出"),
-];
+/// Parsed JS completion context at the end of the Console prompt input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsCompletionContext {
+    /// Receiver expression to inspect via CDP (`""` for global scope `globalThis`).
+    pub receiver: String,
+    /// Identifier prefix typed so far (`""` right after `.`).
+    pub prefix: String,
+    /// Byte offset in `input` where the replacement token starts.
+    pub replace_start: usize,
+    /// `true` for member access (`receiver.prefix`), `false` for global identifiers/keywords.
+    pub is_member: bool,
+}
 
-fn matching_completions(input: &str) -> Vec<(&'static str, &'static str)> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() || trimmed.contains('\n') {
-        return Vec::new();
-    }
-    let low = trimmed.to_ascii_lowercase();
-    let mut exact_prefix = Vec::new();
-    let mut contains = Vec::new();
-    for &(cand, hint) in DEVTOOLS_COMPLETIONS {
-        let clow = cand.to_ascii_lowercase();
-        if clow == low {
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b'$'
+}
+
+/// Returns `true` if the end of `input` lies inside an open string literal or line comment.
+fn ends_inside_string_or_comment(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    let mut in_quote: Option<u8> = None;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
             continue;
         }
-        if clow.starts_with(&low) {
-            exact_prefix.push((cand, hint));
-        } else if low.len() >= 2 && clow.contains(&low) {
-            contains.push((cand, hint));
+        if in_block_comment {
+            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'/' {
+                in_line_comment = true;
+                i += 2;
+                continue;
+            }
+            if bytes[i + 1] == b'*' {
+                in_block_comment = true;
+                i += 2;
+                continue;
+            }
+        }
+        if b == b'\'' || b == b'"' || b == b'`' {
+            in_quote = Some(b);
+        }
+        i += 1;
+    }
+    in_quote.is_some() || in_line_comment || in_block_comment
+}
+
+/// Extracts a Chrome DevTools-compatible completion context (`receiver`, `prefix`, `replace_start`)
+/// from the end of `input`. Supports nested member chains (`document.body.classList.`),
+/// optional chaining (`window?.loc`), and balanced call/index receivers (`document.querySelector('a').`).
+pub fn parse_js_completion_context(input: &str) -> Option<JsCompletionContext> {
+    if input.is_empty() || ends_inside_string_or_comment(input) {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    let mut start = bytes.len();
+    while start > 0 && is_ident_char(bytes[start - 1]) {
+        start -= 1;
+    }
+    let prefix = &input[start..];
+
+    // Check if preceded by `.` (member access, excluding `..`/`...` and numeric literals like `12.3`).
+    if start > 0 && bytes[start - 1] == b'.' {
+        let dot_pos = start - 1;
+        if dot_pos > 0 && bytes[dot_pos - 1] == b'.' {
+            return None;
+        }
+        let mut recv_end = dot_pos;
+        if recv_end > 0 && bytes[recv_end - 1] == b'?' {
+            recv_end -= 1;
+        }
+        // Skip trailing whitespace before `.`
+        while recv_end > 0 && bytes[recv_end - 1].is_ascii_whitespace() {
+            recv_end -= 1;
+        }
+        if recv_end == 0 {
+            return None;
+        }
+        // Scan backward across balanced `(...)`, `[...]`, identifiers, `.`, and `?.`
+        let mut idx = recv_end;
+        let mut depth_paren = 0i32;
+        let mut depth_bracket = 0i32;
+        let mut in_quote: Option<u8> = None;
+        while idx > 0 {
+            let b = bytes[idx - 1];
+            if let Some(q) = in_quote {
+                idx -= 1;
+                if b == q {
+                    // Check preceding odd number of backslashes
+                    let mut slashes = 0;
+                    let mut k = idx;
+                    while k > 0 && bytes[k - 1] == b'\\' {
+                        slashes += 1;
+                        k -= 1;
+                    }
+                    if slashes % 2 == 0 {
+                        in_quote = None;
+                    }
+                }
+                continue;
+            }
+            if depth_paren > 0 || depth_bracket > 0 {
+                match b {
+                    b'\'' | b'"' | b'`' => in_quote = Some(b),
+                    b')' => depth_paren += 1,
+                    b'(' => depth_paren -= 1,
+                    b']' => depth_bracket += 1,
+                    b'[' => depth_bracket -= 1,
+                    _ => {}
+                }
+                idx -= 1;
+                continue;
+            }
+            match b {
+                b')' => {
+                    depth_paren += 1;
+                    idx -= 1;
+                }
+                b']' => {
+                    depth_bracket += 1;
+                    idx -= 1;
+                }
+                b'.' => {
+                    idx -= 1;
+                }
+                b'?' if idx < recv_end && bytes[idx] == b'.' => {
+                    idx -= 1;
+                }
+                b if is_ident_char(b) => {
+                    idx -= 1;
+                }
+                _ => break,
+            }
+        }
+        let receiver = input[idx..recv_end].trim();
+        if receiver.is_empty() {
+            return None;
+        }
+        // Reject numeric literal receiver like `3.` unless wrapped in parens `(3).`
+        if receiver.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        return Some(JsCompletionContext {
+            receiver: receiver.to_owned(),
+            prefix: prefix.to_owned(),
+            replace_start: start,
+            is_member: true,
+        });
+    }
+
+    // Global identifier completion: require at least 1 character starting with a valid JS ident start.
+    if prefix.is_empty() || !is_ident_start(prefix.as_bytes()[0]) {
+        return None;
+    }
+    Some(JsCompletionContext {
+        receiver: String::new(),
+        prefix: prefix.to_owned(),
+        replace_start: start,
+        is_member: false,
+    })
+}
+
+const DEVTOOLS_COMMAND_API: &[(&str, &str)] = &[
+    ("$", "DevTools querySelector"),
+    ("$$", "DevTools querySelectorAll"),
+    ("$x", "DevTools XPath"),
+    ("$_", "上一次求值结果"),
+    ("keys", "Object.keys(obj)"),
+    ("values", "Object.values(obj)"),
+    ("copy", "复制到剪贴板"),
+    ("clear", "清空控制台"),
+    ("table", "表格输出"),
+    ("dir", "检查对象属性"),
+];
+
+const JS_KEYWORDS: &[&str] = &[
+    "await",
+    "async",
+    "const",
+    "let",
+    "var",
+    "function",
+    "return",
+    "typeof",
+    "instanceof",
+    "new",
+    "true",
+    "false",
+    "null",
+    "undefined",
+    "try",
+    "catch",
+    "finally",
+    "throw",
+    "for",
+    "while",
+    "if",
+    "else",
+];
+
+const FALLBACK_GLOBALS: &[(&str, CdpCompletionKind, &str)] = &[
+    ("document", CdpCompletionKind::Object, "HTMLDocument"),
+    ("window", CdpCompletionKind::Object, "Window"),
+    ("location", CdpCompletionKind::Object, "Location"),
+    ("localStorage", CdpCompletionKind::Object, "Storage"),
+    ("sessionStorage", CdpCompletionKind::Object, "Storage"),
+    ("navigator", CdpCompletionKind::Object, "Navigator"),
+    ("console", CdpCompletionKind::Object, "console"),
+    ("fetch", CdpCompletionKind::Function, "ƒ()"),
+    ("XMLHttpRequest", CdpCompletionKind::Function, "ƒ()"),
+    ("JSON", CdpCompletionKind::Object, "JSON"),
+    ("Object", CdpCompletionKind::Function, "ƒ()"),
+    ("Array", CdpCompletionKind::Function, "ƒ()"),
+    ("Promise", CdpCompletionKind::Function, "ƒ()"),
+    ("URL", CdpCompletionKind::Function, "ƒ()"),
+    ("URLSearchParams", CdpCompletionKind::Function, "ƒ()"),
+    ("Headers", CdpCompletionKind::Function, "ƒ()"),
+    ("Response", CdpCompletionKind::Function, "ƒ()"),
+    ("atob", CdpCompletionKind::Function, "ƒ()"),
+    ("btoa", CdpCompletionKind::Function, "ƒ()"),
+    ("encodeURIComponent", CdpCompletionKind::Function, "ƒ()"),
+    ("decodeURIComponent", CdpCompletionKind::Function, "ƒ()"),
+    ("performance", CdpCompletionKind::Object, "Performance"),
+];
+
+fn fallback_member_completions(receiver: &str) -> &'static [(&'static str, CdpCompletionKind, &'static str)] {
+    match receiver {
+        "document" => &[
+            ("cookie", CdpCompletionKind::Property, "string"),
+            ("title", CdpCompletionKind::Property, "string"),
+            ("URL", CdpCompletionKind::Property, "string"),
+            ("domain", CdpCompletionKind::Property, "string"),
+            ("referrer", CdpCompletionKind::Property, "string"),
+            ("body", CdpCompletionKind::Object, "HTMLBodyElement"),
+            ("head", CdpCompletionKind::Object, "HTMLHeadElement"),
+            ("scripts", CdpCompletionKind::Object, "HTMLCollection"),
+            ("forms", CdpCompletionKind::Object, "HTMLCollection"),
+            ("links", CdpCompletionKind::Object, "HTMLCollection"),
+            ("querySelector", CdpCompletionKind::Function, "ƒ()"),
+            ("querySelectorAll", CdpCompletionKind::Function, "ƒ()"),
+            ("getElementById", CdpCompletionKind::Function, "ƒ()"),
+            ("getElementsByTagName", CdpCompletionKind::Function, "ƒ()"),
+            ("createElement", CdpCompletionKind::Function, "ƒ()"),
+        ],
+        "location" | "window.location" => &[
+            ("href", CdpCompletionKind::Property, "string"),
+            ("origin", CdpCompletionKind::Property, "string"),
+            ("protocol", CdpCompletionKind::Property, "string"),
+            ("host", CdpCompletionKind::Property, "string"),
+            ("hostname", CdpCompletionKind::Property, "string"),
+            ("port", CdpCompletionKind::Property, "string"),
+            ("pathname", CdpCompletionKind::Property, "string"),
+            ("search", CdpCompletionKind::Property, "string"),
+            ("hash", CdpCompletionKind::Property, "string"),
+            ("reload", CdpCompletionKind::Function, "ƒ()"),
+            ("assign", CdpCompletionKind::Function, "ƒ()"),
+        ],
+        "localStorage" | "sessionStorage" | "window.localStorage" | "window.sessionStorage" => &[
+            ("getItem", CdpCompletionKind::Function, "ƒ()"),
+            ("setItem", CdpCompletionKind::Function, "ƒ()"),
+            ("removeItem", CdpCompletionKind::Function, "ƒ()"),
+            ("clear", CdpCompletionKind::Function, "ƒ()"),
+            ("key", CdpCompletionKind::Function, "ƒ()"),
+            ("length", CdpCompletionKind::Property, "number"),
+        ],
+        "JSON" => &[
+            ("stringify", CdpCompletionKind::Function, "ƒ()"),
+            ("parse", CdpCompletionKind::Function, "ƒ()"),
+        ],
+        "Object" => &[
+            ("keys", CdpCompletionKind::Function, "ƒ()"),
+            ("values", CdpCompletionKind::Function, "ƒ()"),
+            ("entries", CdpCompletionKind::Function, "ƒ()"),
+            ("assign", CdpCompletionKind::Function, "ƒ()"),
+            ("getOwnPropertyNames", CdpCompletionKind::Function, "ƒ()"),
+            ("getOwnPropertyDescriptor", CdpCompletionKind::Function, "ƒ()"),
+        ],
+        "console" => &[
+            ("log", CdpCompletionKind::Function, "ƒ()"),
+            ("warn", CdpCompletionKind::Function, "ƒ()"),
+            ("error", CdpCompletionKind::Function, "ƒ()"),
+            ("table", CdpCompletionKind::Function, "ƒ()"),
+            ("dir", CdpCompletionKind::Function, "ƒ()"),
+            ("clear", CdpCompletionKind::Function, "ƒ()"),
+        ],
+        _ => &[
+            ("json", CdpCompletionKind::Function, "ƒ()"),
+            ("text", CdpCompletionKind::Function, "ƒ()"),
+            ("headers", CdpCompletionKind::Object, "Headers"),
+            ("status", CdpCompletionKind::Property, "number"),
+            ("ok", CdpCompletionKind::Property, "boolean"),
+            ("then", CdpCompletionKind::Function, "ƒ()"),
+            ("catch", CdpCompletionKind::Function, "ƒ()"),
+            ("map", CdpCompletionKind::Function, "ƒ()"),
+            ("filter", CdpCompletionKind::Function, "ƒ()"),
+            ("forEach", CdpCompletionKind::Function, "ƒ()"),
+            ("find", CdpCompletionKind::Function, "ƒ()"),
+            ("includes", CdpCompletionKind::Function, "ƒ()"),
+            ("slice", CdpCompletionKind::Function, "ƒ()"),
+            ("split", CdpCompletionKind::Function, "ƒ()"),
+            ("trim", CdpCompletionKind::Function, "ƒ()"),
+            ("toString", CdpCompletionKind::Function, "ƒ()"),
+            ("length", CdpCompletionKind::Property, "number"),
+        ],
+    }
+}
+
+/// Builds ranked Chrome DevTools-style autocomplete candidates combining live V8 runtime
+/// properties (when available) with Command Line API, JS keywords, and safe offline fallbacks.
+pub fn build_devtools_completions(
+    ctx: &JsCompletionContext,
+    live_items: Option<&[CdpCompletionItem]>,
+) -> (Vec<CdpCompletionItem>, bool) {
+    let mut pool: Vec<CdpCompletionItem> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut from_live = false;
+
+    if let Some(live) = live_items
+        && !live.is_empty()
+    {
+        from_live = true;
+        for item in live {
+            if seen.insert(item.label.clone()) {
+                pool.push(item.clone());
+            }
         }
     }
-    exact_prefix.extend(contains);
-    exact_prefix.truncate(5);
-    exact_prefix
+
+    if ctx.is_member {
+        if !from_live {
+            for &(label, kind, detail) in fallback_member_completions(&ctx.receiver) {
+                if seen.insert(label.to_owned()) {
+                    pool.push(CdpCompletionItem {
+                        label: label.to_owned(),
+                        kind,
+                        detail: detail.to_owned(),
+                        is_own: true,
+                    });
+                }
+            }
+        }
+    } else {
+        for &(label, hint) in DEVTOOLS_COMMAND_API {
+            if seen.insert(label.to_owned()) {
+                pool.push(CdpCompletionItem {
+                    label: label.to_owned(),
+                    kind: CdpCompletionKind::CommandApi,
+                    detail: hint.to_owned(),
+                    is_own: true,
+                });
+            }
+        }
+        if !from_live {
+            for &(label, kind, detail) in FALLBACK_GLOBALS {
+                if seen.insert(label.to_owned()) {
+                    pool.push(CdpCompletionItem {
+                        label: label.to_owned(),
+                        kind,
+                        detail: detail.to_owned(),
+                        is_own: true,
+                    });
+                }
+            }
+        }
+        for &kw in JS_KEYWORDS {
+            if seen.insert(kw.to_owned()) {
+                pool.push(CdpCompletionItem {
+                    label: kw.to_owned(),
+                    kind: CdpCompletionKind::Keyword,
+                    detail: "keyword".to_owned(),
+                    is_own: false,
+                });
+            }
+        }
+    }
+
+    let prefix = ctx.prefix.as_str();
+    let prefix_low = prefix.to_ascii_lowercase();
+    let wants_private = prefix.starts_with('_');
+
+    let mut ranked: Vec<(u8, bool, bool, usize, CdpCompletionItem)> = Vec::new();
+    for item in pool {
+        let is_priv = item.label.starts_with('_');
+        if is_priv && !wants_private && !ctx.is_member {
+            continue;
+        }
+        let tier = if prefix.is_empty() || item.label.starts_with(prefix) {
+            0u8
+        } else if item.label.to_ascii_lowercase().starts_with(&prefix_low) {
+            1u8
+        } else if prefix_low.len() >= 2 && item.label.to_ascii_lowercase().contains(&prefix_low) {
+            2u8
+        } else {
+            continue;
+        };
+        let len = item.label.len();
+        let not_own = !item.is_own;
+        ranked.push((tier, is_priv, not_own, len, item));
+    }
+
+    ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| {
+                a.4.label
+                    .to_ascii_lowercase()
+                    .cmp(&b.4.label.to_ascii_lowercase())
+            })
+    });
+
+    // If the user already typed the sole exact match (e.g. `document.title`), hide the popup so
+    // pressing Enter executes cleanly without visual noise.
+    if ranked.len() == 1 && ranked[0].4.label == prefix {
+        return (Vec::new(), from_live);
+    }
+
+    ranked.truncate(12);
+    let items = ranked.into_iter().map(|(_, _, _, _, it)| it).collect();
+    (items, from_live)
 }
 
 /// Returns `true` when `code` appears incomplete (unclosed brackets/braces/parens or trailing `=>`),
@@ -316,7 +723,53 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let avail_w = ui.available_width().max(320.0);
     let wrap_cols = (((avail_w - 76.0) / 7.4).floor() as usize).clamp(44, 150);
 
-    let completions = matching_completions(&app.browser_console.js_input);
+    // Reset popup selection & Esc dismissal whenever the user edits `js_input`.
+    let prev_input = ui.local("bc_prev_js_input", String::new);
+    if prev_input != app.browser_console.js_input {
+        app.browser_console.completion_selected_idx = 0;
+        app.browser_console.completion_navigated = false;
+        if app.browser_console.completion_dismissed_for.as_deref()
+            != Some(app.browser_console.js_input.as_str())
+        {
+            app.browser_console.completion_dismissed_for = None;
+        }
+        let cur_copy = app.browser_console.js_input.clone();
+        ui.local_mut("bc_prev_js_input", String::new, |slot| *slot = cur_copy);
+    }
+
+    let completion_ctx = parse_js_completion_context(&app.browser_console.js_input);
+    let completion_dismissed = app.browser_console.completion_dismissed_for.as_deref()
+        == Some(app.browser_console.js_input.as_str());
+    let active_target_id = app
+        .browser_console
+        .selected_target()
+        .map(|tg| tg.id.clone());
+
+    let mut pending_completion_fetch: Option<String> = None;
+    let (completions, completions_live) = if let Some(ctx) = completion_ctx.as_ref()
+        && !completion_dismissed
+    {
+        let cached = active_target_id.as_ref().and_then(|tid| {
+            let key = (tid.clone(), ctx.receiver.clone());
+            app.browser_console
+                .completion_cache
+                .get(&key)
+                .map(Vec::as_slice)
+        });
+        if connected && cached.is_none() && active_target_id.is_some() {
+            pending_completion_fetch = Some(ctx.receiver.clone());
+        }
+        build_devtools_completions(ctx, cached)
+    } else {
+        (Vec::new(), false)
+    };
+    let completion_fetching = pending_completion_fetch.is_some()
+        || app.browser_console.completion_inflight.is_some();
+    if !completions.is_empty() && app.browser_console.completion_selected_idx >= completions.len() {
+        app.browser_console.completion_selected_idx = 0;
+    }
+    let selected_completion_idx = app.browser_console.completion_selected_idx;
+    let completion_navigated = app.browser_console.completion_navigated;
     let mut action: Option<ConsoleAction> = None;
 
     ui.column()
@@ -888,41 +1341,137 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 app.browser_console.auto_scroll_bottom = false;
             }
 
-            // 5) Live DevTools Autocomplete Suggestion Strip (appears cleanly above the `›` prompt
-            //    as the user types — press Tab or click to accept!).
-            if !completions.is_empty() {
+            // 5) Authentic Chrome DevTools Live Autocomplete Popup (vertical list above the `›`
+            //    prompt with V8 runtime types, ↑↓ selection, Tab/Enter accept, Esc dismiss).
+            if let Some(ctx) = completion_ctx.as_ref()
+                && !completions.is_empty()
+            {
+                let popup_sel_bg = t.accent.alpha(if is_dark { 0.18 } else { 0.11 });
+                let fn_color = if is_dark {
+                    Color::hex(0xC084FC)
+                } else {
+                    Color::hex(0x7E22CE)
+                };
+                let obj_color = if is_dark {
+                    Color::hex(0x38BDF8)
+                } else {
+                    Color::hex(0x0284C7)
+                };
+                let api_color = t.success;
+
                 ui.row().w_fill().h(1).bg(divider_color).children(|_| {});
-                ui.flow()
+                ui.column()
                     .w_fill()
                     .min_w(0)
                     .px(14)
-                    .py(4)
-                    .gap_x(6)
-                    .gap_y(4)
-                    .items_center()
+                    .py(6)
                     .bg(completion_bg)
                     .children(|ui| {
-                        ui.text("Tab 补全:").text_size(11).muted();
-                        for (idx, (cand, hint)) in completions.iter().enumerate() {
-                            let short_cand: String = cand.chars().take(42).collect();
-                            let btn = if idx == 0 {
-                                ui.button(&short_cand).outline().small()
-                            } else {
-                                ui.button(&short_cand).ghost().small()
-                            };
-                            if btn.tooltip(*hint).clicked() {
-                                action = Some(ConsoleAction::AcceptCompletion((*cand).to_owned()));
-                            }
-                        }
+                        ui.column()
+                            .w(Sizing::Fixed(420.0_f32.min((avail_w - 28.0).max(240.0))))
+                            .rounded(8)
+                            .bg(t.background)
+                            .border(1.0, t.border)
+                            .py(4)
+                            .children(|ui| {
+                                ui.row()
+                                    .w_fill()
+                                    .px(10)
+                                    .pb(4)
+                                    .items_center()
+                                    .justify_between()
+                                    .children(|ui| {
+                                        let badge = if completions_live {
+                                            "V8 实时补全"
+                                        } else if completion_fetching {
+                                            "正在读取 V8 属性…"
+                                        } else {
+                                            "DevTools 补全"
+                                        };
+                                        ui.text(badge)
+                                            .text_size(10.5)
+                                            .text_color(if completions_live {
+                                                t.success
+                                            } else {
+                                                t.muted_foreground
+                                            });
+                                        ui.text("↑↓ 选择 · Tab 补全 · Esc 关闭")
+                                            .text_size(10.0)
+                                            .muted();
+                                    });
+                                ui.row().w_fill().h(1).bg(divider_color).children(|_| {});
+                                ui.scroll()
+                                    .w_fill()
+                                    .max_h(216)
+                                    .children(|ui| {
+                                        ui.column().w_fill().children(|ui| {
+                                            for (idx, item) in completions.iter().enumerate() {
+                                                let is_sel = idx == selected_completion_idx;
+                                                let (glyph, glyph_col) = match item.kind {
+                                                    CdpCompletionKind::Function => ("ƒ", fn_color),
+                                                    CdpCompletionKind::Object => ("◆", obj_color),
+                                                    CdpCompletionKind::Property => {
+                                                        ("•", t.muted_foreground)
+                                                    }
+                                                    CdpCompletionKind::Keyword => {
+                                                        ("kw", t.muted_foreground)
+                                                    }
+                                                    CdpCompletionKind::CommandApi => {
+                                                        ("$", api_color)
+                                                    }
+                                                };
+                                                ui.row()
+                                                    .w_fill()
+                                                    .px(6)
+                                                    .py(1)
+                                                    .items_center()
+                                                    .gap(6)
+                                                    .when(is_sel, |r| r.bg(popup_sel_bg))
+                                                    .children(|ui| {
+                                                        ui.text(glyph)
+                                                            .font(FontKind::Mono)
+                                                            .text_size(11.0)
+                                                            .text_color(glyph_col);
+                                                        if ui
+                                                            .button(&item.label)
+                                                            .ghost()
+                                                            .small()
+                                                            .aria_label(format!(
+                                                                "补全项 {}",
+                                                                item.label
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            action = Some(
+                                                                ConsoleAction::AcceptCompletion {
+                                                                    replace_start: ctx
+                                                                        .replace_start,
+                                                                    label: item.label.clone(),
+                                                                },
+                                                            );
+                                                        }
+                                                        ui.spacer();
+                                                        if !item.detail.is_empty() {
+                                                            ui.text(&item.detail)
+                                                                .font(FontKind::Mono)
+                                                                .text_size(10.5)
+                                                                .muted();
+                                                        }
+                                                    });
+                                            }
+                                        });
+                                    });
+                            });
                     });
             }
 
             ui.row().w_fill().h(1).bg(divider_color).children(|_| {});
 
             // 6) Seamless Chrome DevTools `›` REPL Prompt Dock (Enter executes, Shift+Enter wraps,
-            //    ↑↓ cycles history, Tab completes, ⌘/Ctrl+L clears).
+            //    ↑↓ cycles popup or history, Tab completes, Esc dismisses popup, ⌘/Ctrl+L clears).
             let mut prompt_focused = false;
-            let prompt_bg = if ui.local("bc_prompt_focused", || false) {
+            let prompt_was_focused = ui.local("bc_prompt_focused", || false);
+            let prompt_bg = if prompt_was_focused {
                 prompt_focus_bg
             } else {
                 t.background
@@ -935,32 +1484,56 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 .py(7)
                 .gap(5)
                 .children(|ui| {
-                    // Intercept Enter / ↑ / ↓ / Tab / ⌘L BEFORE TextInput consumes them so
-                    // single-Enter executes cleanly without leaving a trailing newline!
-                    let was_focused = ui.local("bc_prompt_focused", || false);
+                    // Intercept Enter / ↑ / ↓ / Tab / Esc / ⌘L BEFORE TextInput consumes them so
+                    // DevTools keyboard ergonomics work identically to Chrome DevTools Console!
+                    let was_focused = prompt_was_focused || app.browser_console.focus_js_input;
                     let input_mods = ui.input();
                     let cmd_held = input_mods.command;
                     let shift_held = input_mods.shift;
                     let is_single_line = !app.browser_console.js_input.contains('\n');
+                    let popup_open = completion_ctx.is_some() && !completions.is_empty();
 
-                    if was_focused {
+                    if popup_open && ui.take_key(Key::Escape) {
+                        action = Some(ConsoleAction::DismissCompletion);
+                    } else if was_focused {
                         if ui.shortcut_pressed(cpui::Shortcut::command('l')) {
                             action = Some(ConsoleAction::ClearEntries);
-                        } else if !completions.is_empty()
+                        } else if popup_open && !shift_held && !cmd_held && ui.take_key(Key::Tab) {
+                            if let Some(ctx) = completion_ctx.as_ref()
+                                && let Some(item) = completions.get(selected_completion_idx)
+                            {
+                                action = Some(ConsoleAction::AcceptCompletion {
+                                    replace_start: ctx.replace_start,
+                                    label: item.label.clone(),
+                                });
+                            }
+                        } else if popup_open && !shift_held && !cmd_held && ui.take_key(Key::Down) {
+                            action = Some(ConsoleAction::MoveCompletion(1));
+                        } else if popup_open && !shift_held && !cmd_held && ui.take_key(Key::Up) {
+                            action = Some(ConsoleAction::MoveCompletion(-1));
+                        } else if popup_open
+                            && completion_navigated
                             && !shift_held
                             && !cmd_held
-                            && ui.take_key(Key::Tab)
+                            && ui.take_key(Key::Enter)
                         {
-                            action = Some(ConsoleAction::AcceptCompletion(
-                                completions[0].0.to_owned(),
-                            ));
-                        } else if is_single_line
+                            if let Some(ctx) = completion_ctx.as_ref()
+                                && let Some(item) = completions.get(selected_completion_idx)
+                            {
+                                action = Some(ConsoleAction::AcceptCompletion {
+                                    replace_start: ctx.replace_start,
+                                    label: item.label.clone(),
+                                });
+                            }
+                        } else if !popup_open
+                            && is_single_line
                             && !shift_held
                             && !cmd_held
                             && ui.take_key(Key::Up)
                         {
                             action = Some(ConsoleAction::HistoryPrev);
-                        } else if is_single_line
+                        } else if !popup_open
+                            && is_single_line
                             && !shift_held
                             && !cmd_held
                             && ui.take_key(Key::Down)
@@ -1016,11 +1589,12 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                 ui.select_text(&resp, end..end);
                                 app.browser_console.move_caret_to_end = false;
                             }
+                            prompt_focused = resp.focused();
                             if app.browser_console.focus_js_input {
                                 ui.focus(&resp);
                                 app.browser_console.focus_js_input = false;
+                                prompt_focused = true;
                             }
-                            prompt_focused = resp.focused();
 
                             if ui
                                 .button(if eval_busy { "…" } else { "执行" })
@@ -1067,6 +1641,10 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 *slot = prompt_focused;
             });
         });
+
+    if let Some(receiver) = pending_completion_fetch {
+        app.browser_console_request_completions(receiver);
+    }
 
     if let Some(act) = action {
         match act {
@@ -1118,10 +1696,33 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 app.browser_console.focus_js_input = true;
                 app.browser_console.move_caret_to_end = true;
             }
-            ConsoleAction::AcceptCompletion(cand) => {
-                app.browser_console.js_input = cand;
+            ConsoleAction::AcceptCompletion {
+                replace_start,
+                label,
+            } => {
+                let start = replace_start.min(app.browser_console.js_input.len());
+                app.browser_console.js_input.replace_range(start.., &label);
+                app.browser_console.completion_selected_idx = 0;
+                app.browser_console.completion_navigated = false;
+                app.browser_console.completion_dismissed_for = None;
                 app.browser_console.focus_js_input = true;
                 app.browser_console.move_caret_to_end = true;
+            }
+            ConsoleAction::MoveCompletion(delta) => {
+                let count = completions.len();
+                if count > 0 {
+                    let cur = app.browser_console.completion_selected_idx as isize;
+                    let next = (cur + delta).rem_euclid(count as isize) as usize;
+                    app.browser_console.completion_selected_idx = next;
+                    app.browser_console.completion_navigated = true;
+                    app.browser_console.focus_js_input = true;
+                }
+            }
+            ConsoleAction::DismissCompletion => {
+                app.browser_console.completion_dismissed_for =
+                    Some(app.browser_console.js_input.clone());
+                app.browser_console.completion_navigated = false;
+                app.browser_console.focus_js_input = true;
             }
             ConsoleAction::HistoryPrev => {
                 let len = app.browser_console.js_history.len();
@@ -1192,5 +1793,49 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 app.set_status_message("已复制结果到剪贴板");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_js_completion_context_handles_globals_chains_calls_and_strings() {
+        let g = parse_js_completion_context("const ck = doc").expect("global");
+        assert_eq!(g.receiver, "");
+        assert_eq!(g.prefix, "doc");
+        assert_eq!(g.replace_start, 11);
+        assert!(!g.is_member);
+
+        let m1 = parse_js_completion_context("document.").expect("member empty prefix");
+        assert_eq!(m1.receiver, "document");
+        assert_eq!(m1.prefix, "");
+        assert_eq!(m1.replace_start, 9);
+        assert!(m1.is_member);
+
+        let m2 = parse_js_completion_context("document.body.classList.to").expect("nested chain");
+        assert_eq!(m2.receiver, "document.body.classList");
+        assert_eq!(m2.prefix, "to");
+        assert_eq!(m2.replace_start, 24);
+        assert!(m2.is_member);
+
+        let call = parse_js_completion_context("document.querySelector('form').ac")
+            .expect("balanced call receiver");
+        assert_eq!(call.receiver, "document.querySelector('form')");
+        assert_eq!(call.prefix, "ac");
+        assert_eq!(call.replace_start, 31);
+        assert!(call.is_member);
+
+        let opt = parse_js_completion_context("window?.loc").expect("optional chaining");
+        assert_eq!(opt.receiver, "window");
+        assert_eq!(opt.prefix, "loc");
+        assert!(opt.is_member);
+
+        // Must NOT trigger inside open string literals, comments, or decimal numbers.
+        assert!(parse_js_completion_context("const s = 'doc").is_none());
+        assert!(parse_js_completion_context("// doc").is_none());
+        assert!(parse_js_completion_context("3.14").is_none());
+        assert!(parse_js_completion_context("...arr").is_none());
     }
 }

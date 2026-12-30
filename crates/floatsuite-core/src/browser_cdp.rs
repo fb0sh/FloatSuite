@@ -135,6 +135,28 @@ pub struct CdpDomProbeResult {
     pub error: Option<String>,
 }
 
+/// Kind of a live JavaScript runtime completion candidate returned by CDP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CdpCompletionKind {
+    Function,
+    Object,
+    Property,
+    Keyword,
+    CommandApi,
+}
+
+/// One Chrome DevTools-style autocomplete entry discovered from the live browser V8 runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CdpCompletionItem {
+    pub label: String,
+    pub kind: CdpCompletionKind,
+    /// Short type/class hint displayed on the right (e.g. `HTMLDocument`, `Storage`, `ƒ()`, `getter`).
+    pub detail: String,
+    /// `true` when it is an own property directly on the target object (ranked above inherited).
+    pub is_own: bool,
+}
+
 /// Managed `moli serve` child process bound strictly to `127.0.0.1:<port>`.
 pub struct ManagedMoliServer {
     child: Child,
@@ -932,6 +954,205 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
     let prefix: String = s.chars().take(max_chars).collect();
     format!("{prefix}\n...[truncated]")
+}
+
+/// Returns `true` if `name` is a valid JavaScript dot-access identifier.
+fn is_valid_js_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_' || first == '$') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+/// Parses a CDP `Runtime.getProperties` result payload into sorted, deduplicated
+/// [`CdpCompletionItem`] candidates (matching Chrome DevTools Console's live completion behavior).
+pub fn parse_cdp_get_properties_response(res: &JsonValue) -> Vec<CdpCompletionItem> {
+    let Some(props) = res.get("result").and_then(JsonValue::as_array) else {
+        return Vec::new();
+    };
+    let mut by_name: HashMap<String, CdpCompletionItem> = HashMap::with_capacity(props.len());
+    for prop in props {
+        let Some(name) = prop.get("name").and_then(JsonValue::as_str) else {
+            continue;
+        };
+        if !is_valid_js_identifier(name) {
+            continue;
+        }
+        let is_own = prop
+            .get("isOwn")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let (kind, detail) = if let Some(val) = prop.get("value") {
+            let vtype = val
+                .get("type")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("undefined");
+            let subtype = val.get("subtype").and_then(JsonValue::as_str).unwrap_or("");
+            let class_name = val.get("className").and_then(JsonValue::as_str).unwrap_or("");
+            match vtype {
+                "function" => (CdpCompletionKind::Function, "ƒ()".to_owned()),
+                "object" if subtype == "null" => (CdpCompletionKind::Property, "null".to_owned()),
+                "object" => {
+                    let hint = if !class_name.is_empty() {
+                        class_name.to_owned()
+                    } else if !subtype.is_empty() {
+                        subtype.to_owned()
+                    } else {
+                        "Object".to_owned()
+                    };
+                    (CdpCompletionKind::Object, hint)
+                }
+                other => (CdpCompletionKind::Property, other.to_owned()),
+            }
+        } else if prop.get("get").is_some() {
+            (CdpCompletionKind::Property, "getter".to_owned())
+        } else {
+            (CdpCompletionKind::Property, "prop".to_owned())
+        };
+
+        let replace = match by_name.get(name) {
+            None => true,
+            Some(existing) => is_own && !existing.is_own,
+        };
+        if replace {
+            by_name.insert(
+                name.to_owned(),
+                CdpCompletionItem {
+                    label: name.to_owned(),
+                    kind,
+                    detail,
+                    is_own,
+                },
+            );
+        }
+    }
+
+    let mut items: Vec<CdpCompletionItem> = by_name.into_values().collect();
+    items.sort_by(|a, b| {
+        let a_priv = a.label.starts_with('_');
+        let b_priv = b.label.starts_with('_');
+        a_priv
+            .cmp(&b_priv)
+            .then_with(|| b.is_own.cmp(&a.is_own))
+            .then_with(|| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()))
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    if items.len() > 800 {
+        items.truncate(800);
+    }
+    items
+}
+
+/// Queries live JavaScript properties of `receiver_expr` (or `globalThis` when empty) inside the
+/// target browser tab using Chrome DevTools' exact side-effect-free protocol:
+/// `Runtime.evaluate(throwOnSideEffect: true)` -> `Runtime.getProperties` -> `Runtime.releaseObjectGroup`.
+pub async fn cdp_complete_properties(
+    ws_url: &str,
+    receiver_expr: &str,
+    timeout: Duration,
+) -> Result<Vec<CdpCompletionItem>, String> {
+    let deadline = Instant::now() + timeout;
+    let mut conn = CdpWsConn::connect(ws_url, timeout.min(Duration::from_millis(1000))).await?;
+    let expr = {
+        let t = receiver_expr.trim();
+        if t.is_empty() { "globalThis" } else { t }
+    };
+
+    let eval_res = conn
+        .send_command_with_events(
+            "Runtime.evaluate",
+            json!({
+                "expression": expr,
+                "objectGroup": "floatsuite_complete",
+                "includeCommandLineAPI": true,
+                "silent": true,
+                "returnByValue": false,
+                "generatePreview": false,
+                "throwOnSideEffect": true,
+            }),
+            deadline,
+            |_, _| {},
+        )
+        .await?;
+
+    if eval_res.get("exceptionDetails").is_some() {
+        return Ok(Vec::new());
+    }
+
+    let remote = eval_res.get("result").unwrap_or(&JsonValue::Null);
+    let mut object_id = remote
+        .get("objectId")
+        .and_then(JsonValue::as_str)
+        .map(str::to_owned);
+
+    // Primitive receiver (e.g. `"hello".`, `(42).`, `document.title.`): resolve its prototype so
+    // String/Number/Boolean methods autocomplete identically to Chrome DevTools Console!
+    if object_id.is_none() {
+        let proto_expr = match remote.get("type").and_then(JsonValue::as_str) {
+            Some("string") => Some("String.prototype"),
+            Some("number") => Some("Number.prototype"),
+            Some("boolean") => Some("Boolean.prototype"),
+            Some("bigint") => Some("BigInt.prototype"),
+            _ => None,
+        };
+        if let Some(p_expr) = proto_expr
+            && let Ok(proto_res) = conn
+                .send_command_with_events(
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": p_expr,
+                        "objectGroup": "floatsuite_complete",
+                        "silent": true,
+                        "returnByValue": false,
+                        "throwOnSideEffect": true,
+                    }),
+                    deadline,
+                    |_, _| {},
+                )
+                .await
+        {
+            object_id = proto_res
+                .get("result")
+                .and_then(|r| r.get("objectId"))
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned);
+        }
+    }
+
+    let Some(obj_id) = object_id else {
+        return Ok(Vec::new());
+    };
+
+    let props_res = conn
+        .send_command_with_events(
+            "Runtime.getProperties",
+            json!({
+                "objectId": obj_id,
+                "ownProperties": false,
+                "accessorPropertiesOnly": false,
+                "generatePreview": false,
+            }),
+            deadline,
+            |_, _| {},
+        )
+        .await;
+
+    // Best-effort release so V8 doesn't retain completion object handles.
+    let _ = conn
+        .send_command_with_events(
+            "Runtime.releaseObjectGroup",
+            json!({ "objectGroup": "floatsuite_complete" }),
+            Instant::now() + Duration::from_millis(200),
+            |_, _| {},
+        )
+        .await;
+
+    let props_val = props_res?;
+    Ok(parse_cdp_get_properties_response(&props_val))
 }
 
 /// Evaluates arbitrary JavaScript (supporting top-level `await` & Chrome DevTools Command Line API)
@@ -1866,5 +2087,29 @@ mod tests {
             "keep-alive response should return immediately, took {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn parse_cdp_get_properties_deduplicates_classifies_and_sorts() {
+        let payload = json!({
+            "result": [
+                { "name": "0", "isOwn": true, "value": { "type": "string" } },
+                { "name": "__proto__", "isOwn": false, "value": { "type": "object", "className": "Object" } },
+                { "name": "querySelector", "isOwn": false, "value": { "type": "function" } },
+                { "name": "cookie", "isOwn": true, "get": { "type": "function" } },
+                { "name": "cookie", "isOwn": false, "value": { "type": "string" } },
+                { "name": "body", "isOwn": true, "value": { "type": "object", "className": "HTMLBodyElement" } },
+                { "name": "bad name", "isOwn": true, "value": { "type": "string" } }
+            ]
+        });
+        let items = parse_cdp_get_properties_response(&payload);
+        let names: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(names, vec!["body", "cookie", "querySelector", "__proto__"]);
+        assert_eq!(items[0].kind, CdpCompletionKind::Object);
+        assert_eq!(items[0].detail, "HTMLBodyElement");
+        assert_eq!(items[1].kind, CdpCompletionKind::Property);
+        assert_eq!(items[1].detail, "getter");
+        assert!(items[1].is_own);
+        assert_eq!(items[2].kind, CdpCompletionKind::Function);
     }
 }

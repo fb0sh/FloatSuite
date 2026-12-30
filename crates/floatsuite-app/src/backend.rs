@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 use cpui::Waker;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use floatsuite_core::browser_cdp::{
-    CdpEvalResult, CdpHttpFetchResult, CdpHttpFetchSpec, CdpTarget, ManagedMoliServer,
-    cdp_create_target, cdp_dom_xss_probe, cdp_eval_js, cdp_fetch_in_page, cdp_get_version,
-    cdp_list_targets, cdp_navigate,
+    CdpCompletionItem, CdpEvalResult, CdpHttpFetchResult, CdpHttpFetchSpec, CdpTarget,
+    ManagedMoliServer, cdp_complete_properties, cdp_create_target, cdp_dom_xss_probe, cdp_eval_js,
+    cdp_fetch_in_page, cdp_get_version, cdp_list_targets, cdp_navigate,
 };
 use floatsuite_core::ca::{CA_CERT_FILENAME, CaAuthority};
 use floatsuite_core::chat_store::{
@@ -553,6 +553,12 @@ pub enum BackendEvent {
     },
     /// Live mirrored entry pushed into `console.browser` from Repeater, Fuzzer, Proxy, AI Agent, or Plugins.
     BrowserConsoleEntryAppended(BrowserConsoleEntry),
+    /// Live V8 property completion candidates loaded for `(target_id, receiver)` via CDP.
+    BrowserConsoleCompletionsLoaded {
+        target_id: String,
+        receiver: String,
+        items: Vec<CdpCompletionItem>,
+    },
     PluginActionFinished {
         workspace_gen: u64,
         plugin_name: String,
@@ -3987,6 +3993,31 @@ impl BackendBridge {
                     cdp_http_url,
                     select_target_id: created_id,
                     result,
+                },
+            ));
+            wake();
+        });
+    }
+
+    /// Queries live JavaScript properties of `receiver` (or `globalThis` when empty) via CDP
+    /// `Runtime.evaluate(throwOnSideEffect: true)` + `Runtime.getProperties` for DevTools autocomplete.
+    pub fn complete_browser_console_properties(
+        &self,
+        target_id: String,
+        ws_url: String,
+        receiver: String,
+    ) {
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn(async move {
+            let items = cdp_complete_properties(&ws_url, &receiver, Duration::from_millis(1200))
+                .await
+                .unwrap_or_default();
+            let _ = event_tx.send(RawBackendEvent::Other(
+                BackendEvent::BrowserConsoleCompletionsLoaded {
+                    target_id,
+                    receiver,
+                    items,
                 },
             ));
             wake();

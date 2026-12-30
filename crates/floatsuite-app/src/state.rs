@@ -3686,6 +3686,17 @@ pub struct BrowserConsoleState {
     pub eval_busy: bool,
     pub nav_busy: bool,
     pub last_error: Option<String>,
+    /// Live V8 property completions cached per `(target_id, receiver_expr)`.
+    pub completion_cache:
+        HashMap<(String, String), Vec<floatsuite_core::browser_cdp::CdpCompletionItem>>,
+    /// Currently in-flight `(target_id, receiver_expr)` completion fetch (deduplicates bursts).
+    pub completion_inflight: Option<(String, String)>,
+    /// Highlighted row index in the DevTools autocomplete popup.
+    pub completion_selected_idx: usize,
+    /// `true` once the user explicitly pressed ↑/↓ inside the popup (so Enter accepts instead of running).
+    pub completion_navigated: bool,
+    /// Input text for which the user explicitly pressed Esc to hide the popup.
+    pub completion_dismissed_for: Option<String>,
 }
 
 impl Default for BrowserConsoleState {
@@ -3720,6 +3731,11 @@ impl Default for BrowserConsoleState {
             eval_busy: false,
             nav_busy: false,
             last_error: None,
+            completion_cache: HashMap::new(),
+            completion_inflight: None,
+            completion_selected_idx: 0,
+            completion_navigated: false,
+            completion_dismissed_for: None,
         }
     }
 }
@@ -6919,6 +6935,8 @@ impl FloatSuiteApp {
         self.browser_console.targets.clear();
         self.browser_console.selected_target_id = None;
         self.browser_console.last_error = None;
+        self.browser_console.completion_cache.clear();
+        self.browser_console.completion_inflight = None;
         self.sync_plugin_browser_config();
     }
 
@@ -6939,7 +6957,33 @@ impl FloatSuiteApp {
             self.browser_console.selected_target_id = Some(t.id.clone());
             self.browser_console.nav_url_input = t.url.clone();
             self.sync_plugin_browser_config();
+            self.browser_console_request_completions(String::new());
         }
+    }
+
+    /// Requests live V8 property completions for `receiver` (or `globalThis` when empty) in the
+    /// currently selected browser tab if not already cached or in flight.
+    pub fn browser_console_request_completions(&mut self, receiver: String) {
+        if !self.browser_console.connected {
+            return;
+        }
+        let Some(target) = self.browser_console.selected_target() else {
+            return;
+        };
+        if target.ws_debugger_url.trim().is_empty() {
+            return;
+        }
+        let key = (target.id.clone(), receiver.clone());
+        if self.browser_console.completion_cache.contains_key(&key)
+            || self.browser_console.completion_inflight.as_ref() == Some(&key)
+        {
+            return;
+        }
+        let target_id = target.id.clone();
+        let ws_url = target.ws_debugger_url.clone();
+        self.browser_console.completion_inflight = Some(key);
+        self.backend
+            .complete_browser_console_properties(target_id, ws_url, receiver);
     }
 
     /// Opens a new browser tab on the connected CDP endpoint.
@@ -20949,7 +20993,10 @@ impl FloatSuiteApp {
                                 self.browser_console.selected_target_id = None;
                             }
                             self.browser_console.last_error = None;
+                            self.browser_console.completion_cache.clear();
+                            self.browser_console.completion_inflight = None;
                             self.sync_plugin_browser_config();
+                            self.browser_console_request_completions(String::new());
                         }
                         Err(err) => {
                             self.browser_console.connected = false;
@@ -21008,6 +21055,11 @@ impl FloatSuiteApp {
                 } => {
                     if source == crate::backend::BrowserConsoleSource::Manual {
                         self.browser_console.eval_busy = false;
+                        // Re-query runtime globals/properties after manual eval so newly defined
+                        // variables and properties appear immediately in autocomplete.
+                        self.browser_console.completion_cache.clear();
+                        self.browser_console.completion_inflight = None;
+                        self.browser_console_request_completions(String::new());
                     }
                     match result {
                         Ok(eval) => {
@@ -21070,6 +21122,9 @@ impl FloatSuiteApp {
                     match result {
                         Ok(final_url) => {
                             self.browser_console.nav_url_input = final_url.clone();
+                            self.browser_console.completion_cache.clear();
+                            self.browser_console.completion_inflight = None;
+                            self.browser_console_request_completions(String::new());
                             self.browser_console_push_entry(crate::backend::BrowserConsoleEntry {
                                 id: 0,
                                 timestamp_ms: crate::backend::now_unix_ms(),
@@ -21092,6 +21147,21 @@ impl FloatSuiteApp {
                 }
                 BackendEvent::BrowserConsoleEntryAppended(entry) => {
                     self.browser_console_push_entry(entry);
+                }
+                BackendEvent::BrowserConsoleCompletionsLoaded {
+                    target_id,
+                    receiver,
+                    items,
+                } => {
+                    let key = (target_id, receiver);
+                    if self.browser_console.completion_inflight.as_ref() == Some(&key) {
+                        self.browser_console.completion_inflight = None;
+                    }
+                    // Cap cache size to keep memory bounded across long debugging sessions.
+                    if self.browser_console.completion_cache.len() > 64 {
+                        self.browser_console.completion_cache.clear();
+                    }
+                    self.browser_console.completion_cache.insert(key, items);
                 }
                 BackendEvent::WorkspaceFilesChanged {
                     workspace_gen,

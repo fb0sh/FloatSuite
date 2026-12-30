@@ -13086,8 +13086,14 @@ fn console_browser_file_opens_interactive_tab_and_repeater_fuzzer_expose_browser
     // DevTools autocomplete & `clear()` command work smoothly in the REPL prompt.
     h.app.browser_console.js_input = "doc".to_owned();
     h.frame();
-    assert!(h.find(Role::Button, "document.cookie").is_some());
-    h.click(Role::Button, "document.cookie");
+    assert!(h.find(Role::Button, "补全项 document").is_some());
+    h.click(Role::Button, "补全项 document");
+    h.frame();
+    assert_eq!(h.app.browser_console.js_input, "document");
+    h.app.browser_console.js_input = "document.co".to_owned();
+    h.frame();
+    assert!(h.find(Role::Button, "补全项 cookie").is_some());
+    h.click(Role::Button, "补全项 cookie");
     h.frame();
     assert_eq!(h.app.browser_console.js_input, "document.cookie");
     h.app.browser_console_eval(
@@ -13377,6 +13383,94 @@ fn repeater_and_fuzzer_browser_tab_picker_supports_auto_origin_and_single_pill_d
         h.app.repeaters[&rep_id].browser_target,
         BrowserTargetSelection::AutoOrigin
     );
+}
+
+#[test]
+fn browser_console_live_devtools_autocomplete_replaces_token_and_supports_keyboard_nav() {
+    use floatsuite_core::browser_cdp::{CdpCompletionItem, CdpCompletionKind, CdpTarget};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+    app.browser_console.connected = true;
+    app.browser_console.cdp_http_url = "http://127.0.0.1:60608".to_owned();
+    app.browser_console.targets = vec![CdpTarget {
+        id: "tab-1".to_owned(),
+        target_type: "page".to_owned(),
+        title: "Target App".to_owned(),
+        url: "http://10.66.66.2:32780/login".to_owned(),
+        ws_debugger_url: "ws://127.0.0.1:60608/devtools/page/tab-1".to_owned(),
+    }];
+    app.browser_console.selected_target_id = Some("tab-1".to_owned());
+    // Seed live V8 runtime completions (simulating CDP Runtime.getProperties results).
+    app.browser_console.completion_cache.insert(
+        ("tab-1".to_owned(), String::new()),
+        vec![
+            CdpCompletionItem {
+                label: "document".to_owned(),
+                kind: CdpCompletionKind::Object,
+                detail: "HTMLDocument".to_owned(),
+                is_own: true,
+            },
+            CdpCompletionItem {
+                label: "myCustomSign".to_owned(),
+                kind: CdpCompletionKind::Function,
+                detail: "ƒ()".to_owned(),
+                is_own: true,
+            },
+        ],
+    );
+    app.browser_console.completion_cache.insert(
+        ("tab-1".to_owned(), "document".to_owned()),
+        vec![
+            CdpCompletionItem {
+                label: "querySelector".to_owned(),
+                kind: CdpCompletionKind::Function,
+                detail: "ƒ()".to_owned(),
+                is_own: false,
+            },
+            CdpCompletionItem {
+                label: "querySelectorAll".to_owned(),
+                kind: CdpCompletionKind::Function,
+                detail: "ƒ()".to_owned(),
+                is_own: false,
+            },
+        ],
+    );
+    app.open_browser_console_tab();
+
+    let mut h = Harness::with(Setup::new().size(1280, 820), app);
+    h.frame();
+
+    // 1) Partial token inside an expression replaces ONLY the active token (preserves `const x = `).
+    h.app.browser_console.js_input = "const x = myC".to_owned();
+    h.frame();
+    assert!(h.find(Role::Button, "补全项 myCustomSign").is_some());
+    h.click(Role::Button, "补全项 myCustomSign");
+    h.frame();
+    assert_eq!(h.app.browser_console.js_input, "const x = myCustomSign");
+
+    // 2) Member chain `document.qu` displays live V8 properties and supports ↑/↓ + Tab + Esc.
+    h.app.browser_console.js_input = "document.qu".to_owned();
+    h.frame();
+    h.click(Role::MultilineTextInput, "Browser Console JS 输入框");
+    h.frame();
+    assert!(h.find(Role::Button, "补全项 querySelector").is_some());
+    assert!(h.find(Role::Button, "补全项 querySelectorAll").is_some());
+    h.key(Key::Down);
+    h.frame();
+    assert_eq!(h.app.browser_console.completion_selected_idx, 1);
+    assert!(h.app.browser_console.completion_navigated);
+    h.key(Key::Tab);
+    h.frame();
+    assert_eq!(h.app.browser_console.js_input, "document.querySelectorAll");
+
+    // 3) Esc dismisses the popup until the user edits the input again.
+    h.app.browser_console.js_input = "document.qu".to_owned();
+    h.frame();
+    assert!(h.find(Role::Button, "补全项 querySelector").is_some());
+    h.key(Key::Escape);
+    h.frame();
+    assert!(h.find(Role::Button, "补全项 querySelector").is_none());
 }
 
 
