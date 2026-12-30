@@ -1,0 +1,41 @@
+# Shiro rememberMe 常见默认 / 弱 AES-128 密钥字典（16 字节 Base64，每行一条）
+# 来源：Shiro 源码示例密钥 + 社区公开的默认密钥集合（Shawn/ShiroAttack 类工具通用字典）
+# 每行一条，解码后必须正好 16 字节（AES-128），非法长度由 loadKeys 自动丢弃
+# 也可在插件页「追加密钥」临时补充（逗号 / 换行分隔）
+kPH+bIxk5D2deZiIxcaaaA==
+2AvVhdsgUs0FSA3SDFAdag==
+3AvVhmFLUs0KTA3Kprsdag==
+4AvVhmFLUs0KTA3Kprsdag==
+5AvVhmFLUs0KTA3Kprsdag==
+6AvVhmFLUs0KTA3Kprsdag==
+7AvVhmFLUs0KTA3Kprsdag==
+8AvVhmFLUs0KTA3Kprsdag==
+9AvVhmFLUs0KTA3Kprsdag==
+0AvVhmFLUs0KTA3Kprsdag==
+1AvVhdsgUs0FSA3SDFAdag==
+Z3Jlc3RpbmxvbmdzZXNoaQ==
+fCq+/xW488hMTCD+cmJ3aQ==
+wGiHplamyXlVB11UXWol8g==
+5aaC5qKm5oqA5pyvAAAAAA==
+bWluZS1hc3NldC1rZXk6QQ==
+a2VlcE9uR29pbmdBbmRGaQ==
+6ZmI6I2j5Y+R5aSn5ZOlAA==
+ZAvph3dsQs0FSL3SDFAdag==
+U3ByaW5nQmxhZGUAAAAAAA==
+MTIzNDU2Nzg5MGFiY2RlZg==
+MTIzNDU2Nzg5MDEyMzQ1Ng==
+r0e3c16IdVkouZgk1TKVMg==
+L7RioUULEFhRyxM7a2R/Yg==
+sr4C9DlAIVJgWLD9uzd31w==
+lrY5jVQoBi9jSCiJ1Q1zUw==
+zSyK5Kp6PZAAjlT+eeNMlg==
+ZiL59SXP0VZb2Lx6XB9jRA==
+YWJjZGVmZ2hpamtsbW5vcA==
+1QWLxg+NYmxraMoxAXu/Iw==
+ZUdsaGJuSmxibVI2ZHc9PQ==
+Z3VucwAAAAAAAAAAAAAAAA==
+cGhyYWNrY3RmREUhfiMkZA==
+duh0eWllUzN6NmdKUXF4QQ==
+xVfJ9txZQyFSpAqLv/4JmA==
+Ds4u3fVCjyi4rNQjkQScGw==
+bW9uZ29kYmluc2hlbGwxMjM=

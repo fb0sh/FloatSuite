@@ -2202,7 +2202,7 @@ mod tests {
         let global = tempfile::tempdir().expect("global");
         let ws = tempfile::tempdir().expect("ws");
         let templates = builtin_templates();
-        assert_eq!(templates.len(), 2);
+        assert_eq!(templates.len(), 4);
         for tpl in templates {
             let bundle = ws.path().join(&tpl.bundle_name);
             extract_builtin_plugin(tpl, &bundle, None).expect("extract builtin bundle");
@@ -2244,14 +2244,20 @@ mod tests {
             "codec decode_base64 must replace selection in editable Repeater"
         );
 
-        // 2) Verify `framework-fingerprint` renders cleanly with zero errors
-        let fp_page = mgr
-            .render_plugin("framework-fingerprint", PluginUiContext::default())
-            .expect("render framework-fingerprint")
-            .expect("framework-fingerprint page");
-        assert!(!fp_page.body.is_empty());
+        // 2) Verify all 4 built-in plugins render cleanly with zero errors
+        for tpl in templates {
+            let page = mgr
+                .render_plugin(&tpl.id, PluginUiContext::default())
+                .unwrap_or_else(|e| panic!("render {} failed: {e}", tpl.id))
+                .unwrap_or_else(|| panic!("{} returned empty render page", tpl.id));
+            assert!(
+                !page.body.is_empty(),
+                "built-in plugin {} rendered empty body",
+                tpl.id
+            );
+        }
 
-        // 3) Run full DryRun verification (`check_plugin_source`) on both built-in bundles
+        // 3) Run full DryRun verification (`check_plugin_source`) on all 4 built-in bundles
         for tpl in templates {
             let bundle = ws.path().join(&tpl.bundle_name);
             let entry = bundle.join("index.js");
@@ -2265,6 +2271,11 @@ mod tests {
                 report.ok,
                 "built-in plugin {} failed DryRun check: errors={:?} warnings={:?}",
                 tpl.id, report.errors, report.warnings
+            );
+            assert!(
+                report.warnings.is_empty(),
+                "built-in plugin {} has DryRun warnings: {:?}",
+                tpl.id, report.warnings
             );
         }
     }

@@ -2109,6 +2109,7 @@ fn render_node(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn render_node_with_state_key(
     rctx: PageRenderCtx<'_>,
     path_hash: u64,
@@ -2119,10 +2120,6 @@ fn render_node_with_state_key(
     ui: &mut Ui<'_>,
     out_action: &mut Option<PluginPageAction>,
 ) {
-    let t = ui.theme();
-    let is_dark = t.is_dark();
-    let plugin_id = rctx.plugin_id;
-
     match node {
         PluginUiNode::StateBound { state_key, node } => {
             render_node_with_state_key(
@@ -2136,6 +2133,170 @@ fn render_node_with_state_key(
                 out_action,
             );
         }
+        PluginUiNode::Column { .. }
+        | PluginUiNode::Row { .. }
+        | PluginUiNode::Flow { .. }
+        | PluginUiNode::Spacer
+        | PluginUiNode::Grid { .. } => {
+            render_node_layout_basic(
+                rctx,
+                path_hash,
+                in_centered_scroll,
+                node,
+                bound_state_key,
+                page_state,
+                ui,
+                out_action,
+            );
+        }
+        PluginUiNode::Card { .. }
+        | PluginUiNode::Split { .. }
+        | PluginUiNode::Tabs { .. }
+        | PluginUiNode::Scroll { .. } => {
+            render_node_layout_sections(
+                rctx,
+                path_hash,
+                in_centered_scroll,
+                node,
+                bound_state_key,
+                page_state,
+                ui,
+                out_action,
+            );
+        }
+        PluginUiNode::Container { .. } | PluginUiNode::Collapse { .. } => {
+            render_node_container_or_collapse(
+                rctx,
+                path_hash,
+                in_centered_scroll,
+                node,
+                bound_state_key,
+                page_state,
+                ui,
+                out_action,
+            );
+        }
+        PluginUiNode::Divider
+        | PluginUiNode::Heading { .. }
+        | PluginUiNode::Text { .. }
+        | PluginUiNode::Icon { .. }
+        | PluginUiNode::Link { .. }
+        | PluginUiNode::Badge { .. }
+        | PluginUiNode::Tags { .. }
+        | PluginUiNode::Progress { .. }
+        | PluginUiNode::Stat { .. }
+        | PluginUiNode::Alert { .. }
+        | PluginUiNode::Code { .. }
+        | PluginUiNode::HttpView { .. }
+        | PluginUiNode::Markdown { .. }
+        | PluginUiNode::Kv { .. } => {
+            render_node_display(
+                rctx,
+                path_hash,
+                in_centered_scroll,
+                node,
+                bound_state_key,
+                page_state,
+                ui,
+                out_action,
+            );
+        }
+        PluginUiNode::Table { .. } => {
+            render_node_table(
+                rctx,
+                path_hash,
+                in_centered_scroll,
+                node,
+                bound_state_key,
+                page_state,
+                ui,
+                out_action,
+            );
+        }
+        PluginUiNode::Empty { .. }
+        | PluginUiNode::Button { .. }
+        | PluginUiNode::Input { .. }
+        | PluginUiNode::TaskList { .. }
+        | PluginUiNode::Switch { .. }
+        | PluginUiNode::Checkbox { .. }
+        | PluginUiNode::Slider { .. }
+        | PluginUiNode::RadioGroup { .. }
+        | PluginUiNode::Select { .. }
+        | PluginUiNode::Segmented { .. } => {
+            render_node_controls_a(
+                rctx,
+                path_hash,
+                in_centered_scroll,
+                node,
+                bound_state_key,
+                page_state,
+                ui,
+                out_action,
+            );
+        }
+        PluginUiNode::Dialog { .. }
+        | PluginUiNode::Diff { .. }
+        | PluginUiNode::Tree { .. }
+        | PluginUiNode::BarChart { .. }
+        | PluginUiNode::Drawer { .. }
+        | PluginUiNode::Dropdown { .. }
+        | PluginUiNode::Popover { .. }
+        | PluginUiNode::HoverCard { .. }
+        | PluginUiNode::Accordion { .. }
+        | PluginUiNode::Breadcrumb { .. }
+        | PluginUiNode::Pagination { .. }
+        | PluginUiNode::Steps { .. } => {
+            render_node_overlays_nav(
+                rctx,
+                path_hash,
+                in_centered_scroll,
+                node,
+                bound_state_key,
+                page_state,
+                ui,
+                out_action,
+            );
+        }
+        PluginUiNode::NumberInput { .. }
+        | PluginUiNode::Combobox { .. }
+        | PluginUiNode::ToggleGroup { .. }
+        | PluginUiNode::RangeSlider { .. }
+        | PluginUiNode::DatePicker { .. }
+        | PluginUiNode::TimeInput { .. }
+        | PluginUiNode::ColorPicker { .. }
+        | PluginUiNode::Image { .. }
+        | PluginUiNode::Spinner { .. }
+        | PluginUiNode::Skeleton { .. }
+        | PluginUiNode::Kbd { .. }
+        | PluginUiNode::Avatar { .. }
+        | PluginUiNode::Reorderable { .. } => {
+            render_node_controls_b(
+                rctx,
+                path_hash,
+                in_centered_scroll,
+                node,
+                bound_state_key,
+                page_state,
+                ui,
+                out_action,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn render_node_layout_basic(
+    rctx: PageRenderCtx<'_>,
+    path_hash: u64,
+    in_centered_scroll: bool,
+    node: &PluginUiNode,
+    _bound_state_key: Option<&str>,
+    page_state: &mut PluginPageState,
+    ui: &mut Ui<'_>,
+    out_action: &mut Option<PluginPageAction>,
+) {
+    match node {
         PluginUiNode::Column {
             gap,
             align,
@@ -2289,6 +2450,27 @@ fn render_node_with_state_key(
                     }
                 });
         }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn render_node_layout_sections(
+    rctx: PageRenderCtx<'_>,
+    path_hash: u64,
+    in_centered_scroll: bool,
+    node: &PluginUiNode,
+    bound_state_key: Option<&str>,
+    page_state: &mut PluginPageState,
+    ui: &mut Ui<'_>,
+    out_action: &mut Option<PluginPageAction>,
+) {
+    let t = ui.theme();
+    let is_dark = t.is_dark();
+    let plugin_id = rctx.plugin_id;
+
+    match node {
         PluginUiNode::Card {
             title,
             subtitle,
@@ -2702,6 +2884,27 @@ fn render_node_with_state_key(
                 });
             });
         }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn render_node_container_or_collapse(
+    rctx: PageRenderCtx<'_>,
+    path_hash: u64,
+    in_centered_scroll: bool,
+    node: &PluginUiNode,
+    _bound_state_key: Option<&str>,
+    page_state: &mut PluginPageState,
+    ui: &mut Ui<'_>,
+    out_action: &mut Option<PluginPageAction>,
+) {
+    let t = ui.theme();
+    let is_dark = t.is_dark();
+    let plugin_id = rctx.plugin_id;
+
+    match node {
         PluginUiNode::Container {
             id: _,
             direction,
@@ -3035,6 +3238,27 @@ fn render_node_with_state_key(
                 });
             page_state.collapse_open.insert(id.clone(), open);
         }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn render_node_display(
+    rctx: PageRenderCtx<'_>,
+    path_hash: u64,
+    in_centered_scroll: bool,
+    node: &PluginUiNode,
+    _bound_state_key: Option<&str>,
+    page_state: &mut PluginPageState,
+    ui: &mut Ui<'_>,
+    out_action: &mut Option<PluginPageAction>,
+) {
+    let t = ui.theme();
+    let is_dark = t.is_dark();
+    let plugin_id = rctx.plugin_id;
+
+    match node {
         PluginUiNode::Divider => {
             ui.separator();
         }
@@ -3563,6 +3787,27 @@ fn render_node_with_state_key(
                 }
             });
         }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::single_match)]
+#[inline(never)]
+fn render_node_table(
+    rctx: PageRenderCtx<'_>,
+    path_hash: u64,
+    in_centered_scroll: bool,
+    node: &PluginUiNode,
+    _bound_state_key: Option<&str>,
+    page_state: &mut PluginPageState,
+    ui: &mut Ui<'_>,
+    out_action: &mut Option<PluginPageAction>,
+) {
+    let t = ui.theme();
+    let is_dark = t.is_dark();
+    let plugin_id = rctx.plugin_id;
+
+    match node {
         PluginUiNode::Table {
             id,
             columns,
@@ -4372,6 +4617,27 @@ fn render_node_with_state_key(
                 }
             }
         }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn render_node_controls_a(
+    rctx: PageRenderCtx<'_>,
+    path_hash: u64,
+    _in_centered_scroll: bool,
+    node: &PluginUiNode,
+    bound_state_key: Option<&str>,
+    page_state: &mut PluginPageState,
+    ui: &mut Ui<'_>,
+    out_action: &mut Option<PluginPageAction>,
+) {
+    let t = ui.theme();
+    let _is_dark = t.is_dark();
+    let plugin_id = rctx.plugin_id;
+
+    match node {
         PluginUiNode::Empty { title, subtitle } => {
             ui.column().w_fill().py(24).gap(4).items_center().children(|ui| {
                 show_quiet_empty(ui, IconName::Plug, title);
@@ -4859,6 +5125,27 @@ fn render_node_with_state_key(
                 });
             }
         }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn render_node_overlays_nav(
+    rctx: PageRenderCtx<'_>,
+    path_hash: u64,
+    in_centered_scroll: bool,
+    node: &PluginUiNode,
+    bound_state_key: Option<&str>,
+    page_state: &mut PluginPageState,
+    ui: &mut Ui<'_>,
+    out_action: &mut Option<PluginPageAction>,
+) {
+    let t = ui.theme();
+    let is_dark = t.is_dark();
+    let plugin_id = rctx.plugin_id;
+
+    match node {
         PluginUiNode::Dialog {
             id,
             title,
@@ -5587,6 +5874,27 @@ fn render_node_with_state_key(
                 }
             });
         }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn render_node_controls_b(
+    rctx: PageRenderCtx<'_>,
+    path_hash: u64,
+    _in_centered_scroll: bool,
+    node: &PluginUiNode,
+    bound_state_key: Option<&str>,
+    page_state: &mut PluginPageState,
+    ui: &mut Ui<'_>,
+    out_action: &mut Option<PluginPageAction>,
+) {
+    let t = ui.theme();
+    let _is_dark = t.is_dark();
+    let plugin_id = rctx.plugin_id;
+
+    match node {
         PluginUiNode::NumberInput {
             id,
             label,
@@ -6438,6 +6746,7 @@ fn render_node_with_state_key(
                 });
             }
         }
+        _ => {}
     }
 }
 

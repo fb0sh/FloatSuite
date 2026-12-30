@@ -194,10 +194,18 @@ export function compileFingerDb(raw) {
     const anchor = kws[ai];
     const rest = [];
     for (let j = 0; j < kws.length; j++) if (j !== ai) rest.push(kws[j]);
-    const ruleId = "kw:" + loc + ":" + anchor.slice(0, 40);
-    const rkey = techId + "|" + ruleId;
-    if (ruleSeen[rkey]) continue;
-    ruleSeen[rkey] = 1;
+    const ruleSig = techId + "|" + loc + "|" + kws.slice().sort().join("\0");
+    if (ruleSeen[ruleSig]) continue;
+    ruleSeen[ruleSig] = 1;
+    let ruleId = "kw:" + loc + ":" + anchor.slice(0, 40);
+    const idKey = techId + "|" + ruleId;
+    if (ruleSeen["id:" + idKey]) {
+      const seq = (ruleSeen["id:" + idKey] || 1) + 1;
+      ruleSeen["id:" + idKey] = seq;
+      ruleId = ruleId + "#" + seq;
+    } else {
+      ruleSeen["id:" + idKey] = 1;
+    }
 
     groups[loc].push({
       matcher: "keyword",

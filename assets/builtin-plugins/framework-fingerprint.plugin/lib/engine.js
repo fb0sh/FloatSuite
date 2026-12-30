@@ -2,7 +2,7 @@
 // 只负责「发一个授权过的请求并判断结果」，不做调度、不管预算判定（由 scheduler 决定是否允许、预算多少）。
 // 每次请求都会写一条脱敏审计（audit 表）；命中/阴性结论交回调用方写入 checks / fingerprints。
 
-import { errText, siteLabel } from "./target.js";
+import { errText, originBase, pathnameOf, siteLabel } from "./target.js";
 import {
   bodyTextOf,
   channelOf,
@@ -21,7 +21,6 @@ import {
 } from "./signals.js";
 import { canonLocation, classifyDiff, newMarker } from "./diff.js";
 import { addAudit, listAppParams } from "./store.js";
-import { pathnameOf } from "./target.js";
 
 const PORT_PROBE_TIMEOUT_MS = 1200;
 
@@ -119,14 +118,23 @@ export function probeHttp(t, path, run, cfg, extra) {
 export function probeGet(t, path, run, cfg, extra) {
   const first = probeHttp(t, path, run, cfg, extra);
   if (first.reached) return first;
+  if (first.kind === "cancelled" || (run && typeof run.cancelled === "function" && run.cancelled())) return first;
 
   const altScheme = t.scheme === "https" ? "http" : "https";
   const worthRetry = first.kind === "tls_plain_http" || first.kind === "tls_handshake" || portOpen(t);
   if (!worthRetry) return first;
 
-  const altDef = altScheme === "https" ? 443 : 80;
-  const altBase = altScheme + "://" + t.host + (t.port === altDef ? "" : ":" + t.port);
-  const alt = { key: altBase, scheme: altScheme, host: t.host, port: t.port, base: altBase, triggeredBy: t.triggeredBy };
+  const altOrigin = originBase(altScheme, t.host, t.port);
+  const altBase = altOrigin + (t.prefix || "");
+  const alt = {
+    key: altOrigin,
+    scheme: altScheme,
+    host: t.host,
+    port: t.port,
+    prefix: t.prefix || "",
+    base: altBase,
+    triggeredBy: t.triggeredBy,
+  };
   run.log("  " + t.scheme.toUpperCase() + " 无应答（" + first.error + "），改试 " + alt.base + path);
   const second = probeHttp(
     alt,
@@ -237,8 +245,9 @@ function hitResult(rule, acc, ev) {
   };
 }
 
-// 把 Location 之类的绝对路径折成「相对应用前缀」的路径；不在本应用边界内返回 ""
+// 把 Location 之类的绝对路径折成「相对应用前缀」的路径；空值或不在本应用边界内返回 ""
 function relToPrefix(p, prefix) {
+  if (!p) return "";
   const s = pathnameOf(p);
   const pre = String(prefix || "");
   if (!pre) return s;
@@ -321,7 +330,7 @@ function runExpectRule(fw, rule, t, run, cfg, b, acc, kind, maxPaths) {
     }
 
     // 同源 3xx 跟随（最多 2 跳），有些框架只在跳转后的页面下发标记
-    if (acc.lastStatus >= 300 && acc.lastStatus < 400 && maxHops < 2) {
+    if (acc.lastStatus >= 300 && acc.lastStatus < 400 && maxHops < 2 && b.remaining > 0 && !run.cancelled()) {
       const next = relToPrefix(sameOriginPath(ctxs.location, t), t.prefix || "");
       if (next && next !== p && paths.indexOf(next) < 0) {
         maxHops++;

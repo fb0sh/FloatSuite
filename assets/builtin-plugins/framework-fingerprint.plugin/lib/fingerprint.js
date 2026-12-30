@@ -36,15 +36,19 @@ function hasBit(bits, bit) {
   return (bits[bit >> 3] & (1 << (bit & 7))) !== 0;
 }
 
-// 单趟：文本 2-gram 位图 → Bloom 预筛 → 锚点 indexOf → 其余关键词 AND
+// 单趟：短/中文本走 2-gram Bloom 位图预筛 → 锚点 indexOf → 其余关键词 AND；
+// 超大文本（如 300KB Moli 渲染 DOM）下 4096-bit 位图接近饱和，跳过构图直接 indexOf 更省 CPU。
+const BLOOM_MAX_TEXT = 16384;
+
 function matchKeywordGroup(rules, text, out) {
   if (!rules || !rules.length || !text) return;
   const n = text.length;
-  fillBloom(text, scratchBits);
+  const useBloom = n <= BLOOM_MAX_TEXT;
+  if (useBloom) fillBloom(text, scratchBits);
   for (let i = 0; i < rules.length; i++) {
     const r = rules[i];
     if (n < r.minLen) continue;
-    if (!hasBit(scratchBits, r.b1) || !hasBit(scratchBits, r.b2)) continue;
+    if (useBloom && (!hasBit(scratchBits, r.b1) || !hasBit(scratchBits, r.b2))) continue;
     if (text.indexOf(r.anchor) < 0) continue;
     let ok = true;
     for (let j = 0; j < r.rest.length; j++) {

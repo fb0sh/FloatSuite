@@ -1,10 +1,10 @@
 {
   "name": "framework-fingerprint",
-  "version": "7.1.0",
+  "version": "0.5.0",
   "private": true,
   "type": "module",
   "main": "./index.js",
-  "description": "被动指纹库（finger-important.json 的 CMS 关键词 / faviconhash）+ 主动识别 Apache Shiro 与 Apache Struts2。流量流经即被动登记与指纹匹配（热路径三级背压 + 2-gram Bloom 预筛），后台按授权范围主动验证（favicon hash 整类确认 / expect / 三段式 diff / echo），规则表在包内 rules.json，被动指纹库 finger-important.json（973 条 / 813 个 CMS / 389 关键词规则 + 576 个 favicon hash）随包内置，二者编译进同一套被动规则 IR、单一扫描入口；结果存 floatsuite.data 独立目录。页面极简：顶栏两行（目标输入 + 开关 + 筛选 + 搜索 + 策略摘要）→ 应用表 3 列（应用 / 结论·首要证据 / 最近）→ 点行展开一张 card；支持页面内搜索与全局搜索（技术名/路径/漏洞）。",
+  "description": "被动指纹匹配（内置 813 个 CMS 关键词与 favicon 指纹库）与 Apache Shiro / Struts2 主动验证、Moli 动态渲染补指纹及 AI 风险研判，支持单目标与批量识别及工作区报告导出。",
   "floatsuite": {
     "displayName": "框架主动识别",
     "priority": 100,

@@ -15,18 +15,18 @@ import {
   scanPassivePart,
   statusOf,
   summaryOf,
-  verdictLine,
   verdictOf,
 } from "./fingerprint.js";
 import { findFramework, loadRules } from "./rules.js";
 import { loadScope } from "./scope.js";
-import { headerView } from "./signals.js";
+import { headerView, isBinaryContentType } from "./signals.js";
 import {
   MAX_PATHS,
   addEvidence,
   bumpRequests,
   ensureApp,
   getApp,
+  getCacheEpoch,
   getFingerprint,
   getFingerprints,
   recordParams,
@@ -46,10 +46,21 @@ const REQ_FLUSH_MS = 30000;
 
 let busInstance = null;
 let wired = false;
+let lastEpoch = 0;
 // appId -> { at, fast: Map(fastKey -> { sig, out }), sig, out }
 // at = 上次真正落库扫描的时间（TTL 基准），快路径命中不刷新它，保证标签/备注 15s 后一定重算
 const memo = new Map();
 const pendingReq = new Map(); // appId -> { n, at }
+
+function syncCacheEpoch() {
+  const ep = getCacheEpoch();
+  if (ep === lastEpoch) return;
+  lastEpoch = ep;
+  memo.clear();
+  knownApps.clear();
+  pendingReq.clear();
+  seenParams.clear();
+}
 
 // 响应体分段扫描结果缓存（SDK v2.6 res.bodyHash）：结果只依赖「响应体字节 + 当前规则表」，
 // 与请求来源无关 → 按 bodyHash 全局缓存即可。同一份响应体第二次出现时：
@@ -105,6 +116,7 @@ function onFingerprintEvent(evt) {
 
     const rules = loadRules();
     const scope = loadScope();
+    if (!scope.activeEnabled || !scope.autoVerify) return;
     const now = Date.now();
     const decision = planForFingerprint(app, fp, rules, scope, now);
 
@@ -235,6 +247,7 @@ function persistPassive(ids, samplePath, scan, javaHint, now, rules) {
       at: now,
       state: app ? app.state : "unknown",
       hasJava: app ? !!app.hasJava : false,
+      javaRecorded: app ? !!app.hasJava : false,
       paths: new Set(app && Array.isArray(app.paths) ? app.paths : []),
     };
     if (samplePath) ka.paths.add(samplePath);
@@ -297,7 +310,7 @@ function persistPassive(ids, samplePath, scan, javaHint, now, rules) {
 
   // Java 栈线索：对标记了 unknownOnJavaHint 的框架登记 UNKNOWN 假设
   // （特征被改写 / 功能被禁用时，缺乏证据也不能排除该框架，对应任务书 §5）
-  if (javaHint) {
+  if (javaHint && !ka.javaRecorded) {
     const jfws = rules.javaHintFrameworks || rules.frameworks || [];
     for (const fw of jfws) {
       if (!fw || fw.enabled === false || fw.unknownOnJavaHint !== true) continue;
@@ -322,6 +335,7 @@ function persistPassive(ids, samplePath, scan, javaHint, now, rules) {
         attempts: 0,
       });
     }
+    ka.javaRecorded = true;
   }
 
   // 应用级状态汇总：与缓存比一比，没变就不写库（稳态流量下这里是 0 次写）
@@ -411,16 +425,17 @@ function digestOf(res, prop) {
 //   三级：真正需要落库时才查库、写库、发事件
 export function handlePassive(req, res) {
   try {
+    syncCacheEpoch();
     const ids = idsOf({ scheme: req && req.scheme, host: req && req.host, port: req && req.port, path: req && req.path });
     if (!ids) return null;
     const now = Date.now();
     if (req && req.query) captureParams(ids.appId, req.query, now);
     const status = Number((res && res.status) || 0);
     const bl = Number((res && res.bodyLen) || 0);
-    const allowBody = bl > 0 && bl <= MAX_BODY_BYTES;
+    const allowBodySize = bl > 0 && bl <= MAX_BODY_BYTES && status !== 204 && status !== 304;
 
     const headerDigest = digestOf(res, "headerHash");
-    const bodyDigest = allowBody ? digestOf(res, "bodyHash") : "";
+    const bodyDigest = allowBodySize ? digestOf(res, "bodyHash") : "";
     const m0 = memo.get(ids.appId);
     const fresh = !!(m0 && now - m0.at < MEMO_TTL_MS);
     let fast = headerDigest ? status + "|" + bl + "|" + headerDigest + "|" + bodyDigest : "";
@@ -439,13 +454,12 @@ export function handlePassive(req, res) {
     const headerText = hv.text;
     const cookieText = hv.setCookie;
     const locText = hv.location;
-    if (!fast) {
-      fast = status + "|" + bl + "|" + sigHash(headerText) + "|" + sigHash(cookieText) + "|" + sigHash(locText);
-    }
+    const allowBody = allowBodySize && !isBinaryContentType(hv.lower["content-type"]);
     const rules = loadRules();
 
-    // 响应体分段：bodyHash 命中缓存则完全跳过 res.body（不解压）与 body 正则
-    let bodyPart = bodyDigest ? bodyScanGet(bodyDigest) : null;
+    // 响应体分段：二进制内容与空响应完全跳过 res.body；bodyHash 命中缓存跳过解码与正则/关键词扫描
+    let bodyPart = allowBody && bodyDigest ? bodyScanGet(bodyDigest) : null;
+    let bodySig = bodyDigest;
     if (!bodyPart) {
       let body = "";
       if (allowBody) {
@@ -454,9 +468,13 @@ export function handlePassive(req, res) {
         } catch (e) {
           body = "";
         }
+        if (!bodySig && body) bodySig = String(sigHash(body.slice(0, 512)));
       }
-      bodyPart = scanPassivePart(rules, { body: body }, "body");
-      if (bodyDigest) bodyScanSet(bodyDigest, bodyPart);
+      bodyPart = body ? scanPassivePart(rules, { body: body }, "body") : { hits: [], javaHint: false };
+      if (allowBody && bodyDigest) bodyScanSet(bodyDigest, bodyPart);
+    }
+    if (!fast) {
+      fast = status + "|" + bl + "|" + sigHash(headerText) + "|" + sigHash(cookieText) + "|" + sigHash(locText) + "|" + bodySig;
     }
     // 响应头分段：set-cookie / header / location / raw（不读响应体）
     const hdrPart = scanPassivePart(
@@ -486,10 +504,10 @@ export function handlePassive(req, res) {
     }
 
     const samplePath = isPagePath(ids.path) ? pathnameOf(ids.path) : "";
-    persistPassive(ids, samplePath, scan, scan.javaHint, now, rules);
+    const persisted = persistPassive(ids, samplePath, scan, scan.javaHint, now, rules);
     countRequest(ids.appId, now);
 
-    const fps = getFingerprints(ids.appId);
+    const fps = (persisted && persisted.fps) || [];
     const sum = summaryOf(fps);
     // 标签只打「主结论」一条（应用层优先），其余指纹写在备注里作为辅助线索，避免多结果并列
     const v = verdictOf(fps, rules);
@@ -501,10 +519,10 @@ export function handlePassive(req, res) {
     let note = "";
     if (tags.length || sum.confirmed.length || sum.suspected.length) {
       const others = v.others.map((o) => o.techName + "(" + o.confidence + ")");
-      note =
-        "被动识别：" +
-        (v.primary ? verdictLine(fps, rules) : "未确认框架") +
-        (others.length ? "；其他线索 " + others.join(" / ") : "");
+      const primaryText = v.primary
+        ? v.primary.techName + " " + v.primary.confidence + (v.primary.status === "confirmed" ? "" : "（疑似）")
+        : "未确认框架";
+      note = "被动识别：" + primaryText + (others.length ? "；其他线索 " + others.join(" / ") : "");
     } else if (scan.javaHint) {
       note = "被动识别：见 Java 栈线索，框架未确认（保持 UNKNOWN 假设）";
     }

@@ -8,12 +8,13 @@ export const SCOPE_FILE = "scope.json";
 
 export const DEFAULT_SCOPE = {
   activeEnabled: true, // 授权主动验证（UI 开关）
-  autoVerify: true, // 允许事件/策略触发验证（被动命中后自动调度）
+  autoVerify: true, // 允许代理流量自动触发探测/验证（关闭后仅响应手动识别/验证）
   allowStateChanging: false, // 可能修改目标状态的检测（intrusive POC）审批位
+  browserRender: true, // 动态渲染补充指纹（floatsuite.browser，Moli 无头渲染一次并跑同一套被动规则）
   allowedHosts: ["*"],
   denyHosts: [],
   allowPrivate: true,
-  maxRequestsPerApp: 24, // 每应用请求预算（每小时窗口）：只需覆盖 Shiro + Struts2 两个框架
+  maxRequestsPerApp: 24, // 每应用请求预算（每小时窗口）：覆盖 Shiro + Struts2 主动规则
   maxRequestsPerRule: 6, // 每应用每规则请求预算
   rateLimitMs: 150, // 目标级限速（请求间隔）
   verifyCooldownMs: 600000, // 同应用同技术验证冷却 10 分钟
@@ -29,7 +30,7 @@ const NUM_KEYS = [
   "blindCooldownMs",
   "budgetWindowMs",
 ];
-const BOOL_KEYS = ["activeEnabled", "autoVerify", "allowStateChanging", "allowPrivate"];
+const BOOL_KEYS = ["activeEnabled", "autoVerify", "allowStateChanging", "allowPrivate", "browserRender"];
 const LIST_KEYS = ["allowedHosts", "denyHosts"];
 
 function coerce(k) {
@@ -44,9 +45,23 @@ function mergeScope(base, over) {
     const c = coerce(k);
     if (c.num) v = Math.max(0, Number(v) || 0);
     else if (c.bool) v = v !== false && v !== 0 && v !== "false";
-    else if (c.list) v = Array.isArray(v) ? v.map(String) : DEFAULT_SCOPE[k];
+    else if (c.list) v = Array.isArray(v) ? v.map((x) => String(x || "").trim()).filter(Boolean) : DEFAULT_SCOPE[k].slice();
     out[k] = v;
   }
+  return out;
+}
+
+export function parseHostList(text, fallback) {
+  const raw = Array.isArray(text) ? text.join(",") : String(text == null ? "" : text);
+  const out = [];
+  const seen = Object.create(null);
+  for (const part of raw.split(/[\n,;]+/)) {
+    const item = part.trim().toLowerCase();
+    if (!item || seen[item]) continue;
+    seen[item] = 1;
+    out.push(item);
+  }
+  if (!out.length && Array.isArray(fallback)) return fallback.slice();
   return out;
 }
 
@@ -84,7 +99,7 @@ export function saveScope(patch) {
   try {
     const cur = loadScope({ fresh: true });
     const next = mergeScope(cur, patch || {});
-    floatsuite.data.writeJson(SCOPE_FILE, next);
+    floatsuite.data.writeJson(SCOPE_FILE, next, { pretty: true });
     scopeCache = next; // 本池立即生效（其他池最迟 1s 后跟上）
     scopeAt = Date.now();
     return next;
@@ -93,9 +108,29 @@ export function saveScope(patch) {
   }
 }
 
+export function resetScope() {
+  try {
+    let ruleScope = null;
+    try {
+      ruleScope = loadRules().scope || null;
+    } catch (e) {}
+    const next = mergeScope(ruleScope, DEFAULT_SCOPE);
+    floatsuite.data.writeJson(SCOPE_FILE, next, { pretty: true });
+    scopeCache = next;
+    scopeAt = Date.now();
+    return next;
+  } catch (e) {
+    return null;
+  }
+}
+
+function stripBrackets(s) {
+  return String(s || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+}
+
 function hostMatch(pattern, host) {
-  const p = String(pattern || "").trim().toLowerCase();
-  const h = String(host || "").trim().toLowerCase();
+  const p = stripBrackets(pattern);
+  const h = stripBrackets(host);
   if (!p) return false;
   if (p === "*") return true;
   if (p.charAt(0) === "*.") {
@@ -106,8 +141,13 @@ function hostMatch(pattern, host) {
 }
 
 export function isPrivateHost(host) {
-  const h = String(host || "").toLowerCase().replace(/^\[|\]$/g, "");
-  if (h === "localhost" || h === "::1" || h === "0.0.0.0") return true;
+  const h = stripBrackets(host);
+  if (!h) return false;
+  if (h === "localhost" || h.endsWith(".localhost") || h === "::1" || h === "0.0.0.0") return true;
+  if (h.indexOf(":") >= 0) {
+    // IPv6 loopback / link-local (fe80::/10) / ULA (fc00::/7)
+    return h === "::" || h.startsWith("fe80:") || h.startsWith("fc") || h.startsWith("fd");
+  }
   if (!/^\d+\.\d+\.\d+\.\d+$/.test(h)) return false;
   const parts = h.split(".").map(Number);
   if (parts[0] === 10) return true;
@@ -115,6 +155,7 @@ export function isPrivateHost(host) {
   if (parts[0] === 192 && parts[1] === 168) return true;
   if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
   if (parts[0] === 169 && parts[1] === 254) return true;
+  if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
   return false;
 }
 

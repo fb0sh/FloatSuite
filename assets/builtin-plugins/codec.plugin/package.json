@@ -1,10 +1,10 @@
 {
   "name": "codec",
-  "version": "1.0.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "main": "./index.js",
-  "description": "选中文本右键进行 Base64 / Base64URL / URL / HTML 实体 / Hex / Unicode / 二进制 / ROT13 编解码；可编辑区域原地替换（可撤销），只读区域复制结果。",
+  "description": "支持 Base64 / Base64URL / Base32 / URL / HTML 实体 / Hex / Unicode / 二进制 / ROT13 编解码、JWT 解析与 MD5/SHA 哈希，内置自动识别逐层解码与 AI 解读。选中文本右键可在可编辑区原地替换（可撤销），只读区自动复制结果。",
   "floatsuite": {
     "displayName": "Codec 编解码",
     "priority": 90,
@@ -35,6 +35,24 @@
           "编码"
         ],
         "order": 20,
+        "requiresSelection": true,
+        "targets": [
+          "history.request",
+          "history.response",
+          "proxy.request",
+          "proxy.response",
+          "repeater",
+          "repeater.response",
+          "editor"
+        ]
+      },
+      {
+        "id": "encode_base32",
+        "title": "Base32 编码",
+        "group": [
+          "编码"
+        ],
+        "order": 25,
         "requiresSelection": true,
         "targets": [
           "history.request",
@@ -191,6 +209,24 @@
         ]
       },
       {
+        "id": "decode_base32",
+        "title": "Base32 解码",
+        "group": [
+          "解码"
+        ],
+        "order": 25,
+        "requiresSelection": true,
+        "targets": [
+          "history.request",
+          "history.response",
+          "proxy.request",
+          "proxy.response",
+          "repeater",
+          "repeater.response",
+          "editor"
+        ]
+      },
+      {
         "id": "decode_url",
         "title": "URL 解码",
         "group": [
@@ -287,6 +323,96 @@
           "解码"
         ],
         "order": 80,
+        "requiresSelection": true,
+        "targets": [
+          "history.request",
+          "history.response",
+          "proxy.request",
+          "proxy.response",
+          "repeater",
+          "repeater.response",
+          "editor"
+        ]
+      },
+      {
+        "id": "decode_jwt",
+        "title": "JWT 解析",
+        "group": [
+          "解码"
+        ],
+        "order": 90,
+        "requiresSelection": true,
+        "targets": [
+          "history.request",
+          "history.response",
+          "proxy.request",
+          "proxy.response",
+          "repeater",
+          "repeater.response",
+          "editor"
+        ]
+      },
+      {
+        "id": "hash_md5",
+        "title": "MD5 哈希",
+        "group": [
+          "哈希"
+        ],
+        "order": 10,
+        "requiresSelection": true,
+        "targets": [
+          "history.request",
+          "history.response",
+          "proxy.request",
+          "proxy.response",
+          "repeater",
+          "repeater.response",
+          "editor"
+        ]
+      },
+      {
+        "id": "hash_sha1",
+        "title": "SHA-1 哈希",
+        "group": [
+          "哈希"
+        ],
+        "order": 20,
+        "requiresSelection": true,
+        "targets": [
+          "history.request",
+          "history.response",
+          "proxy.request",
+          "proxy.response",
+          "repeater",
+          "repeater.response",
+          "editor"
+        ]
+      },
+      {
+        "id": "hash_sha256",
+        "title": "SHA-256 哈希",
+        "group": [
+          "哈希"
+        ],
+        "order": 30,
+        "requiresSelection": true,
+        "targets": [
+          "history.request",
+          "history.response",
+          "proxy.request",
+          "proxy.response",
+          "repeater",
+          "repeater.response",
+          "editor"
+        ]
+      },
+      {
+        "id": "hash_sha512",
+        "title": "SHA-512 哈希",
+        "group": [
+          "哈希"
+        ],
+        "order": 40,
         "requiresSelection": true,
         "targets": [
           "history.request",

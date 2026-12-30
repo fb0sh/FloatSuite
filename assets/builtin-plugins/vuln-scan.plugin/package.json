@@ -1,0 +1,33 @@
+{
+  "name": "vuln-scan",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "main": "./index.js",
+  "description": "通用漏洞定向检测框架：右键任意报文发起 Shiro / Struts2 / 目录遍历 / CORS 主动探测，支持发现落库、History 回写、AI 复核与工作区报告导出。",
+  "floatsuite": {
+    "displayName": "漏洞检测（右键定向扫描）",
+    "priority": 85,
+    "scopes": [],
+    "methods": [],
+    "contentTypes": ["*"],
+    "observeOnly": true,
+    "ignoreSelfProxy": true,
+    "actions": [
+      {
+        "id": "vuln-scan",
+        "title": "漏洞检测：针对此报文",
+        "group": ["漏洞检测"],
+        "targets": ["history", "proxy", "repeater"],
+        "order": 10
+      },
+      {
+        "id": "vuln-scan-shiro",
+        "title": "Shiro rememberMe / 默认密钥 检测",
+        "group": ["漏洞检测"],
+        "targets": ["history", "proxy", "repeater"],
+        "order": 11
+      }
+    ]
+  }
+}

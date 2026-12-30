@@ -7,12 +7,38 @@ export const DB_FILE = "sites.db";
 const SCHEMA_VERSION = "7";
 export const MAX_PATHS = 6;
 const MAX_EVIDENCE_PER_TECH = 12;
+const EVIDENCE_KEEP = 5000;
 const AUDIT_KEEP = 3000;
+const CACHE_EPOCH_KEY = "fp:epoch";
 
 let dbHandle = null;
 let dbExists = false;
+let readReady = false;
 let schemaReady = false;
-let writeCount = 0;
+let auditWriteCount = 0;
+let evidenceWriteCount = 0;
+
+export function getCacheEpoch() {
+  try {
+    if (floatsuite.cache && typeof floatsuite.cache.get === "function") {
+      return Number(floatsuite.cache.get(CACHE_EPOCH_KEY, 0)) || 0;
+    }
+  } catch (e) {}
+  return 0;
+}
+
+export function bumpCacheEpoch(clearSeen) {
+  try {
+    if (!floatsuite.cache) return;
+    if (clearSeen && typeof floatsuite.cache.keys === "function" && typeof floatsuite.cache.delete === "function") {
+      const ks = floatsuite.cache.keys("fpseen:") || [];
+      for (let i = 0; i < ks.length; i++) floatsuite.cache.delete(ks[i]);
+    }
+    if (typeof floatsuite.cache.incr === "function") {
+      floatsuite.cache.incr(CACHE_EPOCH_KEY, 1);
+    }
+  } catch (e) {}
+}
 
 /* ---------------- 连接与 Schema ---------------- */
 
@@ -23,6 +49,7 @@ function db() {
 
 export function resetStore() {
   dbHandle = null;
+  readReady = false;
   schemaReady = false;
 }
 
@@ -38,6 +65,7 @@ const DDL = [
   "CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, app_id TEXT NOT NULL, kind TEXT NOT NULL, method TEXT NOT NULL, path TEXT NOT NULL, status INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '')",
   "CREATE TABLE IF NOT EXISTS tasks_log (task_key TEXT PRIMARY KEY, kind TEXT NOT NULL, app_id TEXT NOT NULL, tech_id TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, error TEXT)",
   "CREATE TABLE IF NOT EXISTS app_params (app_id TEXT NOT NULL, name TEXT NOT NULL, seen_at INTEGER NOT NULL, PRIMARY KEY (app_id, name))",
+  "CREATE TABLE IF NOT EXISTS ai_reviews (app_id TEXT PRIMARY KEY, verdict TEXT NOT NULL, risk TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '', fix TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL)",
   "CREATE INDEX IF NOT EXISTS idx_fp_app ON fingerprints(app_id)",
   "CREATE INDEX IF NOT EXISTS idx_evidence_app ON evidence(app_id, tech_id)",
   "CREATE INDEX IF NOT EXISTS idx_audit_app ON audit(app_id, at DESC)",
@@ -128,14 +156,12 @@ function migrateLegacySites(d) {
 function run(sql, params) {
   const args = params || [];
   try {
-    const d = db();
-    ensureSchema(d);
+    const d = write();
     return d.exec(sql, args);
   } catch (e) {
     try {
       resetStore();
-      const d2 = db();
-      ensureSchema(d2);
+      const d2 = write();
       return d2.exec(sql, args);
     } catch (e2) {
       return null;
@@ -143,31 +169,19 @@ function run(sql, params) {
   }
 }
 
-function q(sql, params) {
-  const d = db();
-  ensureSchema(d);
-  return d.query(sql, params || []) || [];
-}
-
-function q1(sql, params) {
-  const d = db();
-  ensureSchema(d);
-  return d.queryOne(sql, params || []) || null;
-}
-
-// 写路径统一入口：首次调用做迁移 + 周期清理
+// 写路径统一入口：首次调用做建表与旧表迁移
 function write() {
   const d = db();
   if (!schemaReady) {
     ensureSchema(d);
     migrateLegacySites(d);
     dbExists = true;
+    readReady = true;
   }
-  writeCount++;
   return d;
 }
 
-// 读路径：不建表不建文件（DB 文件不存在时返回 null）
+// 读路径：不建表不建文件（DB 文件不存在时返回 null）；不设置 schemaReady 以免跳过旧库新增表 DDL
 export function readDb() {
   try {
     if (!dbExists) {
@@ -177,8 +191,7 @@ export function readDb() {
       dbExists = true;
     }
     const d = db();
-    if (!schemaReady) {
-      // 只读探测：schema 已存在则跳过 DDL；不存在（旧库未迁移）返回 null 让页面出空态
+    if (!readReady) {
       let tables = [];
       try {
         tables = (d.tables() || []).map(String);
@@ -186,7 +199,7 @@ export function readDb() {
         return null;
       }
       if (tables.indexOf("apps") < 0) return null;
-      schemaReady = true;
+      readReady = true;
     }
     return d;
   } catch (e) {
@@ -207,6 +220,7 @@ function jparse(text, fallback) {
 
 export function rowToApp(r) {
   if (!r) return null;
+  const parsedPaths = jparse(r.paths, []);
   return {
     appId: String(r.app_id),
     assetId: String(r.asset_id || ""),
@@ -219,7 +233,7 @@ export function rowToApp(r) {
     firstSeen: Number(r.first_seen || 0),
     lastSeen: Number(r.last_seen || 0),
     requests: Number(r.requests || 0),
-    paths: Array.isArray(jparse(r.paths, [])) ? jparse(r.paths, []).map(String) : [],
+    paths: Array.isArray(parsedPaths) ? parsedPaths.map(String) : [],
     state: String(r.state || "unknown"),
     hasJava: Number(r.has_java || 0) === 1,
     updatedAt: Number(r.updated_at || 0),
@@ -245,7 +259,7 @@ export function rowToFp(r) {
   };
 }
 
-// 首次见到主机/服务/应用时落库；已存在则返回 null（热路径因此零写入）
+// 首次见到主机/服务时落库（INSERT OR IGNORE 防止并发 Fast 池线程竞态冲突）
 export function touchAsset(ids, now) {
   const ts = now || Date.now();
   const d = write();
@@ -253,7 +267,7 @@ export function touchAsset(ids, now) {
   try {
     const a = d.queryOne("SELECT asset_id FROM assets WHERE asset_id = ?", [ids.assetId]);
     if (!a) {
-      d.exec("INSERT INTO assets (asset_id, host, first_seen, last_seen, requests) VALUES (?, ?, ?, ?, 0)", [
+      d.exec("INSERT OR IGNORE INTO assets (asset_id, host, first_seen, last_seen, requests) VALUES (?, ?, ?, ?, 0)", [
         ids.assetId, ids.host, ts, ts,
       ]);
       created = true;
@@ -261,7 +275,7 @@ export function touchAsset(ids, now) {
     const s = d.queryOne("SELECT service_id FROM services WHERE service_id = ?", [ids.serviceId]);
     if (!s) {
       d.exec(
-        "INSERT INTO services (service_id, asset_id, scheme, host, port, base, open, first_seen, last_seen, updated_at) VALUES (?, ?, ?, ?, ?, ?, -1, ?, ?, ?)",
+        "INSERT OR IGNORE INTO services (service_id, asset_id, scheme, host, port, base, open, first_seen, last_seen, updated_at) VALUES (?, ?, ?, ?, ?, ?, -1, ?, ?, ?)",
         [ids.serviceId, ids.assetId, ids.scheme, ids.host, ids.port, ids.base, ts, ts, ts]
       );
       created = true;
@@ -289,7 +303,7 @@ export function ensureApp(ids, samplePath, now) {
     if (!r) {
       const paths = samplePath ? [String(samplePath).slice(0, 120)] : [];
       d.exec(
-        "INSERT INTO apps (app_id, asset_id, service_id, scheme, host, port, base, prefix, first_seen, last_seen, requests, paths, state, has_java, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'unknown', 0, ?)",
+        "INSERT OR IGNORE INTO apps (app_id, asset_id, service_id, scheme, host, port, base, prefix, first_seen, last_seen, requests, paths, state, has_java, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'unknown', 0, ?)",
         [ids.appId, ids.assetId, ids.serviceId, ids.scheme, ids.host, ids.port, ids.base, ids.prefix, ts, ts, JSON.stringify(paths), ts]
       );
       return { created: true, app: rowToApp(d.queryOne("SELECT * FROM apps WHERE app_id = ?", [ids.appId])) };
@@ -305,6 +319,22 @@ export function ensureApp(ids, samplePath, now) {
   } catch (e) {
     return { created: false, app: null };
   }
+}
+
+export function syncAppState(appId) {
+  const fps = getFingerprints(appId);
+  let state = "unknown";
+  for (let i = 0; i < fps.length; i++) {
+    const f = fps[i];
+    if (!f) continue;
+    if (f.status === "confirmed") {
+      state = "confirmed";
+      break;
+    }
+    if (f.status === "suspected") state = "suspected";
+  }
+  setAppState(appId, state);
+  return state;
 }
 
 export function bumpRequests(appId, delta) {
@@ -435,15 +465,15 @@ export function searchApps(query, limit) {
   }
 }
 
-// 只读：按「技术（框架）ID」反查应用 —— 搜 shiro / struts2 这类结论名时，规则表先把 q 解析成 techId，
-// 再由 fingerprints 表命中 app_id（一次子查询，不拼 JSON、不扫 apps 全表 LIKE）
+// 只读：按「技术（框架）ID」反查应用（上限 200 个参数防超过 SQLite 绑定上限）
 export function searchAppsByTech(techIds, limit) {
   try {
     const d = readDb();
     if (!d) return [];
     const ids = (Array.isArray(techIds) ? techIds : [])
       .map((x) => String(x || "").toLowerCase())
-      .filter((x) => !!x);
+      .filter((x) => !!x)
+      .slice(0, 200);
     if (!ids.length) return [];
     const ph = ids.map(() => "?").join(",");
     const rows =
@@ -452,6 +482,25 @@ export function searchAppsByTech(techIds, limit) {
           ph +
           ")) ORDER BY updated_at DESC LIMIT ?",
         ids.concat([Number(limit) || 20])
+      ) || [];
+    return rows.map(rowToApp).filter((x) => !!x);
+  } catch (e) {
+    return [];
+  }
+}
+
+// 只读：按技术名/ID 子串直接反查 fingerprints（支持单字符模糊搜索，不受 IN 参数上限限制）
+export function searchAppsByTechQuery(query, limit) {
+  try {
+    const d = readDb();
+    if (!d) return [];
+    const esc = String(query || "").replace(/[\\%_]/g, (m) => "\\" + m);
+    if (!esc) return [];
+    const like = "%" + esc + "%";
+    const rows =
+      d.query(
+        "SELECT * FROM apps WHERE app_id IN (SELECT DISTINCT app_id FROM fingerprints WHERE lower(tech_name) LIKE ? ESCAPE '\\' OR lower(tech_id) LIKE ? ESCAPE '\\') ORDER BY updated_at DESC LIMIT ?",
+        [like, like, Number(limit) || 20]
       ) || [];
     return rows.map(rowToApp).filter((x) => !!x);
   } catch (e) {
@@ -489,22 +538,61 @@ export function searchFindings(query, limit) {
 
 export function deleteApp(appId) {
   const id = String(appId);
-  const res = run(
-    "DELETE FROM fingerprints WHERE app_id = ?", [id]
-  );
-  run("DELETE FROM evidence WHERE app_id = ?", [id]);
-  run("DELETE FROM checks WHERE app_id = ?", [id]);
-  run("DELETE FROM findings WHERE app_id = ?", [id]);
-  run("DELETE FROM audit WHERE app_id = ?", [id]);
-  run("DELETE FROM app_params WHERE app_id = ?", [id]);
-  run("DELETE FROM apps WHERE app_id = ?", [id]);
-  return res !== null;
+  const tables = [
+    "fingerprints",
+    "evidence",
+    "checks",
+    "findings",
+    "audit",
+    "app_params",
+    "ai_reviews",
+    "tasks_log",
+    "apps",
+  ];
+  let ok = false;
+  try {
+    const d = write();
+    const execAll = () => {
+      for (const t of tables) d.exec("DELETE FROM " + t + " WHERE app_id = ?", [id]);
+    };
+    if (typeof d.transaction === "function") d.transaction(execAll);
+    else execAll();
+    ok = true;
+  } catch (e) {
+    ok = false;
+    for (const t of tables) {
+      if (run("DELETE FROM " + t + " WHERE app_id = ?", [id]) !== null && t === "apps") ok = true;
+    }
+  }
+  if (ok) bumpCacheEpoch(false);
+  return ok;
 }
 
 export function clearAll() {
-  for (const t of ["apps", "fingerprints", "evidence", "checks", "findings", "audit", "tasks_log", "app_params"]) {
-    run("DELETE FROM " + t);
+  const tables = [
+    "apps",
+    "fingerprints",
+    "evidence",
+    "checks",
+    "findings",
+    "audit",
+    "tasks_log",
+    "app_params",
+    "ai_reviews",
+    "services",
+    "assets",
+  ];
+  try {
+    const d = write();
+    const execAll = () => {
+      for (const t of tables) d.exec("DELETE FROM " + t);
+    };
+    if (typeof d.transaction === "function") d.transaction(execAll);
+    else execAll();
+  } catch (e) {
+    for (const t of tables) run("DELETE FROM " + t);
   }
+  bumpCacheEpoch(true);
   return true;
 }
 
@@ -571,7 +659,7 @@ export function writeFingerprint(fp) {
 }
 
 export function addEvidence(appId, techId, source, ruleId, detail, confidence) {
-  return (
+  const ok =
     run(
       "INSERT INTO evidence (app_id, tech_id, source, rule_id, detail, confidence, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
       [
@@ -583,8 +671,14 @@ export function addEvidence(appId, techId, source, ruleId, detail, confidence) {
         Number(confidence) || 0,
         Date.now(),
       ]
-    ) !== null
-  );
+    ) !== null;
+  if (ok) {
+    evidenceWriteCount++;
+    if (evidenceWriteCount % 200 === 0) {
+      run("DELETE FROM evidence WHERE id NOT IN (SELECT id FROM evidence ORDER BY id DESC LIMIT ?)", [EVIDENCE_KEEP]);
+    }
+  }
+  return ok;
 }
 
 export function listEvidence(appId, techId, limit) {
@@ -743,6 +837,67 @@ export function hasFinding(appId, pocId) {
   }
 }
 
+/* ---------------- AI 研判（SDK v2.9 floatsuite.ai.json，按 app_id 覆盖） ---------------- */
+
+function rowToAiReview(r) {
+  if (!r) return null;
+  return {
+    appId: String(r.app_id || ""),
+    verdict: String(r.verdict || ""),
+    risk: String(r.risk || ""),
+    reason: String(r.reason || ""),
+    fix: String(r.fix || ""),
+    model: String(r.model || ""),
+    createdAt: Number(r.created_at || 0),
+  };
+}
+
+export function saveAiReview(appId, r) {
+  const id = String(appId || "");
+  if (!id || !r) return false;
+  return (
+    run(
+      "INSERT OR REPLACE INTO ai_reviews (app_id, verdict, risk, reason, fix, model, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      [
+        id,
+        String(r.verdict || "").slice(0, 32),
+        String(r.risk || "").slice(0, 400),
+        String(r.reason || "").slice(0, 4000),
+        String(r.fix || "").slice(0, 2000),
+        String(r.model || "").slice(0, 120),
+        Number(r.createdAt) || Date.now(),
+      ]
+    ) !== null
+  );
+}
+
+export function getAiReview(appId) {
+  try {
+    const d = readDb();
+    if (!d) return null;
+    const r = d.queryOne("SELECT * FROM ai_reviews WHERE app_id = ? LIMIT 1", [String(appId || "")]);
+    return rowToAiReview(r);
+  } catch (e) {
+    return null;
+  }
+}
+
+export function listAiReviews(maxRows) {
+  const out = {};
+  try {
+    const d = readDb();
+    if (!d) return out;
+    const rows =
+      d.query("SELECT * FROM ai_reviews ORDER BY created_at DESC LIMIT ?", [Math.max(1, Math.min(2000, Number(maxRows) || 500))]) ||
+      [];
+    for (const r of rows) {
+      const it = rowToAiReview(r);
+      if (it) out[it.appId] = it;
+    }
+  } catch (e) {}
+  return out;
+}
+
 /* ---------------- 请求审计（活跃请求留痕，脱敏后落盘） ---------------- */
 
 export function addAudit(a) {
@@ -756,8 +911,11 @@ export function addAudit(a) {
       Number(a.status) || 0,
       String(a.note || "").slice(0, 160),
     ]) !== null;
-  if (ok && writeCount % 200 === 0) {
-    run("DELETE FROM audit WHERE id NOT IN (SELECT id FROM audit ORDER BY at DESC LIMIT ?)", [AUDIT_KEEP]);
+  if (ok) {
+    auditWriteCount++;
+    if (auditWriteCount % 200 === 0) {
+      run("DELETE FROM audit WHERE id NOT IN (SELECT id FROM audit ORDER BY at DESC LIMIT ?)", [AUDIT_KEEP]);
+    }
   }
   return ok;
 }

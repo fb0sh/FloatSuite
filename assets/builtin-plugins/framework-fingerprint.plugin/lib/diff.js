@@ -136,8 +136,8 @@ function signalsOf(b, p, c, marker, sim) {
   const out = [];
   const minSim = num(c.minSimilarity, DEFAULT_MIN_SIM);
 
-  // 1) 标记被回显：actionErrors=<marker> 被 Struts2 当作校验错误消息渲染到了错误页
-  if (c.echoMarker != null && marker && p.hasMarker) {
+  // 1) 标记被回显：actionErrors=<marker> 被 Struts2 当作校验错误消息渲染到了错误页（基线不含该标记）
+  if (c.echoMarker != null && marker && !b.hasMarker && p.hasMarker) {
     out.push({
       kind: "echo-marker",
       confidence: num(c.echoMarker, 82),

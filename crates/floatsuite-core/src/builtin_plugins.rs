@@ -600,9 +600,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embedded_builtin_plugins_contain_codec_and_framework_fingerprint() {
+    fn embedded_builtin_plugins_contain_all_four_flagship_bundles() {
         let specs = builtin_plugins();
-        assert_eq!(specs.len(), 2, "expected 2 built-in plugins");
+        assert_eq!(specs.len(), 4, "expected 4 built-in plugins");
         let codec = specs
             .iter()
             .find(|s| s.id == "codec")
@@ -624,6 +624,24 @@ mod tests {
                 .any(|f| f.rel_path == "finger-important.json")
         );
         assert!(fp.files.iter().any(|f| f.rel_path == "lib/engine.js"));
+
+        let mapper = specs
+            .iter()
+            .find(|s| s.id == "js-backend-mapper")
+            .expect("js-backend-mapper built-in plugin");
+        assert_eq!(mapper.bundle_name, "js-backend-mapper.plugin");
+        assert!(mapper.files.iter().any(|f| f.rel_path == "index.js"));
+        assert!(mapper.files.iter().any(|f| f.rel_path == "lib/ui.js"));
+        assert!(mapper.files.iter().any(|f| f.rel_path == "lib/agent.js"));
+
+        let vuln = specs
+            .iter()
+            .find(|s| s.id == "vuln-scan")
+            .expect("vuln-scan built-in plugin");
+        assert_eq!(vuln.bundle_name, "vuln-scan.plugin");
+        assert!(vuln.files.iter().any(|f| f.rel_path == "index.js"));
+        assert!(vuln.files.iter().any(|f| f.rel_path == "lib/store.js"));
+        assert!(vuln.files.iter().any(|f| f.rel_path == "detectors/index.js"));
     }
 
     #[test]
@@ -631,15 +649,28 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join(".floatsuite");
 
-        // 1) First launch seeds both bundles cleanly.
+        // 1) First launch seeds all 4 built-in bundles cleanly.
         let r1 = seed_builtin_plugins(&root).expect("first seed");
         assert_eq!(
             r1.installed,
-            vec!["codec.plugin", "framework-fingerprint.plugin"]
+            vec![
+                "codec.plugin",
+                "framework-fingerprint.plugin",
+                "js-backend-mapper.plugin",
+                "vuln-scan.plugin",
+            ]
         );
         assert!(root.join("plugins/codec.plugin/lib/codec.js").is_file());
         assert!(
             root.join("plugins/framework-fingerprint.plugin/finger-important.json")
+                .is_file()
+        );
+        assert!(
+            root.join("plugins/js-backend-mapper.plugin/lib/ui.js")
+                .is_file()
+        );
+        assert!(
+            root.join("plugins/vuln-scan.plugin/detectors/index.js")
                 .is_file()
         );
 

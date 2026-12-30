@@ -16,10 +16,39 @@ const KIND_LABEL = {
 
 /* ---------------- 响应读取辅助 ---------------- */
 
+// 二进制 Content-Type 判定（代理热路径跳过响应体解码与关键词扫描，仅扫描响应头）
+const BINARY_CT_PREFIXES = ["image/", "font/", "audio/", "video/"];
+const BINARY_CT_EXACT = {
+  "application/octet-stream": 1,
+  "application/wasm": 1,
+  "application/pdf": 1,
+  "application/zip": 1,
+  "application/gzip": 1,
+  "application/x-gzip": 1,
+  "application/x-tar": 1,
+  "application/x-rar-compressed": 1,
+  "application/x-7z-compressed": 1,
+  "application/protobuf": 1,
+  "application/x-protobuf": 1,
+  "application/grpc": 1,
+};
+
+export function isBinaryContentType(ct) {
+  if (!ct) return false;
+  const semi = String(ct).indexOf(";");
+  const mime = (semi >= 0 ? String(ct).slice(0, semi) : String(ct)).trim().toLowerCase();
+  if (!mime) return false;
+  if (BINARY_CT_EXACT[mime]) return true;
+  for (let i = 0; i < BINARY_CT_PREFIXES.length; i++) {
+    if (mime.indexOf(BINARY_CT_PREFIXES[i]) === 0) return true;
+  }
+  return false;
+}
+
 export function headerTextOf(res) {
   const out = [];
   const h = res && res.headers;
-  if (!h) return "";
+  if (!h || typeof h !== "object" || Array.isArray(h)) return "";
   for (const k of Object.keys(h)) {
     const v = h[k];
     if (Array.isArray(v)) for (const one of v) out.push(k + ": " + one);
@@ -37,7 +66,7 @@ export function headerView(res, opts) {
   const light = !!(opts && opts.light);
   const view = { text: "", setCookie: "", location: "", lower: Object.create(null), has: null };
   const h = res && res.headers;
-  if (!h || typeof h !== "object") {
+  if (!h || typeof h !== "object" || Array.isArray(h)) {
     if (light) return view;
     view.setCookie = setCookieText(res);
     view.location = locationOf(res, "");
@@ -255,14 +284,17 @@ export function locationOf(res, rawText) {
   return loc;
 }
 
-// 把 Location 折成同源 path；跨源返回 null（不跟随，只记录）
+// 把 Location 折成同源 path；跨源（含 //evil.com 协议相对 URL）返回 null（不跟随，只记录）
 export function sameOriginPath(loc, t) {
   let s = String(loc || "").trim();
   if (!s) return null;
+  if (s.indexOf("//") === 0) s = String(t.scheme || "http") + ":" + s;
   const abs = /^([a-z][a-z0-9+.\-]*):\/\/([^/?#]*)([^]*)$/i.exec(s);
   if (abs) {
     const auth = String(abs[2] || "").split("@").pop().toLowerCase();
-    if (auth && auth !== String(t.host || "").toLowerCase() && auth !== siteLabelOf(t).toLowerCase()) return null;
+    const hostLow = String(t.host || "").toLowerCase();
+    const hostBr = hostLow.indexOf(":") >= 0 && hostLow.charAt(0) !== "[" ? "[" + hostLow + "]" : hostLow;
+    if (auth && auth !== hostLow && auth !== hostBr && auth !== siteLabelOf(t).toLowerCase()) return null;
     s = abs[3] || "/";
   }
   if (s.charAt(0) !== "/") s = "/" + s;
@@ -271,7 +303,9 @@ export function sameOriginPath(loc, t) {
 
 function siteLabelOf(t) {
   const def = t.scheme === "https" ? 443 : 80;
-  return t.port && t.port !== def ? t.host + ":" + t.port : t.host;
+  const h = String(t.host || "");
+  const fh = h.indexOf(":") >= 0 && h.charAt(0) !== "[" ? "[" + h + "]" : h;
+  return t.port && t.port !== def ? fh + ":" + t.port : fh;
 }
 
 /* ---------------- 规则匹配上下文 ---------------- */

@@ -166,7 +166,7 @@ export function planForFingerprint(app, fp, rules, scope, now) {
   return { plans: plans, blocked: blocked };
 }
 
-// 派发后台任务；已失败/取消且冷却未过的任务允许重试一次（重试预算由 attempts 体现）
+// 派发后台任务；已失败/取消且冷却未过的任务允许重试一次（手动发起绕过自动失败重试上限）
 export function spawnPlan(plan) {
   if (!plan || !plan.kind) return null;
   const now = Date.now();
@@ -174,8 +174,9 @@ export function spawnPlan(plan) {
   if (prev && (prev.state === "pending" || prev.state === "running") && now - prev.updatedAt < TASK_STALE_MS) {
     return null;
   }
-  const attempts = (prev && Number(prev.attempts)) || 0;
-  if (prev && prev.state === "failed" && attempts >= 3) return null; // 重试预算
+  const manual = plan.manual === true;
+  const attempts = manual ? 0 : (prev && Number(prev.attempts)) || 0;
+  if (!manual && prev && prev.state === "failed" && attempts >= 3) return null; // 自动任务重试预算
   taskSet(plan.taskKey, plan.kind, plan.appId, plan.techId, "pending", attempts, "");
   try {
     return floatsuite.task.spawn(plan.kind, plan.payload, {

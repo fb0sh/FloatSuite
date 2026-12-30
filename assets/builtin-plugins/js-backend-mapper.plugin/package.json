@@ -1,0 +1,28 @@
+{
+  "name": "js-backend-mapper",
+  "version": "0.5.0",
+  "private": true,
+  "type": "module",
+  "main": "./index.js",
+  "description": "基于 JavaScript 源码分析与浏览器运行时观测（Moli / console.browser）的 Web 后端资产与 API 调用关系测绘插件。按任务隔离执行资产收集、多轮自主 Agent 深度测绘、只读验活与工作区 Markdown/JSON 报告导出。",
+  "floatsuite": {
+    "id": "js-backend-mapper",
+    "displayName": "JS 后端资产测绘",
+    "priority": 100,
+    "scopes": [],
+    "methods": [],
+    "contentTypes": [],
+    "observeOnly": true,
+    "ignoreSelfProxy": true,
+    "maxBodyBytes": 1024,
+    "actions": [
+      {
+        "id": "js-backend-map",
+        "title": "JS 后端资产测绘",
+        "group": ["测绘"],
+        "targets": ["history", "proxy", "repeater"],
+        "order": 10
+      }
+    ]
+  }
+}

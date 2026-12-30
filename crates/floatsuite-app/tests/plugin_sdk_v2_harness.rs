@@ -1292,3 +1292,72 @@ export function render(ctx) {
         h.find(Role::Label, "st_filter=hello-v25").is_some()
     });
 }
+
+#[test]
+fn all_four_builtin_plugins_render_and_interact_cleanly_in_cpui_harness() {
+    use floatsuite_core::builtin_plugins::{builtin_plugins, extract_builtin_plugin};
+
+    let ws_dir = tempfile::tempdir().expect("tempdir");
+    let plugins_dir = ws_dir.path().join(".floatsuite").join("plugins");
+    fs::create_dir_all(&plugins_dir).expect("mkdir plugins");
+
+    let specs = builtin_plugins();
+    assert_eq!(specs.len(), 4, "expected 4 built-in plugins");
+    for spec in specs {
+        let dest = plugins_dir.join(&spec.bundle_name);
+        extract_builtin_plugin(spec, &dest, None).expect("extract builtin plugin");
+    }
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 860),
+        FloatSuiteApp::new_headless_for_test(Some(ws_dir.path().to_path_buf())),
+    );
+    h.app.trust_current_workspace();
+
+    pump_until(&mut h, Duration::from_secs(8), |h| {
+        h.app.plugins.list.len() == 4
+            && h.app
+                .plugins
+                .list
+                .iter()
+                .all(|p| matches!(p.status, floatsuite_plugin::PluginStatus::Loaded))
+    });
+
+    // Open and render all 4 built-in plugin pages cleanly in cpui with zero render errors.
+    for spec in specs {
+        let bundle_path = plugins_dir.join(&spec.bundle_name);
+        h.app.open_plugin_bundle_tab(bundle_path);
+        let id = spec.id.clone();
+        pump_until(&mut h, Duration::from_secs(8), |h| {
+            h.app
+                .plugin_pages
+                .get(&id)
+                .is_some_and(|st| st.page.is_some() && st.error.is_none())
+        });
+        let page_st = h.app.plugin_pages.get(&id).expect("plugin page state");
+        assert!(
+            page_st.error.is_none(),
+            "built-in plugin {} had render error: {:?}",
+            id,
+            page_st.error
+        );
+        h.frame();
+    }
+
+    // Smoke-test interactive New Job dialog inside `js-backend-mapper` (open + close via Esc).
+    h.app
+        .open_plugin_bundle_tab(plugins_dir.join("js-backend-mapper.plugin"));
+    h.frame();
+    assert!(
+        h.find(Role::Button, "新建任务").is_some(),
+        "js-backend-mapper must expose 新建任务 button"
+    );
+    h.click(Role::Button, "新建任务");
+    pump_until(&mut h, Duration::from_secs(5), |h| {
+        h.find(Role::Button, "创建并开始测绘").is_some()
+    });
+    h.key(cpui::Key::Escape);
+    pump_until(&mut h, Duration::from_secs(5), |h| {
+        h.find(Role::Button, "创建并开始测绘").is_none()
+    });
+}

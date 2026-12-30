@@ -8,6 +8,7 @@ import { probeGet } from "./engine.js";
 import { addAudit } from "./store.js";
 import { redactSecrets } from "./signals.js";
 import { loadRules } from "./rules.js";
+import { originBase } from "./target.js";
 
 const ICON_PATH = "/favicon.ico";
 const MAX_ICON_BYTES = 262144;
@@ -27,6 +28,15 @@ function audit(t, status, note) {
   } catch (e) {}
 }
 
+function isHtmlResponse(res) {
+  try {
+    const ct = String((res && (res.contentType || (typeof res.header === "function" ? res.header("content-type") : ""))) || "").toLowerCase();
+    return ct.indexOf("text/html") >= 0;
+  } catch (e) {
+    return false;
+  }
+}
+
 // 返回 { hit, reached?, skipped?, hash?, cms?: [{techId,name,type,important}], detail }
 export function probeFavicon(t, run, cfg, budget) {
   const b = budget || { remaining: 0 };
@@ -44,10 +54,23 @@ export function probeFavicon(t, run, cfg, budget) {
   } catch (e) {}
   if (!hashFn) return { hit: false, skipped: true, detail: "当前 SDK 不支持 faviconHash" };
 
-  run.log("favicon 探测 → " + t.base + ICON_PATH);
-  const r = probeGet(t, ICON_PATH, run, cfg, { tag: "favicon" });
+  run.log("favicon 指纹探测 → " + t.base + ICON_PATH);
+  let r = probeGet(t, ICON_PATH, run, cfg, { tag: "favicon" });
   b.remaining--;
   if (run.throttle) run.throttle();
+
+  // 带路径前缀的应用若子路径下无 favicon.ico，预算允许时回落试一次根域名 /favicon.ico
+  if (t.prefix && (!r.reached || r.status !== 200 || isHtmlResponse(r.res)) && b.remaining > 0 && !run.cancelled()) {
+    const rootOrigin = originBase(t.scheme, t.host, t.port);
+    if (rootOrigin && rootOrigin !== t.base) {
+      const rootTarget = Object.assign({}, t, { base: rootOrigin, prefix: "" });
+      run.log("  子路径无有效 favicon，回落探测根路径 → " + rootOrigin + ICON_PATH);
+      const rRoot = probeGet(rootTarget, ICON_PATH, run, cfg, { tag: "favicon#root" });
+      b.remaining--;
+      if (run.throttle) run.throttle();
+      if (rRoot.reached && rRoot.status === 200 && !isHtmlResponse(rRoot.res)) r = rRoot;
+    }
+  }
 
   if (!r.reached) {
     audit(t, 0, "favicon 不可达：" + r.error);
@@ -58,6 +81,11 @@ export function probeFavicon(t, run, cfg, budget) {
     audit(t, r.status, "favicon HTTP " + r.status);
     run.log("  favicon HTTP " + r.status + "，跳过哈希匹配");
     return { hit: false, reached: true, detail: "favicon HTTP " + r.status };
+  }
+  if (isHtmlResponse(r.res)) {
+    audit(t, 200, "favicon 返回 HTML（软 404），跳过哈希匹配");
+    run.log("  favicon 返回 HTML 页面，跳过哈希匹配");
+    return { hit: false, reached: true, detail: "favicon 返回 HTML（非图标）" };
   }
 
   let bytes = null;
