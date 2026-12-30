@@ -656,6 +656,7 @@ pub enum SettingsSection {
     #[default]
     Ai,
     Proxy,
+    Browser,
     Workbench,
     Plugins,
 }
@@ -3803,6 +3804,7 @@ impl FloatSuiteApp {
                 for path in [
                     dir.proxy_config_path(),
                     dir.plugins_config_path(),
+                    dir.browser_config_path(),
                     dir.workbench_config_path(),
                     dir.ai_config_path(),
                 ] {
@@ -3826,6 +3828,7 @@ impl FloatSuiteApp {
                     for path in [
                         dir.proxy_config_path(),
                         dir.plugins_config_path(),
+                        dir.browser_config_path(),
                         dir.workbench_config_path(),
                         dir.ai_config_path(),
                     ] {
@@ -4043,6 +4046,27 @@ impl FloatSuiteApp {
                 .filter_map(toml::Value::as_str)
                 .map(str::to_owned)
                 .collect();
+        }
+        let browser_path = dir.browser_config_path();
+        if !failed.contains(&browser_path)
+            && let Ok(raw) = fs::read_to_string(&browser_path)
+            && let Ok(tbl) = toml::from_str::<toml::Table>(&raw)
+        {
+            if let Some(v) = tbl.get("preferred_browser").and_then(toml::Value::as_str) {
+                dir.config.browser.preferred_browser = v.to_owned();
+            }
+            if let Some(v) = tbl.get("custom_browser_path").and_then(toml::Value::as_str) {
+                dir.config.browser.custom_browser_path = v.to_owned();
+            }
+            if let Some(v) = tbl.get("moli_path").and_then(toml::Value::as_str) {
+                dir.config.browser.moli_path = v.to_owned();
+            }
+            if let Some(v) = tbl
+                .get("moli_release_base_url")
+                .and_then(toml::Value::as_str)
+            {
+                dir.config.browser.moli_release_base_url = v.to_owned();
+            }
         }
         let wb_path = dir.workbench_config_path();
         if !failed.contains(&wb_path)
@@ -4545,6 +4569,7 @@ impl FloatSuiteApp {
                     section: match self.settings_section {
                         SettingsSection::Ai => "ai",
                         SettingsSection::Proxy => "proxy",
+                        SettingsSection::Browser => "browser",
                         SettingsSection::Workbench => "workbench",
                         SettingsSection::Plugins => "plugins",
                     }
@@ -4969,6 +4994,7 @@ impl FloatSuiteApp {
                 PersistedTabKind::Settings { section } => {
                     let sec = match section.as_str() {
                         "proxy" => SettingsSection::Proxy,
+                        "browser" => SettingsSection::Browser,
                         "workbench" => SettingsSection::Workbench,
                         "plugins" => SettingsSection::Plugins,
                         _ => SettingsSection::Ai,
@@ -6705,7 +6731,7 @@ impl FloatSuiteApp {
             .cloned()
         else {
             self.browser_console.last_error = Some(
-                "尚未安装 Moli 无头引擎；请直接点击「启动 Chrome」进行可视化抓包，或前往「设置 → 工作台与快捷键 → 浏览器」按需下载 Moli".to_owned(),
+                "尚未安装 Moli 无头引擎；请直接点击「启动 Chrome」进行可视化抓包，或前往「设置 → 浏览器」按需下载 Moli".to_owned(),
             );
             return;
         };
@@ -8386,18 +8412,21 @@ impl FloatSuiteApp {
         Some(match section {
             SettingsSection::Ai => self.global_dir.ai_config_path(),
             SettingsSection::Proxy => self.global_dir.proxy_config_path(),
+            SettingsSection::Browser => self.global_dir.browser_config_path(),
             SettingsSection::Workbench => self.global_dir.workbench_config_path(),
             SettingsSection::Plugins => self.global_dir.plugins_config_path(),
         })
     }
 
     /// Returns which built-in Settings section owns `path` if it is one of
-    /// `~/.floatsuite/config/{ai,proxy,workbench,plugins}.toml`.
+    /// `~/.floatsuite/config/{ai,proxy,browser,workbench,plugins}.toml`.
     pub fn settings_section_for_path(&self, path: &Path) -> Option<SettingsSection> {
         if path == self.global_dir.ai_config_path() {
             Some(SettingsSection::Ai)
         } else if path == self.global_dir.proxy_config_path() {
             Some(SettingsSection::Proxy)
+        } else if path == self.global_dir.browser_config_path() {
+            Some(SettingsSection::Browser)
         } else if path == self.global_dir.workbench_config_path() {
             Some(SettingsSection::Workbench)
         } else if path == self.global_dir.plugins_config_path() {
@@ -8416,6 +8445,10 @@ impl FloatSuiteApp {
         let builtins = [
             (SettingsSection::Ai, self.global_dir.ai_config_path()),
             (SettingsSection::Proxy, self.global_dir.proxy_config_path()),
+            (
+                SettingsSection::Browser,
+                self.global_dir.browser_config_path(),
+            ),
             (
                 SettingsSection::Workbench,
                 self.global_dir.workbench_config_path(),
@@ -8764,6 +8797,12 @@ impl FloatSuiteApp {
                     .map_err(|err| format!("重置 proxy.toml 失败: {err}"))?,
                 "代理配置已恢复默认",
             ),
+            SettingsSection::Browser => (
+                self.global_dir
+                    .reset_browser_config_file()
+                    .map_err(|err| format!("重置 browser.toml 失败: {err}"))?,
+                "浏览器配置已恢复默认",
+            ),
             SettingsSection::Workbench => (
                 self.global_dir
                     .reset_workbench_config_file()
@@ -8790,6 +8829,9 @@ impl FloatSuiteApp {
             self.ai.model_info = None;
             self.ai.model_info_key = None;
             self.ai.model_info_error = None;
+        } else if section == SettingsSection::Browser {
+            self.sync_plugin_browser_config();
+            self.refresh_detected_browsers();
         }
 
         // Sync any open source tab and cached config_doc so both reflect the restored defaults.
@@ -9231,15 +9273,15 @@ impl FloatSuiteApp {
             });
     }
 
-    /// Persists `global_dir.config.browser` to `~/.floatsuite/config/workbench.toml` and rescans.
+    /// Persists `global_dir.config.browser` to `~/.floatsuite/config/browser.toml` and rescans.
     pub fn persist_browser_config(&mut self) -> Result<(), String> {
-        let wb_path = self.global_dir.workbench_config_path();
-        self.guard_programmatic_config_save(&wb_path)?;
+        let browser_path = self.global_dir.browser_config_path();
+        self.guard_programmatic_config_save(&browser_path)?;
         self.global_dir
-            .save_workbench_config()
-            .map_err(|err| format!("保存 workbench.toml 失败: {err}"))?;
+            .save_browser_config()
+            .map_err(|err| format!("保存 browser.toml 失败: {err}"))?;
         self.global_config_fingerprint = self.global_dir.config_mtime_fingerprint();
-        self.sync_open_config_file_tab(&wb_path);
+        self.sync_open_config_file_tab(&browser_path);
         self.sync_plugin_browser_config();
         self.refresh_detected_browsers();
         Ok(())
@@ -9324,7 +9366,7 @@ impl FloatSuiteApp {
             &eff.browser.preferred_browser,
         )
         .cloned() else {
-            let msg = "未检测到可用的本机图形浏览器（Chrome / Edge / Brave / Chromium），请在「设置 → 工作台与快捷键 → 浏览器」手动指定路径".to_owned();
+            let msg = "未检测到可用的本机图形浏览器（Chrome / Edge / Brave / Chromium），请在「设置 → 浏览器」手动指定路径".to_owned();
             self.browser.last_error = Some(msg.clone());
             return Err(msg);
         };
@@ -12632,6 +12674,7 @@ impl FloatSuiteApp {
         {
             "ai" => SettingsSection::Ai,
             "proxy" => SettingsSection::Proxy,
+            "browser" | "moli" => SettingsSection::Browser,
             "plugins" | "plugin" => SettingsSection::Plugins,
             _ => SettingsSection::Workbench,
         }

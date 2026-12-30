@@ -596,7 +596,7 @@ export function onSearch(query, ctx) {
 
 ### 6.6 浏览器引擎、Browser Console (CDP) 与 Moli 无头动态渲染（`floatsuite.browser.*`，SDK v2.10）
 
-> **可见浏览器与无头引擎互补**：交互式抓包 / 登录态调试优先启动本机可见 Chrome / Edge / Brave（自动开启回环 CDP 端口并附着到 `.floatsuite/console.browser`）；后台无人值守批量渲染则可按需在「设置 → 工作台与快捷键 → 浏览器与 Moli 无头引擎」一键下载 Moli（`https://github.com/lexmount/moli`）至 `~/.floatsuite/bin/moli`。
+> **可见浏览器与无头引擎互补**：交互式抓包 / 登录态调试优先启动本机可见 Chrome / Edge / Brave（自动开启回环 CDP 端口并附着到 `.floatsuite/console.browser`）；后台无人值守批量渲染则可按需在「设置 → 浏览器」一键下载 Moli（`https://github.com/lexmount/moli`）至 `~/.floatsuite/bin/moli`。
 
 - **状态查询（只读内存查询，允许在 `render(ctx)` 中直接调用）**：
   - `floatsuite.browser.isAvailable()` → `boolean`（Moli 是否已就绪）

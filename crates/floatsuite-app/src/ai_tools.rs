@@ -584,7 +584,7 @@ pub fn tool_definitions_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "browser_fetch",
-                "description": "使用已按需安装的 Moli 无头浏览器引擎动态渲染并抓取网页（执行 JS/DOM/SPA 路由，输出 Markdown、语义树 semantic_tree_text、HTML 或含网络追踪的 JSON）。若用户尚未安装 Moli，会明确提示前往「设置 → 工作台与快捷键 → 浏览器与 Moli 无头引擎」一键下载。",
+                "description": "使用已按需安装的 Moli 无头浏览器引擎动态渲染并抓取网页（执行 JS/DOM/SPA 路由，输出 Markdown、语义树 semantic_tree_text、HTML 或含网络追踪的 JSON）。若用户尚未安装 Moli，会明确提示前往「设置 → 浏览器」一键下载。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -3589,7 +3589,7 @@ fn tool_browser_fetch(
         });
 
     let Some(moli_bin) = moli_path else {
-        let err = "未安装 Moli 无头浏览器引擎。请引导用户在 FloatSuite「设置 → 工作台与快捷键 → 浏览器与 Moli 无头引擎」中点击「下载 Moli」按需安装（或手动指定本地路径）。".to_owned();
+        let err = "未安装 Moli 无头浏览器引擎。请引导用户在 FloatSuite「设置 → 浏览器」中点击「下载 Moli」按需安装（或手动指定本地路径）。".to_owned();
         return AiToolOutcome {
             ok: false,
             summary,
@@ -3723,7 +3723,7 @@ fn tool_browser_open(
         .map(|b| format!("{} ({})", b.name, b.id))
         .collect();
     if gui_names.is_empty() {
-        let err = "未检测到本机可用图形浏览器（Chrome / Edge / Brave / Chromium），请在「设置 → 工作台与快捷键 → 浏览器」手动指定路径".to_owned();
+        let err = "未检测到本机可用图形浏览器（Chrome / Edge / Brave / Chromium），请在「设置 → 浏览器」手动指定路径".to_owned();
         return AiToolOutcome {
             ok: false,
             summary,

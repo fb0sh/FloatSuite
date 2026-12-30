@@ -799,7 +799,7 @@ fn execute_browser_fetch(
 
     let cfg = effective_browser_config(state);
     let Some(moli) = cfg.browsers.iter().find(|b| b.kind == BrowserKind::Moli) else {
-        let err = "未安装 Moli 无头浏览器引擎，请前往「设置 → 工作台与快捷键 → 浏览器与 Moli 无头引擎」一键下载或指定本地路径".to_owned();
+        let err = "未安装 Moli 无头浏览器引擎，请前往「设置 → 浏览器」一键下载或指定本地路径".to_owned();
         if throw_on_error {
             return Err(err);
         }
@@ -1120,7 +1120,7 @@ pub(crate) fn install_browser_api<'js>(
                             else {
                                 return Err(throw_err(
                                     &ctx,
-                                    "未安装 Moli 无头引擎：请改用 mode: 'active' 复用已打开的 Chrome，或在「设置 → 工作台与快捷键 → 浏览器」按需下载 Moli",
+                                    "未安装 Moli 无头引擎：请改用 mode: 'active' 复用已打开的 Chrome，或在「设置 → 浏览器」按需下载 Moli",
                                 ));
                             };
                             let proxy_addr = match proxy_opt.as_deref() {

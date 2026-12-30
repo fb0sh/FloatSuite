@@ -709,6 +709,7 @@ fn parse_icon_name(raw: &str) -> Option<IconName> {
         "plug" | "plugin" => Some(IconName::Plug),
         "shield" | "security" => Some(IconName::Shield),
         "shield-check" | "shield_check" => Some(IconName::ShieldCheck),
+        "globe" | "browser" | "web" => Some(IconName::Globe),
         "zap" | "proxy" | "bolt" => Some(IconName::Zap),
         "database" | "db" => Some(IconName::Database),
         "code" | "script" => Some(IconName::FileCode),

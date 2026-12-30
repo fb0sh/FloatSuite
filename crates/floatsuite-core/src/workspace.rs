@@ -31,6 +31,7 @@ const BUILTIN_PLUGIN_DEV_SKILL_DIR: &str = "plugin-dev";
 const AGENTS_MD_FILENAME: &str = "AGENTS.md";
 const PROXY_CONFIG_FILENAME: &str = "proxy.toml";
 const PLUGINS_CONFIG_FILENAME: &str = "plugins.toml";
+const BROWSER_CONFIG_FILENAME: &str = "browser.toml";
 const WORKBENCH_CONFIG_FILENAME: &str = "workbench.toml";
 const AI_CONFIG_FILENAME: &str = "ai.toml";
 
@@ -304,6 +305,37 @@ locked = true
 default = 128
 "#;
 
+const DEFAULT_BROWSER_META_TOML: &str = r#"
+[meta]
+title = "浏览器"
+subtitle = "代理浏览器与 Moli 无头引擎 · 保存后自动热重载"
+description = "复用本机已安装的 Chrome / Edge / Brave 进行有界面代理抓包与 Browser Console 调试；可选按需下载 Moli 无头引擎供插件与 AI 助手动态渲染。"
+icon = "globe"
+locked = true
+auto_save = true
+
+[layout]
+columns = 1
+group_order = ["browser"]
+
+[layout.groups.browser]
+title = "浏览器与 Moli 无头引擎"
+description = "检测本机可用浏览器、设置默认代理启动引擎，并管理按需下载的 Moli 无头引擎"
+items = ["@slot:browser.engines"]
+
+[layout.fields.preferred_browser]
+hidden = true
+
+[layout.fields.custom_browser_path]
+hidden = true
+
+[layout.fields.moli_path]
+hidden = true
+
+[layout.fields.moli_release_base_url]
+hidden = true
+"#;
+
 const DEFAULT_WORKBENCH_META_TOML: &str = r#"
 [meta]
 title = "工作台与快捷键"
@@ -315,19 +347,11 @@ auto_save = true
 
 [layout]
 columns = 1
-group_order = ["appearance_and_keymap", "browser", "shortcuts"]
-
-[layout.sections.browser]
-hidden = true
+group_order = ["appearance_and_keymap", "shortcuts"]
 
 [layout.groups.appearance_and_keymap]
 title = "外观与键位"
 items = ["@slot:workbench.appearance", "keymap_preset"]
-
-[layout.groups.browser]
-title = "浏览器与 Moli 无头引擎"
-description = "复用本机已安装的 Chrome / Edge / Brave 进行有界面代理抓包；可选按需下载 Moli 无头引擎供插件 SDK 与 AI 助手动态渲染页面"
-items = ["@slot:workbench.browser"]
 
 [layout.groups.shortcuts]
 title = "当前键位快捷键速查"
@@ -807,7 +831,8 @@ pub struct WorkbenchFileConfig {
     pub keymap_preset: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub open_tabs: Vec<String>,
-    #[serde(default)]
+    /// Legacy `[browser]` table migrated into dedicated `~/.floatsuite/config/browser.toml`.
+    #[serde(default, skip_serializing)]
     pub browser: crate::browser::BrowserFileConfig,
 }
 
@@ -1144,8 +1169,12 @@ impl WorkspaceConfig {
         WorkbenchFileConfig {
             keymap_preset: self.keymap_preset.clone(),
             open_tabs: self.open_tabs.clone(),
-            browser: self.browser.clone(),
+            browser: crate::browser::BrowserFileConfig::default(),
         }
+    }
+
+    fn browser_file(&self) -> crate::browser::BrowserFileConfig {
+        self.browser.clone()
     }
 
     fn ai_file(&self) -> AiFileConfig {
@@ -1168,8 +1197,16 @@ impl WorkspaceConfig {
         proxy: ProxyFileConfig,
         plugins: PluginsFileConfig,
         workbench: WorkbenchFileConfig,
+        browser: crate::browser::BrowserFileConfig,
         ai: AiFileConfig,
     ) -> Self {
+        let effective_browser = if browser == crate::browser::BrowserFileConfig::default()
+            && workbench.browser != crate::browser::BrowserFileConfig::default()
+        {
+            workbench.browser
+        } else {
+            browser
+        };
         Self {
             listen_addr: proxy.listen_addr,
             intercept_on_start: proxy.intercept_on_start,
@@ -1179,7 +1216,7 @@ impl WorkspaceConfig {
             disabled_plugins: plugins.disabled,
             plugin_runtime: plugins.runtime.normalized(),
             keymap_preset: workbench.keymap_preset,
-            browser: workbench.browser,
+            browser: effective_browser,
             ai_base_url: ai.base_url,
             ai_api_key: ai.api_key,
             ai_model: ai.model,
@@ -1381,6 +1418,7 @@ impl GlobalConfigDir {
 
         let proxy_path = cfg_dir.join(PROXY_CONFIG_FILENAME);
         let plugins_path = cfg_dir.join(PLUGINS_CONFIG_FILENAME);
+        let browser_path = cfg_dir.join(BROWSER_CONFIG_FILENAME);
         let workbench_path = cfg_dir.join(WORKBENCH_CONFIG_FILENAME);
         let ai_path = cfg_dir.join(AI_CONFIG_FILENAME);
 
@@ -1390,8 +1428,23 @@ impl GlobalConfigDir {
             read_or_create_toml_with_meta(&plugins_path, DEFAULT_PLUGINS_META_TOML)?;
         let workbench: WorkbenchFileConfig =
             read_or_create_toml_with_meta(&workbench_path, DEFAULT_WORKBENCH_META_TOML)?;
+        // One-time seamless migration: if `browser.toml` does not exist yet and an earlier
+        // `workbench.toml` carried a `[browser]` section, seed `browser.toml` with those values.
+        let browser: crate::browser::BrowserFileConfig = if !browser_path.exists()
+            && workbench.browser != crate::browser::BrowserFileConfig::default()
+        {
+            let serialized = serialize_toml_with_meta(
+                &workbench.browser,
+                DEFAULT_BROWSER_META_TOML,
+                None,
+            )?;
+            atomic_write(&browser_path, serialized.as_bytes())?;
+            workbench.browser.clone()
+        } else {
+            read_or_create_toml_with_meta(&browser_path, DEFAULT_BROWSER_META_TOML)?
+        };
         let ai: AiFileConfig = read_or_create_toml_with_meta(&ai_path, DEFAULT_AI_META_TOML)?;
-        let config = WorkspaceConfig::from_parts(proxy, plugins, workbench, ai);
+        let config = WorkspaceConfig::from_parts(proxy, plugins, workbench, browser, ai);
 
         Ok(Self { root, config })
     }
@@ -1489,6 +1542,11 @@ impl GlobalConfigDir {
         self.config_dir().join(PLUGINS_CONFIG_FILENAME)
     }
 
+    /// Returns the path to `<global_root>/config/browser.toml`.
+    pub fn browser_config_path(&self) -> PathBuf {
+        self.config_dir().join(BROWSER_CONFIG_FILENAME)
+    }
+
     /// Returns the path to `<global_root>/config/workbench.toml`.
     pub fn workbench_config_path(&self) -> PathBuf {
         self.config_dir().join(WORKBENCH_CONFIG_FILENAME)
@@ -1500,7 +1558,7 @@ impl GlobalConfigDir {
     }
 
     /// Returns whether `path` is a protected built-in global item (`~/.floatsuite`, `AGENTS.md`,
-    /// `config`, `plugins`, `docs`, `docs/PLUGIN_SDK.md`, and the 4 built-in `config/*.toml` files).
+    /// `config`, `plugins`, `docs`, `docs/PLUGIN_SDK.md`, and the 5 built-in `config/*.toml` files).
     pub fn is_protected_path(&self, path: &Path) -> bool {
         let resolved = canonicalize_for_containment(path, false);
         self.protected_paths()
@@ -1524,6 +1582,7 @@ impl GlobalConfigDir {
             self.agent_tools_doc_path(),
             self.proxy_config_path(),
             self.plugins_config_path(),
+            self.browser_config_path(),
             self.workbench_config_path(),
             self.ai_config_path(),
         ]
@@ -1535,8 +1594,10 @@ impl GlobalConfigDir {
         let proxy: ProxyFileConfig = read_or_default_toml(&self.proxy_config_path())?;
         let plugins: PluginsFileConfig = read_or_default_toml(&self.plugins_config_path())?;
         let workbench: WorkbenchFileConfig = read_or_default_toml(&self.workbench_config_path())?;
+        let browser: crate::browser::BrowserFileConfig =
+            read_or_default_toml(&self.browser_config_path())?;
         let ai: AiFileConfig = read_or_default_toml(&self.ai_config_path())?;
-        let next = WorkspaceConfig::from_parts(proxy, plugins, workbench, ai);
+        let next = WorkspaceConfig::from_parts(proxy, plugins, workbench, browser, ai);
         self.config = next.clone();
         Ok(next)
     }
@@ -1547,6 +1608,7 @@ impl GlobalConfigDir {
         for path in [
             self.proxy_config_path(),
             self.plugins_config_path(),
+            self.browser_config_path(),
             self.workbench_config_path(),
             self.ai_config_path(),
         ] {
@@ -1584,6 +1646,19 @@ impl GlobalConfigDir {
         let serialized = serialize_toml_with_meta(
             &self.config.plugins_file(),
             DEFAULT_PLUGINS_META_TOML,
+            Some(&path),
+        )?;
+        atomic_write(&path, serialized.as_bytes())?;
+        Ok(())
+    }
+
+    /// Persists `<global_root>/config/browser.toml` atomically.
+    pub fn save_browser_config(&self) -> Result<(), WorkspaceError> {
+        fs::create_dir_all(self.config_dir())?;
+        let path = self.browser_config_path();
+        let serialized = serialize_toml_with_meta(
+            &self.config.browser_file(),
+            DEFAULT_BROWSER_META_TOML,
             Some(&path),
         )?;
         atomic_write(&path, serialized.as_bytes())?;
@@ -1633,6 +1708,19 @@ impl GlobalConfigDir {
         let serialized = serialize_toml_with_meta(
             &PluginsFileConfig::default(),
             DEFAULT_PLUGINS_META_TOML,
+            None,
+        )?;
+        atomic_write(&path, serialized.as_bytes())?;
+        Ok(path)
+    }
+
+    /// Resets `<global_root>/config/browser.toml` on disk to its factory defaults.
+    pub fn reset_browser_config_file(&self) -> Result<PathBuf, WorkspaceError> {
+        fs::create_dir_all(self.config_dir())?;
+        let path = self.browser_config_path();
+        let serialized = serialize_toml_with_meta(
+            &crate::browser::BrowserFileConfig::default(),
+            DEFAULT_BROWSER_META_TOML,
             None,
         )?;
         atomic_write(&path, serialized.as_bytes())?;
@@ -2027,6 +2115,11 @@ impl Workspace {
         self.config_dir().join(PLUGINS_CONFIG_FILENAME)
     }
 
+    /// Returns the path to `<root>/.floatsuite/config/browser.toml`.
+    pub fn browser_config_path(&self) -> PathBuf {
+        self.config_dir().join(BROWSER_CONFIG_FILENAME)
+    }
+
     /// Returns the path to `<root>/.floatsuite/config/workbench.toml`.
     pub fn workbench_config_path(&self) -> PathBuf {
         self.config_dir().join(WORKBENCH_CONFIG_FILENAME)
@@ -2127,8 +2220,10 @@ impl Workspace {
         let proxy: ProxyFileConfig = read_or_default_toml(&self.proxy_config_path())?;
         let plugins: PluginsFileConfig = read_or_default_toml(&self.plugins_config_path())?;
         let workbench: WorkbenchFileConfig = read_or_default_toml(&self.workbench_config_path())?;
+        let browser: crate::browser::BrowserFileConfig =
+            read_or_default_toml(&self.browser_config_path())?;
         let ai: AiFileConfig = read_or_default_toml(&self.ai_config_path())?;
-        let next = WorkspaceConfig::from_parts(proxy, plugins, workbench, ai);
+        let next = WorkspaceConfig::from_parts(proxy, plugins, workbench, browser, ai);
         self.config = next.clone();
         Ok(next)
     }
@@ -2139,6 +2234,7 @@ impl Workspace {
         for path in [
             self.proxy_config_path(),
             self.plugins_config_path(),
+            self.browser_config_path(),
             self.workbench_config_path(),
             self.ai_config_path(),
         ] {
@@ -2178,6 +2274,20 @@ impl Workspace {
         let serialized = serialize_toml_with_meta(
             &self.config.plugins_file(),
             DEFAULT_PLUGINS_META_TOML,
+            Some(&path),
+        )?;
+        atomic_write(&path, serialized.as_bytes())?;
+        Ok(())
+    }
+
+    /// Persists only `<root>/.floatsuite/config/browser.toml` atomically (preserving custom `[_meta]`).
+    pub fn save_browser_config(&self) -> Result<(), WorkspaceError> {
+        let cfg_dir = self.config_dir();
+        fs::create_dir_all(&cfg_dir)?;
+        let path = self.browser_config_path();
+        let serialized = serialize_toml_with_meta(
+            &self.config.browser_file(),
+            DEFAULT_BROWSER_META_TOML,
             Some(&path),
         )?;
         atomic_write(&path, serialized.as_bytes())?;
@@ -2237,6 +2347,20 @@ impl Workspace {
         Ok(path)
     }
 
+    /// Resets `<root>/.floatsuite/config/browser.toml` on disk to its default values and `[_meta]`.
+    pub fn reset_browser_config_file(&self) -> Result<PathBuf, WorkspaceError> {
+        let cfg_dir = self.config_dir();
+        fs::create_dir_all(&cfg_dir)?;
+        let path = self.browser_config_path();
+        let serialized = serialize_toml_with_meta(
+            &crate::browser::BrowserFileConfig::default(),
+            DEFAULT_BROWSER_META_TOML,
+            None,
+        )?;
+        atomic_write(&path, serialized.as_bytes())?;
+        Ok(path)
+    }
+
     /// Resets `<root>/.floatsuite/config/workbench.toml` on disk to its default values and `[_meta]`.
     pub fn reset_workbench_config_file(&self) -> Result<PathBuf, WorkspaceError> {
         let cfg_dir = self.config_dir();
@@ -2266,6 +2390,7 @@ impl Workspace {
     pub fn save_config(&self) -> Result<(), WorkspaceError> {
         self.save_proxy_config()?;
         self.save_plugins_config()?;
+        self.save_browser_config()?;
         self.save_workbench_config()?;
         self.save_ai_config()?;
         Ok(())
@@ -2930,12 +3055,29 @@ where
                     || !raw_tbl.contains_key("auto_compact_percent")
                     || !raw_tbl.contains_key("context_window")
                     || !raw_tbl.contains_key("temperature"));
+            let is_legacy_workbench_with_browser_slot = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == WORKBENCH_CONFIG_FILENAME)
+                && raw_tbl
+                    .get("meta")
+                    .and_then(toml::Value::as_table)
+                    .and_then(|m| m.get("title"))
+                    .and_then(toml::Value::as_str)
+                    == Some("工作台与快捷键")
+                && raw_tbl
+                    .get("layout")
+                    .and_then(toml::Value::as_table)
+                    .and_then(|l| l.get("groups"))
+                    .and_then(toml::Value::as_table)
+                    .is_some_and(|g| g.contains_key("browser"));
             let needs_builtin_upgrade = is_pre_groups_builtin
                 || is_pre_burp_proxy_builtin
                 || is_pre_runtime_plugins_builtin
                 || is_pre_agent_ai_builtin
                 || is_pre_model_profiles_ai_builtin
-                || is_legacy_capped_ai_rounds;
+                || is_legacy_capped_ai_rounds
+                || is_legacy_workbench_with_browser_slot;
             if (has_legacy
                 || !has_meta
                 || !has_layout
@@ -4106,6 +4248,7 @@ mod tests {
             cfg_entries,
             vec![
                 AI_CONFIG_FILENAME.to_string(),
+                BROWSER_CONFIG_FILENAME.to_string(),
                 PLUGINS_CONFIG_FILENAME.to_string(),
                 PROXY_CONFIG_FILENAME.to_string(),
                 WORKBENCH_CONFIG_FILENAME.to_string(),
@@ -4600,6 +4743,56 @@ default = 40
     }
 
     #[test]
+    fn legacy_workbench_browser_migrates_into_dedicated_browser_toml() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_dir = dir.path().join(CONFIG_DIR);
+        fs::create_dir_all(&cfg_dir).expect("create config dir");
+        fs::write(
+            cfg_dir.join(WORKBENCH_CONFIG_FILENAME),
+            r#"keymap_preset = "idea"
+
+[browser]
+preferred_browser = "brave"
+custom_browser_path = "/opt/custom-chromium"
+moli_path = "/opt/moli"
+
+[meta]
+title = "工作台与快捷键"
+icon = "settings"
+
+[layout]
+columns = 1
+group_order = ["appearance_and_keymap", "browser", "shortcuts"]
+
+[layout.groups.browser]
+title = "浏览器与 Moli 无头引擎"
+items = ["@slot:workbench.browser"]
+"#,
+        )
+        .expect("write legacy workbench.toml");
+
+        let global = GlobalConfigDir::open(dir.path().to_path_buf()).expect("open global");
+        assert!(global.browser_config_path().is_file());
+        assert_eq!(global.config.keymap_preset, "idea");
+        assert_eq!(global.config.browser.preferred_browser, "brave");
+        assert_eq!(
+            global.config.browser.custom_browser_path,
+            "/opt/custom-chromium"
+        );
+        assert_eq!(global.config.browser.moli_path, "/opt/moli");
+
+        let browser_raw =
+            fs::read_to_string(global.browser_config_path()).expect("read browser.toml");
+        assert!(browser_raw.contains("preferred_browser = \"brave\""));
+        assert!(browser_raw.contains("@slot:browser.engines"));
+
+        let wb_raw =
+            fs::read_to_string(global.workbench_config_path()).expect("read workbench.toml");
+        assert!(wb_raw.contains("keymap_preset = \"idea\""));
+        assert!(!wb_raw.contains("@slot:workbench.browser"));
+    }
+
+    #[test]
     fn stream_proxy_file_holds_renderable_usage_template_and_upgrades_legacy_placeholder() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ws = Workspace::open(dir.path().to_path_buf()).expect("open");
@@ -4639,10 +4832,11 @@ default = 40
         let dir = tempfile::tempdir().expect("tempdir");
         let global = GlobalConfigDir::open(dir.path().to_path_buf()).expect("open global");
 
-        // All 4 built-in config TOMLs ship with `[meta]` + `[layout]` by default.
+        // All 5 built-in config TOMLs ship with `[meta]` + `[layout]` by default.
         for path in [
             global.proxy_config_path(),
             global.plugins_config_path(),
+            global.browser_config_path(),
             global.workbench_config_path(),
             global.ai_config_path(),
         ] {
@@ -4714,6 +4908,7 @@ default = 40
         assert!(sdk_doc.contains("appendJsonl"));
         assert!(global.ai_config_path().is_file());
         assert!(global.proxy_config_path().is_file());
+        assert!(global.browser_config_path().is_file());
         assert!(global.workbench_config_path().is_file());
         assert!(global.plugins_config_path().is_file());
 
@@ -4724,6 +4919,7 @@ default = 40
         assert!(global.is_protected_path(&global.docs_dir()));
         assert!(global.is_protected_path(&global.plugin_sdk_doc_path()));
         assert!(global.is_protected_path(&global.ai_config_path()));
+        assert!(global.is_protected_path(&global.browser_config_path()));
         assert!(matches!(
             global.delete_entry(&global.plugin_sdk_doc_path()),
             Err(WorkspaceError::ProtectedPath(_))

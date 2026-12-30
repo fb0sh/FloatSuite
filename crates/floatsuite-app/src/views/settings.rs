@@ -396,7 +396,7 @@ fn render_host_slot(
                     }
                 });
         }
-        "workbench.browser" => {
+        "browser.engines" | "workbench.browser" => {
             let gui_browsers: Vec<&floatsuite_core::browser::DetectedBrowser> = snap
                 .detected_browsers
                 .iter()
@@ -1407,6 +1407,7 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         let default_icon = match sec {
             Some(SettingsSection::Ai) => IconName::MessageSquare,
             Some(SettingsSection::Proxy) => IconName::Shield,
+            Some(SettingsSection::Browser) => IconName::Globe,
             Some(SettingsSection::Workbench) => IconName::Settings,
             Some(SettingsSection::Plugins) => IconName::Plug,
             None => IconName::FileConfig,

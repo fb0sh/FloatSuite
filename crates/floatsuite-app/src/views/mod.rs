@@ -3475,6 +3475,13 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             action = Some(StatusBarAction::OpenSettings(SettingsSection::Proxy));
                         }
                         if ui
+                            .menu_item("浏览器设置")
+                            .icon(IconName::Globe)
+                            .clicked()
+                        {
+                            action = Some(StatusBarAction::OpenSettings(SettingsSection::Browser));
+                        }
+                        if ui
                             .menu_item("工作台与快捷键")
                             .icon(IconName::Settings)
                             .clicked()

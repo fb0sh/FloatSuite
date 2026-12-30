@@ -1082,7 +1082,7 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 app.refresh_detected_browsers();
             }
             ConsoleAction::OpenBrowserSettings => {
-                app.open_settings_tab(SettingsSection::Workbench);
+                app.open_settings_tab(SettingsSection::Browser);
             }
             ConsoleAction::ConnectManualCdp => {
                 let url = app.browser_console.cdp_url_input.clone();

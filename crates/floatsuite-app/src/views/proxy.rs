@@ -1075,7 +1075,7 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         app.open_settings_tab(SettingsSection::Proxy);
     }
     if open_browser_settings {
-        app.open_settings_tab(SettingsSection::Workbench);
+        app.open_settings_tab(SettingsSection::Browser);
     }
     if open_browser_console {
         app.open_browser_console_tab();

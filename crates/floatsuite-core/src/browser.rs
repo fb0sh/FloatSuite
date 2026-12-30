@@ -38,7 +38,7 @@ fn default_moli_release_base_url() -> String {
     DEFAULT_MOLI_RELEASE_BASE_URL.to_owned()
 }
 
-/// Persistent browser settings stored under `[browser]` in `~/.floatsuite/config/workbench.toml`.
+/// Persistent browser settings stored in `~/.floatsuite/config/browser.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BrowserFileConfig {

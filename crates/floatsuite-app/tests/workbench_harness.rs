@@ -6701,6 +6701,8 @@ default = "127.0.0.1"
 
     // 3) TOML `[_meta]` locked fields/sections block deletion even when `allow_delete = true`,
     //    and both per-field and page-level "恢复默认" restore declared defaults.
+    h.app.tree_expanded.remove(&h.app.global_dir.root);
+    h.frame();
     h.click(Role::TreeItem, "locked-demo.toml");
     h.frame();
     assert!(
@@ -12929,16 +12931,24 @@ fn proxy_browser_picker_and_settings_moli_manager_render_and_select_preferred_br
     assert!(h.find(Role::MenuItem, "Microsoft Edge").is_some());
     assert!(h.find(Role::MenuItem, "下载 Moli 无头引擎（按需）...").is_some());
 
-    // 2) Clicking the Moli item navigates directly to Settings -> Workbench showing browser & Moli controls.
+    // 2) Clicking the Moli item navigates directly to Settings -> Browser showing browser & Moli controls.
     h.click(Role::MenuItem, "下载 Moli 无头引擎（按需）...");
     h.frame();
+    assert_eq!(
+        h.app.settings_section,
+        floatsuite_app::state::SettingsSection::Browser
+    );
+    assert!(h.find(Role::Button, "浏览器").is_some());
     assert!(h.find(Role::Button, "设 Microsoft Edge 为默认浏览器").is_some());
     assert!(h.find(Role::Button, "下载 Moli 无头引擎").is_some());
 
-    // 3) Switching default browser to Microsoft Edge persists into `global_dir.config.browser.preferred_browser`.
+    // 3) Switching default browser to Microsoft Edge persists into `~/.floatsuite/config/browser.toml`.
     h.click(Role::Button, "设 Microsoft Edge 为默认浏览器");
     h.frame();
     assert_eq!(h.app.global_dir.config.browser.preferred_browser, "edge");
+    let persisted =
+        fs::read_to_string(h.app.global_dir.browser_config_path()).expect("read browser.toml");
+    assert!(persisted.contains("preferred_browser = \"edge\""));
 }
 
 #[test]
