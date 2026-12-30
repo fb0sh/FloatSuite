@@ -13,8 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::host_api::{
-    DryRunAiMock, DryRunAiToolCall, DryRunHttpMock, MemoryClipboardProvider, PluginHostMode,
-    PluginStateStore,
+    DryRunAiMock, DryRunAiToolCall, DryRunBrowserMock, DryRunHttpMock, MemoryClipboardProvider,
+    PluginHostMode, PluginStateStore,
 };
 use crate::quickjs::{WorkerVm, inspect_esm_plugin};
 use crate::runtime::{LogSink, PluginError};
@@ -123,6 +123,7 @@ pub struct PluginCheckOptions {
     pub test_action: Option<PluginCheckAction>,
     pub test_http: Vec<PluginCheckHttpMock>,
     pub test_ai: Vec<PluginCheckAiMock>,
+    pub test_browser: Vec<PluginCheckBrowserMock>,
     pub test_event: Option<PluginCheckEvent>,
     pub test_events: Vec<PluginCheckEvent>,
     pub test_page_mount: bool,
@@ -157,6 +158,30 @@ pub struct PluginCheckAiMock {
     pub reasoning: Option<String>,
     #[serde(default, alias = "toolCalls")]
     pub tool_calls: Vec<PluginCheckAiToolCall>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// Synthetic Moli headless render stub injected into `floatsuite.browser.fetch` during
+/// `check_plugin` dry-runs (`test_browser`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PluginCheckBrowserMock {
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub status: Option<u16>,
+    #[serde(default, alias = "finalUrl")]
+    pub final_url: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub html: Option<String>,
+    #[serde(default)]
+    pub network: Option<serde_json::Value>,
+    #[serde(default, alias = "screenshotBase64")]
+    pub screenshot_base64: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
 }
@@ -384,6 +409,24 @@ pub fn check_plugin_source(
             })
             .collect();
         state_store.set_dry_run_ai_mocks(ai_mocks);
+    }
+    if !opts.test_browser.is_empty() {
+        let b_mocks = opts
+            .test_browser
+            .iter()
+            .map(|m| DryRunBrowserMock {
+                url_pattern: m.url.clone(),
+                status: m.status,
+                final_url: m.final_url.clone(),
+                title: m.title.clone(),
+                content: m.content.clone(),
+                html: m.html.clone(),
+                network: m.network.clone(),
+                screenshot_base64: m.screenshot_base64.clone(),
+                error: m.error.clone(),
+            })
+            .collect();
+        state_store.set_dry_run_browser_mocks(b_mocks);
     }
     state_store.set_clipboard_provider(Arc::new(MemoryClipboardProvider::default()));
     state_store.enable_sandbox_bundle_overlay();

@@ -3467,6 +3467,23 @@ pub struct PinnedTreeItem {
 }
 
 /// Root `cpui::App` hosting the Winc-style FloatSuite workbench.
+/// Live state for detected system GUI browsers + optional on-demand Moli headless engine.
+#[derive(Default)]
+pub struct BrowserState {
+    pub detected: Vec<floatsuite_core::browser::DetectedBrowser>,
+    pub scanning: bool,
+    pub downloading_moli: bool,
+    pub download_bytes: u64,
+    pub download_total: Option<u64>,
+    pub download_stage: String,
+    pub download_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub custom_browser_input: String,
+    pub moli_path_input: String,
+    pub release_url_input: String,
+    pub status_notice: Option<String>,
+    pub last_error: Option<String>,
+}
+
 pub struct FloatSuiteApp {
     pub workspace: Option<Workspace>,
     /// Whether the currently open workspace has been explicitly trusted by the user.
@@ -3548,6 +3565,7 @@ pub struct FloatSuiteApp {
     pub plugin_page_render_seq: u64,
     pub active_rendered_plugin_id: Option<String>,
     pub ai: AiState,
+    pub browser: BrowserState,
     ai_request_seq: u64,
     ai_session_gen_seq: u64,
     ai_sessions_load_seq: u64,
@@ -3615,6 +3633,7 @@ impl FloatSuiteApp {
         } else {
             app.reload_plugins_with_workspace_config();
         }
+        app.refresh_detected_browsers();
         app.maybe_open_release_notes_on_startup();
         app
     }
@@ -3760,6 +3779,12 @@ impl FloatSuiteApp {
         initial_expanded.insert(global_dir.root.clone());
         let ca_cert_display = backend.ca_cert_path().display().to_string();
         let initial_global_catalog = backend.plugin_manager().list_global_catalog(None);
+        let initial_browser = BrowserState {
+            custom_browser_input: global_dir.config.browser.custom_browser_path.clone(),
+            moli_path_input: global_dir.config.browser.moli_path.clone(),
+            release_url_input: global_dir.config.browser.moli_release_base_url.clone(),
+            ..Default::default()
+        };
         let mut app = Self {
             workspace: None,
             workspace_trusted: false,
@@ -3831,6 +3856,7 @@ impl FloatSuiteApp {
             plugin_page_render_seq: 0,
             active_rendered_plugin_id: None,
             ai: AiState::default(),
+            browser: initial_browser,
             ai_request_seq: 0,
             ai_session_gen_seq: 0,
             ai_sessions_load_seq: 0,
@@ -4091,6 +4117,7 @@ impl FloatSuiteApp {
         self.backend
             .apply_plugin_runtime_config(effective.plugin_runtime.clone());
         self.sync_plugin_ai_config();
+        self.sync_plugin_browser_config();
         self.proxy.strict_upstream_tls = effective.strict_upstream_tls;
         let loaded_preset = KeymapPreset::from_key(&effective.keymap_preset);
         if self.keymap_preset != loaded_preset {
@@ -8302,6 +8329,7 @@ impl FloatSuiteApp {
                 .apply_plugin_runtime_config(next.plugin_runtime.clone());
         }
         self.sync_plugin_ai_config();
+        self.sync_plugin_browser_config();
         if keymap_changed {
             let preset = KeymapPreset::from_key(&next.keymap_preset);
             if self.keymap_preset != preset {
@@ -8736,6 +8764,7 @@ impl FloatSuiteApp {
             .map_err(|err| format!("保存 ai.toml 失败: {err}"))?;
         self.global_config_fingerprint = self.global_dir.config_mtime_fingerprint();
         self.sync_plugin_ai_config();
+        self.sync_plugin_browser_config();
         Ok(())
     }
 
@@ -8772,6 +8801,148 @@ impl FloatSuiteApp {
                 &eff,
                 &self.ai.models,
             ));
+    }
+
+    /// Pushes the detected GUI browsers & Moli snapshot into `PluginManager` for `floatsuite.browser.*`.
+    pub fn sync_plugin_browser_config(&self) {
+        let eff = self.effective_config();
+        self.backend
+            .set_plugin_browser_config(floatsuite_plugin::PluginBrowserHostConfig {
+                browsers: self.browser.detected.clone(),
+                preferred_browser: eff.browser.preferred_browser,
+            });
+    }
+
+    /// Persists `global_dir.config.browser` to `~/.floatsuite/config/workbench.toml` and rescans.
+    pub fn persist_browser_config(&mut self) -> Result<(), String> {
+        let wb_path = self.global_dir.workbench_config_path();
+        self.guard_programmatic_config_save(&wb_path)?;
+        self.global_dir
+            .save_workbench_config()
+            .map_err(|err| format!("保存 workbench.toml 失败: {err}"))?;
+        self.global_config_fingerprint = self.global_dir.config_mtime_fingerprint();
+        self.sync_open_config_file_tab(&wb_path);
+        self.sync_plugin_browser_config();
+        self.refresh_detected_browsers();
+        Ok(())
+    }
+
+    /// Triggers an asynchronous scan of installed system browsers and Moli.
+    pub fn refresh_detected_browsers(&mut self) {
+        let eff = self.effective_config();
+        self.browser.scanning = true;
+        self.backend
+            .scan_browsers(eff.browser, self.global_dir.root.clone());
+    }
+
+    /// Downloads Moli headless browser on demand into `~/.floatsuite/bin/moli(.exe)`.
+    pub fn start_moli_download(&mut self) {
+        if self.browser.downloading_moli {
+            return;
+        }
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.browser.downloading_moli = true;
+        self.browser.download_bytes = 0;
+        self.browser.download_total = None;
+        self.browser.download_stage = "正在准备下载 Moli...".to_owned();
+        self.browser.download_cancel = Some(Arc::clone(&cancel));
+        self.browser.last_error = None;
+        self.browser.status_notice = None;
+        let eff = self.effective_config();
+        self.backend.download_moli(
+            self.global_dir.root.clone(),
+            eff.browser.moli_release_base_url,
+            eff.proxy_rules,
+            cancel,
+        );
+    }
+
+    /// Cancels an in-flight on-demand Moli download.
+    pub fn cancel_moli_download(&mut self) {
+        if let Some(cancel) = self.browser.download_cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.browser.downloading_moli = false;
+        self.browser.download_stage.clear();
+        self.browser.status_notice = Some("已取消下载 Moli".to_owned());
+    }
+
+    /// Uninstalls FloatSuite's managed `~/.floatsuite/bin/moli(.exe)` binary and rescans.
+    pub fn uninstall_managed_moli(&mut self) {
+        match floatsuite_core::browser::uninstall_managed_moli(&self.global_dir.root) {
+            Ok(true) => {
+                self.browser.status_notice = Some("已卸载托管的 Moli 引擎".to_owned());
+                self.browser.last_error = None;
+                self.refresh_detected_browsers();
+            }
+            Ok(false) => {
+                self.browser.status_notice = Some("未检测到托管的 Moli 文件".to_owned());
+            }
+            Err(err) => {
+                self.browser.last_error = Some(err);
+            }
+        }
+    }
+
+    /// Launches a selected (or preferred) system GUI browser with an isolated temporary profile
+    /// pre-wired to FloatSuite's local MITM proxy.
+    pub fn launch_gui_browser_with_proxy(
+        &mut self,
+        requested_browser: Option<&str>,
+        url: Option<&str>,
+        use_proxy: bool,
+    ) -> Result<String, String> {
+        let eff = self.effective_config();
+        if self.browser.detected.is_empty() && !self.browser.scanning {
+            self.browser.detected = floatsuite_core::browser::detect_installed_browsers(
+                &eff.browser,
+                &self.global_dir.root,
+            );
+            self.sync_plugin_browser_config();
+        }
+        let Some(chosen) = floatsuite_core::browser::pick_gui_browser(
+            &self.browser.detected,
+            requested_browser,
+            &eff.browser.preferred_browser,
+        )
+        .cloned() else {
+            let msg = "未检测到可用的本机图形浏览器（Chrome / Edge / Brave / Chromium），请在「设置 → 工作台与快捷键 → 浏览器」手动指定路径".to_owned();
+            self.browser.last_error = Some(msg.clone());
+            return Err(msg);
+        };
+
+        let proxy_addr = if use_proxy {
+            if !self.proxy.running && !self.backend.is_proxy_active() && self.workspace.is_some() {
+                self.toggle_proxy();
+            }
+            let addr = self
+                .proxy
+                .bound_addr
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| self.proxy.listen_addr_input.trim().to_owned());
+            (!addr.is_empty()).then_some(addr)
+        } else {
+            None
+        };
+
+        let info = floatsuite_core::browser::launch_gui_browser(
+            &chosen,
+            &floatsuite_core::browser::GuiBrowserLaunchOptions {
+                url: url.map(ToOwned::to_owned),
+                proxy_addr,
+                ignore_cert_errors: use_proxy,
+                remote_debugging_port: None,
+            },
+        )?;
+        let msg = match info.proxy_url.as_deref() {
+            Some(p) => format!("已启动 {}（已挂载代理 {p}）", info.browser_name),
+            None => format!("已启动 {}", info.browser_name),
+        };
+        self.browser.status_notice = Some(msg.clone());
+        self.browser.last_error = None;
+        self.set_status_message(msg.clone());
+        Ok(msg)
     }
 
     /// Returns effective metadata for the active AI model by overlaying any user-defined
@@ -12940,6 +13111,19 @@ impl FloatSuiteApp {
                         ..Default::default()
                     },
                 );
+            }
+            PluginHostEvent::OpenBrowser {
+                url,
+                browser,
+                use_proxy,
+            } => {
+                if let Err(err) = self.launch_gui_browser_with_proxy(
+                    browser.as_deref(),
+                    url.as_deref(),
+                    use_proxy,
+                ) {
+                    self.set_status_message(err);
+                }
             }
             PluginHostEvent::HistoryChanged => {
                 self.refresh_history_query();
@@ -19676,6 +19860,7 @@ impl FloatSuiteApp {
                                 self.ai.models = models;
                                 self.ai.models_error = None;
                                 self.sync_plugin_ai_config();
+        self.sync_plugin_browser_config();
                                 self.ai.settings_draft.test_status = AiConnectionTestStatus::Ok {
                                     model_count: count,
                                     latency_ms,
@@ -19732,6 +19917,7 @@ impl FloatSuiteApp {
                                 self.ai.models = models;
                                 self.ai.models_error = None;
                                 self.sync_plugin_ai_config();
+        self.sync_plugin_browser_config();
                             }
                             Err(err) => {
                                 self.ai.models_error = Some(err);
@@ -19758,6 +19944,40 @@ impl FloatSuiteApp {
                 }
                 BackendEvent::McpStatusUpdated { servers } => {
                     self.ai.mcp_servers = servers;
+                }
+                BackendEvent::BrowsersScanned { browsers } => {
+                    self.browser.scanning = false;
+                    self.browser.detected = browsers;
+                    self.sync_plugin_browser_config();
+                }
+                BackendEvent::MoliDownloadProgress {
+                    downloaded,
+                    total,
+                    stage,
+                } => {
+                    if self.browser.downloading_moli {
+                        self.browser.download_bytes = downloaded;
+                        self.browser.download_total = total;
+                        self.browser.download_stage = stage;
+                    }
+                }
+                BackendEvent::MoliDownloadFinished { result } => {
+                    self.browser.downloading_moli = false;
+                    self.browser.download_cancel = None;
+                    self.browser.download_stage.clear();
+                    match result {
+                        Ok(inst) => {
+                            let ver = inst.version.as_deref().unwrap_or("已就绪");
+                            let msg = format!("Moli 无头引擎安装成功（{ver}）");
+                            self.browser.status_notice = Some(msg.clone());
+                            self.browser.last_error = None;
+                            self.set_status_message(msg);
+                            self.refresh_detected_browsers();
+                        }
+                        Err(err) => {
+                            self.browser.last_error = Some(err);
+                        }
+                    }
                 }
                 BackendEvent::WorkspaceFilesChanged {
                     workspace_gen,

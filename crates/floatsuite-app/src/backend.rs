@@ -320,6 +320,20 @@ pub enum BackendEvent {
         request_id: u64,
         result: Result<Option<AiModelInfo>, String>,
     },
+    /// Background host browser & Moli discovery finished.
+    BrowsersScanned {
+        browsers: Vec<floatsuite_core::browser::DetectedBrowser>,
+    },
+    /// Progress update while downloading Moli headless binary on demand.
+    MoliDownloadProgress {
+        downloaded: u64,
+        total: Option<u64>,
+        stage: String,
+    },
+    /// On-demand Moli download + extraction completed.
+    MoliDownloadFinished {
+        result: Result<floatsuite_core::browser::MoliInstallResult, String>,
+    },
     PluginActionFinished {
         workspace_gen: u64,
         plugin_name: String,
@@ -3463,6 +3477,67 @@ impl BackendBridge {
     /// configured models/profiles via `floatsuite.ai.*` without seeing raw credentials.
     pub fn set_plugin_ai_config(&self, config: floatsuite_plugin::PluginAiHostConfig) {
         self.plugin_manager.set_ai_config(config);
+    }
+
+    /// Syncs the detected GUI browsers & Moli headless snapshot into `PluginManager` for
+    /// `floatsuite.browser.*`.
+    pub fn set_plugin_browser_config(&self, config: floatsuite_plugin::PluginBrowserHostConfig) {
+        self.plugin_manager.set_browser_config(config);
+    }
+
+    /// Scans system Chromium-based GUI browsers and optional Moli binary off the UI thread.
+    pub fn scan_browsers(
+        &self,
+        cfg: floatsuite_core::browser::BrowserFileConfig,
+        global_root: PathBuf,
+    ) {
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn_blocking(move || {
+            let browsers = floatsuite_core::browser::detect_installed_browsers(&cfg, &global_root);
+            let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::BrowsersScanned {
+                browsers,
+            }));
+            wake();
+        });
+    }
+
+    /// Downloads and installs the official prebuilt Moli binary into `<global_root>/bin/moli(.exe)`
+    /// asynchronously, reporting progress via [`BackendEvent::MoliDownloadProgress`].
+    pub fn download_moli(
+        &self,
+        global_root: PathBuf,
+        release_base_url: String,
+        proxy_rules: floatsuite_core::proxy_rules::ProxyRuntimeRules,
+        cancel: Arc<AtomicBool>,
+    ) {
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn(async move {
+            let tx_prog = event_tx.clone();
+            let wake_prog = wake.clone();
+            let result = floatsuite_core::browser::download_moli_binary(
+                &global_root,
+                &release_base_url,
+                &proxy_rules,
+                cancel,
+                move |downloaded, total, stage| {
+                    let _ = tx_prog.send(RawBackendEvent::Other(
+                        BackendEvent::MoliDownloadProgress {
+                            downloaded,
+                            total,
+                            stage: stage.to_owned(),
+                        },
+                    ));
+                    wake_prog();
+                },
+            )
+            .await;
+            let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::MoliDownloadFinished {
+                result,
+            }));
+            wake();
+        });
     }
 
     /// Performs a lightweight `mtime` scan on the background pool and reloads plugins only if changed.

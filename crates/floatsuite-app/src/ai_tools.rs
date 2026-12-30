@@ -13,10 +13,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static ATOMIC_WRITE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 use floatsuite_plugin::{
-    PluginCheckAction, PluginCheckAiMock, PluginCheckEvent, PluginCheckHttpMock,
-    PluginCheckHttpRequest, PluginCheckHttpResponse, PluginCheckOptions, PluginCheckTask,
-    PluginLogLevel, PluginManager, PluginStatus, bundle_dir_for_entry, bundle_dir_for_path,
-    check_plugin_source, is_plugin_bundle_dir, resolve_plugin_bundle_entry,
+    PluginCheckAction, PluginCheckAiMock, PluginCheckBrowserMock, PluginCheckEvent,
+    PluginCheckHttpMock, PluginCheckHttpRequest, PluginCheckHttpResponse, PluginCheckOptions,
+    PluginCheckTask, PluginLogLevel, PluginManager, PluginStatus, bundle_dir_for_entry,
+    bundle_dir_for_path, check_plugin_source, is_plugin_bundle_dir, resolve_plugin_bundle_entry,
 };
 
 /// User decision returned by the global-plugin write confirmation dialog.
@@ -245,7 +245,7 @@ const MAX_SEARCH_FILE_BYTES: u64 = 1024 * 1024;
 
 /// OpenAI-compatible `tools` schema array advertised to the model.
 pub fn tool_definitions_json() -> serde_json::Value {
-    serde_json::json!([
+    let mut base = serde_json::json!([
         {
             "type": "function",
             "function": {
@@ -472,6 +472,24 @@ pub fn tool_definitions_json() -> serde_json::Value {
                                 }
                             }
                         },
+                        "test_browser": {
+                            "type": "array",
+                            "description": "可选，为沙箱内 floatsuite.browser.fetch / render 注入按 FIFO 顺序消费的模拟 Moli 动态渲染响应",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "url": { "type": "string" },
+                                    "status": { "type": "integer" },
+                                    "finalUrl": { "type": "string" },
+                                    "title": { "type": "string" },
+                                    "content": { "type": "string" },
+                                    "html": { "type": "string" },
+                                    "network": {},
+                                    "screenshotBase64": { "type": "string" },
+                                    "error": { "type": "string" }
+                                }
+                            }
+                        },
                         "test_event": {
                             "type": "object",
                             "description": "可选，模拟单次页面交互事件以测试 onEvent(eventId, payload, ctx) 与重渲染",
@@ -560,7 +578,86 @@ pub fn tool_definitions_json() -> serde_json::Value {
                 }
             }
         }
-    ])
+    ]);
+    let browser_tools = serde_json::json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "browser_fetch",
+                "description": "使用已按需安装的 Moli 无头浏览器引擎动态渲染并抓取网页（执行 JS/DOM/SPA 路由，输出 Markdown、语义树 semantic_tree_text、HTML 或含网络追踪的 JSON）。若用户尚未安装 Moli，会明确提示前往「设置 → 工作台与快捷键 → 浏览器与 Moli 无头引擎」一键下载。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": {
+                            "type": "string",
+                            "description": "目标 HTTP/HTTPS URL"
+                        },
+                        "format": {
+                            "type": "string",
+                            "enum": ["markdown", "semantic_tree_text", "json", "html"],
+                            "description": "输出格式，默认 markdown（需要网络追踪或原始 HTML 元信息时选 json）"
+                        },
+                        "wait": {
+                            "type": "string",
+                            "enum": ["done", "networkidle", "domstable"],
+                            "description": "页面就绪等待策略，默认 done（SPA 推荐 networkidle）"
+                        },
+                        "wait_selector": {
+                            "type": "string",
+                            "description": "可选，等待指定 CSS 选择器出现后再输出"
+                        },
+                        "eval": {
+                            "type": "string",
+                            "description": "可选，页面就绪后执行一段 JavaScript 表达式"
+                        },
+                        "trace_network": {
+                            "type": "boolean",
+                            "description": "当 format 为 json 时记录动态触发的网络请求轨迹"
+                        },
+                        "use_proxy": {
+                            "type": "boolean",
+                            "description": "是否通过当前运行中的 FloatSuite 本机代理抓包（默认 false）"
+                        },
+                        "timeout_ms": {
+                            "type": "integer",
+                            "description": "超时毫秒数（默认 30000，上限 120000）"
+                        }
+                    },
+                    "required": ["url"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "browser_open",
+                "description": "复用用户本机已安装的图形浏览器（Chrome / Edge / Brave / Chromium 等），以独立临时配置启动一个可视化窗口并自动挂载 FloatSuite 代理，适合需要人工登录或交互式抓包的场景；留空 browser 时启动默认浏览器。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": {
+                            "type": "string",
+                            "description": "可选，启动后打开的初始 URL"
+                        },
+                        "browser": {
+                            "type": "string",
+                            "description": "可选，指定浏览器 ID 或名称（如 chrome / edge / brave / chromium）；留空使用默认浏览器"
+                        },
+                        "use_proxy": {
+                            "type": "boolean",
+                            "description": "是否自动挂载 FloatSuite 本机代理（默认 true）"
+                        }
+                    },
+                    "additionalProperties": false
+                }
+            }
+        }
+    ]);
+    if let (Some(arr), Some(extra)) = (base.as_array_mut(), browser_tools.as_array()) {
+        arr.extend(extra.iter().cloned());
+    }
+    base
 }
 
 /// Builds a concise UI summary before executing a tool call.
@@ -629,6 +726,29 @@ pub fn summarize_tool_call(name: &str, args_json: &str) -> String {
                     end -= 1;
                 }
                 format!("发送通知 · {}", &label[..end])
+            }
+        }
+        "browser_fetch" => {
+            let url = args
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if url.is_empty() {
+                "Moli 动态抓取网页".to_owned()
+            } else {
+                format!("Moli 抓取 {}", url.chars().take(48).collect::<String>())
+            }
+        }
+        "browser_open" => {
+            let b = args
+                .get("browser")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match b {
+                Some(name) => format!("打开本机浏览器 {name}"),
+                None => "打开代理浏览器".to_owned(),
             }
         }
         other => {
@@ -757,6 +877,8 @@ pub fn execute_tool(
         "check_plugin" => tool_check_plugin(ctx, &args, summary),
         "get_plugin_diagnostics" => tool_get_plugin_diagnostics(ctx, &args, summary),
         "notify_user" => tool_notify_user(ctx, &args, summary),
+        "browser_fetch" => tool_browser_fetch(ctx, &args, summary),
+        "browser_open" => tool_browser_open(ctx, &args, summary),
         other => AiToolOutcome {
             ok: false,
             summary,
@@ -3011,6 +3133,22 @@ fn tool_check_plugin(
         },
         _ => Vec::new(),
     };
+    let test_browser: Vec<PluginCheckBrowserMock> = match args.get("test_browser") {
+        Some(v) if !v.is_null() => match serde_json::from_value(v.clone()) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                let err = format!("invalid test_browser parameter: {e}");
+                return AiToolOutcome {
+                    ok: false,
+                    summary,
+                    output_preview: err.clone(),
+                    tool_result: format!("Error: {err}"),
+                    mutated_path: None,
+                };
+            }
+        },
+        _ => Vec::new(),
+    };
     let test_event: Option<PluginCheckEvent> = match args.get("test_event") {
         Some(v) if !v.is_null() => match serde_json::from_value(v.clone()) {
             Ok(parsed) => Some(parsed),
@@ -3079,6 +3217,7 @@ fn tool_check_plugin(
             test_action,
             test_http,
             test_ai,
+            test_browser,
             test_event,
             test_events,
             test_page_mount,
@@ -3288,6 +3427,211 @@ fn tool_get_plugin_diagnostics(
         summary,
         output_preview,
         tool_result,
+        mutated_path: None,
+    }
+}
+
+fn tool_browser_fetch(
+    ctx: &AiWorkspaceContext,
+    args: &serde_json::Value,
+    summary: String,
+) -> AiToolOutcome {
+    let url = args
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    if url.is_empty() {
+        let err = "browser_fetch 需要非空 url 参数".to_owned();
+        return AiToolOutcome {
+            ok: false,
+            summary,
+            output_preview: err.clone(),
+            tool_result: format!("Error: {err}"),
+            mutated_path: None,
+        };
+    }
+
+    let browser_cfg = ctx
+        .plugin_manager
+        .as_ref()
+        .map(|pm| pm.browser_config())
+        .unwrap_or_default();
+    let moli_path = browser_cfg
+        .browsers
+        .iter()
+        .find(|b| b.kind == floatsuite_core::browser::BrowserKind::Moli)
+        .map(|b| b.path.clone())
+        .or_else(|| {
+            ctx.global_root.as_deref().and_then(|gr| {
+                floatsuite_core::browser::resolve_moli_binary(
+                    &floatsuite_core::browser::BrowserFileConfig::default(),
+                    gr,
+                )
+                .map(|(p, _)| p)
+            })
+        });
+
+    let Some(moli_bin) = moli_path else {
+        let err = "未安装 Moli 无头浏览器引擎。请引导用户在 FloatSuite「设置 → 工作台与快捷键 → 浏览器与 Moli 无头引擎」中点击「下载 Moli」按需安装（或手动指定本地路径）。".to_owned();
+        return AiToolOutcome {
+            ok: false,
+            summary,
+            output_preview: "未安装 Moli".to_owned(),
+            tool_result: format!("Error: {err}"),
+            mutated_path: None,
+        };
+    };
+
+    let format = args
+        .get("format")
+        .and_then(|v| v.as_str())
+        .unwrap_or("markdown")
+        .trim()
+        .to_ascii_lowercase();
+    let use_proxy = args
+        .get("use_proxy")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let proxy_url = if use_proxy {
+        ctx.plugin_manager.as_ref().and_then(|pm| pm.proxy_addr())
+    } else {
+        None
+    };
+    let timeout_ms = args
+        .get("timeout_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(30_000)
+        .clamp(2_000, 120_000);
+
+    let req = floatsuite_core::browser::MoliFetchRequest {
+        url: url.clone(),
+        format: if format.is_empty() {
+            "markdown".to_owned()
+        } else {
+            format
+        },
+        wait: args
+            .get("wait")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned),
+        wait_selector: args
+            .get("wait_selector")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned),
+        eval: args
+            .get("eval")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned),
+        trace_network: args
+            .get("trace_network")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        proxy_url,
+        insecure: use_proxy,
+        timeout_ms,
+        ..Default::default()
+    };
+
+    let res = floatsuite_core::browser::run_moli_fetch(
+        &moli_bin,
+        &req,
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
+    if !res.ok {
+        let err = res.error.unwrap_or_else(|| "Moli 执行失败".to_owned());
+        return AiToolOutcome {
+            ok: false,
+            summary,
+            output_preview: err.chars().take(60).collect(),
+            tool_result: format!("Error: {err}"),
+            mutated_path: None,
+        };
+    }
+
+    let preview = format!(
+        "HTTP {} · {} chars · {}ms",
+        res.status.unwrap_or(200),
+        res.content.chars().count(),
+        res.elapsed_ms
+    );
+    let payload = serde_json::to_string_pretty(&res)
+        .unwrap_or_else(|_| res.content.clone());
+    AiToolOutcome {
+        ok: true,
+        summary,
+        output_preview: preview,
+        tool_result: payload,
+        mutated_path: None,
+    }
+}
+
+fn tool_browser_open(
+    ctx: &AiWorkspaceContext,
+    args: &serde_json::Value,
+    summary: String,
+) -> AiToolOutcome {
+    let url = args
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let browser = args
+        .get("browser")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let use_proxy = args
+        .get("use_proxy")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let Some(pm) = ctx.plugin_manager.as_ref() else {
+        let err = "当前会话未连接工作台浏览器宿主，无法拉起图形浏览器".to_owned();
+        return AiToolOutcome {
+            ok: false,
+            summary,
+            output_preview: err.clone(),
+            tool_result: format!("Error: {err}"),
+            mutated_path: None,
+        };
+    };
+
+    let cfg = pm.browser_config();
+    let gui_names: Vec<String> = cfg
+        .browsers
+        .iter()
+        .filter(|b| b.supports_gui)
+        .map(|b| format!("{} ({})", b.name, b.id))
+        .collect();
+    if gui_names.is_empty() {
+        let err = "未检测到本机可用图形浏览器（Chrome / Edge / Brave / Chromium），请在「设置 → 工作台与快捷键 → 浏览器」手动指定路径".to_owned();
+        return AiToolOutcome {
+            ok: false,
+            summary,
+            output_preview: "未检测到浏览器".to_owned(),
+            tool_result: format!("Error: {err}"),
+            mutated_path: None,
+        };
+    }
+
+    pm.emit_open_browser(url.clone(), browser.clone(), use_proxy);
+    let chosen_label = browser.as_deref().unwrap_or("默认浏览器");
+    AiToolOutcome {
+        ok: true,
+        summary,
+        output_preview: format!("已请求启动 {chosen_label}"),
+        tool_result: serde_json::json!({
+            "ok": true,
+            "requestedBrowser": chosen_label,
+            "url": url,
+            "useProxy": use_proxy,
+            "availableGuiBrowsers": gui_names,
+        })
+        .to_string(),
         mutated_path: None,
     }
 }

@@ -116,6 +116,11 @@ pub enum PluginHostEvent {
     OpenWorkspaceFile {
         relative_path: String,
     },
+    OpenBrowser {
+        url: Option<String>,
+        browser: Option<String>,
+        use_proxy: bool,
+    },
     HistoryChanged,
 }
 
@@ -293,6 +298,28 @@ pub struct DryRunAiMock {
     pub error: Option<String>,
 }
 
+/// Snapshot of detected system GUI browsers + optional on-demand Moli headless engine synced from
+/// FloatSuite's workbench into [`PluginStateStore`].
+#[derive(Debug, Clone, Default)]
+pub struct PluginBrowserHostConfig {
+    pub browsers: Vec<floatsuite_core::browser::DetectedBrowser>,
+    pub preferred_browser: String,
+}
+
+/// Synthetic Moli headless render stub injected during `check_plugin` dry-runs (`test_browser`).
+#[derive(Debug, Clone, Default)]
+pub struct DryRunBrowserMock {
+    pub url_pattern: Option<String>,
+    pub status: Option<u16>,
+    pub final_url: Option<String>,
+    pub title: Option<String>,
+    pub content: Option<String>,
+    pub html: Option<String>,
+    pub network: Option<serde_json::Value>,
+    pub screenshot_base64: Option<String>,
+    pub error: Option<String>,
+}
+
 /// Thread-safe per-plugin data storage (`.floatsuite/data/<plugin-id>/`) and live host services
 /// handle shared across all QuickJS workers, proxy hooks, and background task workers.
 #[derive(Clone)]
@@ -326,6 +353,8 @@ pub struct PluginStateStore {
     dry_run_http_mocks: Arc<RwLock<Vec<DryRunHttpMock>>>,
     ai_config: Arc<RwLock<PluginAiHostConfig>>,
     dry_run_ai_mocks: Arc<Mutex<std::collections::VecDeque<DryRunAiMock>>>,
+    browser_config: Arc<RwLock<PluginBrowserHostConfig>>,
+    dry_run_browser_mocks: Arc<Mutex<std::collections::VecDeque<DryRunBrowserMock>>>,
     task_manager: Arc<RwLock<Weak<crate::tasks::PluginTaskManager>>>,
 }
 
@@ -356,6 +385,8 @@ impl Default for PluginStateStore {
             dry_run_http_mocks: Arc::new(RwLock::new(Vec::new())),
             ai_config: Arc::new(RwLock::new(PluginAiHostConfig::default())),
             dry_run_ai_mocks: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            browser_config: Arc::new(RwLock::new(PluginBrowserHostConfig::default())),
+            dry_run_browser_mocks: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             task_manager: Arc::new(RwLock::new(Weak::new())),
         }
     }
@@ -464,6 +495,61 @@ impl PluginStateStore {
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && *s != "*")
                 && !prompt_low.contains(&pat.to_ascii_lowercase())
+            {
+                return false;
+            }
+            true
+        })?;
+        queue.remove(idx)
+    }
+
+    /// Updates the detected browser & Moli snapshot synced from the workbench host.
+    pub fn set_browser_config(&self, cfg: PluginBrowserHostConfig) {
+        *self
+            .browser_config
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = cfg;
+    }
+
+    /// Returns a cloned snapshot of the current browser host config.
+    pub fn browser_config(&self) -> PluginBrowserHostConfig {
+        self.browser_config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Registers queued synthetic browser render mocks used exclusively when `mode == DryRun`.
+    pub fn set_dry_run_browser_mocks(&self, mocks: Vec<DryRunBrowserMock>) {
+        *self
+            .dry_run_browser_mocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = mocks.into_iter().collect();
+    }
+
+    /// Returns `true` when at least one `DryRun` browser mock is currently registered.
+    pub fn has_dry_run_browser_mocks(&self) -> bool {
+        !self
+            .dry_run_browser_mocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    /// Consumes the first matching [`DryRunBrowserMock`] in FIFO order for `url`.
+    pub fn pop_dry_run_browser_mock(&self, url: &str) -> Option<DryRunBrowserMock> {
+        let mut queue = self
+            .dry_run_browser_mocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let url_low = url.to_ascii_lowercase();
+        let idx = queue.iter().position(|mock| {
+            if let Some(pat) = mock
+                .url_pattern
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "*")
+                && !url_low.contains(&pat.to_ascii_lowercase())
             {
                 return false;
             }
@@ -1835,7 +1921,8 @@ pub(crate) fn install_host_api<'js>(
     }
     crate::net_api::install_net_api(ctx, &api_obj, active_plugin.clone(), state_store.clone())?;
     crate::sys_api::install_sys_api(ctx, &api_obj, active_plugin.clone(), state_store.clone())?;
-    crate::ai_api::install_ai_api(ctx, &api_obj, active_plugin.clone(), state_store)?;
+    crate::ai_api::install_ai_api(ctx, &api_obj, active_plugin.clone(), state_store.clone())?;
+    crate::browser_api::install_browser_api(ctx, &api_obj, active_plugin.clone(), state_store)?;
     crate::util_api::install_util_api(ctx, &api_obj, active_plugin)?;
     ctx.globals().set("floatsuite", api_obj.clone())?;
     // Temporary compatibility alias for existing `.plugin` bundles written against `fs.*`.

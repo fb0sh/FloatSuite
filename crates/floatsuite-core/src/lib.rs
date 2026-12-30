@@ -1,4 +1,5 @@
 pub mod agent_resources;
+pub mod browser;
 pub mod builtin_plugins;
 pub mod ca;
 pub mod chat_store;

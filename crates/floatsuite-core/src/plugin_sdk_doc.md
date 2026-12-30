@@ -593,3 +593,19 @@ export function onSearch(query, ctx) {
     - 返回：`{ ok, content, data, reasoning, steps, toolHistory: [{ step, name, arguments, resultPreview, ok, elapsedMs }], messages, usage, model, stoppedReason: "completed"|"max_steps"|"token_budget"|"cancelled"|"error", error }`
   - **`floatsuite.ai.extractJson(text)`**：纯工具函数，从任意文本/代码块中提取并解析首个合法 JSON，返回 `{ ok, data, error }`。
 - **离线校验（`check_plugin`）**：在 `DryRun` 沙箱中 `floatsuite.ai.*` 不会发真实请求；配合 `check_plugin` 的 `test_ai: [{ model?, match?, content?, json?, reasoning?, toolCalls?, error? }]`（按 FIFO 顺序消费）与 `test_http`，可完整离线回归 `ai.json` 与多步 `ai.agent` 工具循环。
+
+### 6.6 浏览器引擎与 Moli 无头动态渲染（`floatsuite.browser.*`，SDK v2.9）
+
+> **默认零体积、按需下载**：Moli 无头引擎（`https://github.com/lexmount/moli`）默认不包含在 FloatSuite 安装包中；用户可在「设置 → 工作台与快捷键 → 浏览器与 Moli 无头引擎」一键按需下载至 `~/.floatsuite/bin/moli`，也可复用本机已安装的 Chrome / Edge / Brave / Chromium 进行有界面代理抓包。
+
+- **状态查询（只读内存查询，允许在 `render(ctx)` 中直接调用）**：
+  - `floatsuite.browser.isAvailable()` → `boolean`（Moli 是否已就绪）
+  - `floatsuite.browser.status()` → `{ moliAvailable, moliPath, moliVersion, preferredBrowser, guiBrowsers: [{ id, name, path, isDefault }], all: [...] }`
+  - `floatsuite.browser.list()` → 全部检测到的浏览器与 Moli 列表
+- **无头动态渲染抓取（`floatsuite.browser.fetch(url, opts?)` / 别名 `render`，禁止在 `render` / `onRequest` / `onResponse` 中调用，推荐在 `onTask` 中执行）**：
+  - 参数：`{ format?: "markdown" | "semantic_tree_text" | "json" | "html" | "screenshot" | "screenshot_full", wait?: "done" | "networkidle" | "domstable", waitSelector?, eval?, traceNetwork?, headers?, proxy?: "self" | "upstream" | "direct" | string, useProxy?: boolean, insecure?, timeoutMs?, delayMs?, withFrames?, disableJs?, resources?, throwOnError? }`
+  - 传入 `proxy: "self"` 或 `useProxy: true` 时，自动挂载 FloatSuite 本机代理并忽略 MITM 证书校验，浏览器执行 SPA 触发的全部 XHR/Fetch 自动落入 `history.flow`；`format: "json", traceNetwork: true` 可同时拿到 `network` 请求轨迹。
+  - 返回：`{ ok, engine: "moli", format, status, finalUrl, title, content, html, headers, network, screenshotBase64, elapsedMs, error }`
+- **拉起本机可视化代理浏览器（`floatsuite.browser.openGui(url?, { browser?, useProxy? }?)` / 别名 `open`）**：
+  - 以独立临时 Profile 拉起用户指定（或默认）的本机 Chrome / Edge / Brave / Chromium 窗口并挂载 FloatSuite 代理。
+- **离线校验（`check_plugin`）**：配合 `test_browser: [{ url?, status?, finalUrl?, title?, content?, html?, network?, screenshotBase64?, error? }]` 可离线回归 `floatsuite.browser.fetch`。

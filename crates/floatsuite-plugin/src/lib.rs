@@ -7,6 +7,7 @@
 //! - Rust-native `fs.crypto`, `fs.encoding`, `fs.compress`, and `fs.log` acceleration APIs
 
 pub mod ai_api;
+pub mod browser_api;
 pub mod host_api;
 pub mod manager;
 pub(crate) mod module_loader;
@@ -24,9 +25,10 @@ pub mod util_api;
 pub mod verify;
 
 pub use host_api::{
-    ClipboardProvider, DryRunAiMock, DryRunAiToolCall, DryRunHttpMock, HostEventSink,
-    MAX_PLUGIN_BUNDLE_FILE_BYTES, MemoryClipboardProvider, PluginAiHostConfig, PluginHostEvent,
-    PluginHostMode, PluginStateStore, StateChangeSink, SystemClipboardProvider,
+    ClipboardProvider, DryRunAiMock, DryRunAiToolCall, DryRunBrowserMock, DryRunHttpMock,
+    HostEventSink, MAX_PLUGIN_BUNDLE_FILE_BYTES, MemoryClipboardProvider, PluginAiHostConfig,
+    PluginBrowserHostConfig, PluginHostEvent, PluginHostMode, PluginStateStore, StateChangeSink,
+    SystemClipboardProvider,
 };
 pub use manager::{PluginManager, apply_header_edit};
 pub use pool::QuickJsWorkerPool;
@@ -38,11 +40,11 @@ pub use templates::{
 };
 pub use verify::{
     ActionCheckSummary, EventCheckSummary, HookCheckSummary, PageMountCheckSummary,
-    PluginCheckAction, PluginCheckAiMock, PluginCheckAiToolCall, PluginCheckEvent,
-    PluginCheckHttpMock, PluginCheckHttpRequest, PluginCheckHttpResponse, PluginCheckLogEntry,
-    PluginCheckOptions, PluginCheckReport, PluginCheckTask, PluginHooksSummary,
-    PluginManifestSummary, RenderCheckSummary, SearchCheckSummary, TaskCheckSummary,
-    check_plugin_source,
+    PluginCheckAction, PluginCheckAiMock, PluginCheckAiToolCall, PluginCheckBrowserMock,
+    PluginCheckEvent, PluginCheckHttpMock, PluginCheckHttpRequest, PluginCheckHttpResponse,
+    PluginCheckLogEntry, PluginCheckOptions, PluginCheckReport, PluginCheckTask,
+    PluginHooksSummary, PluginManifestSummary, RenderCheckSummary, SearchCheckSummary,
+    TaskCheckSummary, check_plugin_source,
 };
 pub use types::{
     ActionContext, ActionEffects, ActionFileData, ActionFolderData, ActionHistoryData,

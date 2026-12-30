@@ -97,6 +97,9 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let mut forward_selected = false;
     let mut drop_selected = false;
     let mut open_proxy_settings = false;
+    let mut open_browser_settings = false;
+    let mut launch_browser_id: Option<Option<String>> = None;
+    let mut rescan_browsers = false;
     let mut export_ca = false;
     let mut copy_proxy_cmd = false;
     let mut config_changed = false;
@@ -442,6 +445,84 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 if toggle_btn.clicked() {
                     toggle_proxy = true;
                 }
+
+                // Burp-style "Open Browser" picker: lists all detected system GUI browsers
+                // (Chrome / Edge / Brave / Chromium / Arc / Custom) pre-wired to FloatSuite proxy,
+                // plus on-demand Moli headless engine status.
+                let gui_browsers: Vec<(String, String)> = app
+                    .browser
+                    .detected
+                    .iter()
+                    .filter(|b| b.supports_gui)
+                    .map(|b| (b.id.clone(), b.name.clone()))
+                    .collect();
+                let moli_ver = app
+                    .browser
+                    .detected
+                    .iter()
+                    .find(|b| b.kind == floatsuite_core::browser::BrowserKind::Moli)
+                    .map(|b| b.version.clone().unwrap_or_else(|| "已就绪".to_owned()));
+                let preferred_browser = app.global_dir.config.browser.preferred_browser.clone();
+                let browser_btn = ui
+                    .button("打开浏览器")
+                    .icon(IconName::Globe)
+                    .icon_end(IconName::ChevronDown)
+                    .small()
+                    .outline()
+                    .aria_label("打开代理浏览器菜单")
+                    .tooltip("复用本机已安装的浏览器（独立临时配置，自动挂载 FloatSuite 代理）")
+                    .response();
+                ui.dropdown_menu(&browser_btn).children(|ui| {
+                    app.preview_webview_obscured = true;
+                    if gui_browsers.is_empty() {
+                        if ui
+                            .menu_item("重新扫描本机浏览器")
+                            .icon(IconName::Refresh)
+                            .clicked()
+                        {
+                            rescan_browsers = true;
+                        }
+                    } else {
+                        for (idx, (bid, bname)) in gui_browsers.iter().enumerate() {
+                            let is_def = if preferred_browser.trim().is_empty() {
+                                idx == 0
+                            } else {
+                                bid.eq_ignore_ascii_case(preferred_browser.trim())
+                            };
+                            let label = if is_def {
+                                format!("{bname}（默认）")
+                            } else {
+                                bname.clone()
+                            };
+                            if ui
+                                .menu_item(label)
+                                .icon(IconName::Globe)
+                                .clicked()
+                            {
+                                launch_browser_id = Some(Some(bid.clone()));
+                            }
+                        }
+                    }
+                    ui.menu_separator();
+                    let moli_item_label = match moli_ver.as_deref() {
+                        Some(v) => format!("Moli 无头引擎：{v}"),
+                        None => "下载 Moli 无头引擎（按需）...".to_owned(),
+                    };
+                    if ui
+                        .menu_item(moli_item_label)
+                        .icon(IconName::Sparkle)
+                        .clicked()
+                    {
+                        open_browser_settings = true;
+                    }
+                    if ui
+                        .menu_item("浏览器设置与自定义路径...")
+                        .icon(IconName::Settings)
+                        .clicked()
+                    {
+                        open_browser_settings = true;
+                    }
+                });
 
                 with_chrome_icons(ui, |ui| {
                     let settings_btn_label = if active_rules_count > 0 {
@@ -908,6 +989,17 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     }
     if open_proxy_settings {
         app.open_settings_tab(SettingsSection::Proxy);
+    }
+    if open_browser_settings {
+        app.open_settings_tab(SettingsSection::Workbench);
+    }
+    if rescan_browsers {
+        app.refresh_detected_browsers();
+    }
+    if let Some(browser_opt) = launch_browser_id
+        && let Err(err) = app.launch_gui_browser_with_proxy(browser_opt.as_deref(), None, true)
+    {
+        app.proxy.last_error = Some(err);
     }
     if export_ca {
         app.pending_ca_export_format = Some(CaExportFormat::Pem);

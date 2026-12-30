@@ -5200,7 +5200,7 @@ fn ai_sessions_persist_auto_resume_and_agent_tools_read_edit_write_hot_reload() 
     // Verify wire requests included `tools` and the `tool` role outputs from read_file & edit_file
     let cap = captured.lock().expect("lock");
     assert_eq!(cap.len(), 4);
-    assert!(cap[0]["tools"].as_array().is_some_and(|t| t.len() == 9));
+    assert!(cap[0]["tools"].as_array().is_some_and(|t| t.len() == 11));
     assert!(
         cap[1]["messages"]
             .as_array()
@@ -12873,6 +12873,57 @@ fn ai_composer_displays_and_removes_multiple_skills_and_multiple_at_mentions() {
         h.find(Role::Button, "插入技能 /skill:skill-alpha").is_some(),
         "slash autocomplete must trigger for a second /skill: token"
     );
+}
+
+#[test]
+fn proxy_browser_picker_and_settings_moli_manager_render_and_select_preferred_browser() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+    app.browser.detected = vec![
+        floatsuite_core::browser::DetectedBrowser {
+            id: "chrome".to_owned(),
+            name: "Google Chrome".to_owned(),
+            kind: floatsuite_core::browser::BrowserKind::Chromium,
+            path: dir.path().join("fake-chrome"),
+            version: None,
+            supports_gui: true,
+            supports_headless: true,
+            managed: false,
+        },
+        floatsuite_core::browser::DetectedBrowser {
+            id: "edge".to_owned(),
+            name: "Microsoft Edge".to_owned(),
+            kind: floatsuite_core::browser::BrowserKind::Chromium,
+            path: dir.path().join("fake-edge"),
+            version: None,
+            supports_gui: true,
+            supports_headless: true,
+            managed: false,
+        },
+    ];
+    app.open_proxy_tab();
+
+    let mut h = Harness::with(Setup::new().size(1280, 820), app);
+    h.frame();
+
+    // 1) Proxy toolbar renders the "打开浏览器" dropdown listing every detected GUI browser + Moli download link.
+    assert!(h.find(Role::Button, "打开代理浏览器菜单").is_some());
+    h.click(Role::Button, "打开代理浏览器菜单");
+    h.frame();
+    assert!(h.find(Role::MenuItem, "Google Chrome（默认）").is_some());
+    assert!(h.find(Role::MenuItem, "Microsoft Edge").is_some());
+    assert!(h.find(Role::MenuItem, "下载 Moli 无头引擎（按需）...").is_some());
+
+    // 2) Clicking the Moli item navigates directly to Settings -> Workbench showing browser & Moli controls.
+    h.click(Role::MenuItem, "下载 Moli 无头引擎（按需）...");
+    h.frame();
+    assert!(h.find(Role::Button, "设 Microsoft Edge 为默认浏览器").is_some());
+    assert!(h.find(Role::Button, "下载 Moli 无头引擎").is_some());
+
+    // 3) Switching default browser to Microsoft Edge persists into `global_dir.config.browser.preferred_browser`.
+    h.click(Role::Button, "设 Microsoft Edge 为默认浏览器");
+    h.frame();
+    assert_eq!(h.app.global_dir.config.browser.preferred_browser, "edge");
 }
 
 

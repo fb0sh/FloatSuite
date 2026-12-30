@@ -315,11 +315,19 @@ auto_save = true
 
 [layout]
 columns = 1
-group_order = ["appearance_and_keymap", "shortcuts"]
+group_order = ["appearance_and_keymap", "browser", "shortcuts"]
+
+[layout.sections.browser]
+hidden = true
 
 [layout.groups.appearance_and_keymap]
 title = "外观与键位"
 items = ["@slot:workbench.appearance", "keymap_preset"]
+
+[layout.groups.browser]
+title = "浏览器与 Moli 无头引擎"
+description = "复用本机已安装的 Chrome / Edge / Brave 进行有界面代理抓包；可选按需下载 Moli 无头引擎供插件 SDK 与 AI 助手动态渲染页面"
+items = ["@slot:workbench.browser"]
 
 [layout.groups.shortcuts]
 title = "当前键位快捷键速查"
@@ -727,6 +735,8 @@ pub struct WorkbenchFileConfig {
     pub keymap_preset: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub open_tabs: Vec<String>,
+    #[serde(default)]
+    pub browser: crate::browser::BrowserFileConfig,
 }
 
 impl Default for WorkbenchFileConfig {
@@ -734,6 +744,7 @@ impl Default for WorkbenchFileConfig {
         Self {
             keymap_preset: default_keymap_preset(),
             open_tabs: Vec::new(),
+            browser: crate::browser::BrowserFileConfig::default(),
         }
     }
 }
@@ -977,6 +988,8 @@ pub struct WorkspaceConfig {
     pub plugin_runtime: PluginRuntimeConfig,
     #[serde(default = "default_keymap_preset")]
     pub keymap_preset: String,
+    #[serde(default)]
+    pub browser: crate::browser::BrowserFileConfig,
     #[serde(default = "default_ai_base_url")]
     pub ai_base_url: String,
     #[serde(default)]
@@ -1012,6 +1025,7 @@ impl Default for WorkspaceConfig {
             disabled_plugins: Vec::new(),
             plugin_runtime: PluginRuntimeConfig::default(),
             keymap_preset: default_keymap_preset(),
+            browser: crate::browser::BrowserFileConfig::default(),
             ai_base_url: default_ai_base_url(),
             ai_api_key: String::new(),
             ai_model: default_ai_model(),
@@ -1058,6 +1072,7 @@ impl WorkspaceConfig {
         WorkbenchFileConfig {
             keymap_preset: self.keymap_preset.clone(),
             open_tabs: self.open_tabs.clone(),
+            browser: self.browser.clone(),
         }
     }
 
@@ -1092,6 +1107,7 @@ impl WorkspaceConfig {
             disabled_plugins: plugins.disabled,
             plugin_runtime: plugins.runtime.normalized(),
             keymap_preset: workbench.keymap_preset,
+            browser: workbench.browser,
             ai_base_url: ai.base_url,
             ai_api_key: ai.api_key,
             ai_model: ai.model,
@@ -1147,6 +1163,11 @@ impl WorkspaceConfig {
                 &global.keymap_preset,
                 &def.keymap_preset,
             ),
+            browser: if workspace.browser == def.browser {
+                global.browser.clone()
+            } else {
+                workspace.browser.clone()
+            },
             ai_base_url: pick_str(&workspace.ai_base_url, &global.ai_base_url, &def.ai_base_url),
             ai_api_key: if workspace.ai_api_key.trim().is_empty() {
                 global.ai_api_key.clone()
@@ -4648,6 +4669,7 @@ default = 40
             disabled_plugins: vec!["global-off".to_owned()],
             plugin_runtime: PluginRuntimeConfig::default(),
             keymap_preset: "idea".to_owned(),
+            browser: crate::browser::BrowserFileConfig::default(),
             ai_base_url: "https://api.deepseek.com/v1".to_owned(),
             ai_api_key: "sk-global-key".to_owned(),
             ai_model: "deepseek-reasoner".to_owned(),

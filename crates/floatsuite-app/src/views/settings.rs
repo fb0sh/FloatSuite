@@ -59,6 +59,32 @@ struct HostSlotSnapshot {
     workspace_trusted: bool,
     plugins: Vec<(String, String, String, bool)>,
     global_catalog_count: usize,
+    detected_browsers: Vec<floatsuite_core::browser::DetectedBrowser>,
+    browser_scanning: bool,
+    preferred_browser: String,
+    custom_browser_path: String,
+    moli_path: String,
+    moli_release_base_url: String,
+    moli_downloading: bool,
+    moli_download_bytes: u64,
+    moli_download_total: Option<u64>,
+    moli_download_stage: String,
+    browser_status_notice: Option<String>,
+    browser_last_error: Option<String>,
+}
+
+enum BrowserSettingsAction {
+    SetPreferred(String),
+    SavePaths {
+        custom_browser_path: String,
+        moli_path: String,
+        release_base_url: String,
+    },
+    Rescan,
+    LaunchGui(Option<String>),
+    DownloadMoli,
+    CancelMoliDownload,
+    UninstallMoli,
 }
 
 /// Interactive host slot events emitted during `render_slot` and applied after rendering.
@@ -69,6 +95,7 @@ struct HostSlotEvents {
     toggle_plugin: Option<String>,
     trust_workspace: bool,
     proxy_action: Option<ProxySettingsAction>,
+    browser_action: Option<BrowserSettingsAction>,
     refresh_ai_info: bool,
     ai_profiles_updated: Option<Vec<AiModelProfile>>,
     save_doc: bool,
@@ -149,6 +176,18 @@ fn capture_host_snapshot(
             Vec::new()
         },
         global_catalog_count: app.plugins.global_catalog.len(),
+        detected_browsers: app.browser.detected.clone(),
+        browser_scanning: app.browser.scanning,
+        preferred_browser: app.global_dir.config.browser.preferred_browser.clone(),
+        custom_browser_path: app.global_dir.config.browser.custom_browser_path.clone(),
+        moli_path: app.global_dir.config.browser.moli_path.clone(),
+        moli_release_base_url: app.global_dir.config.browser.moli_release_base_url.clone(),
+        moli_downloading: app.browser.downloading_moli,
+        moli_download_bytes: app.browser.download_bytes,
+        moli_download_total: app.browser.download_total,
+        moli_download_stage: app.browser.download_stage.clone(),
+        browser_status_notice: app.browser.status_notice.clone(),
+        browser_last_error: app.browser.last_error.clone(),
     }
 }
 
@@ -357,6 +396,288 @@ fn render_host_slot(
                     }
                 });
         }
+        "workbench.browser" => {
+            let gui_browsers: Vec<&floatsuite_core::browser::DetectedBrowser> = snap
+                .detected_browsers
+                .iter()
+                .filter(|b| b.supports_gui)
+                .collect();
+            let moli_bin = snap
+                .detected_browsers
+                .iter()
+                .find(|b| b.kind == floatsuite_core::browser::BrowserKind::Moli);
+
+            let mut custom_path_buf = ui.local("wb_custom_browser_path", || {
+                snap.custom_browser_path.clone()
+            });
+            let mut moli_path_buf = ui.local("wb_moli_path", || snap.moli_path.clone());
+            let mut release_url_buf = ui.local("wb_moli_release_url", || {
+                snap.moli_release_base_url.clone()
+            });
+
+            ui.column().w_fill().gap(14).children(|ui| {
+                // 1) System GUI browsers (reuse installed Chrome / Edge / Brave / Chromium)
+                ui.column().w_fill().gap(8).children(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .items_center()
+                        .justify_between()
+                        .gap(8)
+                        .children(|ui| {
+                            ui.column().gap(2).children(|ui| {
+                                ui.text("有界面代理浏览器（复用本机）").text_sm();
+                                ui.text("以独立临时配置启动本机浏览器，自动挂载 FloatSuite 代理并忽略证书错误")
+                                    .text_size(11.5)
+                                    .muted();
+                            });
+                            ui.row().gap(6).items_center().children(|ui| {
+                                if ui
+                                    .button(if snap.browser_scanning { "扫描中..." } else { "重新扫描" })
+                                    .icon(IconName::Refresh)
+                                    .small()
+                                    .ghost()
+                                    .disabled(snap.browser_scanning)
+                                    .aria_label("重新扫描本机浏览器")
+                                    .clicked()
+                                {
+                                    events.browser_action = Some(BrowserSettingsAction::Rescan);
+                                }
+                                if ui
+                                    .button("打开测试")
+                                    .icon(IconName::Globe)
+                                    .small()
+                                    .outline()
+                                    .disabled(gui_browsers.is_empty())
+                                    .aria_label("立即打开默认代理浏览器")
+                                    .clicked()
+                                {
+                                    events.browser_action =
+                                        Some(BrowserSettingsAction::LaunchGui(None));
+                                }
+                            });
+                        });
+
+                    if gui_browsers.is_empty() {
+                        ui.text("暂未自动检测到 Chrome / Edge / Brave / Chromium，可在下方手动填写浏览器可执行文件路径。")
+                            .text_size(11.5)
+                            .muted();
+                    } else {
+                        ui.flow().w_fill().gap_x(6).gap_y(6).children(|ui| {
+                            let auto_sel = snap.preferred_browser.trim().is_empty();
+                            if ui
+                                .button(if auto_sel { "自动选择 ✓" } else { "自动选择" })
+                                .small()
+                                .when(auto_sel, |b| b.primary())
+                                .when(!auto_sel, |b| b.outline())
+                                .aria_label("默认浏览器 自动选择")
+                                .clicked()
+                            {
+                                events.browser_action =
+                                    Some(BrowserSettingsAction::SetPreferred(String::new()));
+                            }
+                            for b in &gui_browsers {
+                                let is_sel = snap
+                                    .preferred_browser
+                                    .trim()
+                                    .eq_ignore_ascii_case(&b.id);
+                                let lbl = if is_sel {
+                                    format!("{} ✓", b.name)
+                                } else {
+                                    b.name.clone()
+                                };
+                                if ui
+                                    .button(lbl)
+                                    .icon(IconName::Globe)
+                                    .small()
+                                    .when(is_sel, |btn| btn.primary())
+                                    .when(!is_sel, |btn| btn.outline())
+                                    .tooltip(b.path.display().to_string())
+                                    .aria_label(format_args!("设 {} 为默认浏览器", b.name))
+                                    .clicked()
+                                {
+                                    events.browser_action =
+                                        Some(BrowserSettingsAction::SetPreferred(b.id.clone()));
+                                }
+                            }
+                        });
+                    }
+                });
+
+                ui.separator();
+
+                // 2) Moli headless engine (on-demand download, NOT bundled by default)
+                ui.column().w_fill().gap(8).children(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .items_center()
+                        .justify_between()
+                        .gap(8)
+                        .children(|ui| {
+                            ui.column().gap(2).w_fill().min_w(0).children(|ui| {
+                                ui.row().gap(6).items_center().children(|ui| {
+                                    ui.text("Moli 无头浏览器引擎（按需下载）").text_sm();
+                                    if let Some(moli) = moli_bin {
+                                        let ver = moli
+                                            .version
+                                            .as_deref()
+                                            .unwrap_or("已安装");
+                                        ui.badge(ver).tone(cpui::Tone::Success);
+                                    } else {
+                                        ui.badge("未安装").tone(cpui::Tone::Neutral);
+                                    }
+                                });
+                                ui.text("默认不包含在安装包中；安装后可为插件 SDK (floatsuite.browser.*) 与 AI 助手提供低内存 SPA 动态渲染与网络追踪")
+                                    .text_size(11.5)
+                                    .muted();
+                            });
+
+                            ui.row().gap(6).items_center().children(|ui| {
+                                if snap.moli_downloading {
+                                    if ui
+                                        .button("取消下载")
+                                        .icon(IconName::Close)
+                                        .small()
+                                        .outline()
+                                        .aria_label("取消下载 Moli")
+                                        .clicked()
+                                    {
+                                        events.browser_action =
+                                            Some(BrowserSettingsAction::CancelMoliDownload);
+                                    }
+                                } else {
+                                    let dl_lbl = if moli_bin.is_some() {
+                                        "更新 Moli"
+                                    } else {
+                                        "下载 Moli"
+                                    };
+                                    let btn = ui
+                                        .button(dl_lbl)
+                                        .icon(IconName::Download)
+                                        .small()
+                                        .aria_label("下载 Moli 无头引擎");
+                                    let clicked = if moli_bin.is_some() {
+                                        btn.outline().clicked()
+                                    } else {
+                                        btn.primary().clicked()
+                                    };
+                                    if clicked {
+                                        events.browser_action =
+                                            Some(BrowserSettingsAction::DownloadMoli);
+                                    }
+                                    if moli_bin.is_some_and(|m| m.managed)
+                                        && ui
+                                            .button("卸载")
+                                            .icon(IconName::Trash)
+                                            .small()
+                                            .ghost()
+                                            .aria_label("卸载托管的 Moli 引擎")
+                                            .clicked()
+                                    {
+                                        events.browser_action =
+                                            Some(BrowserSettingsAction::UninstallMoli);
+                                    }
+                                }
+                            });
+                        });
+
+                    if let Some(moli) = moli_bin {
+                        ui.text(format_args!(
+                            "当前路径：{}{}",
+                            moli.path.display(),
+                            if moli.managed { "（FloatSuite 托管）" } else { "（外部）" }
+                        ))
+                        .text_size(11.0)
+                        .mono()
+                        .muted();
+                    }
+
+                    if snap.moli_downloading {
+                        let mb_done = snap.moli_download_bytes as f64 / (1024.0 * 1024.0);
+                        let progress_txt = match snap.moli_download_total {
+                            Some(tot) if tot > 0 => {
+                                let mb_tot = tot as f64 / (1024.0 * 1024.0);
+                                let pct = ((snap.moli_download_bytes as f64 / tot as f64) * 100.0)
+                                    .clamp(0.0, 100.0);
+                                format!(
+                                    "{} · {mb_done:.1} / {mb_tot:.1} MB ({pct:.0}%)",
+                                    snap.moli_download_stage
+                                )
+                            }
+                            _ => format!("{} · {mb_done:.1} MB", snap.moli_download_stage),
+                        };
+                        ui.text(progress_txt)
+                            .text_size(11.5)
+                            .text_color(t.accent);
+                    }
+                });
+
+                ui.separator();
+
+                // 3) Custom executable paths & mirror URL
+                ui.column().w_fill().gap(8).children(|ui| {
+                    ui.text("自定义路径与下载源（可选）").text_sm();
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.text("本机浏览器").text_size(11.5).muted().w(84);
+                        ui.text_input(&mut custom_path_buf)
+                            .placeholder("可选：自定义 Chrome / Edge / Brave 可执行文件路径")
+                            .mono()
+                            .small()
+                            .w_fill()
+                            .aria_label("自定义图形浏览器路径");
+                    });
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.text("Moli 路径").text_size(11.5).muted().w(84);
+                        ui.text_input(&mut moli_path_buf)
+                            .placeholder("留空自动探测 ~/.floatsuite/bin/moli 或 PATH")
+                            .mono()
+                            .small()
+                            .w_fill()
+                            .aria_label("自定义 Moli 路径");
+                    });
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.text("Moli 下载源").text_size(11.5).muted().w(84);
+                        ui.text_input(&mut release_url_buf)
+                            .placeholder(floatsuite_core::browser::DEFAULT_MOLI_RELEASE_BASE_URL)
+                            .mono()
+                            .small()
+                            .w_fill()
+                            .aria_label("Moli Release 下载源");
+                    });
+                    ui.row().w_fill().justify_end().children(|ui| {
+                        if ui
+                            .button("保存浏览器路径")
+                            .icon(IconName::Save)
+                            .small()
+                            .outline()
+                            .aria_label("保存浏览器与 Moli 路径设置")
+                            .clicked()
+                        {
+                            events.browser_action = Some(BrowserSettingsAction::SavePaths {
+                                custom_browser_path: custom_path_buf.trim().to_owned(),
+                                moli_path: moli_path_buf.trim().to_owned(),
+                                release_base_url: release_url_buf.trim().to_owned(),
+                            });
+                        }
+                    });
+                });
+
+                if let Some(err) = snap.browser_last_error.as_deref() {
+                    ui.alert(err).danger();
+                } else if let Some(notice) = snap.browser_status_notice.as_deref() {
+                    ui.alert(notice);
+                }
+            });
+
+            ui.local_mut("wb_custom_browser_path", String::new, |s| {
+                *s = custom_path_buf;
+            });
+            ui.local_mut("wb_moli_path", String::new, |s| {
+                *s = moli_path_buf;
+            });
+            ui.local_mut("wb_moli_release_url", String::new, |s| {
+                *s = release_url_buf;
+            });
+        }
         "workbench.shortcuts" => {
             let sheet_bg = if snap.is_dark {
                 Color::hex(0x1b2029)
@@ -562,6 +883,45 @@ fn apply_host_outcomes(
     }
     if let Some(proxy_act) = slot_events.proxy_action {
         apply_proxy_settings_action(app, proxy_act);
+    }
+    if let Some(browser_act) = slot_events.browser_action {
+        match browser_act {
+            BrowserSettingsAction::SetPreferred(id) => {
+                app.global_dir.config.browser.preferred_browser = id;
+                if let Err(err) = app.persist_browser_config() {
+                    app.browser.last_error = Some(err);
+                }
+            }
+            BrowserSettingsAction::SavePaths {
+                custom_browser_path,
+                moli_path,
+                release_base_url,
+            } => {
+                app.global_dir.config.browser.custom_browser_path = custom_browser_path.clone();
+                app.global_dir.config.browser.moli_path = moli_path.clone();
+                app.global_dir.config.browser.moli_release_base_url = if release_base_url.is_empty()
+                {
+                    floatsuite_core::browser::DEFAULT_MOLI_RELEASE_BASE_URL.to_owned()
+                } else {
+                    release_base_url
+                };
+                app.browser.custom_browser_input = custom_browser_path;
+                app.browser.moli_path_input = moli_path;
+                if let Err(err) = app.persist_browser_config() {
+                    app.browser.last_error = Some(err);
+                } else {
+                    app.browser.status_notice = Some("浏览器设置已保存并重新扫描".to_owned());
+                    app.browser.last_error = None;
+                }
+            }
+            BrowserSettingsAction::Rescan => app.refresh_detected_browsers(),
+            BrowserSettingsAction::LaunchGui(id) => {
+                let _ = app.launch_gui_browser_with_proxy(id.as_deref(), None, true);
+            }
+            BrowserSettingsAction::DownloadMoli => app.start_moli_download(),
+            BrowserSettingsAction::CancelMoliDownload => app.cancel_moli_download(),
+            BrowserSettingsAction::UninstallMoli => app.uninstall_managed_moli(),
+        }
     }
     if let Some(updated_profiles) = slot_events.ai_profiles_updated {
         app.global_dir.config.ai_models = updated_profiles;

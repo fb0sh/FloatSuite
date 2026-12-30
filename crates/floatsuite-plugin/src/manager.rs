@@ -261,6 +261,36 @@ impl PluginManager {
         self.state_store.set_ai_config(cfg);
     }
 
+    /// Updates the detected browser & Moli snapshot exposed via `floatsuite.browser.*`.
+    pub fn set_browser_config(&self, cfg: crate::host_api::PluginBrowserHostConfig) {
+        self.state_store.set_browser_config(cfg);
+    }
+
+    /// Returns the current detected browser & Moli snapshot.
+    pub fn browser_config(&self) -> crate::host_api::PluginBrowserHostConfig {
+        self.state_store.browser_config()
+    }
+
+    /// Returns the active FloatSuite proxy listen URL if running.
+    pub fn proxy_addr(&self) -> Option<String> {
+        self.state_store.proxy_addr()
+    }
+
+    /// Requests the workbench host to open a system GUI browser window pre-wired to FloatSuite proxy.
+    pub fn emit_open_browser(
+        &self,
+        url: Option<String>,
+        browser: Option<String>,
+        use_proxy: bool,
+    ) {
+        self.state_store
+            .emit_host_event(PluginHostEvent::OpenBrowser {
+                url,
+                browser,
+                use_proxy,
+            });
+    }
+
     /// Updates live plugin worker-pool thread counts, task concurrency caps, hook timeouts,
     /// batch concurrency, and QuickJS VM memory ceiling without requiring a restart.
     pub fn apply_runtime_config(&self, config: floatsuite_core::workspace::PluginRuntimeConfig) {

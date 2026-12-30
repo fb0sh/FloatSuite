@@ -2,7 +2,7 @@
 
 # FloatSuite AI 助手工具与插件开发闭环指南
 
-## 1. 工作区内置工具（9 个）
+## 1. 工作区内置工具（11 个）
 
 所有工具均受工作区沙箱保护，严禁逃逸工作区或覆写 `history.flow` / `stream.proxy` / `chat/` / `config/`：
 
@@ -12,9 +12,11 @@
 4. **`read_file(path, start_line?, end_line?)`**：按行分页读取工作区文件、全局插件 `~/.floatsuite/plugins/<name>.plugin/...`，以及只读文档 `~/.floatsuite/docs/*.md`、`~/.floatsuite/agents/AGENTS.md` 与技能说明 `~/.floatsuite/agents/skills/...`。
 5. **`edit_file(path, target, replacement, replace_all?)`**：对已有文件执行精确查找替换。
 6. **`write_file(path, content, overwrite?)`**：新建或覆写文件（自动创建父目录并触发插件热重载）。
-7. **`check_plugin(path, test_request?, test_response?, test_action?, test_http?, test_ai?, test_event?, test_events?, test_page_mount?, test_task?)`**：在独立隔离的 QuickJS + 临时 `.floatsuite/data/` 沙箱中编译并 dry-run `.plugin/` 目录包（支持传目录、入口或包内任意子模块路径），校验语法、`package.json` / `manifest`、`render(ctx)` 页面 Schema（报错附出错列附近 JSON 片段），并支持模拟流量、右键动作 `test_action`（覆盖 `onAction` 且自动衔接执行其 `spawn` 的任务）、沙箱 HTTP 桩 `test_http: [{ method?, url?, status?, headers?, body? }]`（让 `floatsuite.http.*` / `onTask` 主动探测可命中真实分支）、沙箱 AI 桩 `test_ai: [{ model?, match?, content?, json?, reasoning?, toolCalls?, error? }]`（按 FIFO 顺序消费，离线验证 `floatsuite.ai.{chat,json,agent}` 及多步工具循环）、单事件/多步事件序列 `test_events`、`test_page_mount`（模拟切页派发 `page_leave`、回写 `setValues` 并以 `mountId + 1, isFirstRender: true` 重挂复测）与 `test_task`；报告中的 `node_count` / `table_count` / `open_overlays` 递归计入全部容器与浮层子树（含 `ui.drawer` / `ui.dialog` / `ui.popover` / `ui.hoverCard` / `ui.accordion`），并显式列出 `unreached_hooks` 与捕获的 `logs`（零副作用，不污染磁盘）。
+7. **`check_plugin(path, test_request?, test_response?, test_action?, test_http?, test_ai?, test_browser?, test_event?, test_events?, test_page_mount?, test_task?)`**：在独立隔离的 QuickJS + 临时 `.floatsuite/data/` 沙箱中编译并 dry-run `.plugin/` 目录包（支持传目录、入口或包内任意子模块路径），校验语法、`package.json` / `manifest`、`render(ctx)` 页面 Schema（报错附出错列附近 JSON 片段），并支持模拟流量、右键动作 `test_action`（覆盖 `onAction` 且自动衔接执行其 `spawn` 的任务）、沙箱 HTTP 桩 `test_http: [{ method?, url?, status?, headers?, body? }]`（让 `floatsuite.http.*` / `onTask` 主动探测可命中真实分支）、沙箱 AI 桩 `test_ai: [{ model?, match?, content?, json?, reasoning?, toolCalls?, error? }]`（按 FIFO 顺序消费，离线验证 `floatsuite.ai.{chat,json,agent}` 及多步工具循环）、沙箱浏览器桩 `test_browser`（离线验证 `floatsuite.browser.fetch`）、单事件/多步事件序列 `test_events`、`test_page_mount`（模拟切页派发 `page_leave`、回写 `setValues` 并以 `mountId + 1, isFirstRender: true` 重挂复测）与 `test_task`；报告中的 `node_count` / `table_count` / `open_overlays` 递归计入全部容器与浮层子树（含 `ui.drawer` / `ui.dialog` / `ui.popover` / `ui.hoverCard` / `ui.accordion`），并显式列出 `unreached_hooks` 与捕获的 `logs`（零副作用，不污染磁盘）。
 8. **`get_plugin_diagnostics(plugin?)`**：读取工作台已加载插件的实时状态、命中次数、编译/渲染错误及最近 `floatsuite.log` 日志。
 9. **`notify_user(message, title?, tone?)`**：向工作台右下角通知中心发送一条提示/进展/告警消息（所有权限模式下均可用）；用户点击该通知卡片后会直接跳回发起此通知的 AI 对话标签页。
+10. **`browser_fetch(url, format?, wait?, wait_selector?, eval?, trace_network?, use_proxy?, timeout_ms?)`**：使用按需安装的 Moli 无头浏览器动态渲染 SPA/JS 页面，输出 Markdown / `semantic_tree_text` / HTML / 含网络追踪的 JSON（未安装 Moli 时提示去设置页一键下载）。
+11. **`browser_open(url?, browser?, use_proxy?)`**：复用用户本机已安装的 Chrome / Edge / Brave / Chromium，以独立临时 Profile 拉起有界面浏览器窗口并自动挂载 FloatSuite 代理。
 
 ---
 
