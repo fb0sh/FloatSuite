@@ -85,8 +85,11 @@ fn format_hm_time(t: Time) -> String {
     format!("{:02}:{:02}", t.hour(), t.minute())
 }
 
-fn parse_hex_color(raw: &str) -> Option<Color> {
+pub fn parse_hex_color(raw: &str) -> Option<Color> {
     let s = raw.trim().trim_start_matches('#');
+    if !s.is_ascii() {
+        return None;
+    }
     match s.len() {
         3 => {
             let r = u8::from_str_radix(&s[0..1], 16).ok()? * 17;
@@ -225,11 +228,43 @@ pub(crate) fn mix_node_hash(seed: u64, tag: u64, index: usize) -> u64 {
     if out == 0 { 1 } else { out }
 }
 
-fn fnv1a_str_hash(s: &str) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in s.as_bytes() {
-        h ^= u64::from(*b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+/// O(1) strided content fingerprint for strings of any size (hashes full content when <= 512B,
+/// or head + 32 evenly spaced interior slices + tail + length for larger strings).
+fn fast_str_sample_hash(s: &str) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut h = FNV_OFFSET ^ (len as u64);
+    h = h.wrapping_mul(FNV_PRIME);
+    if len <= 512 {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(FNV_PRIME);
+        }
+        return h;
+    }
+    for &b in &bytes[..128] {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    let mid_start = 128;
+    let mid_end = len - 128;
+    let span = mid_end - mid_start;
+    if span > 0 {
+        const SAMPLES: usize = 32;
+        for i in 0..SAMPLES {
+            let pos = mid_start + (i * span) / SAMPLES;
+            let end = (pos + 8).min(mid_end);
+            for &b in &bytes[pos..end] {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(FNV_PRIME);
+            }
+        }
+    }
+    for &b in &bytes[len - 128..] {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV_PRIME);
     }
     h
 }
@@ -244,6 +279,75 @@ struct CachedHighlightedCode {
 struct CachedHttpPretty {
     key: (usize, u64),
     pretty: Option<Arc<String>>,
+}
+
+#[derive(Clone, Default)]
+struct CachedBitmap {
+    key: Option<(usize, u64)>,
+    bitmap: Option<Bitmap>,
+}
+
+type TableOrderCacheKey = (u64, usize, Option<(String, bool)>);
+
+#[derive(Debug, Default)]
+struct CachedTableOrder {
+    key: Option<TableOrderCacheKey>,
+    /// `(orig_idx, dup_occ)` in display order.
+    entries: Arc<Vec<(usize, usize)>>,
+}
+
+#[derive(Debug, Default)]
+struct CachedLineDiff {
+    key: Option<(u64, u64, usize, u64, usize)>,
+    lines: Arc<Vec<(DiffKind, String)>>,
+    added: usize,
+    removed: usize,
+}
+
+#[derive(Debug, Default)]
+struct CachedPluginLogs {
+    key: Option<(u64, String)>,
+    logs: Arc<Vec<floatsuite_plugin::PluginLogEntry>>,
+}
+
+#[derive(Debug, Default)]
+struct CachedPluginTasks {
+    key: Option<(u64, String)>,
+    tasks: Arc<Vec<PluginTaskSummary>>,
+}
+
+#[derive(Debug, Default)]
+struct CachedCrossPluginActions {
+    key: Option<u64>,
+    actions: Arc<Vec<ResolvedPluginMenuAction>>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct PagePopupGuard {
+    overlay_open_this_frame: bool,
+    native_popup_armed: bool,
+    suppress_until_release: bool,
+}
+
+fn mark_page_overlay_open(ui: &mut Ui<'_>, plugin_id: &str) {
+    ui.local_mut(
+        ("ppage_popup_guard", plugin_id),
+        PagePopupGuard::default,
+        |g| {
+            g.overlay_open_this_frame = true;
+        },
+    );
+}
+
+fn arm_native_popup_guard(ui: &mut Ui<'_>, plugin_id: &str) {
+    ui.local_mut(
+        ("ppage_popup_guard", plugin_id),
+        PagePopupGuard::default,
+        |g| {
+            g.overlay_open_this_frame = true;
+            g.native_popup_armed = true;
+        },
+    );
 }
 
 enum PluginPageAction {
@@ -404,6 +508,11 @@ pub fn show_plugin_bundle_tab(
 
     ui.column().fill().min_w(0).bg(t.background).children(|ui| {
         // Slim Winc plugin header strip (status + enable switch + refresh + clear state)
+        let header_w = ui.available_width();
+        let show_secondary_meta = header_w >= 500.0;
+        let show_status_badge = header_w >= 360.0;
+        let compact_unlink = header_w < 440.0;
+        let compact_source = header_w < 400.0;
         ui.row()
             .w_fill()
             .min_w(0)
@@ -427,7 +536,7 @@ pub fn show_plugin_bundle_tab(
                 ui.row()
                     .w_fill()
                     .min_w(0)
-                    .gap(8)
+                    .gap(6)
                     .items_center()
                     .overflow_hidden()
                     .children(|ui| {
@@ -439,15 +548,20 @@ pub fn show_plugin_bundle_tab(
                         if let Some(p) = plugin_info.as_ref() {
                             if matches!(p.status, PluginStatus::Error(_)) {
                                 ui.badge("加载失败").danger();
-                            } else if p.enabled {
-                                ui.badge("已启用").tone(Tone::Success);
-                            } else {
-                                ui.badge("代理已暂停").tone(Tone::Neutral);
+                            } else if show_status_badge {
+                                if p.enabled {
+                                    ui.badge("已启用").tone(Tone::Success);
+                                } else {
+                                    ui.badge("代理已暂停").tone(Tone::Neutral);
+                                }
                             }
-                            if p.origin == PluginOrigin::Global && p.is_symlink {
+                            if show_secondary_meta
+                                && p.origin == PluginOrigin::Global
+                                && p.is_symlink
+                            {
                                 ui.badge("全局软链").tone(Tone::Neutral);
                             }
-                            if p.hits > 0 {
+                            if show_secondary_meta && p.hits > 0 {
                                 ui.text(format_args!("{} 次命中", p.hits))
                                     .text_size(11.0)
                                     .tabular_nums(true)
@@ -455,7 +569,7 @@ pub fn show_plugin_bundle_tab(
                             }
                         } else if has_workspace && !workspace_trusted {
                             ui.badge("受限模式").tone(Tone::Warning);
-                        } else if is_global_bundle {
+                        } else if is_global_bundle && show_secondary_meta {
                             ui.badge("全局插件库 · 未启用").tone(Tone::Neutral);
                         }
                     });
@@ -478,14 +592,31 @@ pub fn show_plugin_bundle_tab(
                                 .as_deref()
                                 .and_then(|d| d.file_name())
                                 .map(|n| n.to_string_lossy().into_owned())
-                            && ui
-                                .button("取消启用")
-                                .small()
-                                .ghost()
-                                .tooltip("仅移除工作区软链接，保留全局源插件")
-                                .clicked()
                         {
-                            page_action = Some(PluginPageAction::DisableGlobalBundle(bname));
+                            let unlink_clicked = if compact_unlink {
+                                let mut clicked = false;
+                                with_chrome_icons(ui, |ui| {
+                                    clicked = ui
+                                        .button("取消启用")
+                                        .icon(IconName::Trash)
+                                        .icon_only()
+                                        .small()
+                                        .ghost()
+                                        .aria_label("取消启用")
+                                        .tooltip("取消启用（仅移除工作区软链接，保留全局源插件）")
+                                        .clicked();
+                                });
+                                clicked
+                            } else {
+                                ui.button("取消启用")
+                                    .small()
+                                    .ghost()
+                                    .tooltip("仅移除工作区软链接，保留全局源插件")
+                                    .clicked()
+                            };
+                            if unlink_clicked {
+                                page_action = Some(PluginPageAction::DisableGlobalBundle(bname));
+                            }
                         }
                         if p.has_render_hook {
                             with_chrome_icons(ui, |ui| {
@@ -518,15 +649,17 @@ pub fn show_plugin_bundle_tab(
                             });
                         }
                         with_chrome_icons(ui, |ui| {
-                            if ui
+                            let mut src_btn = ui
                                 .button("源码")
                                 .icon(IconName::FileCode)
                                 .small()
                                 .ghost()
                                 .aria_label("编辑插件源码")
-                                .tooltip("打开插件源码进行查看或编辑")
-                                .clicked()
-                            {
+                                .tooltip("打开插件源码进行查看或编辑");
+                            if compact_source {
+                                src_btn = src_btn.icon_only();
+                            }
+                            if src_btn.clicked() {
                                 page_action = Some(PluginPageAction::OpenSource);
                             }
                         });
@@ -646,26 +779,55 @@ pub fn show_plugin_bundle_tab(
                 }
                 PluginStatus::Loaded => {
                     if !info.has_render_hook {
-                        let logs = app
-                            .backend
-                            .plugin_manager()
-                            .logs_for_plugin(&info.manifest.id);
+                        let mgr = app.backend.plugin_manager();
+                        let logs_rev = mgr.logs_rev();
+                        let pid_ref = info.manifest.id.as_str();
+                        let logs = ui.local_mut(
+                            ("ppage_overview_logs", plugin_tab_id),
+                            CachedPluginLogs::default,
+                            |cache| {
+                                let hit = cache
+                                    .key
+                                    .as_ref()
+                                    .is_some_and(|(r, id)| *r == logs_rev && id == pid_ref);
+                                if !hit {
+                                    cache.logs = Arc::new(mgr.logs_for_plugin(pid_ref));
+                                    cache.key = Some((logs_rev, pid_ref.to_owned()));
+                                }
+                                Arc::clone(&cache.logs)
+                            },
+                        );
                         show_default_plugin_overview(info, &logs, ui, &mut page_action);
                     } else if let Some(pid) = plugin_id.as_deref() {
-                        let mut other_plugin_actions: Vec<ResolvedPluginMenuAction> = Vec::new();
-                        for tgt in [
-                            ActionTarget::History,
-                            ActionTarget::HistoryRequest,
-                            ActionTarget::HistoryResponse,
-                        ] {
-                            for act in app.plugin_actions_for_target(tgt) {
-                                if !other_plugin_actions.iter().any(|e| {
-                                    e.plugin_id == act.plugin_id && e.action_id == act.action_id
-                                }) {
-                                    other_plugin_actions.push(act);
+                        let mgr = app.backend.plugin_manager();
+                        let reg_rev = mgr.registry_rev();
+                        let other_plugin_actions = ui.local_mut(
+                            ("ppage_other_actions", plugin_tab_id),
+                            CachedCrossPluginActions::default,
+                            |cache| {
+                                if cache.key != Some(reg_rev) {
+                                    let mut merged: Vec<ResolvedPluginMenuAction> = Vec::new();
+                                    for tgt in [
+                                        ActionTarget::History,
+                                        ActionTarget::HistoryRequest,
+                                        ActionTarget::HistoryResponse,
+                                    ] {
+                                        let acts = mgr.actions_for_target_arc(tgt);
+                                        for act in acts.iter() {
+                                            if !merged.iter().any(|e| {
+                                                e.plugin_id == act.plugin_id
+                                                    && e.action_id == act.action_id
+                                            }) {
+                                                merged.push(act.clone());
+                                            }
+                                        }
+                                    }
+                                    cache.actions = Arc::new(merged);
+                                    cache.key = Some(reg_rev);
                                 }
-                            }
-                        }
+                                Arc::clone(&cache.actions)
+                            },
+                        );
                         let page_error = app
                             .plugin_pages
                             .get(pid)
@@ -719,7 +881,22 @@ pub fn show_plugin_bundle_tab(
                         } else if has_page {
                             // Move `page` out temporarily to avoid deep-cloning the entire
                             // `PluginUiPage` tree on every `App::ui` convergence pass.
-                            let plugin_tasks = app.backend.plugin_manager().tasks_for_plugin(pid);
+                            let tasks_rev = mgr.tasks_rev();
+                            let plugin_tasks = ui.local_mut(
+                                ("ppage_tasks", plugin_tab_id),
+                                CachedPluginTasks::default,
+                                |cache| {
+                                    let hit = cache
+                                        .key
+                                        .as_ref()
+                                        .is_some_and(|(r, id)| *r == tasks_rev && id == pid);
+                                    if !hit {
+                                        cache.tasks = Arc::new(mgr.tasks_for_plugin(pid));
+                                        cache.key = Some((tasks_rev, pid.to_owned()));
+                                    }
+                                    Arc::clone(&cache.tasks)
+                                },
+                            );
                             let downstream_menu =
                                 DownstreamMenuSnapshot::from_rules(&app.proxy.rules);
                             let page_state = app.plugin_pages.entry(pid.to_owned()).or_default();
@@ -1003,8 +1180,8 @@ fn show_default_plugin_overview(
                             .muted();
                     } else {
                         ui.column().w_fill().gap(4).children(|ui| {
-                            for (i, entry) in logs.iter().rev().take(40).enumerate() {
-                                ui.key(("plog", i, entry.timestamp_ms), |ui| {
+                            for entry in logs.iter().rev().take(40) {
+                                ui.key(("plog", entry.seq), |ui| {
                                     let color = match entry.level {
                                         PluginLogLevel::Info => t.muted_foreground,
                                         PluginLogLevel::Warn => t.warning,
@@ -1098,6 +1275,17 @@ fn show_declarative_page(
         ("ppage_tabs_bottom", rctx.plugin_id),
         || Option::<f32>::None,
         |slot| *slot = None,
+    );
+    let pointer_pressed_now = ui.input().pressed;
+    ui.local_mut(
+        ("ppage_popup_guard", rctx.plugin_id),
+        PagePopupGuard::default,
+        |g| {
+            g.overlay_open_this_frame = false;
+            if !pointer_pressed_now {
+                g.suppress_until_release = false;
+            }
+        },
     );
     let mut top_scoped_drawers: Vec<(u64, &PluginUiNode)> = Vec::new();
     let (_, page_resp) = ui
@@ -1309,29 +1497,40 @@ fn render_scoped_drawer(
         .min((page_rect.w - 220.0).max(0.0));
 
     let usable_h = (page_rect.h - top_inset - bottom_inset).max(120.0);
-    let usable_w = (page_rect.w - left_inset - right_inset).max(220.0);
+    let usable_w = (page_rect.w - left_inset - right_inset).max(1.0);
     let (dx, dy, dw, dh) = match side {
         PluginUiOverlaySide::Right => {
-            let max_w = (page_rect.w - right_inset - left_inset.max(24.0)).max(220.0);
-            let w = size.unwrap_or(420.0).clamp(220.0, max_w);
+            let max_w = (page_rect.w - right_inset - left_inset.max(24.0))
+                .max(220.0)
+                .min(page_rect.w);
+            let min_w = 220.0_f32.min(max_w);
+            let w = size.unwrap_or(420.0).clamp(min_w, max_w);
             (
-                page_rect.x + page_rect.w - right_inset - w,
+                (page_rect.x + page_rect.w - right_inset - w).max(page_rect.x),
                 page_rect.y + top_inset,
                 w,
                 usable_h,
             )
         }
         PluginUiOverlaySide::Left => {
-            let max_w = (page_rect.w - left_inset - right_inset.max(24.0)).max(220.0);
-            let w = size.unwrap_or(420.0).clamp(220.0, max_w);
-            (page_rect.x + left_inset, page_rect.y + top_inset, w, usable_h)
+            let max_w = (page_rect.w - left_inset - right_inset.max(24.0))
+                .max(220.0)
+                .min(page_rect.w);
+            let min_w = 220.0_f32.min(max_w);
+            let w = size.unwrap_or(420.0).clamp(min_w, max_w);
+            (
+                (page_rect.x + left_inset).max(page_rect.x),
+                page_rect.y + top_inset,
+                w,
+                usable_h,
+            )
         }
         PluginUiOverlaySide::Bottom => {
             let h = size
                 .unwrap_or(320.0)
                 .clamp(160.0, (usable_h - 24.0).max(160.0));
             (
-                page_rect.x + left_inset,
+                (page_rect.x + left_inset).max(page_rect.x),
                 page_rect.y + page_rect.h - bottom_inset - h,
                 usable_w,
                 h,
@@ -1341,7 +1540,12 @@ fn render_scoped_drawer(
             let h = size
                 .unwrap_or(280.0)
                 .clamp(160.0, (usable_h - 24.0).max(160.0));
-            (page_rect.x + left_inset, page_rect.y + top_inset, usable_w, h)
+            (
+                (page_rect.x + left_inset).max(page_rect.x),
+                page_rect.y + top_inset,
+                usable_w,
+                h,
+            )
         }
     };
 
@@ -1393,6 +1597,7 @@ fn render_scoped_drawer(
         .gap(10)
         .bg(t.background)
         .border(1.0, crate::views::card_border(is_dark))
+        .overflow_hidden()
         .when(detached_card, |c| {
             c.rounded(10)
                 .shadow(14.0, 3.0, crate::views::card_shadow(is_dark))
@@ -1483,13 +1688,50 @@ fn render_scoped_drawer(
         if rect.w > 0.0
             && rect.h > 0.0
             && let Some((mx, my)) = ui.input().pointer
-            && !rect.contains(mx, my)
         {
-            close_reason = Some("outside");
+            if !rect.contains(mx, my) {
+                let blocked = out_action.is_some()
+                    || ui.local_mut(
+                        ("ppage_popup_guard", plugin_id),
+                        PagePopupGuard::default,
+                        |g| {
+                            if g.overlay_open_this_frame
+                                || g.native_popup_armed
+                                || g.suppress_until_release
+                            {
+                                g.native_popup_armed = false;
+                                g.suppress_until_release = true;
+                                true
+                            } else {
+                                false
+                            }
+                        },
+                    );
+                if !blocked {
+                    close_reason = Some("outside");
+                }
+            } else {
+                ui.local_mut(
+                    ("ppage_popup_guard", plugin_id),
+                    PagePopupGuard::default,
+                    |g| {
+                        if !g.overlay_open_this_frame {
+                            g.native_popup_armed = false;
+                        }
+                    },
+                );
+            }
         }
     }
 
     if let Some(reason) = close_reason {
+        ui.local_mut(
+            ("ppage_popup_guard", plugin_id),
+            PagePopupGuard::default,
+            |g| {
+                g.native_popup_armed = false;
+            },
+        );
         if let Some(track) = page_state.overlays.get_mut(&track_key) {
             track.host_open = false;
             track.dismissed_at_seq = Some(cur_seq);
@@ -1597,12 +1839,24 @@ fn render_plugin_page_context_menu(
     if !has_context_menu(custom_items, context) {
         return;
     }
-    let has_ctx = context.is_some_and(|c| !c.is_empty());
     ui.context_menu(resp).children(|ui| {
-        if !custom_items.is_empty() {
-            render_custom_menu_items(rctx.plugin_id, custom_items, 1, ui, out_action);
-        }
-        if has_ctx && let Some(ctx) = context {
+        render_plugin_page_context_menu_contents(rctx, custom_items, context, ui, out_action);
+    });
+}
+
+fn render_plugin_page_context_menu_contents(
+    rctx: PageRenderCtx<'_>,
+    custom_items: &[PluginUiMenuItem],
+    context: Option<&PluginUiItemContext>,
+    ui: &mut Ui<'_>,
+    out_action: &mut Option<PluginPageAction>,
+) {
+    mark_page_overlay_open(ui, rctx.plugin_id);
+    let has_ctx = context.is_some_and(|c| !c.is_empty());
+    if !custom_items.is_empty() {
+        render_custom_menu_items(rctx.plugin_id, custom_items, 1, ui, out_action);
+    }
+    if has_ctx && let Some(ctx) = context {
             if !custom_items.is_empty() {
                 ui.menu_separator();
             }
@@ -1723,8 +1977,7 @@ fn render_plugin_page_context_menu(
                     });
                 }
             }
-        }
-    });
+    }
 }
 
 fn build_control_event_payload(
@@ -3016,21 +3269,29 @@ fn render_node_with_state_key(
             let (_, resp) = ui
                 .column()
                 .w_fill()
+                .min_w(0)
                 .rounded(8)
                 .bg(code_bg)
                 .border(1, t.border)
                 .children_with_response(|ui| {
                     ui.row()
                         .w_fill()
+                        .min_w(0)
                         .h(28)
                         .px(9)
                         .gap(6)
                         .items_center()
+                        .overflow_hidden()
                         .rounded_t(7)
                         .bg(header_bg)
                         .children(|ui| {
-                            ui.text(label).text_size(11.0).mono().muted().truncate();
-                            ui.spacer();
+                            ui.row()
+                                .w_fill()
+                                .min_w(0)
+                                .overflow_hidden()
+                                .children(|ui| {
+                                    ui.text(label).text_size(11.0).mono().muted().truncate();
+                                });
                             if *copyable {
                                 with_chrome_icons(ui, |ui| {
                                     if ui
@@ -3232,7 +3493,11 @@ fn render_node_with_state_key(
             } else {
                 Color::hex(0xf4f6fa)
             };
-            let max_row_actions = rows.iter().map(|r| r.all_actions().len()).max().unwrap_or(0);
+            let max_row_actions = rows
+                .iter()
+                .map(floatsuite_plugin::PluginUiTableRow::action_count)
+                .max()
+                .unwrap_or(0);
             let has_actions = max_row_actions > 0;
             let has_manual_actions_col = columns
                 .iter()
@@ -3246,26 +3511,68 @@ fn render_node_with_state_key(
             let mut multi_changed: Option<(String, serde_json::Value)> = None;
 
             let visible_count = rows.len().min(MAX_PLUGIN_TABLE_ROWS);
-            let mut order: Vec<usize> = (0..visible_count).collect();
-            if let Some((ref sort_col, asc)) = current_sort {
-                order.sort_by(|&a, &b| {
-                    let ta = rows[a]
-                        .cells
-                        .get(sort_col)
-                        .map(PluginUiCellValue::plain_text)
-                        .unwrap_or_default();
-                    let tb = rows[b]
-                        .cells
-                        .get(sort_col)
-                        .map(PluginUiCellValue::plain_text)
-                        .unwrap_or_default();
-                    let cmp = match (ta.trim().parse::<f64>(), tb.trim().parse::<f64>()) {
-                        (Ok(na), Ok(nb)) => na.total_cmp(&nb),
-                        _ => ta.to_lowercase().cmp(&tb.to_lowercase()),
-                    };
-                    if asc { cmp } else { cmp.reverse() }
-                });
-            }
+            let order_cache_key = Some((
+                page_state.page_render_seq,
+                rows.len(),
+                current_sort.clone(),
+            ));
+            let order: Arc<Vec<(usize, usize)>> = ui.local_mut(
+                ("ptbl_order", plugin_id, path_hash),
+                CachedTableOrder::default,
+                |cache| {
+                    if cache.key != order_cache_key {
+                        let sorted_indices: Vec<usize> =
+                            if let Some((ref sort_col, asc)) = current_sort {
+                                // Schwartzian transform: extract each row's sort key once (O(N))
+                                // instead of allocating plain_text + to_lowercase per comparison.
+                                let mut keyed: Vec<(usize, Option<f64>, String)> = (0..visible_count)
+                                    .map(|idx| {
+                                        let raw = rows[idx]
+                                            .cells
+                                            .get(sort_col)
+                                            .map(PluginUiCellValue::plain_text)
+                                            .unwrap_or_default();
+                                        let num = raw.trim().parse::<f64>().ok();
+                                        let lower = raw.to_lowercase();
+                                        (idx, num, lower)
+                                    })
+                                    .collect();
+                                keyed.sort_by(|a, b| {
+                                    let cmp = match (a.1, b.1) {
+                                        (Some(na), Some(nb)) => na.total_cmp(&nb),
+                                        _ => a.2.cmp(&b.2),
+                                    };
+                                    if asc { cmp } else { cmp.reverse() }
+                                });
+                                keyed.into_iter().map(|(idx, _, _)| idx).collect()
+                            } else {
+                                (0..visible_count).collect()
+                            };
+                        let mut seen: HashMap<Cow<'_, str>, usize> =
+                            HashMap::with_capacity(visible_count);
+                        let built: Vec<(usize, usize)> = sorted_indices
+                            .into_iter()
+                            .map(|orig_idx| {
+                                let eff_id: Cow<'_, str> = match rows[orig_idx]
+                                    .id
+                                    .as_deref()
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    Some(s) => Cow::Borrowed(s),
+                                    None => Cow::Owned(orig_idx.to_string()),
+                                };
+                                let slot = seen.entry(eff_id).or_insert(0);
+                                let dup_occ = *slot;
+                                *slot += 1;
+                                (orig_idx, dup_occ)
+                            })
+                            .collect();
+                        cache.entries = Arc::new(built);
+                        cache.key = order_cache_key;
+                    }
+                    Arc::clone(&cache.entries)
+                },
+            );
 
             let row_py = if *compact { 4.0 } else { 7.0 };
 
@@ -3388,46 +3695,37 @@ fn render_node_with_state_key(
                                     .muted();
                             });
                     } else {
-                        let render_rows =
+                        let render_single_row =
                             |ui: &mut Ui<'_>,
+                             orig_idx: usize,
+                             dup_occ: usize,
                              page_state: &mut PluginPageState,
                              active_multi: &mut BTreeSet<String>,
                              newly_selected: &mut Option<(String, serde_json::Value)>,
                              newly_double_clicked: &mut Option<serde_json::Value>,
                              multi_changed: &mut Option<(String, serde_json::Value)>,
                              out_action: &mut Option<PluginPageAction>| {
-                                for (vis_pos, &orig_idx) in order.iter().enumerate() {
-                                    let row = &rows[orig_idx];
-                                    let fallback_row_id;
-                                    let row_id: &str =
-                                        match row.id.as_deref().filter(|s| !s.is_empty()) {
-                                            Some(s) => s,
-                                            None => {
-                                                fallback_row_id = orig_idx.to_string();
-                                                fallback_row_id.as_str()
-                                            }
-                                        };
-                                    let dup_occ = order[..vis_pos]
-                                        .iter()
-                                        .filter(|&&prev_i| {
-                                            rows[prev_i]
-                                                .id
-                                                .as_deref()
-                                                .filter(|s| !s.is_empty())
-                                                == Some(row_id)
-                                        })
-                                        .count();
-                                    let is_selected = if is_multi {
-                                        active_multi.contains(row_id)
-                                    } else {
-                                        active_selected.as_deref() == Some(row_id)
+                                let row = &rows[orig_idx];
+                                let fallback_row_id;
+                                let row_id: &str =
+                                    match row.id.as_deref().filter(|s| !s.is_empty()) {
+                                        Some(s) => s,
+                                        None => {
+                                            fallback_row_id = orig_idx.to_string();
+                                            fallback_row_id.as_str()
+                                        }
                                     };
-                                    let row_interactive = select_event.is_some()
-                                        || double_click_event.is_some()
-                                        || is_multi
-                                        || has_context_menu(&row.context_menu, row.context.as_ref());
+                                let is_selected = if is_multi {
+                                    active_multi.contains(row_id)
+                                } else {
+                                    active_selected.as_deref() == Some(row_id)
+                                };
+                                let row_interactive = select_event.is_some()
+                                    || double_click_event.is_some()
+                                    || is_multi
+                                    || has_context_menu(&row.context_menu, row.context.as_ref());
 
-                                    ui.key(("ptbl", tbl_key, row_id, dup_occ), |ui| {
+                                ui.key(("ptbl", tbl_key, row_id, dup_occ), |ui| {
                                         ui.separator();
                                         let row_hovered = row_interactive
                                             && ui.local(
@@ -3777,36 +4075,58 @@ fn render_node_with_state_key(
                                             out_action,
                                         );
                                     });
-                                }
                             };
 
                         if let Some(mh) = *max_height {
-                            ui.scroll()
-                                .w_fill()
-                                .max_h(mh.clamp(80.0, 1000.0))
-                                .children(|ui| {
-                                    ui.column().w_fill().min_w(0).children(|ui| {
-                                        render_rows(
-                                            ui,
-                                            page_state,
-                                            &mut active_multi,
-                                            &mut newly_selected,
-                                            &mut newly_double_clicked,
-                                            &mut multi_changed,
-                                            out_action,
-                                        );
-                                    });
+                            let est_row_h = if *compact { 30.0 } else { 36.0 };
+                            let max_h_clamped = mh.clamp(80.0, 1000.0);
+                            let list_h = ((order.len() as f32) * est_row_h + 6.0)
+                                .min(max_h_clamped)
+                                .max(est_row_h);
+                            ui.list(order.len())
+                                .estimated_row_height(est_row_h)
+                                .w(cpui::Sizing::FILL)
+                                .h(list_h)
+                                .scrollbar_gutter()
+                                .row_key(|vis_pos| {
+                                    let (orig_idx, dup_occ) = order[vis_pos];
+                                    let rid = rows[orig_idx]
+                                        .id
+                                        .as_deref()
+                                        .filter(|s| !s.is_empty());
+                                    (
+                                        rid,
+                                        if rid.is_some() { dup_occ } else { orig_idx },
+                                    )
+                                })
+                                .show(|ui, vis_pos| {
+                                    let (orig_idx, dup_occ) = order[vis_pos];
+                                    render_single_row(
+                                        ui,
+                                        orig_idx,
+                                        dup_occ,
+                                        page_state,
+                                        &mut active_multi,
+                                        &mut newly_selected,
+                                        &mut newly_double_clicked,
+                                        &mut multi_changed,
+                                        out_action,
+                                    );
                                 });
                         } else {
-                            render_rows(
-                                ui,
-                                page_state,
-                                &mut active_multi,
-                                &mut newly_selected,
-                                &mut newly_double_clicked,
-                                &mut multi_changed,
-                                out_action,
-                            );
+                            for &(orig_idx, dup_occ) in order.iter() {
+                                render_single_row(
+                                    ui,
+                                    orig_idx,
+                                    dup_occ,
+                                    page_state,
+                                    &mut active_multi,
+                                    &mut newly_selected,
+                                    &mut newly_double_clicked,
+                                    &mut multi_changed,
+                                    out_action,
+                                );
+                            }
                         }
                     }
                 });
@@ -4263,19 +4583,26 @@ fn render_node_with_state_key(
                 .map(|o| (o.value.as_str(), o.label.as_str()))
                 .collect();
             let mut changed_val: Option<String> = None;
+            let mut popup_interacted = false;
             ui.column().gap(4).children(|ui| {
                 if let Some(lbl) = label.as_deref() {
                     ui.text(lbl).text_size(12.0).muted();
                 }
-                if ui
+                let sel_resp = ui
                     .select(&mut picked, &pairs)
                     .small()
                     .aria_label(label.as_deref().unwrap_or(id.as_str()))
-                    .changed()
-                {
+                    .response();
+                if sel_resp.pressed() || sel_resp.clicked() {
+                    popup_interacted = true;
+                }
+                if sel_resp.changed() {
                     changed_val = Some(picked.to_owned());
                 }
             });
+            if popup_interacted {
+                arm_native_popup_guard(ui, plugin_id);
+            }
             if let Some(next_val) = changed_val {
                 page_state
                     .values
@@ -4356,6 +4683,7 @@ fn render_node_with_state_key(
         } => {
             let track_key = format!("dialog:{id}");
             let cur_seq = page_state.page_render_seq;
+            let mut just_opened = false;
             let should_show = {
                 let track = page_state
                     .overlays
@@ -4372,6 +4700,7 @@ fn render_node_with_state_key(
                     if !track.host_open && track.dismissed_at_seq != Some(cur_seq) {
                         track.host_open = true;
                         track.dismissed_at_seq = None;
+                        just_opened = true;
                     }
                     track.host_open
                 } else {
@@ -4383,6 +4712,7 @@ fn render_node_with_state_key(
             if !should_show {
                 return;
             }
+            mark_page_overlay_open(ui, plugin_id);
             let (win_w, win_h) = ui.window_size();
             let eff_win_w = if win_w > 100.0 { win_w } else { 1280.0 };
             let eff_win_h = if win_h > 100.0 { win_h } else { 800.0 };
@@ -4418,6 +4748,7 @@ fn render_node_with_state_key(
                 .bg(t.background)
                 .border(1.0, crate::views::card_border(is_dark))
                 .rounded(10)
+                .overflow_hidden()
                 .shadow(24.0, 6.0, crate::views::card_shadow(is_dark))
                 .children(|ui| {
                     ui.row()
@@ -4494,7 +4825,7 @@ fn render_node_with_state_key(
                     }
                 });
 
-            let esc_pressed = ui.key_pressed(cpui::Key::Escape);
+            let esc_pressed = !just_opened && ui.take_key(cpui::Key::Escape);
             let dismiss_reason = if close_clicked {
                 Some("dismiss")
             } else if esc_pressed {
@@ -4533,6 +4864,9 @@ fn render_node_with_state_key(
             max_height,
         } => {
             render_plugin_diff_node(
+                plugin_id,
+                path_hash,
+                page_state.page_render_seq,
                 title.as_deref(),
                 left_title.as_deref(),
                 right_title.as_deref(),
@@ -4793,6 +5127,7 @@ fn render_node_with_state_key(
             if !*disabled && !items.is_empty() {
                 ui.key(("pdrop", id.as_str(), path_hash), |ui| {
                     ui.dropdown_menu(&resp).children(|ui| {
+                        mark_page_overlay_open(ui, plugin_id);
                         render_custom_menu_items(plugin_id, items, 1, ui, out_action);
                     });
                 });
@@ -4839,6 +5174,7 @@ fn render_node_with_state_key(
                     pop = pop.w(w.clamp(140.0, 640.0));
                 }
                 pop.children(|ui| {
+                    mark_page_overlay_open(ui, plugin_id);
                     ui.column().w_fill().min_w(0).p(6).gap(8).children(|ui| {
                         for (i, child) in children.iter().enumerate() {
                             let sub = mix_node_hash(path_hash, TAG_POPOVER, i);
@@ -5219,7 +5555,11 @@ fn render_node_with_state_key(
                     } else {
                         cb = cb.w_fill();
                     }
-                    if cb.changed() {
+                    let cb_resp = cb.response();
+                    if cb_resp.pressed() || cb_resp.clicked() || cb_resp.changed() {
+                        arm_native_popup_guard(ui, plugin_id);
+                    }
+                    if cb_resp.changed() {
                         let val = serde_json::json!(cur_vals);
                         page_state.values.insert(id.clone(), val.clone());
                         let ev = event
@@ -5250,7 +5590,11 @@ fn render_node_with_state_key(
                     } else {
                         cb = cb.w_fill();
                     }
-                    if cb.changed() {
+                    let cb_resp = cb.response();
+                    if cb_resp.pressed() || cb_resp.clicked() {
+                        arm_native_popup_guard(ui, plugin_id);
+                    }
+                    if cb_resp.changed() {
                         let val = serde_json::Value::String(cur_val);
                         page_state.values.insert(id.clone(), val.clone());
                         let ev = event
@@ -5473,7 +5817,11 @@ fn render_node_with_state_key(
                 if let Some(w) = *width {
                     dp = dp.w(w.clamp(120.0, 420.0));
                 }
-                if dp.changed() {
+                let dp_resp = dp.response();
+                if dp_resp.pressed() || dp_resp.clicked() {
+                    arm_native_popup_guard(ui, plugin_id);
+                }
+                if dp_resp.changed() {
                     changed = true;
                 }
             });
@@ -5585,7 +5933,11 @@ fn render_node_with_state_key(
                 if !preset_colors.is_empty() {
                     cp = cp.presets(&preset_colors);
                 }
-                if cp.changed() {
+                let cp_resp = cp.response();
+                if cp_resp.pressed() || cp_resp.clicked() {
+                    arm_native_popup_guard(ui, plugin_id);
+                }
+                if cp_resp.changed() {
                     changed = true;
                 }
             });
@@ -5612,10 +5964,18 @@ fn render_node_with_state_key(
             height,
             radius,
         } => {
-            let decoded: Option<Bitmap> = ui
-                .local(("pimg", plugin_id, path_hash, src.as_str()), || {
-                    decode_data_url_bitmap(src)
-                });
+            let img_key = Some((src.len(), fast_str_sample_hash(src)));
+            let decoded: Option<Bitmap> = ui.local_mut(
+                ("pimg", plugin_id, path_hash),
+                CachedBitmap::default,
+                |cache| {
+                    if cache.key != img_key {
+                        cache.bitmap = decode_data_url_bitmap(src);
+                        cache.key = img_key;
+                    }
+                    cache.bitmap.clone()
+                },
+            );
             if let Some(bmp) = decoded {
                 let (bw, bh) = bmp.size();
                 let mut img = ui.image(&bmp);
@@ -5732,9 +6092,18 @@ fn render_node_with_state_key(
             tone,
         } => {
             let decoded = src.as_deref().and_then(|s| {
-                ui.local(("pavt", plugin_id, path_hash, s), || {
-                    decode_data_url_bitmap(s)
-                })
+                let av_key = Some((s.len(), fast_str_sample_hash(s)));
+                ui.local_mut(
+                    ("pavt", plugin_id, path_hash),
+                    CachedBitmap::default,
+                    |cache| {
+                        if cache.key != av_key {
+                            cache.bitmap = decode_data_url_bitmap(s);
+                            cache.key = av_key;
+                        }
+                        cache.bitmap.clone()
+                    },
+                )
             });
             let av_bg = (*tone != PluginUiTone::Default).then(|| tone_color(*tone, ui));
             let mut av = ui.avatar(name.as_str());
@@ -5875,7 +6244,7 @@ fn render_highlighted_code_block(
     syn_lang: SyntaxLang,
     is_dark: bool,
 ) {
-    let content_fp = fnv1a_str_hash(code);
+    let content_fp = fast_str_sample_hash(code);
     let cache_key = Some((path_hash, code.len(), content_fp, syn_lang));
     let cached_spans = ui.local_mut(
         ("pcode_hl", path_hash),
@@ -6055,7 +6424,7 @@ fn render_http_view_node(
     let cached_pretty: Option<Arc<String>> = if mode == PluginUiHttpMode::Pretty {
         let trimmed = body_str.trim();
         if trimmed.starts_with('{') || trimmed.starts_with('[') {
-            let key = (trimmed.len(), fnv1a_str_hash(trimmed));
+            let key = (trimmed.len(), fast_str_sample_hash(trimmed));
             let mut out = None;
             ui.local_mut(
                 ("phttp_pretty", rctx.plugin_id, path_hash),
@@ -6094,15 +6463,22 @@ fn render_http_view_node(
         .children_with_response(|ui| {
         ui.row()
             .w_fill()
+            .min_w(0)
             .h(30)
             .px(10)
             .gap(8)
             .items_center()
+            .overflow_hidden()
             .rounded_t(7)
             .bg(header_bg)
             .children(|ui| {
-                ui.text(label).text_size(11.5).muted().truncate();
-                ui.spacer();
+                ui.row()
+                    .w_fill()
+                    .min_w(0)
+                    .overflow_hidden()
+                    .children(|ui| {
+                        ui.text(label).text_size(11.5).muted().truncate();
+                    });
                 ui.segmented(&mut mode)
                     .small()
                     .aria_label(format_args!("HTTP 视图模式 {label}"))
@@ -6197,23 +6573,32 @@ fn render_http_view_node(
     });
 
     page_state.http_modes.insert(view_key, mode);
-    let synthesized_ctx = synthesize_http_view_context(
-        context,
-        raw_text.as_ref(),
-        method,
-        path,
-        status,
-        headers,
-        body,
-    );
-    render_plugin_page_context_menu(
-        rctx,
-        &resp,
-        context_menu,
-        Some(&synthesized_ctx),
-        ui,
-        out_action,
-    );
+    let has_any_menu = !context_menu.is_empty()
+        || context.is_some_and(|c| !c.is_empty())
+        || !raw_text.is_empty()
+        || method.is_some()
+        || path.is_some()
+        || status.is_some();
+    if has_any_menu {
+        ui.context_menu(&resp).children(|ui| {
+            let synthesized_ctx = synthesize_http_view_context(
+                context,
+                raw_text.as_ref(),
+                method,
+                path,
+                status,
+                headers,
+                body,
+            );
+            render_plugin_page_context_menu_contents(
+                rctx,
+                context_menu,
+                Some(&synthesized_ctx),
+                ui,
+                out_action,
+            );
+        });
+    }
 }
 
 /// Ensures every plugin `http_view` packet node has a rich [`PluginUiItemContext`] even when the
@@ -6359,7 +6744,7 @@ fn render_plugin_markdown(
     ui: &mut Ui<'_>,
     out_action: &mut Option<PluginPageAction>,
 ) {
-    let md_id = mix_node_hash(fnv1a_str_hash(plugin_id), 0x4d44, path_hash as usize);
+    let md_id = mix_node_hash(fast_str_sample_hash(plugin_id), 0x4d44, path_hash as usize);
     let mut md_action: Option<MarkdownAction> = None;
     show_markdown(ui, md_id, content, &mut md_action);
     if let Some(act) = md_action {
@@ -6411,6 +6796,7 @@ fn render_plugin_button_with_confirm(
     ui.popover(&trig)
         .side(Side::Bottom)
         .children(|ui| {
+            mark_page_overlay_open(ui, plugin_id);
             ui.column()
                 .w(240)
                 .p(12)
@@ -6593,7 +6979,7 @@ fn styled_plugin_button(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DiffKind {
     Same,
     Added,
@@ -6644,6 +7030,9 @@ fn compute_line_diff<'a>(left: &'a str, right: &'a str) -> Vec<(DiffKind, &'a st
 
 #[allow(clippy::too_many_arguments)]
 fn render_plugin_diff_node(
+    plugin_id: &str,
+    path_hash: u64,
+    page_render_seq: u64,
     title: Option<&str>,
     left_title: Option<&str>,
     right_title: Option<&str>,
@@ -6654,12 +7043,40 @@ fn render_plugin_diff_node(
     ui: &mut Ui<'_>,
 ) {
     let t = ui.theme();
-    let lines = compute_line_diff(left, right);
-    let added = lines.iter().filter(|(k, _)| *k == DiffKind::Added).count();
-    let removed = lines
-        .iter()
-        .filter(|(k, _)| *k == DiffKind::Removed)
-        .count();
+    let diff_key = Some((
+        page_render_seq,
+        fast_str_sample_hash(left),
+        left.len(),
+        fast_str_sample_hash(right),
+        right.len(),
+    ));
+    let (lines, added, removed) = ui.local_mut(
+        ("pdiff_cache", plugin_id, path_hash),
+        CachedLineDiff::default,
+        |cache| {
+            if cache.key != diff_key {
+                let raw = compute_line_diff(left, right);
+                let mut added_cnt = 0usize;
+                let mut removed_cnt = 0usize;
+                let owned: Vec<(DiffKind, String)> = raw
+                    .into_iter()
+                    .map(|(k, s)| {
+                        match k {
+                            DiffKind::Added => added_cnt += 1,
+                            DiffKind::Removed => removed_cnt += 1,
+                            DiffKind::Same => {}
+                        }
+                        (k, s.to_owned())
+                    })
+                    .collect();
+                cache.lines = Arc::new(owned);
+                cache.added = added_cnt;
+                cache.removed = removed_cnt;
+                cache.key = diff_key;
+            }
+            (Arc::clone(&cache.lines), cache.added, cache.removed)
+        },
+    );
     let add_bg = t.success.alpha(if is_dark { 0.18 } else { 0.12 });
     let rem_bg = t.danger.alpha(if is_dark { 0.18 } else { 0.12 });
 
@@ -6672,10 +7089,12 @@ fn render_plugin_diff_node(
         .children(|ui| {
             ui.row()
                 .w_fill()
+                .min_w(0)
                 .px(10)
                 .py(6)
                 .gap(8)
                 .items_center()
+                .overflow_hidden()
                 .children(|ui| {
                     ui.icon(IconName::Compare)
                         .size(13)
@@ -6693,40 +7112,42 @@ fn render_plugin_diff_node(
                     ui.badge(format_args!("-{removed}")).tone(Tone::Danger);
                 });
             ui.separator();
+            let row_h = 19.0_f32;
             let mh = max_height.unwrap_or(320.0).clamp(80.0, 900.0);
-            ui.scroll()
-                .w_fill()
-                .max_h(mh)
+            let list_h = ((lines.len().max(1) as f32) * row_h + 8.0).min(mh);
+            ui.list(lines.len())
+                .row_height(row_h)
+                .w(cpui::Sizing::FILL)
+                .h(list_h)
                 .scrollbar_gutter()
-                .children(|ui| {
-                    ui.column().w_fill().min_w(0).py(4).children(|ui| {
-                        for (idx, (kind, line)) in lines.iter().enumerate() {
-                            let (prefix, bg, fg) = match kind {
-                                DiffKind::Added => ("+", Some(add_bg), t.success),
-                                DiffKind::Removed => ("-", Some(rem_bg), t.danger),
-                                DiffKind::Same => (" ", None, t.foreground),
-                            };
-                            ui.key(("pdiff", idx), |ui| {
-                                ui.row()
+                .show(|ui, idx| {
+                    let (kind, ref line) = lines[idx];
+                    let (prefix, bg, fg) = match kind {
+                        DiffKind::Added => ("+", Some(add_bg), t.success),
+                        DiffKind::Removed => ("-", Some(rem_bg), t.danger),
+                        DiffKind::Same => (" ", None, t.foreground),
+                    };
+                    ui.key(("pdiff", idx), |ui| {
+                        ui.row()
+                            .w_fill()
+                            .min_w(0)
+                            .h(row_h)
+                            .px(10)
+                            .gap(8)
+                            .items_center()
+                            .when_some(bg, |r, c| r.bg(c))
+                            .children(|ui| {
+                                ui.text(prefix)
+                                    .text_size(11.5)
+                                    .mono()
+                                    .text_color(fg);
+                                ui.text(line.as_str())
+                                    .text_size(11.5)
+                                    .mono()
+                                    .text_color(fg)
                                     .w_fill()
-                                    .min_w(0)
-                                    .px(10)
-                                    .py(1)
-                                    .gap(8)
-                                    .when_some(bg, |r, c| r.bg(c))
-                                    .children(|ui| {
-                                        ui.text(prefix)
-                                            .text_size(11.5)
-                                            .mono()
-                                            .text_color(fg);
-                                        ui.text(*line)
-                                            .text_size(11.5)
-                                            .mono()
-                                            .text_color(fg)
-                                            .w_fill();
-                                    });
+                                    .truncate();
                             });
-                        }
                     });
                 });
         });

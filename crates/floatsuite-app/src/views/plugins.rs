@@ -31,9 +31,33 @@ enum PluginsUiAction {
 
 /// Renders the Plugins management tab.
 pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
-    // Keep the live `fs.log` console in sync with background `onTask` / hook / host activity.
-    if app.plugins.selected_id.is_some() {
-        app.refresh_selected_plugin_logs();
+    // Sync the live `fs.log` console only when the manager's atomic `logs_rev` or selected plugin
+    // changes (zero Mutex lock / VecDeque clone on steady frames).
+    let live_logs_rev = app.backend.plugin_manager().logs_rev();
+    let cur_logs_len = app.plugins.logs.len();
+    let needs_log_sync = ui.local_mut(
+        "plugins_view_logs_sync",
+        || (u64::MAX, Option::<String>::None, usize::MAX),
+        |cached| {
+            cached.0 != live_logs_rev
+                || cached.1 != app.plugins.selected_id
+                || cached.2 != cur_logs_len
+        },
+    );
+    if needs_log_sync {
+        if app.plugins.selected_id.is_some() {
+            app.refresh_selected_plugin_logs();
+        } else {
+            app.plugins.logs.clear();
+        }
+        let synced_len = app.plugins.logs.len();
+        ui.local_mut(
+            "plugins_view_logs_sync",
+            || (u64::MAX, Option::<String>::None, usize::MAX),
+            |cached| {
+                *cached = (live_logs_rev, app.plugins.selected_id.clone(), synced_len);
+            },
+        );
     }
 
     let t = ui.theme();
@@ -54,7 +78,7 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         .filter(|g| !g.linked_in_workspace)
         .count();
 
-    ui.column().fill().bg(t.background).children(|ui| {
+    ui.column().fill().min_w(0).bg(t.background).children(|ui| {
         // Slim Winc toolbar
         ui.flow()
             .w_fill()
@@ -287,6 +311,7 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                         let (_, card_resp) = ui
                                             .column()
                                             .w_fill()
+                                            .min_w(0)
                                             .p(8)
                                             .gap(4)
                                             .rounded(7)
@@ -303,32 +328,41 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                             .children_with_response(|ui| {
                                                 ui.row()
                                                     .w_fill()
-                                                    .gap(6)
+                                                    .min_w(0)
+                                                    .gap(4)
                                                     .items_center()
+                                                    .overflow_hidden()
                                                     .children(|ui| {
-                                                        if ui
-                                                            .button(format_args!(
-                                                                "{}",
-                                                                plugin.manifest.name
-                                                            ))
-                                                            .icon(if is_linked_global {
-                                                                IconName::Link
-                                                            } else {
-                                                                IconName::Plug
-                                                            })
-                                                            .ghost()
-                                                            .small()
-                                                            .aria_label(format_args!(
-                                                                "选择插件 {}",
-                                                                plugin.manifest.name
-                                                            ))
-                                                            .clicked()
-                                                        {
-                                                            action = Some(PluginsUiAction::Select(
-                                                                pid.clone(),
-                                                            ));
-                                                        }
-                                                        ui.spacer();
+                                                        ui.row()
+                                                            .w_fill()
+                                                            .min_w(0)
+                                                            .overflow_hidden()
+                                                            .children(|ui| {
+                                                                if ui
+                                                                    .button(format_args!(
+                                                                        "{}",
+                                                                        plugin.manifest.name
+                                                                    ))
+                                                                    .icon(if is_linked_global {
+                                                                        IconName::Link
+                                                                    } else {
+                                                                        IconName::Plug
+                                                                    })
+                                                                    .ghost()
+                                                                    .small()
+                                                                    .aria_label(format_args!(
+                                                                        "选择插件 {}",
+                                                                        plugin.manifest.name
+                                                                    ))
+                                                                    .clicked()
+                                                                {
+                                                                    action = Some(
+                                                                        PluginsUiAction::Select(
+                                                                            pid.clone(),
+                                                                        ),
+                                                                    );
+                                                                }
+                                                            });
                                                         ui.badge(origin_label).tone(
                                                             if is_linked_global {
                                                                 Tone::Neutral
@@ -352,22 +386,28 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                         }
                                                         if is_linked_global
                                                             && let Some(bname) = bundle_name.clone()
-                                                            && ui
-                                                                .button("取消启用")
-                                                                .small()
-                                                                .ghost()
-                                                                .aria_label(format_args!(
-                                                                    "取消启用全局插件 {}",
-                                                                    plugin.manifest.id
-                                                                ))
-                                                                .tooltip("仅移除工作区软链接，保留全局源插件")
-                                                                .clicked()
                                                         {
-                                                            action = Some(
-                                                                PluginsUiAction::DisableGlobalPlugin(
-                                                                    bname,
-                                                                ),
-                                                            );
+                                                            with_chrome_icons(ui, |ui| {
+                                                                if ui
+                                                                    .button("取消启用")
+                                                                    .icon(IconName::Trash)
+                                                                    .icon_only()
+                                                                    .small()
+                                                                    .ghost()
+                                                                    .aria_label(format_args!(
+                                                                        "取消启用全局插件 {}",
+                                                                        plugin.manifest.id
+                                                                    ))
+                                                                    .tooltip("取消启用（仅移除工作区软链接，保留全局源插件）")
+                                                                    .clicked()
+                                                                {
+                                                                    action = Some(
+                                                                        PluginsUiAction::DisableGlobalPlugin(
+                                                                            bname,
+                                                                        ),
+                                                                    );
+                                                                }
+                                                            });
                                                         }
                                                     });
 
@@ -460,6 +500,7 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                     ui.key(("global_cat", &dir_name), |ui| {
                                         ui.column()
                                             .w_fill()
+                                            .min_w(0)
                                             .p(8)
                                             .gap(4)
                                             .rounded(7)
@@ -468,19 +509,28 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                             .children(|ui| {
                                                 ui.row()
                                                     .w_fill()
+                                                    .min_w(0)
                                                     .gap(6)
                                                     .items_center()
+                                                    .overflow_hidden()
                                                     .children(|ui| {
-                                                        ui.icon(IconName::Globe)
-                                                            .size(13)
-                                                            .text_color(t.muted_foreground);
-                                                        ui.text(format_args!(
-                                                            "{}",
-                                                            item.display_name
-                                                        ))
-                                                        .text_sm()
-                                                        .truncate();
-                                                        ui.spacer();
+                                                        ui.row()
+                                                            .w_fill()
+                                                            .min_w(0)
+                                                            .gap(6)
+                                                            .items_center()
+                                                            .overflow_hidden()
+                                                            .children(|ui| {
+                                                                ui.icon(IconName::Globe)
+                                                                    .size(13)
+                                                                    .text_color(t.muted_foreground);
+                                                                ui.text(format_args!(
+                                                                    "{}",
+                                                                    item.display_name
+                                                                ))
+                                                                .text_sm()
+                                                                .truncate();
+                                                            });
                                                         with_chrome_icons(ui, |ui| {
                                                             if item.has_entry
                                                                 && ui
@@ -587,56 +637,68 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             } else {
                                 None
                             };
-                        ui.row().w_fill().min_w(0).gap(8).items_center().children(|ui| {
-                            ui.row()
-                                .w_fill()
-                                .min_w(0)
-                                .gap(6)
-                                .items_center()
-                                .overflow_hidden()
-                                .children(|ui| {
-                                    ui.text(format_args!(
-                                        "{}  ({})",
-                                        plugin.manifest.name, plugin.manifest.id
-                                    ))
-                                    .text_sm()
-                                    .truncate();
-                                    if !plugin.manifest.version.is_empty() {
-                                        ui.badge(format_args!("v{}", plugin.manifest.version));
+                        let detail_hdr_w = ui.available_width().max(120.0);
+                        ui.flow()
+                            .w_fill()
+                            .min_w(0)
+                            .gap_x(8)
+                            .gap_y(6)
+                            .items_center()
+                            .children(|ui| {
+                                ui.row()
+                                    .min_w(0)
+                                    .max_w(detail_hdr_w)
+                                    .gap(6)
+                                    .items_center()
+                                    .overflow_hidden()
+                                    .children(|ui| {
+                                        ui.text(format_args!(
+                                            "{}  ({})",
+                                            plugin.manifest.name, plugin.manifest.id
+                                        ))
+                                        .text_sm()
+                                        .truncate();
+                                        if !plugin.manifest.version.is_empty() {
+                                            ui.badge(format_args!("v{}", plugin.manifest.version));
+                                        }
+                                        if linked_bundle_name.is_some() {
+                                            ui.badge("全局软链").tone(Tone::Neutral);
+                                        }
+                                    });
+                                ui.spacer();
+                                ui.row().gap(6).items_center().children(|ui| {
+                                    if let Some(bname) = linked_bundle_name
+                                        && ui
+                                            .button("取消启用")
+                                            .icon(IconName::Trash)
+                                            .small()
+                                            .ghost()
+                                            .clicked()
+                                    {
+                                        action =
+                                            Some(PluginsUiAction::DisableGlobalPlugin(bname));
                                     }
-                                    if linked_bundle_name.is_some() {
-                                        ui.badge("全局软链").tone(Tone::Neutral);
+                                    if ui
+                                        .button("打开页面")
+                                        .icon(IconName::Eye)
+                                        .small()
+                                        .primary()
+                                        .clicked()
+                                    {
+                                        action = Some(PluginsUiAction::OpenPage(path_clone));
+                                    }
+                                    if ui
+                                        .button("编辑源码")
+                                        .icon(IconName::FileCode)
+                                        .small()
+                                        .outline()
+                                        .clicked()
+                                    {
+                                        action =
+                                            Some(PluginsUiAction::EditSource(path_for_source));
                                     }
                                 });
-                            if let Some(bname) = linked_bundle_name
-                                && ui
-                                    .button("取消启用")
-                                    .icon(IconName::Trash)
-                                    .small()
-                                    .ghost()
-                                    .clicked()
-                            {
-                                action = Some(PluginsUiAction::DisableGlobalPlugin(bname));
-                            }
-                            if ui
-                                .button("打开页面")
-                                .icon(IconName::Eye)
-                                .small()
-                                .primary()
-                                .clicked()
-                            {
-                                action = Some(PluginsUiAction::OpenPage(path_clone));
-                            }
-                            if ui
-                                .button("编辑源码")
-                                .icon(IconName::FileCode)
-                                .small()
-                                .outline()
-                                .clicked()
-                            {
-                                action = Some(PluginsUiAction::EditSource(path_for_source));
-                            }
-                        });
+                            });
 
                         if !plugin.manifest.description.is_empty() {
                             ui.row().w_fill().min_w(0).children(|ui| {
@@ -703,10 +765,11 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             }
                         });
 
-                        ui.scroll()
+                        ui.column()
                             .w_fill()
                             .h_fill()
-                            .stick_to_end()
+                            .min_w(0)
+                            .min_h(0)
                             .bg(t.surface)
                             .border(1.0, t.border)
                             .rounded(6)
@@ -717,8 +780,14 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                         .text_size(11.5)
                                         .muted();
                                 } else {
-                                    ui.column().w_fill().gap(3).children(|ui| {
-                                        for (idx, log) in app.plugins.logs.iter().enumerate() {
+                                    ui.list(app.plugins.logs.len())
+                                        .estimated_row_height(18.0)
+                                        .fill()
+                                        .stick_to_end()
+                                        .scrollbar_gutter()
+                                        .row_key(|idx| app.plugins.logs[idx].seq)
+                                        .show(|ui, idx| {
+                                            let log = &app.plugins.logs[idx];
                                             let (lvl_label, color) = match log.level {
                                                 PluginLogLevel::Info => {
                                                     ("INFO", t.muted_foreground)
@@ -726,24 +795,13 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                 PluginLogLevel::Warn => ("WARN", t.warning),
                                                 PluginLogLevel::Error => ("ERR ", t.danger),
                                             };
-                                            let dup_occ = app.plugins.logs[..idx]
-                                                .iter()
-                                                .filter(|prev| {
-                                                    prev.timestamp_ms == log.timestamp_ms
-                                                        && prev.level == log.level
-                                                        && prev.message == log.message
-                                                })
-                                                .count();
-                                            ui.key(
-                                                (
-                                                    "plog",
-                                                    log.timestamp_ms,
-                                                    lvl_label,
-                                                    log.message.as_str(),
-                                                    dup_occ,
-                                                ),
-                                                |ui| {
-                                                    ui.row().w_fill().min_w(0).gap(6).children(|ui| {
+                                            ui.key(("plog", log.seq), |ui| {
+                                                ui.row()
+                                                    .w_fill()
+                                                    .min_w(0)
+                                                    .py(1.5)
+                                                    .gap(6)
+                                                    .children(|ui| {
                                                         ui.text(lvl_label)
                                                             .text_size(11.5)
                                                             .mono()
@@ -751,12 +809,11 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                         ui.text(format_args!("{}", log.message))
                                                             .text_size(11.5)
                                                             .mono()
+                                                            .w_fill()
                                                             .selectable();
                                                     });
-                                                },
-                                            );
-                                        }
-                                    });
+                                            });
+                                        });
                                 }
                             });
                     });

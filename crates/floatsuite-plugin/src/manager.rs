@@ -95,7 +95,7 @@ const fn action_target_index(target: ActionTarget) -> usize {
 struct CompiledRegistry {
     generation: u64,
     plugins: Vec<RegisteredPlugin>,
-    actions_by_target: [Vec<ResolvedPluginMenuAction>; 11],
+    actions_by_target: [Arc<[ResolvedPluginMenuAction]>; 11],
 }
 
 impl CompiledRegistry {
@@ -119,7 +119,7 @@ impl CompiledRegistry {
                     }
                 }
             }
-            out
+            Arc::<[ResolvedPluginMenuAction]>::from(out)
         });
         Self {
             generation,
@@ -140,7 +140,12 @@ pub struct PluginManager {
     has_request_hooks: AtomicBool,
     has_response_hooks: AtomicBool,
     generation_seq: AtomicU64,
+    registry_rev: AtomicU64,
+    latest_reload_seq: AtomicU64,
     logs: Arc<Mutex<HashMap<String, VecDeque<PluginLogEntry>>>>,
+    logs_rev: Arc<AtomicU64>,
+    log_seq: Arc<AtomicU64>,
+    tasks_rev: Arc<AtomicU64>,
     state_store: PluginStateStore,
     task_manager: Arc<PluginTaskManager>,
     last_fingerprint: Mutex<Vec<(PathBuf, u64, u64)>>,
@@ -152,14 +157,33 @@ impl PluginManager {
     pub fn new(global_dir: PathBuf) -> Self {
         let logs: Arc<Mutex<HashMap<String, VecDeque<PluginLogEntry>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let logs_rev = Arc::new(AtomicU64::new(0));
+        let log_seq = Arc::new(AtomicU64::new(0));
         let logs_ref = Arc::clone(&logs);
+        let logs_rev_ref = Arc::clone(&logs_rev);
+        let log_seq_ref = Arc::clone(&log_seq);
         let sink: LogSink = Arc::new(move |plugin_id, level, message| {
-            push_log(&logs_ref, plugin_id, level, message);
+            push_log(
+                &logs_ref,
+                &logs_rev_ref,
+                &log_seq_ref,
+                plugin_id,
+                level,
+                message,
+            );
         });
         let state_store = PluginStateStore::new();
         let runtime: Arc<dyn PluginRuntime> =
             Arc::new(QuickJsWorkerPool::new(None, Arc::clone(&sink), state_store.clone()));
-        Self::with_runtime_and_sink(global_dir, runtime, logs, sink, state_store)
+        Self::with_runtime_and_sink(
+            global_dir,
+            runtime,
+            logs,
+            logs_rev,
+            log_seq,
+            sink,
+            state_store,
+        )
     }
 
     /// Creates a `PluginManager` with a custom [`PluginRuntime`] (useful for tests or future WASM).
@@ -169,17 +193,38 @@ impl PluginManager {
         logs: Arc<Mutex<HashMap<String, VecDeque<PluginLogEntry>>>>,
         state_store: PluginStateStore,
     ) -> Self {
+        let logs_rev = Arc::new(AtomicU64::new(0));
+        let log_seq = Arc::new(AtomicU64::new(0));
         let logs_ref = Arc::clone(&logs);
+        let logs_rev_ref = Arc::clone(&logs_rev);
+        let log_seq_ref = Arc::clone(&log_seq);
         let sink: LogSink = Arc::new(move |plugin_id, level, message| {
-            push_log(&logs_ref, plugin_id, level, message);
+            push_log(
+                &logs_ref,
+                &logs_rev_ref,
+                &log_seq_ref,
+                plugin_id,
+                level,
+                message,
+            );
         });
-        Self::with_runtime_and_sink(global_dir, runtime, logs, sink, state_store)
+        Self::with_runtime_and_sink(
+            global_dir,
+            runtime,
+            logs,
+            logs_rev,
+            log_seq,
+            sink,
+            state_store,
+        )
     }
 
     fn with_runtime_and_sink(
         global_dir: PathBuf,
         runtime: Arc<dyn PluginRuntime>,
         logs: Arc<Mutex<HashMap<String, VecDeque<PluginLogEntry>>>>,
+        logs_rev: Arc<AtomicU64>,
+        log_seq: Arc<AtomicU64>,
         sink: LogSink,
         state_store: PluginStateStore,
     ) -> Self {
@@ -195,6 +240,11 @@ impl PluginManager {
                 .find(|p| p.manifest.id == plugin_id)
                 .and_then(|p| p.compiled.as_ref().map(|c| (snap.generation, c.clone())))
         });
+        let tasks_rev = Arc::new(AtomicU64::new(0));
+        let tasks_rev_sink = Arc::clone(&tasks_rev);
+        state_store.set_change_sink(Some(Arc::new(move |_pid, _rev| {
+            tasks_rev_sink.fetch_add(1, Ordering::AcqRel);
+        })));
         let task_manager = PluginTaskManager::new(lookup, sink, state_store.clone());
         state_store.attach_task_manager(Some(&task_manager));
 
@@ -207,11 +257,35 @@ impl PluginManager {
             has_request_hooks: AtomicBool::new(false),
             has_response_hooks: AtomicBool::new(false),
             generation_seq: AtomicU64::new(0),
+            registry_rev: AtomicU64::new(0),
+            latest_reload_seq: AtomicU64::new(0),
             logs,
+            logs_rev,
+            log_seq,
+            tasks_rev,
             state_store,
             task_manager,
             last_fingerprint: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Monotonic revision counter bumped whenever any plugin log is appended or cleared.
+    #[inline]
+    pub fn logs_rev(&self) -> u64 {
+        self.logs_rev.load(Ordering::Acquire)
+    }
+
+    /// Monotonic revision counter bumped whenever plugin background tasks change.
+    #[inline]
+    pub fn tasks_rev(&self) -> u64 {
+        self.tasks_rev.load(Ordering::Acquire)
+    }
+
+    /// Monotonic revision counter bumped whenever the compiled plugin registry changes
+    /// (reload or enable/disable toggle).
+    #[inline]
+    pub fn registry_rev(&self) -> u64 {
+        self.registry_rev.load(Ordering::Acquire)
     }
 
     /// Attaches (or detaches) the current workspace plugin data root (`<workspace>/.floatsuite/data`)
@@ -222,7 +296,17 @@ impl PluginManager {
 
     /// Installs a callback notified whenever any plugin mutates its `.floatsuite/data/<plugin-id>/` storage.
     pub fn set_state_change_sink(&self, sink: Option<StateChangeSink>) {
-        self.state_store.set_change_sink(sink);
+        let tasks_rev_sink = Arc::clone(&self.tasks_rev);
+        let wrapped: StateChangeSink = match sink {
+            Some(user_sink) => Arc::new(move |pid, rev| {
+                tasks_rev_sink.fetch_add(1, Ordering::AcqRel);
+                user_sink(pid, rev);
+            }),
+            None => Arc::new(move |_pid, _rev| {
+                tasks_rev_sink.fetch_add(1, Ordering::AcqRel);
+            }),
+        };
+        self.state_store.set_change_sink(Some(wrapped));
     }
 
     /// Attaches (or detaches) the current workspace `HistoryStore` so plugins can query/tag history.
@@ -356,8 +440,12 @@ impl PluginManager {
             .map(|p| p.manifest.id.clone())
             .collect();
         self.task_manager.clear_all();
-        if let Ok(mut map) = self.logs.lock() {
+        self.tasks_rev.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut map) = self.logs.lock()
+            && !map.is_empty()
+        {
             map.clear();
+            self.logs_rev.fetch_add(1, Ordering::AcqRel);
         }
         self.state_store.clear_all();
         for pid in prev_pids {
@@ -377,17 +465,29 @@ impl PluginManager {
 
     /// Cancels a single in-flight background task belonging to `plugin_id`.
     pub fn cancel_task(&self, plugin_id: &str, task_id: &str) -> bool {
-        self.task_manager.cancel(plugin_id, task_id)
+        let ok = self.task_manager.cancel(plugin_id, task_id);
+        if ok {
+            self.tasks_rev.fetch_add(1, Ordering::AcqRel);
+        }
+        ok
     }
 
     /// Removes finished (`Done`/`Error`/`Cancelled`) task records for `plugin_id`.
     pub fn clear_finished_tasks(&self, plugin_id: &str) -> usize {
-        self.task_manager.clear_finished(plugin_id)
+        let removed = self.task_manager.clear_finished(plugin_id);
+        if removed > 0 {
+            self.tasks_rev.fetch_add(1, Ordering::AcqRel);
+        }
+        removed
     }
 
     /// Cancels all in-flight background tasks across all plugins.
     pub fn cancel_all_tasks(&self) -> usize {
-        self.task_manager.cancel_all()
+        let cancelled = self.task_manager.cancel_all();
+        if cancelled > 0 {
+            self.tasks_rev.fetch_add(1, Ordering::AcqRel);
+        }
+        cancelled
     }
 
     /// Returns the current `fs.state` revision counter for `plugin_id`.
@@ -477,34 +577,90 @@ impl PluginManager {
     /// Serialized with [`Self::set_disabled`] via `reload_lock` so concurrent reloads or toggles
     /// can never overwrite each other out of order.
     pub fn reload(&self, workspace_dir: Option<&Path>, disabled_ids: &[String]) -> ReloadReport {
-        self.reload_inner(workspace_dir, Some(disabled_ids))
+        let seq = self.next_auto_reload_seq();
+        self.reload_inner(seq, workspace_dir, Some(disabled_ids))
     }
 
     /// Reloads plugins while preserving the manager's latest authoritative `disabled_ids` set
     /// (used for background hot-reloads so an in-flight reload never reverts a user's UI toggle).
     pub fn reload_preserving_disabled(&self, workspace_dir: Option<&Path>) -> ReloadReport {
-        self.reload_inner(workspace_dir, None)
+        let seq = self.next_auto_reload_seq();
+        self.reload_inner(seq, workspace_dir, None)
+    }
+
+    /// Reloads plugins tagged with a monotonic caller-assigned `reload_id`.
+    ///
+    /// If a newer `reload_id` has already started or completed (either before acquiring
+    /// `reload_lock` or while this reload was compiling plugins), this call aborts without
+    /// mutating `disabled_ids`, `last_fingerprint`, task state, or publishing a stale registry
+    /// snapshot — preventing out-of-order workspace plugin leaks.
+    pub fn reload_with_seq(
+        &self,
+        reload_id: u64,
+        workspace_dir: Option<&Path>,
+        disabled_ids: &[String],
+    ) -> ReloadReport {
+        let prev = self.latest_reload_seq.fetch_max(reload_id, Ordering::AcqRel);
+        if reload_id < prev {
+            return ReloadReport::default();
+        }
+        self.reload_inner(reload_id, workspace_dir, Some(disabled_ids))
+    }
+
+    /// Hot-reload counterpart to [`Self::reload_with_seq`] that preserves `disabled_ids`.
+    pub fn reload_preserving_disabled_with_seq(
+        &self,
+        reload_id: u64,
+        workspace_dir: Option<&Path>,
+    ) -> ReloadReport {
+        let prev = self.latest_reload_seq.fetch_max(reload_id, Ordering::AcqRel);
+        if reload_id < prev {
+            return ReloadReport::default();
+        }
+        self.reload_inner(reload_id, workspace_dir, None)
+    }
+
+    fn next_auto_reload_seq(&self) -> u64 {
+        let mut cur = self.latest_reload_seq.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_add(1);
+            match self.latest_reload_seq.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     fn reload_inner(
         &self,
+        reload_seq: u64,
         workspace_dir: Option<&Path>,
         replace_disabled: Option<&[String]>,
     ) -> ReloadReport {
+        if reload_seq < self.latest_reload_seq.load(Ordering::Acquire) {
+            return ReloadReport::default();
+        }
         let _guard = self
             .reload_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
 
-        let disabled: HashSet<String> = {
-            let mut dguard = self
+        if reload_seq < self.latest_reload_seq.load(Ordering::Acquire) {
+            return ReloadReport::default();
+        }
+
+        let disabled: HashSet<String> = match replace_disabled {
+            Some(new_ids) => new_ids.iter().cloned().collect(),
+            None => self
                 .disabled_ids
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(new_ids) = replace_disabled {
-                *dguard = new_ids.iter().cloned().collect();
-            }
-            dguard.clone()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
         };
 
         let mut candidates: Vec<DiscoveredPlugin> = Vec::new();
@@ -514,9 +670,6 @@ impl PluginManager {
         }
 
         let fingerprint = compute_fingerprint(&candidates);
-        if let Ok(mut fp) = self.last_fingerprint.lock() {
-            *fp = fingerprint;
-        }
 
         // Preserve existing metrics for unchanged plugin IDs across reloads if desired, or fresh.
         let mut by_id: HashMap<String, RegisteredPlugin> = HashMap::new();
@@ -576,7 +729,14 @@ impl PluginManager {
                         .unwrap_or("invalid-plugin")
                         .to_ascii_lowercase();
                     let err_msg = err.to_string();
-                    push_log(&self.logs, &fallback_id, PluginLogLevel::Error, err_msg.clone());
+                    push_log(
+                        &self.logs,
+                        &self.logs_rev,
+                        &self.log_seq,
+                        &fallback_id,
+                        PluginLogLevel::Error,
+                        err_msg.clone(),
+                    );
                     let manifest = PluginManifest {
                         id: fallback_id.clone(),
                         name: id_source
@@ -646,6 +806,21 @@ impl PluginManager {
                 .then_with(|| a.manifest.id.cmp(&b.manifest.id))
         });
 
+        // Abort before committing side effects or publishing if a newer reload superseded us.
+        if reload_seq < self.latest_reload_seq.load(Ordering::Acquire) {
+            return ReloadReport::default();
+        }
+        if replace_disabled.is_some() {
+            let mut dguard = self
+                .disabled_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *dguard = disabled;
+        }
+        if let Ok(mut fp) = self.last_fingerprint.lock() {
+            *fp = fingerprint;
+        }
+
         let prev_snapshot = self.snapshot();
         let next_ids: HashSet<&str> = plugins.iter().map(|p| p.manifest.id.as_str()).collect();
         let removed_pids: Vec<String> = prev_snapshot
@@ -668,6 +843,7 @@ impl PluginManager {
         }
         self.state_store.set_bundle_roots(bundle_map);
         let _ = self.task_manager.cancel_all();
+        self.tasks_rev.fetch_add(1, Ordering::AcqRel);
         for pid in removed_pids {
             self.task_manager.remove_plugin(&pid);
             self.clear_logs(&pid);
@@ -708,7 +884,9 @@ impl PluginManager {
             newly
         };
         for pid in &newly_disabled {
-            let _ = self.task_manager.cancel_plugin(pid);
+            if self.task_manager.cancel_plugin(pid) > 0 {
+                self.tasks_rev.fetch_add(1, Ordering::AcqRel);
+            }
             self.state_store.emit_host_event(PluginHostEvent::SetBadge {
                 plugin_id: pid.clone(),
                 badge: None,
@@ -865,7 +1043,14 @@ impl PluginManager {
                     if let Ok(mut g) = p.metrics.last_error.lock() {
                         *g = Some(msg.clone());
                     }
-                    push_log(&self.logs, &p.manifest.id, PluginLogLevel::Error, msg);
+                    push_log(
+                        &self.logs,
+                        &self.logs_rev,
+                        &self.log_seq,
+                        &p.manifest.id,
+                        PluginLogLevel::Error,
+                        msg,
+                    );
                 }
             }
         }
@@ -999,7 +1184,14 @@ impl PluginManager {
                     if let Ok(mut g) = p.metrics.last_error.lock() {
                         *g = Some(msg.clone());
                     }
-                    push_log(&self.logs, &p.manifest.id, PluginLogLevel::Error, msg);
+                    push_log(
+                        &self.logs,
+                        &self.logs_rev,
+                        &self.log_seq,
+                        &p.manifest.id,
+                        PluginLogLevel::Error,
+                        msg,
+                    );
                 }
             }
         }
@@ -1065,7 +1257,14 @@ impl PluginManager {
                 if let Ok(mut g) = p.metrics.last_error.lock() {
                     *g = Some(msg.clone());
                 }
-                push_log(&self.logs, &p.manifest.id, PluginLogLevel::Error, msg.clone());
+                push_log(
+                    &self.logs,
+                    &self.logs_rev,
+                    &self.log_seq,
+                    &p.manifest.id,
+                    PluginLogLevel::Error,
+                    msg.clone(),
+                );
                 Err(msg)
             }
         }
@@ -1104,7 +1303,14 @@ impl PluginManager {
                 if let Ok(mut g) = p.metrics.last_error.lock() {
                     *g = Some(msg.clone());
                 }
-                push_log(&self.logs, &p.manifest.id, PluginLogLevel::Error, msg.clone());
+                push_log(
+                    &self.logs,
+                    &self.logs_rev,
+                    &self.log_seq,
+                    &p.manifest.id,
+                    PluginLogLevel::Error,
+                    msg.clone(),
+                );
                 Err(msg)
             }
         }
@@ -1142,7 +1348,14 @@ impl PluginManager {
                 if let Ok(mut g) = p.metrics.last_error.lock() {
                     *g = Some(msg.clone());
                 }
-                push_log(&self.logs, &p.manifest.id, PluginLogLevel::Error, msg.clone());
+                push_log(
+                    &self.logs,
+                    &self.logs_rev,
+                    &self.log_seq,
+                    &p.manifest.id,
+                    PluginLogLevel::Error,
+                    msg.clone(),
+                );
                 Err(msg)
             }
         }
@@ -1154,6 +1367,16 @@ impl PluginManager {
         reg.plugins.iter().map(plugin_info_from_registered).collect()
     }
 
+    /// Zero-copy `Arc<[ResolvedPluginMenuAction]>` lookup for all enabled loaded plugins
+    /// supporting `target`.
+    pub fn actions_for_target_arc(
+        &self,
+        target: ActionTarget,
+    ) -> Arc<[ResolvedPluginMenuAction]> {
+        let reg = self.snapshot();
+        Arc::clone(&reg.actions_by_target[action_target_index(target)])
+    }
+
     /// Returns resolved context-menu actions for all enabled loaded plugins supporting `target`.
     ///
     /// Actions with `requires_selection: true` are automatically omitted on non-selection targets
@@ -1161,7 +1384,7 @@ impl PluginManager {
     /// `ProxyRequest` unless explicitly overridden on `ProxyRequest`.
     pub fn actions_for_target(&self, target: ActionTarget) -> Vec<ResolvedPluginMenuAction> {
         let reg = self.snapshot();
-        reg.actions_by_target[action_target_index(target)].clone()
+        reg.actions_by_target[action_target_index(target)].to_vec()
     }
 
     /// Returns recent logs for `plugin_id`.
@@ -1175,8 +1398,10 @@ impl PluginManager {
 
     /// Clears recorded logs for `plugin_id`.
     pub fn clear_logs(&self, plugin_id: &str) {
-        if let Ok(mut map) = self.logs.lock() {
-            map.remove(plugin_id);
+        if let Ok(mut map) = self.logs.lock()
+            && map.remove(plugin_id).is_some()
+        {
+            self.logs_rev.fetch_add(1, Ordering::AcqRel);
         }
     }
 
@@ -1203,6 +1428,7 @@ impl PluginManager {
         }
         self.has_request_hooks.store(any_req, Ordering::Release);
         self.has_response_hooks.store(any_resp, Ordering::Release);
+        self.registry_rev.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Searches across loaded plugin metadata, recent plugin logs, and any enabled plugin's
@@ -1388,7 +1614,14 @@ impl PluginManager {
                                 if let Ok(mut g) = p.metrics.last_error.lock() {
                                     *g = Some(msg.clone());
                                 }
-                                push_log(&self.logs, &p.manifest.id, PluginLogLevel::Error, msg);
+                                push_log(
+                        &self.logs,
+                        &self.logs_rev,
+                        &self.log_seq,
+                        &p.manifest.id,
+                        PluginLogLevel::Error,
+                        msg,
+                    );
                             }
                         }
                     }
@@ -1742,6 +1975,8 @@ fn compute_fingerprint(candidates: &[DiscoveredPlugin]) -> Vec<(PathBuf, u64, u6
 
 fn push_log(
     logs: &Arc<Mutex<HashMap<String, VecDeque<PluginLogEntry>>>>,
+    logs_rev: &AtomicU64,
+    log_seq: &AtomicU64,
     plugin_id: &str,
     level: PluginLogLevel,
     message: String,
@@ -1750,17 +1985,20 @@ fn push_log(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
+    let seq = log_seq.fetch_add(1, Ordering::Relaxed).saturating_add(1);
     if let Ok(mut map) = logs.lock() {
         let queue = map.entry(plugin_id.to_string()).or_default();
         if queue.len() >= MAX_LOGS_PER_PLUGIN {
             queue.pop_front();
         }
         queue.push_back(PluginLogEntry {
+            seq,
             timestamp_ms,
             level,
             message,
         });
     }
+    logs_rev.fetch_add(1, Ordering::AcqRel);
 }
 
 #[cfg(test)]

@@ -345,7 +345,9 @@ pub fn check_plugin_source(
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
                 .unwrap_or(0);
+            let seq = (guard.len() as u64) + 1;
             guard.push(PluginLogEntry {
+                seq,
                 timestamp_ms: ts,
                 level,
                 message,

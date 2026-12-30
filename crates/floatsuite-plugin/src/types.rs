@@ -338,6 +338,8 @@ pub enum PluginLogLevel {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginLogEntry {
+    #[serde(default)]
+    pub seq: u64,
     pub timestamp_ms: i64,
     pub level: PluginLogLevel,
     pub message: String,
@@ -1526,6 +1528,12 @@ pub struct PluginUiTableRow {
 }
 
 impl PluginUiTableRow {
+    /// Returns the number of inline action buttons configured on this row without allocating.
+    #[inline]
+    pub fn action_count(&self) -> usize {
+        self.action.as_ref().map_or(0, |a| 1 + a.extra.len())
+    }
+
     /// Returns all inline action buttons configured on this row (`action` and/or `actions[]`) in
     /// display order.
     pub fn all_actions(&self) -> Vec<&PluginUiRowAction> {
