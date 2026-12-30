@@ -29,8 +29,22 @@ use super::with_chrome_icons;
 
 const MAX_TOML_UNDO: usize = 200;
 
+/// Precomputed sorted key entry for a TOML scalar/array field (zero per-frame `format!`/`String` allocs).
+pub(crate) struct CachedTomlKeyPlan {
+    pub leaf_key: String,
+    pub full_id: String,
+}
+
+/// Precomputed visibility + sorted key/child plan for a nested `[section]` table.
+pub(crate) struct CachedTomlSectionPlan {
+    pub prefix: String,
+    pub scalar_keys: Vec<CachedTomlKeyPlan>,
+    pub nested_sections: Vec<(String, CachedTomlSectionPlan)>,
+}
+
 /// Cached parsed TOML document + metadata keyed by content fingerprint so steady-state UI frames
-/// perform zero `toml::from_str`, zero `TomlMeta::from_table`, and zero `toml::Table` clones.
+/// perform zero `toml::from_str`, zero `TomlMeta::from_table`, zero `toml::Table` clones, and zero
+/// per-frame key cloning/sorting.
 pub(crate) struct CachedTomlDoc {
     pub parsed: Result<Arc<toml::Table>, String>,
     pub meta: Arc<TomlMeta>,
@@ -38,6 +52,8 @@ pub(crate) struct CachedTomlDoc {
     pub has_non_default: bool,
     pub uses_ai_models: bool,
     pub uses_plugins_slot: bool,
+    pub top_scalar_keys: Vec<CachedTomlKeyPlan>,
+    pub top_sections: Vec<(String, CachedTomlSectionPlan)>,
 }
 
 #[derive(Default)]
@@ -127,6 +143,10 @@ pub(crate) fn get_or_parse_toml_cached(
                     .iter()
                     .any(|it| matches!(it, LayoutItem::Slot { id, .. } if id == "plugins.list"))
             });
+            let (top_scalar_keys, top_sections) = match &parsed {
+                Ok(tbl) => build_top_level_plans(tbl, &meta),
+                Err(_) => (Vec::new(), Vec::new()),
+            };
             slot.fp = fp;
             slot.valid = true;
             slot.doc = Some(Arc::new(CachedTomlDoc {
@@ -136,9 +156,112 @@ pub(crate) fn get_or_parse_toml_cached(
                 has_non_default,
                 uses_ai_models,
                 uses_plugins_slot,
+                top_scalar_keys,
+                top_sections,
             }));
         }
         Arc::clone(slot.doc.as_ref().expect("toml doc cache initialized"))
+    })
+}
+
+fn build_top_level_plans(
+    table: &toml::Table,
+    meta: &TomlMeta,
+) -> (Vec<CachedTomlKeyPlan>, Vec<(String, CachedTomlSectionPlan)>) {
+    let scalar_raw: Vec<String> = table
+        .iter()
+        .filter(|(k, v)| {
+            !meta.is_hidden_top_table(k)
+                && !matches!(v, Value::Table(_))
+                && !meta.field(k).is_some_and(|f| f.hidden)
+                && !meta.is_field_in_groups(k)
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    let top_scalar_keys: Vec<CachedTomlKeyPlan> = sort_keys_by_order(scalar_raw, &meta.order)
+        .into_iter()
+        .map(|leaf_key| CachedTomlKeyPlan {
+            full_id: leaf_key.clone(),
+            leaf_key,
+        })
+        .collect();
+
+    let mut sec_map: HashMap<String, CachedTomlSectionPlan> = HashMap::new();
+    let mut sec_raw: Vec<String> = Vec::new();
+    for (k, v) in table {
+        if meta.is_hidden_top_table(k) || meta.section(k).is_some_and(|s| s.hidden) {
+            continue;
+        }
+        if let Value::Table(sub) = v
+            && let Some(plan) = build_section_plan(k.clone(), sub, meta)
+        {
+            sec_raw.push(k.clone());
+            sec_map.insert(k.clone(), plan);
+        }
+    }
+    let top_sections: Vec<(String, CachedTomlSectionPlan)> =
+        sort_keys_by_order(sec_raw, &meta.order)
+            .into_iter()
+            .filter_map(|k| sec_map.remove(&k).map(|plan| (k, plan)))
+            .collect();
+
+    (top_scalar_keys, top_sections)
+}
+
+fn build_section_plan(
+    prefix: String,
+    sub: &toml::Table,
+    meta: &TomlMeta,
+) -> Option<CachedTomlSectionPlan> {
+    if meta.section(&prefix).is_some_and(|s| s.hidden) {
+        return None;
+    }
+    let sec_order = meta.section(&prefix).map(|s| s.order.as_slice()).unwrap_or(&[]);
+    let scalar_raw: Vec<String> = sub
+        .iter()
+        .filter(|(k, v)| {
+            let full_id = format!("{prefix}.{k}");
+            !matches!(v, Value::Table(_))
+                && !meta.field(&full_id).is_some_and(|f| f.hidden)
+                && !meta.is_field_in_groups(&full_id)
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    let scalar_keys: Vec<CachedTomlKeyPlan> = sort_keys_by_order(scalar_raw, sec_order)
+        .into_iter()
+        .map(|leaf_key| {
+            let full_id = format!("{prefix}.{leaf_key}");
+            CachedTomlKeyPlan { leaf_key, full_id }
+        })
+        .collect();
+
+    let mut nested_map: HashMap<String, CachedTomlSectionPlan> = HashMap::new();
+    let mut nested_raw: Vec<String> = Vec::new();
+    for (k, v) in sub {
+        if let Value::Table(child) = v {
+            let child_prefix = format!("{prefix}.{k}");
+            if let Some(plan) = build_section_plan(child_prefix, child, meta) {
+                nested_raw.push(k.clone());
+                nested_map.insert(k.clone(), plan);
+            }
+        }
+    }
+    let nested_sections: Vec<(String, CachedTomlSectionPlan)> =
+        sort_keys_by_order(nested_raw, sec_order)
+            .into_iter()
+            .filter_map(|k| nested_map.remove(&k).map(|plan| (k, plan)))
+            .collect();
+
+    // Avoid emitting bogus `（空表）` cards for non-empty tables whose keys are all placed in
+    // `[[layout.groups]]` or hidden, while keeping explicitly empty user tables visible.
+    if scalar_keys.is_empty() && nested_sections.is_empty() && !sub.is_empty() {
+        return None;
+    }
+
+    Some(CachedTomlSectionPlan {
+        prefix,
+        scalar_keys,
+        nested_sections,
     })
 }
 
@@ -283,14 +406,15 @@ pub fn show_toml_editor_with_host(
     let header_icon = meta.icon.unwrap_or(IconName::FileConfig);
     let header_subtitle = meta.subtitle.as_deref().unwrap_or("TOML 配置文档");
 
-    ui.column().fill().bg(t.background).children(|ui| {
-        // Slim Winc dual-mode switcher bar
+    ui.column().fill().min_w(0).bg(t.background).children(|ui| {
+        // Slim Winc dual-mode switcher bar (responsive so `保存` never clips on narrow panes)
+        let header_w = ui.available_width();
         ui.row()
             .w_fill()
             .min_w(0)
             .h(34)
             .px(12)
-            .gap(8)
+            .gap(if header_w < 420.0 { 4 } else { 8 })
             .items_center()
             .overflow_hidden()
             .bg(t.background)
@@ -300,17 +424,20 @@ pub fn show_toml_editor_with_host(
                     .w_fill()
                     .min_w(0)
                     .overflow_hidden()
-                    .gap(8)
+                    .gap(6)
                     .items_center()
                     .children(|ui| {
                         ui.text(title).text_size(12.5).truncate();
                         if meta.title.is_none()
+                            && header_w >= 460.0
                             && let Some(badge) = meta.badge.as_deref()
                         {
                             ui.badge(badge).tone(meta.badge_tone.to_cpui());
                         }
-                        ui.text(header_subtitle).text_size(11.5).muted().truncate();
-                        if file.dirty {
+                        if header_w >= 540.0 {
+                            ui.text(header_subtitle).text_size(11.5).muted().truncate();
+                        }
+                        if file.dirty && header_w >= 400.0 {
                             ui.badge("未保存").warning();
                         }
                     });
@@ -385,6 +512,7 @@ pub fn show_toml_editor_with_host(
                         .icon(IconName::Refresh)
                         .small()
                         .ghost()
+                        .when(header_w < 500.0, |b| b.icon_only())
                         .disabled(!has_non_default && !external_reset_confirm)
                         .aria_label(format_args!("恢复全部默认 {title}"))
                         .tooltip("将所有配置项恢复为声明的默认值");
@@ -401,9 +529,12 @@ pub fn show_toml_editor_with_host(
                     && !meta.auto_save
                     && ui
                         .button("放弃修改")
+                        .icon(IconName::Undo)
                         .small()
                         .ghost()
+                        .when(header_w < 440.0, |b| b.icon_only())
                         .aria_label(format_args!("放弃 {title} 修改"))
+                        .tooltip("放弃修改")
                         .clicked()
                 {
                     outcome.revert_clicked = true;
@@ -414,14 +545,18 @@ pub fn show_toml_editor_with_host(
                         .icon(IconName::Save)
                         .small()
                         .primary()
+                        .when(header_w < 380.0, |b| b.icon_only())
                         .aria_label(format_args!("保存 {title}"))
+                        .tooltip("保存")
                 } else {
                     ui.button("保存")
                         .icon(IconName::Save)
                         .small()
                         .ghost()
+                        .when(header_w < 380.0, |b| b.icon_only())
                         .disabled(true)
                         .aria_label(format_args!("保存 {title}"))
+                        .tooltip("保存")
                 };
                 if save_btn.clicked() {
                     outcome.canvas.save_clicked = true;
@@ -464,8 +599,14 @@ pub fn show_toml_editor_with_host(
                 if out.save_clicked {
                     outcome.canvas.save_clicked = true;
                 }
+                if out.ai_action.is_some() {
+                    outcome.canvas.ai_action = out.ai_action;
+                }
                 if out.plugin_action.is_some() {
                     outcome.canvas.plugin_action = out.plugin_action;
+                }
+                if out.plugin_selection_range.is_some() {
+                    outcome.canvas.plugin_selection_range = out.plugin_selection_range;
                 }
             }
             TomlEditMode::Visual => {
@@ -551,9 +692,16 @@ pub(crate) fn show_toml_visual_canvas_cached(
     let file_was_dirty = file.dirty;
 
     // Left-aligned frameless Winc Settings aesthetic (`px(28) py(22)`)
-    ui.scroll().fill().px(28).py(22).children(|ui| {
+    ui.scroll()
+        .fill()
+        .min_w(0)
+        .px(28)
+        .py(22)
+        .scrollbar_gutter()
+        .children(|ui| {
         ui.column()
             .w_fill()
+            .min_w(0)
             .max_w(meta.effective_max_width())
             .gap(16)
             .children(|ui| {
@@ -667,19 +815,7 @@ pub(crate) fn show_toml_visual_canvas_cached(
                 }
 
                 // 2) Remaining top-level scalar/array keys not already placed in `[[layout.groups]]`
-                let scalar_keys: Vec<String> = sort_keys_by_order(
-                    table
-                        .iter()
-                        .filter(|(k, v)| {
-                            !meta.is_hidden_top_table(k)
-                                && !matches!(v, Value::Table(_))
-                                && !meta.field(k).is_some_and(|f| f.hidden)
-                                && !meta.is_field_in_groups(k)
-                        })
-                        .map(|(k, _)| k.clone())
-                        .collect(),
-                    &meta.order,
-                );
+                let scalar_keys = &cached.top_scalar_keys;
 
                 if !scalar_keys.is_empty() {
                     if rendered_any_group {
@@ -699,8 +835,7 @@ pub(crate) fn show_toml_visual_canvas_cached(
                             ui.text("其他配置项").text_size(13.0);
                         }
                         let list_out = render_field_list_in_columns(
-                            None,
-                            &scalar_keys,
+                            scalar_keys,
                             table,
                             meta,
                             meta.columns,
@@ -721,29 +856,15 @@ pub(crate) fn show_toml_visual_canvas_cached(
                 }
 
                 // 3) Nested `[section]` tables not already hidden or placed in `[[layout.groups]]`
-                let table_keys: Vec<String> = sort_keys_by_order(
-                    table
-                        .iter()
-                        .filter(|(k, v)| {
-                            if meta.is_hidden_top_table(k)
-                                || meta.section(k).is_some_and(|s| s.hidden)
-                            {
-                                return false;
-                            }
-                            matches!(v, Value::Table(sub) if section_should_render(k, sub, meta))
-                        })
-                        .map(|(k, _)| k.clone())
-                        .collect(),
-                    &meta.order,
-                );
+                let top_sections = &cached.top_sections;
 
-                for (sec_idx, sec_key) in table_keys.iter().enumerate() {
+                for (sec_idx, (sec_key, sec_plan)) in top_sections.iter().enumerate() {
                     if rendered_any_group || !scalar_keys.is_empty() || sec_idx > 0 {
                         ui.separator();
                     }
                     if let Some(Value::Table(sub)) = table.get(sec_key) {
                         let sec_out = show_toml_section_card(
-                            sec_key,
+                            sec_plan,
                             sub,
                             meta,
                             &mut file.toml_array_drafts,
@@ -764,7 +885,7 @@ pub(crate) fn show_toml_visual_canvas_cached(
 
                 // 4) Inline "Add Key" bar when `meta.allow_add` is enabled
                 if meta.allow_add && !force_readonly {
-                    if rendered_any_group || !scalar_keys.is_empty() || !table_keys.is_empty() {
+                    if rendered_any_group || !scalar_keys.is_empty() || !top_sections.is_empty() {
                         ui.separator();
                     }
                     ui.column().w_fill().gap(8).children(|ui| {
@@ -855,36 +976,6 @@ pub(crate) fn show_toml_visual_canvas_cached(
     }
 
     outcome
-}
-
-/// Returns whether a nested `[prefix]` section table has any visible content to render (or is an
-/// explicitly empty user table with zero keys). Avoids emitting bogus `（空表）` cards for
-/// non-empty tables whose keys are all placed in `[[layout.groups]]` or hidden.
-fn section_should_render(prefix: &str, sub: &toml::Table, meta: &TomlMeta) -> bool {
-    if meta.section(prefix).is_some_and(|s| s.hidden) {
-        return false;
-    }
-    if sub.is_empty() {
-        return true;
-    }
-    for (k, v) in sub {
-        let full_id = format!("{prefix}.{k}");
-        match v {
-            Value::Table(child) => {
-                if section_should_render(&full_id, child, meta) {
-                    return true;
-                }
-            }
-            _ => {
-                if !meta.field(&full_id).is_some_and(|f| f.hidden)
-                    && !meta.is_field_in_groups(&full_id)
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    false
 }
 
 #[derive(Default)]
@@ -1182,7 +1273,7 @@ fn render_group_field(
 
 #[allow(clippy::too_many_arguments)]
 fn show_toml_section_card(
-    prefix: &str,
+    plan: &CachedTomlSectionPlan,
     sub: &toml::Table,
     meta: &TomlMeta,
     array_drafts: &mut HashMap<String, String>,
@@ -1193,34 +1284,10 @@ fn show_toml_section_card(
     ui: &mut Ui<'_>,
 ) -> GroupRenderOut {
     let mut out = GroupRenderOut::default();
+    let prefix = plan.prefix.as_str();
     let sec_meta = meta.section(prefix);
-    if !section_should_render(prefix, sub, meta) {
-        return out;
-    }
-
-    let sec_order = sec_meta.map(|s| s.order.as_slice()).unwrap_or(&[]);
-    let scalar_keys: Vec<String> = sort_keys_by_order(
-        sub.iter()
-            .filter(|(k, v)| {
-                let full_id = format!("{prefix}.{k}");
-                !matches!(v, Value::Table(_))
-                    && !meta.field(&full_id).is_some_and(|f| f.hidden)
-                    && !meta.is_field_in_groups(&full_id)
-            })
-            .map(|(k, _)| k.clone())
-            .collect(),
-        sec_order,
-    );
-    let nested_keys: Vec<String> = sort_keys_by_order(
-        sub.iter()
-            .filter(|(k, v)| {
-                let child_prefix = format!("{prefix}.{k}");
-                matches!(v, Value::Table(child) if section_should_render(&child_prefix, child, meta))
-            })
-            .map(|(k, _)| k.clone())
-            .collect(),
-        sec_order,
-    );
+    let scalar_keys = &plan.scalar_keys;
+    let nested_sections = &plan.nested_sections;
 
     let collapsible = sec_meta.is_some_and(|s| s.collapsible);
     let default_open = sec_meta.map(|s| !s.collapsed).unwrap_or(true);
@@ -1233,7 +1300,7 @@ fn show_toml_section_card(
     let mut toggle_sec_open = false;
 
     ui.key(("toml_section", prefix), |ui| {
-        if !scalar_keys.is_empty() || (nested_keys.is_empty() && sub.is_empty()) {
+        if !scalar_keys.is_empty() || (nested_sections.is_empty() && sub.is_empty()) {
             ui.column().w_fill().gap(12).children(|ui| {
                 ui.row()
                     .w_fill()
@@ -1289,8 +1356,7 @@ fn show_toml_section_card(
                     } else {
                         let sec_cols = sec_meta.and_then(|s| s.columns).unwrap_or(meta.columns);
                         let list_out = render_field_list_in_columns(
-                            Some(prefix),
-                            &scalar_keys,
+                            scalar_keys,
                             sub,
                             meta,
                             sec_cols,
@@ -1313,14 +1379,13 @@ fn show_toml_section_card(
         }
 
         if is_open {
-            for (n_idx, nested) in nested_keys.iter().enumerate() {
-                if let Some(Value::Table(child)) = sub.get(nested) {
-                    let child_prefix = format!("{prefix}.{nested}");
+            for (n_idx, (nested_key, child_plan)) in nested_sections.iter().enumerate() {
+                if let Some(Value::Table(child)) = sub.get(nested_key) {
                     if !scalar_keys.is_empty() || n_idx > 0 {
                         ui.separator();
                     }
                     let child_out = show_toml_section_card(
-                        &child_prefix,
+                        child_plan,
                         child,
                         meta,
                         array_drafts,
@@ -1350,8 +1415,7 @@ fn show_toml_section_card(
 
 #[allow(clippy::too_many_arguments)]
 fn render_field_list_in_columns(
-    section_prefix: Option<&str>,
-    keys: &[String],
+    keys: &[CachedTomlKeyPlan],
     table: &toml::Table,
     meta: &TomlMeta,
     columns: u32,
@@ -1364,21 +1428,19 @@ fn render_field_list_in_columns(
 ) -> GroupRenderOut {
     let mut out = GroupRenderOut::default();
     if columns < 2 {
-        for (idx, key) in keys.iter().enumerate() {
+        for (idx, kp) in keys.iter().enumerate() {
             if idx > 0 && meta.present {
                 ui.separator();
             }
-            let full_id = match section_prefix {
-                Some(prefix) => format!("{prefix}.{key}"),
-                None => key.clone(),
-            };
-            if let Some(val) = table.get(key) {
+            let full_id = kp.full_id.as_str();
+            let leaf_key = kp.leaf_key.as_str();
+            if let Some(val) = table.get(leaf_key) {
                 let fo = show_generic_field(
-                    &full_id,
-                    key,
+                    full_id,
+                    leaf_key,
                     val,
                     meta,
-                    meta.field(&full_id),
+                    meta.field(full_id),
                     array_drafts,
                     host.as_ref(),
                     file_was_dirty,
@@ -1393,7 +1455,9 @@ fn render_field_list_in_columns(
                     out.refresh_ai_models = true;
                 }
                 if fo.delete && !force_readonly {
-                    mutations.push(TomlMutation::RemovePath { path: full_id });
+                    mutations.push(TomlMutation::RemovePath {
+                        path: full_id.to_owned(),
+                    });
                     out.immediate_commit = true;
                 }
             }
@@ -1401,57 +1465,99 @@ fn render_field_list_in_columns(
         return out;
     }
 
-    let mut rows: Vec<Vec<String>> = Vec::new();
-    let mut pending_pair: Vec<String> = Vec::with_capacity(2);
-    for key in keys {
-        let full_id = match section_prefix {
-            Some(prefix) => format!("{prefix}.{key}"),
-            None => key.clone(),
-        };
-        let fmeta = meta.field(&full_id);
-        let is_wide = fmeta
-            .is_some_and(|f| f.full_width || f.widget == Some(FieldWidget::Textarea))
-            || matches!(table.get(key), Some(Value::Array(_)));
-        if is_wide {
-            if !pending_pair.is_empty() {
-                rows.push(std::mem::take(&mut pending_pair));
-            }
-            rows.push(vec![key.clone()]);
-        } else {
-            pending_pair.push(key.clone());
-            if pending_pair.len() == 2 {
-                rows.push(std::mem::take(&mut pending_pair));
-            }
-        }
-    }
-    if !pending_pair.is_empty() {
-        rows.push(pending_pair);
-    }
+    let mut row_idx = 0usize;
+    let mut pending: Option<&CachedTomlKeyPlan> = None;
 
-    for (row_idx, row_keys) in rows.iter().enumerate() {
-        if row_idx > 0 && meta.present {
+    let flush_single = |kp: &CachedTomlKeyPlan,
+                            row_idx: &mut usize,
+                            out: &mut GroupRenderOut,
+                            array_drafts: &mut HashMap<String, String>,
+                            host: &mut Option<TomlHostBridge<'_>>,
+                            mutations: &mut Vec<TomlMutation>,
+                            ui: &mut Ui<'_>| {
+        if *row_idx > 0 && meta.present {
             ui.separator();
         }
-        if row_keys.len() == 2 {
+        *row_idx += 1;
+        let full_id = kp.full_id.as_str();
+        let leaf_key = kp.leaf_key.as_str();
+        if let Some(val) = table.get(leaf_key) {
+            let fo = show_generic_field(
+                full_id,
+                leaf_key,
+                val,
+                meta,
+                meta.field(full_id),
+                array_drafts,
+                host.as_ref(),
+                file_was_dirty,
+                force_readonly,
+                mutations,
+                ui,
+            );
+            if fo.immediate_commit {
+                out.immediate_commit = true;
+            }
+            if fo.refresh_ai_models {
+                out.refresh_ai_models = true;
+            }
+            if fo.delete && !force_readonly {
+                mutations.push(TomlMutation::RemovePath {
+                    path: full_id.to_owned(),
+                });
+                out.immediate_commit = true;
+            }
+        }
+    };
+
+    for kp in keys {
+        let fmeta = meta.field(&kp.full_id);
+        let is_wide = fmeta
+            .is_some_and(|f| f.full_width || f.widget == Some(FieldWidget::Textarea))
+            || matches!(table.get(&kp.leaf_key), Some(Value::Array(_)));
+        if is_wide {
+            if let Some(prev) = pending.take() {
+                flush_single(
+                    prev,
+                    &mut row_idx,
+                    &mut out,
+                    array_drafts,
+                    host,
+                    mutations,
+                    ui,
+                );
+            }
+            flush_single(
+                kp,
+                &mut row_idx,
+                &mut out,
+                array_drafts,
+                host,
+                mutations,
+                ui,
+            );
+        } else if let Some(prev) = pending.take() {
+            if row_idx > 0 && meta.present {
+                ui.separator();
+            }
+            row_idx += 1;
             ui.grid_cols(2)
                 .w_fill()
                 .min_w(0)
                 .gap(16)
                 .items_start()
                 .children(|ui| {
-                    for key in row_keys {
-                        let full_id = match section_prefix {
-                            Some(prefix) => format!("{prefix}.{key}"),
-                            None => key.clone(),
-                        };
+                    for pair_kp in [prev, kp] {
+                        let full_id = pair_kp.full_id.as_str();
+                        let leaf_key = pair_kp.leaf_key.as_str();
                         ui.column().w_fill().min_w(0).children(|ui| {
-                            if let Some(val) = table.get(key) {
+                            if let Some(val) = table.get(leaf_key) {
                                 let fo = show_generic_field(
-                                    &full_id,
-                                    key,
+                                    full_id,
+                                    leaf_key,
                                     val,
                                     meta,
-                                    meta.field(&full_id),
+                                    meta.field(full_id),
                                     array_drafts,
                                     host.as_ref(),
                                     file_was_dirty,
@@ -1466,44 +1572,29 @@ fn render_field_list_in_columns(
                                     out.refresh_ai_models = true;
                                 }
                                 if fo.delete && !force_readonly {
-                                    mutations.push(TomlMutation::RemovePath { path: full_id });
+                                    mutations.push(TomlMutation::RemovePath {
+                                        path: full_id.to_owned(),
+                                    });
                                     out.immediate_commit = true;
                                 }
                             }
                         });
                     }
                 });
-        } else if let Some(key) = row_keys.first() {
-            let full_id = match section_prefix {
-                Some(prefix) => format!("{prefix}.{key}"),
-                None => key.clone(),
-            };
-            if let Some(val) = table.get(key) {
-                let fo = show_generic_field(
-                    &full_id,
-                    key,
-                    val,
-                    meta,
-                    meta.field(&full_id),
-                    array_drafts,
-                    host.as_ref(),
-                    file_was_dirty,
-                    force_readonly,
-                    mutations,
-                    ui,
-                );
-                if fo.immediate_commit {
-                    out.immediate_commit = true;
-                }
-                if fo.refresh_ai_models {
-                    out.refresh_ai_models = true;
-                }
-                if fo.delete && !force_readonly {
-                    mutations.push(TomlMutation::RemovePath { path: full_id });
-                    out.immediate_commit = true;
-                }
-            }
+        } else {
+            pending = Some(kp);
         }
+    }
+    if let Some(prev) = pending.take() {
+        flush_single(
+            prev,
+            &mut row_idx,
+            &mut out,
+            array_drafts,
+            host,
+            mutations,
+            ui,
+        );
     }
     out
 }

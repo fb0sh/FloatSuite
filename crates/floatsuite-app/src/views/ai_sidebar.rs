@@ -4,7 +4,9 @@
 //! attachment.
 
 use std::f32::consts::{FRAC_PI_2, TAU};
+use std::hash::{Hash as _, Hasher as _};
 use std::path::{Path as FsPath, PathBuf};
+use std::sync::Arc;
 
 use cpui::{Align, Color, IconName, LineCap, Path, Side, StrokeStyle, Ui};
 use floatsuite_core::search::fuzzy_match_path;
@@ -122,6 +124,20 @@ fn compact_model_label(model: &str, max_chars: usize) -> String {
     }
 }
 
+/// Conservative horizontal text width estimate (px) used for responsive toolbar wrapping so right
+/// action buttons (Send/Stop) are never sliced at any panel width.
+fn estimate_label_px(s: &str, font_size: f32) -> f32 {
+    let mut w = 0.0_f32;
+    for ch in s.chars() {
+        if ch.is_ascii() {
+            w += font_size * 0.64;
+        } else {
+            w += font_size * 1.06;
+        }
+    }
+    w
+}
+
 fn format_compact_tokens(n: u64) -> String {
     if n >= 1_000_000 {
         format!("{:.1}M", n as f64 / 1_000_000.0)
@@ -210,9 +226,9 @@ fn show_ai_surface(
     } else {
         None
     };
-    let mention_candidates = match mention_active_info.as_ref() {
-        Some((_, q)) => collect_mention_candidates(app, q, 10),
-        None => Vec::new(),
+    let mention_candidates: Arc<Vec<MentionCandidate>> = match mention_active_info.as_ref() {
+        Some((_, q)) => get_or_collect_mention_candidates_cached(ui, is_main_tab, app, q, 10),
+        None => Arc::new(Vec::new()),
     };
     let ws_history_db = app.workspace.as_ref().map(|ws| ws.history_db_path());
     let active_tab_is_ai_chat = app
@@ -260,6 +276,7 @@ fn show_ai_surface(
     }
     let mut hist_popover_rendered = false;
     let mut model_popover_rendered = false;
+    let mut any_popover_open = false;
 
     let sending = ai.sending;
     let compacting = ai.compacting;
@@ -373,6 +390,7 @@ fn show_ai_surface(
                             }
                         });
                     with_chrome_icons(ui, |ui| {
+                        ui.row().gap(2).items_center().children(|ui| {
                         if has_workspace
                             && ui
                                 .button("新建会话")
@@ -410,6 +428,7 @@ fn show_ai_surface(
                                     .align(Align::End)
                                     .children(|ui| {
                                         hist_popover_rendered = true;
+                                        any_popover_open = true;
                                         ui.with_theme(t, |ui| {
                                             show_sessions_popover(
                                                 ui,
@@ -448,6 +467,7 @@ fn show_ai_surface(
                                     .side(Side::Bottom)
                                     .align(Align::End)
                                     .children(|ui| {
+                                        any_popover_open = true;
                                         ui.with_theme(t, |ui| {
                                             show_agent_resources_popover(
                                                 ui,
@@ -527,6 +547,7 @@ fn show_ai_surface(
                                 }
                             }
                         }
+                        });
                     });
                 });
             ui.separator();
@@ -610,7 +631,7 @@ fn show_ai_surface(
                 .w_fill()
                 .h_fill()
                 .pl(if is_main_tab { 24 } else { 12 })
-                .pr(if is_main_tab { 18 } else { 6 })
+                .pr(if is_main_tab { 18 } else { 10 })
                 .py(if is_main_tab { 20 } else { 12 })
                 .stick_to_end()
                 .scrollbar_gutter()
@@ -745,11 +766,19 @@ fn show_ai_surface(
                         });
                 } else {
                     let msg_count = messages.len();
+                    let bubble_pad_x = if is_main_tab { 14.0 } else { 11.0 };
                     let bubble_max_w = if is_main_tab {
-                        (col_w * 0.76).clamp(220.0, 600.0)
+                        (col_w * 0.76)
+                            .min(600.0)
+                            .min((col_w - 8.0).max(120.0))
+                            .max(120.0)
                     } else {
-                        (col_w * 0.85).clamp(180.0, 480.0)
+                        (col_w * 0.85)
+                            .min(480.0)
+                            .min((col_w - 8.0).max(120.0))
+                            .max(120.0)
                     };
+                    let bubble_inner_max_w = (bubble_max_w - bubble_pad_x * 2.0).max(72.0);
                     let user_text_size = if is_main_tab { 13.5 } else { 12.5 };
                     let user_line_h = if is_main_tab { 21.0 } else { 19.0 };
                     ui.column()
@@ -880,7 +909,7 @@ fn show_ai_surface(
                                             ui.column()
                                                 .max_w(bubble_max_w)
                                                 .min_w(0)
-                                                .px(if is_main_tab { 14 } else { 11 })
+                                                .px(bubble_pad_x)
                                                 .py(if is_main_tab { 9 } else { 8 })
                                                 .gap(5)
                                                 .rounded(if is_main_tab { 13 } else { 10 })
@@ -890,6 +919,9 @@ fn show_ai_surface(
                                                         msg.context_label.as_deref()
                                                     {
                                                         ui.row()
+                                                            .max_w(bubble_inner_max_w)
+                                                            .min_w(0)
+                                                            .overflow_hidden()
                                                             .gap(4)
                                                             .px(6)
                                                             .py(2)
@@ -939,6 +971,7 @@ fn show_ai_surface(
                                                         ui.rich_text::<()>(|rt| {
                                                             rt.text(&msg.content);
                                                         })
+                                                        .w_fill()
                                                         .text_size(user_text_size)
                                                         .line_height(user_line_h)
                                                         .selectable();
@@ -1193,21 +1226,21 @@ fn show_ai_surface(
                     .pb(4)
                     .when(is_main_tab, |c| c.items_center())
                     .children(|ui| {
-                        ui.row()
+                        ui.flow()
                             .w_fill()
                             .min_w(0)
                             .when(is_main_tab, |r| r.max_w(main_col_max_w))
                             .px(9)
                             .py(6)
-                            .gap(6)
+                            .gap_x(6)
+                            .gap_y(4)
                             .rounded(8)
                             .bg(t.warning.alpha(if is_dark { 0.16 } else { 0.09 }))
                             .border(1, t.warning.alpha(if is_dark { 0.30 } else { 0.24 }))
                             .items_center()
                             .children(|ui| {
                                 ui.text(format_args!("{notice_text}"))
-                                    .text_size(11.5)
-                                    .w_fill();
+                                    .text_size(11.5);
                                 if ui
                                     .button("AI 设置")
                                     .small()
@@ -1390,11 +1423,18 @@ fn show_ai_surface(
                 .as_ref()
                 .map(|(_, q)| q.as_str())
                 .unwrap_or("");
-            let slash_candidates = if slash_active_info.is_some() || slash_force_open {
-                collect_slash_candidates(loaded_skills, slash_query_str, 10)
-            } else {
-                Vec::new()
-            };
+            let slash_candidates: Arc<Vec<SlashCandidate>> =
+                if slash_active_info.is_some() || slash_force_open {
+                    get_or_collect_slash_candidates_cached(
+                        ui,
+                        is_main_tab,
+                        loaded_skills,
+                        slash_query_str,
+                        10,
+                    )
+                } else {
+                    Arc::new(Vec::new())
+                };
             let mut slash_selected: usize = 0;
             let mut slash_dismissed = false;
             ui.local_mut(slash_state_key, SlashPopupState::default, |st| {
@@ -1536,24 +1576,40 @@ fn show_ai_surface(
                         .border(1, border)
                         .shadow(4.0, 1.5, shadow)
                         .children(|ui| {
+                            let popup_avail_w = ui.available_width();
                             ui.row()
                                 .w_fill()
+                                .min_w(0)
+                                .overflow_hidden()
                                 .px(6)
                                 .py(3)
                                 .gap(6)
                                 .items_center()
                                 .children(|ui| {
-                                    ui.text("引用文件或目录").text_size(10.5).muted();
-                                    if !query_str.is_empty() {
-                                        ui.text(format_args!("@{query_str}"))
-                                            .text_size(10.5)
-                                            .mono()
-                                            .text_color(t.accent);
+                                    ui.row()
+                                        .w_fill()
+                                        .min_w(0)
+                                        .overflow_hidden()
+                                        .gap(6)
+                                        .items_center()
+                                        .children(|ui| {
+                                            ui.text("引用文件或目录")
+                                                .text_size(10.5)
+                                                .muted()
+                                                .truncate();
+                                            if !query_str.is_empty() {
+                                                ui.text(format_args!("@{query_str}"))
+                                                    .text_size(10.5)
+                                                    .mono()
+                                                    .text_color(t.accent)
+                                                    .truncate();
+                                            }
+                                        });
+                                    if popup_avail_w >= 340.0 {
+                                        ui.text("↑↓ · Tab/Enter · Esc")
+                                            .text_size(10.0)
+                                            .muted();
                                     }
-                                    ui.spacer();
-                                    ui.text("↑↓ · Tab/Enter · Esc")
-                                        .text_size(10.0)
-                                        .muted();
                                 });
                             if mention_candidates.is_empty() {
                                 ui.row().w_fill().px(8).py(6).children(|ui| {
@@ -1578,6 +1634,7 @@ fn show_ai_surface(
                                         ui.stack()
                                             .w_fill()
                                             .min_w(0)
+                                            .overflow_hidden()
                                             .h(26)
                                             .rounded(6)
                                             .when(is_sel, |r| r.bg(sel_bg))
@@ -1587,6 +1644,7 @@ fn show_ai_surface(
                                                     .w_fill()
                                                     .h_fill()
                                                     .min_w(0)
+                                                    .overflow_hidden()
                                                     .px(7)
                                                     .gap(6)
                                                     .items_center()
@@ -1598,10 +1656,17 @@ fn show_ai_surface(
                                                             } else {
                                                                 t.muted_foreground
                                                             });
-                                                        ui.text(cand.file_name.as_str())
-                                                            .text_size(12.0)
-                                                            .when(is_sel, |txt| {
-                                                                txt.text_color(t.accent)
+                                                        ui.row()
+                                                            .max_w(160)
+                                                            .min_w(0)
+                                                            .overflow_hidden()
+                                                            .children(|ui| {
+                                                                ui.text(cand.file_name.as_str())
+                                                                    .text_size(12.0)
+                                                                    .when(is_sel, |txt| {
+                                                                        txt.text_color(t.accent)
+                                                                    })
+                                                                    .truncate();
                                                             });
                                                         if !cand.dir_label.is_empty() {
                                                             ui.text(cand.dir_label.as_str())
@@ -1675,24 +1740,40 @@ fn show_ai_surface(
                             .border(1, border)
                             .shadow(4.0, 1.5, shadow)
                             .children(|ui| {
+                                let slash_popup_avail_w = ui.available_width();
                                 ui.row()
                                     .w_fill()
+                                    .min_w(0)
+                                    .overflow_hidden()
                                     .px(6)
                                     .py(3)
                                     .gap(6)
                                     .items_center()
                                     .children(|ui| {
-                                        ui.text("调用技能与斜杠命令").text_size(10.5).muted();
-                                        if !slash_query_str.is_empty() {
-                                            ui.text(format_args!("/{slash_query_str}"))
-                                                .text_size(10.5)
-                                                .mono()
-                                                .text_color(t.accent);
+                                        ui.row()
+                                            .w_fill()
+                                            .min_w(0)
+                                            .overflow_hidden()
+                                            .gap(6)
+                                            .items_center()
+                                            .children(|ui| {
+                                                ui.text("调用技能与斜杠命令")
+                                                    .text_size(10.5)
+                                                    .muted()
+                                                    .truncate();
+                                                if !slash_query_str.is_empty() {
+                                                    ui.text(format_args!("/{slash_query_str}"))
+                                                        .text_size(10.5)
+                                                        .mono()
+                                                        .text_color(t.accent)
+                                                        .truncate();
+                                                }
+                                            });
+                                        if slash_popup_avail_w >= 340.0 {
+                                            ui.text("↑↓ · Tab/Enter · Esc")
+                                                .text_size(10.0)
+                                                .muted();
                                         }
-                                        ui.spacer();
-                                        ui.text("↑↓ · Tab/Enter · Esc")
-                                            .text_size(10.0)
-                                            .muted();
                                     });
                                 if slash_candidates.is_empty() {
                                     ui.row().w_fill().px(8).py(6).children(|ui| {
@@ -1714,6 +1795,7 @@ fn show_ai_surface(
                                             ui.stack()
                                                 .w_fill()
                                                 .min_w(0)
+                                                .overflow_hidden()
                                                 .h(28)
                                                 .rounded(6)
                                                 .when(is_sel, |r| r.bg(sel_bg))
@@ -1723,6 +1805,7 @@ fn show_ai_surface(
                                                         .w_fill()
                                                         .h_fill()
                                                         .min_w(0)
+                                                        .overflow_hidden()
                                                         .px(7)
                                                         .gap(6)
                                                         .items_center()
@@ -1734,11 +1817,20 @@ fn show_ai_surface(
                                                                 } else {
                                                                     t.muted_foreground
                                                                 });
-                                                            ui.text(cand.display_cmd.as_str())
-                                                                .text_size(12.0)
-                                                                .mono()
-                                                                .when(is_sel, |txt| {
-                                                                    txt.text_color(t.accent)
+                                                            ui.row()
+                                                                .max_w(160)
+                                                                .min_w(0)
+                                                                .overflow_hidden()
+                                                                .children(|ui| {
+                                                                    ui.text(
+                                                                        cand.display_cmd.as_str(),
+                                                                    )
+                                                                    .text_size(12.0)
+                                                                    .mono()
+                                                                    .when(is_sel, |txt| {
+                                                                        txt.text_color(t.accent)
+                                                                    })
+                                                                    .truncate();
                                                                 });
                                                             if !cand.description.is_empty() {
                                                                 ui.text(cand.description.as_str())
@@ -2278,33 +2370,78 @@ fn show_ai_surface(
                             *ai_input_focused |= this_focused;
                         }
 
-                        // Sleek composer bottom bar: adapts cleanly down to 280pt min sidebar width.
+                        // Sleek composer bottom bar: dynamically measures real pill/icon widths so
+                        // Send/Stop buttons are never clipped at any panel width (280px..1200px).
                         let bar_avail_w = ui.available_width();
-                        let show_token_text = is_main_tab || bar_avail_w >= 340.0;
-                        let split_toolbar_rows = !is_main_tab && bar_avail_w < 460.0;
-                        let model_max_chars = if is_main_tab || bar_avail_w >= 540.0 {
-                            42
-                        } else if bar_avail_w >= 400.0 {
-                            20
-                        } else if bar_avail_w >= 320.0 {
-                            12
+                        let active_profile_display = custom_model_profiles
+                            .iter()
+                            .find(|p| p.id.trim().eq_ignore_ascii_case(model.trim()))
+                            .map(|p| p.display_name())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(model);
+                        let tier_text = reasoning_label(reasoning_effort);
+                        let perm_label = permission_mode.label();
+                        let stat_text = if let Some(limit) = ctx_usage.limit_tokens {
+                            format!(
+                                "{}/{}",
+                                format_compact_tokens(ctx_usage.total_tokens),
+                                format_token_count(limit)
+                            )
                         } else {
-                            9
+                            format_compact_tokens(ctx_usage.total_tokens)
+                        };
+                        let multi_send_btns = sending && input_ready && has_workspace;
+                        let action_btns_w = if multi_send_btns { 96.0 } else { 32.0 };
+                        let stat_text_w = estimate_label_px(&stat_text, 11.5);
+                        let token_text_min_row_w = if has_workspace {
+                            154.0 + stat_text_w + action_btns_w
+                        } else {
+                            action_btns_w
+                        };
+                        let show_token_text = bar_avail_w >= token_text_min_row_w;
+                        let right_controls_w = if has_workspace {
+                            let ctx_w = if show_token_text {
+                                28.0 + stat_text_w
+                            } else {
+                                26.0
+                            };
+                            ctx_w + 4.0 * 30.0 + action_btns_w + 28.0
+                        } else {
+                            action_btns_w + 8.0
+                        };
+                        let eff_btn_w = 34.0 + estimate_label_px(tier_text, 12.0);
+                        let perm_btn_w = 46.0 + estimate_label_px(perm_label, 12.0);
+                        let min_model_btn_w = 34.0 + 12.0 * 7.8;
+                        let single_row_min_w = if has_workspace {
+                            min_model_btn_w + eff_btn_w + perm_btn_w + right_controls_w + 16.0
+                        } else {
+                            right_controls_w
+                        };
+                        let split_toolbar_rows = has_workspace && bar_avail_w < single_row_min_w;
+                        let model_max_chars = if !split_toolbar_rows {
+                            let model_budget = (bar_avail_w
+                                - eff_btn_w
+                                - perm_btn_w
+                                - right_controls_w
+                                - 20.0)
+                                .max(88.0);
+                            ((model_budget - 34.0) / 7.8).floor().clamp(8.0, 42.0) as usize
+                        } else if bar_avail_w >= 420.0 {
+                            28
+                        } else if bar_avail_w >= 320.0 {
+                            16
+                        } else {
+                            10
                         };
 
                         let render_left_pickers = |ui: &mut Ui<'_>,
                                                        ai_model_filter: &mut String,
                                                        action: &mut Option<AiSidebarAction>,
-                                                       model_popover_rendered: &mut bool| {
+                                                       model_popover_rendered: &mut bool,
+                                                       any_popover_open: &mut bool| {
                             if !has_workspace {
                                 return;
                             }
-                            let active_profile_display = custom_model_profiles
-                                .iter()
-                                .find(|p| p.id.trim().eq_ignore_ascii_case(model.trim()))
-                                .map(|p| p.display_name())
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or(model);
                             let display_name =
                                 compact_model_label(active_profile_display, model_max_chars);
                             let model_trig = ui
@@ -2323,6 +2460,7 @@ fn show_ai_surface(
                                     .align(Align::Start)
                                     .children(|ui| {
                                         *model_popover_rendered = true;
+                                        *any_popover_open = true;
                                         ui.with_theme(t, |ui| {
                                             show_model_picker_popover(
                                                 ui,
@@ -2342,7 +2480,6 @@ fn show_ai_surface(
                                     });
                             });
 
-                            let tier_text = reasoning_label(reasoning_effort);
                             let eff_active =
                                 !reasoning_effort.is_empty() && reasoning_effort != "none";
                             let eff_trig = ui
@@ -2381,6 +2518,7 @@ fn show_ai_surface(
                                     .side(Side::Top)
                                     .align(Align::Start)
                                     .children(|ui| {
+                                        *any_popover_open = true;
                                         let levels: Vec<(String, String)> = model_info
                                             .filter(|i| !i.reasoning_options.is_empty())
                                             .map(|i| {
@@ -2470,7 +2608,6 @@ fn show_ai_surface(
                                 permission_mode == crate::ai_tools::AiPermissionMode::FullAccess;
                             let perm_is_ro =
                                 permission_mode == crate::ai_tools::AiPermissionMode::ReadOnly;
-                            let perm_label = permission_mode.label();
                             let perm_trig = ui
                                 .row()
                                 .rounded(6)
@@ -2511,6 +2648,7 @@ fn show_ai_surface(
                                     .side(Side::Top)
                                     .align(Align::Start)
                                     .children(|ui| {
+                                        *any_popover_open = true;
                                         ui.with_theme(t, |ui| {
                                             ui.column().w(166).gap(1).children(|ui| {
                                                 for mode in crate::ai_tools::AiPermissionMode::ALL {
@@ -2584,7 +2722,8 @@ fn show_ai_surface(
                              action: &mut Option<AiSidebarAction>,
                              confirm_clear: &mut bool,
                              trigger_at_mention: &mut bool,
-                             trigger_slash_picker: &mut bool| {
+                             trigger_slash_picker: &mut bool,
+                             any_popover_open: &mut bool| {
                                 if has_workspace {
                                     // Modern circular context usage ring + optional compact token badge
                                     let denom = ctx_usage.limit_tokens.unwrap_or(128_000).max(1);
@@ -2600,15 +2739,6 @@ fn show_ai_surface(
                                             t.accent
                                         };
                                     let track_color = t.border_strong;
-                                    let stat_text = if let Some(limit) = ctx_usage.limit_tokens {
-                                        format!(
-                                            "{}/{}",
-                                            format_compact_tokens(ctx_usage.total_tokens),
-                                            format_token_count(limit)
-                                        )
-                                    } else {
-                                        format_compact_tokens(ctx_usage.total_tokens)
-                                    };
                                     let ctx_tip = if let Some(limit) = ctx_usage.limit_tokens {
                                         let pct = (ctx_usage.total_tokens as f64
                                             / limit.max(1) as f64)
@@ -2669,6 +2799,7 @@ fn show_ai_surface(
                                             .side(Side::Top)
                                             .align(Align::End)
                                             .children(|ui| {
+                                                *any_popover_open = true;
                                                 ui.with_theme(t, |ui| {
                                                     show_context_usage_popover(
                                                         ui,
@@ -2848,11 +2979,11 @@ fn show_ai_surface(
                         if split_toolbar_rows {
                             ui.column().w_fill().min_w(0).gap(4).children(|ui| {
                                 if has_workspace {
-                                    ui.row()
+                                    ui.flow()
                                         .w_fill()
                                         .min_w(0)
-                                        .overflow_hidden()
-                                        .gap(4)
+                                        .gap_x(4)
+                                        .gap_y(4)
                                         .items_center()
                                         .children(|ui| {
                                             render_left_pickers(
@@ -2860,13 +2991,14 @@ fn show_ai_surface(
                                                 ai_model_filter,
                                                 &mut action,
                                                 &mut model_popover_rendered,
+                                                &mut any_popover_open,
                                             );
                                         });
                                 }
                                 ui.row()
                                     .w_fill()
                                     .min_w(0)
-                                    .gap(4)
+                                    .gap(2)
                                     .items_center()
                                     .children(|ui| {
                                         render_right_controls(
@@ -2875,6 +3007,7 @@ fn show_ai_surface(
                                             &mut confirm_clear,
                                             &mut trigger_at_mention,
                                             &mut trigger_slash_picker,
+                                            &mut any_popover_open,
                                         );
                                     });
                             });
@@ -2892,6 +3025,7 @@ fn show_ai_surface(
                                             ai_model_filter,
                                             &mut action,
                                             &mut model_popover_rendered,
+                                            &mut any_popover_open,
                                         );
                                     });
                                 render_right_controls(
@@ -2900,6 +3034,7 @@ fn show_ai_surface(
                                     &mut confirm_clear,
                                     &mut trigger_at_mention,
                                     &mut trigger_slash_picker,
+                                    &mut any_popover_open,
                                 );
                             });
                         }
@@ -2952,6 +3087,10 @@ fn show_ai_surface(
                 });
             });
         });
+
+    if any_popover_open {
+        app.preview_webview_obscured = true;
+    }
 
     // Clear stale `model_filter` when model picker popover closes, and reset session delete confirm
     // when history popover closes.
@@ -3353,9 +3492,11 @@ fn show_queued_prompts_strip(
     } else {
         Color::hex(0xf4f6fb)
     };
-    ui.column().w_fill().px(10).pb(4).children(|ui| {
+    ui.column().w_fill().min_w(0).px(10).pb(4).children(|ui| {
+        let strip_avail_w = ui.available_width();
         ui.column()
             .w_fill()
+            .min_w(0)
             .px(9)
             .py(6)
             .gap(4)
@@ -3363,21 +3504,30 @@ fn show_queued_prompts_strip(
             .bg(strip_bg)
             .border(1, t.border)
             .children(|ui| {
-                ui.row().w_fill().gap(6).items_center().children(|ui| {
-                    ui.icon(IconName::History)
-                        .size(11)
-                        .text_color(t.accent);
-                    ui.text(format_args!("待发送队列 ({})", queued.len()))
-                        .text_size(11.0)
-                        .text_color(t.accent);
-                    ui.spacer();
-                    let hint = if sending {
-                        "本轮结束后自动发送"
-                    } else {
-                        "点击闪电立即发送"
-                    };
-                    ui.text(hint).text_size(10.5).muted();
-                });
+                ui.row()
+                    .w_fill()
+                    .min_w(0)
+                    .overflow_hidden()
+                    .gap(6)
+                    .items_center()
+                    .children(|ui| {
+                        ui.icon(IconName::History)
+                            .size(11)
+                            .text_color(t.accent);
+                        ui.text(format_args!("待发送队列 ({})", queued.len()))
+                            .text_size(11.0)
+                            .text_color(t.accent)
+                            .truncate();
+                        ui.spacer();
+                        if strip_avail_w >= 310.0 {
+                            let hint = if sending {
+                                "本轮结束后自动发送"
+                            } else {
+                                "点击闪电立即发送"
+                            };
+                            ui.text(hint).text_size(10.5).muted().truncate();
+                        }
+                    });
 
                 for q in queued {
                     let preview = queued_prompt_preview(q);
@@ -3385,6 +3535,8 @@ fn show_queued_prompts_strip(
                     ui.key(("ai-queued", qid), |ui| {
                         ui.row()
                             .w_fill()
+                            .min_w(0)
+                            .overflow_hidden()
                             .px(6)
                             .py(3)
                             .gap(6)
@@ -4027,178 +4179,214 @@ fn show_agent_resources_popover(
                 .mono();
         });
 
-        // 1) AGENTS.md
-        ui.row()
+        ui.scroll()
             .w_fill()
-            .px(6)
-            .py(5)
-            .gap(8)
-            .rounded(6)
-            .items_center()
-            .hover(|s| s.bg(t.muted))
+            .max_h(360)
+            .scrollbar_gutter()
             .children(|ui| {
-                ui.icon(IconName::FileText).size(14).text_color(t.accent);
-                ui.column().w_fill().min_w(0).gap(1).children(|ui| {
-                    ui.text("AGENTS.md").text_size(12.0);
-                    ui.text("全局规则（自动叠加当前项目的 AGENTS.md）")
-                        .text_size(10.5)
-                        .muted()
-                        .truncate();
-                });
-                if ui
-                    .button("编辑")
-                    .small()
-                    .ghost()
-                    .aria_label("编辑全局 AGENTS.md")
-                    .clicked()
-                {
-                    *action = Some(AiSidebarAction::OpenAgentsMd);
-                    ui.close_popover();
-                }
-            });
-
-        ui.row().w_fill().h(1).bg(sep_color);
-
-        // 2) Skills
-        ui.column().w_fill().gap(4).children(|ui| {
-            ui.row().w_fill().gap(6).items_center().children(|ui| {
-                ui.text(format_args!("Skills ({})", loaded_skills.len()))
-                    .text_size(11.5);
-                ui.spacer();
-                if ui
-                    .button("打开目录")
-                    .icon(IconName::FolderOpen)
-                    .small()
-                    .ghost()
-                    .aria_label("打开全局 Skills 目录")
-                    .clicked()
-                {
-                    *action = Some(AiSidebarAction::OpenSkillsDir);
-                    ui.close_popover();
-                }
-            });
-            if loaded_skills.is_empty() {
-                ui.text("将技能放到 ~/.floatsuite/agents/skills/<name>/SKILL.md，对话可用 /skill:<name> 调用")
-                    .text_size(10.5)
-                    .muted();
-            } else {
-                ui.column().w_fill().gap(2).children(|ui| {
-                    for skill in loaded_skills.iter().take(6) {
-                        ui.row()
-                            .w_fill()
-                            .px(6)
-                            .py(3)
-                            .gap(6)
-                            .rounded(5)
-                            .items_center()
-                            .children(|ui| {
-                                ui.text(format_args!("/skill:{}", skill.name))
-                                    .text_size(11.0)
-                                    .mono()
-                                    .text_color(t.accent);
-                                ui.row().w_fill().min_w(0).overflow_hidden().children(|ui| {
-                                    ui.text(&skill.description)
-                                        .text_size(10.5)
-                                        .muted()
-                                        .truncate();
-                                });
+                ui.column().w_fill().min_w(0).gap(7).children(|ui| {
+                    // 1) AGENTS.md
+                    ui.row()
+                        .w_fill()
+                        .min_w(0)
+                        .px(6)
+                        .py(5)
+                        .gap(8)
+                        .rounded(6)
+                        .items_center()
+                        .hover(|s| s.bg(t.muted))
+                        .children(|ui| {
+                            ui.icon(IconName::FileText).size(14).text_color(t.accent);
+                            ui.column().w_fill().min_w(0).gap(1).children(|ui| {
+                                ui.text("AGENTS.md").text_size(12.0);
+                                ui.text("全局规则（自动叠加当前项目的 AGENTS.md）")
+                                    .text_size(10.5)
+                                    .muted()
+                                    .truncate();
                             });
-                    }
-                    if loaded_skills.len() > 6 {
-                        ui.text(format_args!("… 及其他 {} 个技能", loaded_skills.len() - 6))
-                            .text_size(10.5)
-                            .muted()
-                            .mx(6);
-                    }
-                });
-            }
-        });
+                            if ui
+                                .button("编辑")
+                                .small()
+                                .ghost()
+                                .aria_label("编辑全局 AGENTS.md")
+                                .clicked()
+                            {
+                                *action = Some(AiSidebarAction::OpenAgentsMd);
+                                ui.close_popover();
+                            }
+                        });
 
-        ui.row().w_fill().h(1).bg(sep_color);
+                    ui.row().w_fill().h(1).bg(sep_color);
 
-        // 3) MCP Servers
-        ui.column().w_fill().gap(4).children(|ui| {
-            ui.row().w_fill().gap(4).items_center().children(|ui| {
-                let connected_cnt = mcp_servers
-                    .iter()
-                    .filter(|s| s.enabled && s.connected)
-                    .count();
-                ui.text(format_args!("MCP ({connected_cnt}/{})", mcp_servers.len()))
-                    .text_size(11.5);
-                ui.spacer();
-                if ui
-                    .button("刷新 MCP")
-                    .icon(IconName::Refresh)
-                    .icon_only()
-                    .small()
-                    .ghost()
-                    .aria_label("重新连接所有 MCP 服务")
-                    .tooltip("重新加载 mcp.json 并刷新 MCP 工具列表")
-                    .clicked()
-                {
-                    *action = Some(AiSidebarAction::RefreshMcp);
-                }
-                if ui
-                    .button("mcp.json")
-                    .icon(IconName::Settings)
-                    .small()
-                    .ghost()
-                    .aria_label("编辑全局 mcp.json")
-                    .clicked()
-                {
-                    *action = Some(AiSidebarAction::OpenMcpJson);
-                    ui.close_popover();
-                }
-            });
-            if mcp_servers.is_empty() {
-                ui.text("在 ~/.floatsuite/agents/mcp.json 配置 stdio 或 HTTP MCP 服务")
-                    .text_size(10.5)
-                    .muted();
-            } else {
-                ui.column().w_fill().gap(3).children(|ui| {
-                    for srv in mcp_servers.iter().take(8) {
-                        let dot = if !srv.enabled {
-                            muted_dot
-                        } else if srv.connected {
-                            ok_dot
+                    // 2) Skills
+                    ui.column().w_fill().min_w(0).gap(4).children(|ui| {
+                        ui.row().w_fill().gap(6).items_center().children(|ui| {
+                            ui.text(format_args!("Skills ({})", loaded_skills.len()))
+                                .text_size(11.5);
+                            ui.spacer();
+                            if ui
+                                .button("打开目录")
+                                .icon(IconName::FolderOpen)
+                                .small()
+                                .ghost()
+                                .aria_label("打开全局 Skills 目录")
+                                .clicked()
+                            {
+                                *action = Some(AiSidebarAction::OpenSkillsDir);
+                                ui.close_popover();
+                            }
+                        });
+                        if loaded_skills.is_empty() {
+                            ui.text("将技能放到 ~/.floatsuite/agents/skills/<name>/SKILL.md，对话可用 /skill:<name> 调用")
+                                .text_size(10.5)
+                                .muted();
                         } else {
-                            err_dot
-                        };
-                        let status_text = if !srv.enabled {
-                            "已禁用".to_owned()
-                        } else if srv.connected {
-                            format!("{} 工具", srv.tool_count)
-                        } else {
-                            srv.error
-                                .as_deref()
-                                .unwrap_or("未连接")
-                                .to_owned()
-                        };
-                        ui.row()
-                            .w_fill()
-                            .px(6)
-                            .py(3)
-                            .gap(6)
-                            .rounded(5)
-                            .items_center()
-                            .children(|ui| {
-                                ui.row().w(7).h(7).rounded(99).bg(dot);
-                                ui.text(&srv.name).text_size(11.0).mono();
-                                ui.spacer();
-                                ui.row()
-                                    .max_w(165)
-                                    .overflow_hidden()
-                                    .children(|ui| {
-                                        ui.text(&status_text)
-                                            .text_size(10.5)
-                                            .muted()
-                                            .truncate();
-                                    });
+                            ui.column().w_fill().min_w(0).gap(2).children(|ui| {
+                                for skill in loaded_skills.iter().take(6) {
+                                    ui.row()
+                                        .w_fill()
+                                        .min_w(0)
+                                        .overflow_hidden()
+                                        .px(6)
+                                        .py(3)
+                                        .gap(6)
+                                        .rounded(5)
+                                        .items_center()
+                                        .children(|ui| {
+                                            ui.row()
+                                                .max_w(136)
+                                                .min_w(0)
+                                                .overflow_hidden()
+                                                .children(|ui| {
+                                                    ui.text(format_args!("/skill:{}", skill.name))
+                                                        .text_size(11.0)
+                                                        .mono()
+                                                        .text_color(t.accent)
+                                                        .truncate();
+                                                });
+                                            ui.row()
+                                                .w_fill()
+                                                .min_w(0)
+                                                .overflow_hidden()
+                                                .children(|ui| {
+                                                    ui.text(&skill.description)
+                                                        .text_size(10.5)
+                                                        .muted()
+                                                        .truncate();
+                                                });
+                                        });
+                                }
+                                if loaded_skills.len() > 6 {
+                                    ui.text(format_args!(
+                                        "… 及其他 {} 个技能",
+                                        loaded_skills.len() - 6
+                                    ))
+                                    .text_size(10.5)
+                                    .muted()
+                                    .mx(6);
+                                }
                             });
-                    }
+                        }
+                    });
+
+                    ui.row().w_fill().h(1).bg(sep_color);
+
+                    // 3) MCP Servers
+                    ui.column().w_fill().min_w(0).gap(4).children(|ui| {
+                        ui.row().w_fill().gap(4).items_center().children(|ui| {
+                            let connected_cnt = mcp_servers
+                                .iter()
+                                .filter(|s| s.enabled && s.connected)
+                                .count();
+                            ui.text(format_args!("MCP ({connected_cnt}/{})", mcp_servers.len()))
+                                .text_size(11.5);
+                            ui.spacer();
+                            if ui
+                                .button("刷新 MCP")
+                                .icon(IconName::Refresh)
+                                .icon_only()
+                                .small()
+                                .ghost()
+                                .aria_label("重新连接所有 MCP 服务")
+                                .tooltip("重新加载 mcp.json 并刷新 MCP 工具列表")
+                                .clicked()
+                            {
+                                *action = Some(AiSidebarAction::RefreshMcp);
+                            }
+                            if ui
+                                .button("mcp.json")
+                                .icon(IconName::Settings)
+                                .small()
+                                .ghost()
+                                .aria_label("编辑全局 mcp.json")
+                                .clicked()
+                            {
+                                *action = Some(AiSidebarAction::OpenMcpJson);
+                                ui.close_popover();
+                            }
+                        });
+                        if mcp_servers.is_empty() {
+                            ui.text("在 ~/.floatsuite/agents/mcp.json 配置 stdio 或 HTTP MCP 服务")
+                                .text_size(10.5)
+                                .muted();
+                        } else {
+                            ui.column().w_fill().min_w(0).gap(3).children(|ui| {
+                                for srv in mcp_servers.iter().take(8) {
+                                    let dot = if !srv.enabled {
+                                        muted_dot
+                                    } else if srv.connected {
+                                        ok_dot
+                                    } else {
+                                        err_dot
+                                    };
+                                    let status_text = if !srv.enabled {
+                                        "已禁用".to_owned()
+                                    } else if srv.connected {
+                                        format!("{} 工具", srv.tool_count)
+                                    } else {
+                                        srv.error
+                                            .as_deref()
+                                            .unwrap_or("未连接")
+                                            .to_owned()
+                                    };
+                                    ui.row()
+                                        .w_fill()
+                                        .min_w(0)
+                                        .overflow_hidden()
+                                        .px(6)
+                                        .py(3)
+                                        .gap(6)
+                                        .rounded(5)
+                                        .items_center()
+                                        .children(|ui| {
+                                            ui.row().w(7).h(7).rounded(99).bg(dot);
+                                            ui.row()
+                                                .w_fill()
+                                                .min_w(0)
+                                                .overflow_hidden()
+                                                .children(|ui| {
+                                                    ui.text(&srv.name)
+                                                        .text_size(11.0)
+                                                        .mono()
+                                                        .truncate();
+                                                });
+                                            ui.row()
+                                                .max_w(136)
+                                                .min_w(0)
+                                                .overflow_hidden()
+                                                .children(|ui| {
+                                                    ui.text(&status_text)
+                                                        .text_size(10.5)
+                                                        .muted()
+                                                        .truncate();
+                                                });
+                                        });
+                                }
+                            });
+                        }
+                    });
                 });
-            }
-        });
+            });
     });
 }
 
@@ -4697,15 +4885,181 @@ fn is_binary_mention_path(path: &FsPath) -> bool {
         })
 }
 
-/// Collects and fuzzy-ranks workspace files & folders (`.floatsuite/` + project tree) and allowed
-/// global files & folders (`~/.floatsuite/plugins/*`, `~/.floatsuite/docs/*`,
-/// `~/.floatsuite/agents/AGENTS.md`, `~/.floatsuite/agents/skills/*`) from in-memory cached trees
-/// with zero disk IO.
-fn collect_mention_candidates(
-    app: &FloatSuiteApp,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct SkillsFingerprint {
+    ptr: usize,
+    len: usize,
+    first_hash: u64,
+    last_hash: u64,
+}
+
+fn compute_skills_fingerprint(
+    skills: &[floatsuite_core::agent_resources::AgentSkill],
+) -> SkillsFingerprint {
+    let hash_skill = |s: &floatsuite_core::agent_resources::AgentSkill| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        s.name.hash(&mut h);
+        s.description.hash(&mut h);
+        (matches!(
+            s.source,
+            floatsuite_core::agent_resources::SkillSource::Project
+        ))
+        .hash(&mut h);
+        h.finish()
+    };
+    SkillsFingerprint {
+        ptr: skills.as_ptr() as usize,
+        len: skills.len(),
+        first_hash: skills.first().map(hash_skill).unwrap_or(0),
+        last_hash: skills.last().map(hash_skill).unwrap_or(0),
+    }
+}
+
+#[derive(Default)]
+struct SlashCandidatesCache {
+    valid: bool,
+    skills_fp: SkillsFingerprint,
+    query: String,
+    max_items: usize,
+    results: Arc<Vec<SlashCandidate>>,
+}
+
+fn get_or_collect_slash_candidates_cached(
+    ui: &mut Ui<'_>,
+    is_main_tab: bool,
+    skills: &[floatsuite_core::agent_resources::AgentSkill],
     query: &str,
     max_items: usize,
-) -> Vec<MentionCandidate> {
+) -> Arc<Vec<SlashCandidate>> {
+    let fp = compute_skills_fingerprint(skills);
+    ui.local_mut(
+        ("ai_slash_candidates_cache", is_main_tab),
+        SlashCandidatesCache::default,
+        |cache| {
+            if !cache.valid
+                || cache.skills_fp != fp
+                || cache.max_items != max_items
+                || cache.query != query
+            {
+                cache.skills_fp = fp;
+                cache.query.clear();
+                cache.query.push_str(query);
+                cache.max_items = max_items;
+                cache.results = Arc::new(collect_slash_candidates(skills, query, max_items));
+                cache.valid = true;
+            }
+            Arc::clone(&cache.results)
+        },
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct TreeSliceFingerprint {
+    ptr: usize,
+    len: usize,
+    first_hash: u64,
+    last_hash: u64,
+}
+
+fn hash_tree_node_shallow(node: &FileTreeNode) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    node.path.hash(&mut h);
+    node.is_dir.hash(&mut h);
+    (node.children.as_ptr() as usize).hash(&mut h);
+    node.children.len().hash(&mut h);
+    if let Some(first) = node.children.first() {
+        first.path.hash(&mut h);
+        first.is_dir.hash(&mut h);
+        first.children.len().hash(&mut h);
+    }
+    if let Some(last) = node.children.last() {
+        last.path.hash(&mut h);
+        last.is_dir.hash(&mut h);
+        last.children.len().hash(&mut h);
+    }
+    h.finish()
+}
+
+fn compute_tree_slice_fp(nodes: &[FileTreeNode]) -> TreeSliceFingerprint {
+    TreeSliceFingerprint {
+        ptr: nodes.as_ptr() as usize,
+        len: nodes.len(),
+        first_hash: nodes.first().map(hash_tree_node_shallow).unwrap_or(0),
+        last_hash: nodes.last().map(hash_tree_node_shallow).unwrap_or(0),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct MentionCorpusFingerprint {
+    ws_root_hash: u64,
+    global_root_hash: u64,
+    file_tree: TreeSliceFingerprint,
+    floatsuite_tree: TreeSliceFingerprint,
+    global_tree: TreeSliceFingerprint,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct OpenFilesFingerprint {
+    open_tabs_len: usize,
+    open_files_len: usize,
+    paths_xor_hash: u64,
+}
+
+fn compute_mention_fingerprints(
+    app: &FloatSuiteApp,
+) -> (MentionCorpusFingerprint, OpenFilesFingerprint) {
+    let hash_path = |p: &FsPath| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        p.hash(&mut h);
+        h.finish()
+    };
+    let corpus_fp = MentionCorpusFingerprint {
+        ws_root_hash: app
+            .workspace
+            .as_ref()
+            .map(|ws| hash_path(ws.root.as_path()))
+            .unwrap_or(0),
+        global_root_hash: hash_path(app.global_dir.root.as_path()),
+        file_tree: compute_tree_slice_fp(&app.file_tree),
+        floatsuite_tree: compute_tree_slice_fp(&app.floatsuite_tree),
+        global_tree: compute_tree_slice_fp(&app.global_tree),
+    };
+    let mut paths_xor_hash: u64 = 0;
+    let mut open_files_len = 0usize;
+    for f in app.files.values() {
+        if !f.is_scratch {
+            open_files_len += 1;
+            paths_xor_hash ^= hash_path(f.path.as_path());
+        }
+    }
+    let open_fp = OpenFilesFingerprint {
+        open_tabs_len: app.tabs.len(),
+        open_files_len,
+        paths_xor_hash,
+    };
+    (corpus_fp, open_fp)
+}
+
+struct MentionCorpusEntry {
+    full_path: PathBuf,
+    insert_path: String,
+    is_global: bool,
+    is_dir: bool,
+}
+
+#[derive(Default)]
+struct MentionCandidatesCache {
+    corpus_valid: bool,
+    corpus_fp: MentionCorpusFingerprint,
+    corpus: Vec<MentionCorpusEntry>,
+    ranked_valid: bool,
+    open_fp: OpenFilesFingerprint,
+    query: String,
+    max_items: usize,
+    ranked: Arc<Vec<MentionCandidate>>,
+}
+
+fn build_mention_corpus(app: &FloatSuiteApp) -> Vec<MentionCorpusEntry> {
     let Some(ws) = app.workspace.as_ref() else {
         return Vec::new();
     };
@@ -4714,14 +5068,14 @@ fn collect_mention_candidates(
     let stream_proxy = ws.stream_proxy_path();
     let global_root = app.global_dir.root.as_path();
 
-    let mut raw: Vec<(PathBuf, String, bool, bool)> = Vec::new();
+    let mut raw: Vec<MentionCorpusEntry> = Vec::new();
 
     fn walk_workspace(
         nodes: &[FileTreeNode],
         ws_root: &FsPath,
         history_db: &FsPath,
         stream_proxy: &FsPath,
-        out: &mut Vec<(PathBuf, String, bool, bool)>,
+        out: &mut Vec<MentionCorpusEntry>,
     ) {
         for node in nodes {
             if node.is_dir {
@@ -4736,7 +5090,12 @@ fn collect_mention_candidates(
                 if let Ok(rel_path) = node.path.strip_prefix(ws_root) {
                     let rel = rel_path.to_string_lossy().replace('\\', "/");
                     if !rel.is_empty() {
-                        out.push((node.path.clone(), format!("{rel}/"), false, true));
+                        out.push(MentionCorpusEntry {
+                            full_path: node.path.clone(),
+                            insert_path: format!("{rel}/"),
+                            is_global: false,
+                            is_dir: true,
+                        });
                     }
                 }
                 walk_workspace(&node.children, ws_root, history_db, stream_proxy, out);
@@ -4750,7 +5109,12 @@ fn collect_mention_candidates(
                     .unwrap_or(&node.path)
                     .to_string_lossy()
                     .replace('\\', "/");
-                out.push((node.path.clone(), rel, false, false));
+                out.push(MentionCorpusEntry {
+                    full_path: node.path.clone(),
+                    insert_path: rel,
+                    is_global: false,
+                    is_dir: false,
+                });
             }
         }
     }
@@ -4758,7 +5122,7 @@ fn collect_mention_candidates(
     fn walk_global_allowed(
         nodes: &[FileTreeNode],
         global_root: &FsPath,
-        out: &mut Vec<(PathBuf, String, bool, bool)>,
+        out: &mut Vec<MentionCorpusEntry>,
     ) {
         for node in nodes {
             if node.is_dir {
@@ -4771,7 +5135,12 @@ fn collect_mention_candidates(
                         || rel == "agents/skills"
                         || rel.starts_with("agents/skills/");
                     if allowed_dir {
-                        out.push((node.path.clone(), format!("~/.floatsuite/{rel}/"), true, true));
+                        out.push(MentionCorpusEntry {
+                            full_path: node.path.clone(),
+                            insert_path: format!("~/.floatsuite/{rel}/"),
+                            is_global: true,
+                            is_dir: true,
+                        });
                     }
                 }
                 walk_global_allowed(&node.children, global_root, out);
@@ -4782,7 +5151,12 @@ fn collect_mention_candidates(
                     || rel.starts_with("docs/")
                     || rel.starts_with("plugins/");
                 if allowed {
-                    out.push((node.path.clone(), format!("~/.floatsuite/{rel}"), true, false));
+                    out.push(MentionCorpusEntry {
+                        full_path: node.path.clone(),
+                        insert_path: format!("~/.floatsuite/{rel}"),
+                        is_global: true,
+                        is_dir: false,
+                    });
                 }
             }
         }
@@ -4803,7 +5177,15 @@ fn collect_mention_candidates(
         &mut raw,
     );
     walk_global_allowed(&app.global_tree, global_root, &mut raw);
+    raw
+}
 
+fn rank_mention_candidates_from_corpus(
+    corpus: &[MentionCorpusEntry],
+    app: &FloatSuiteApp,
+    query: &str,
+    max_items: usize,
+) -> Vec<MentionCandidate> {
     let open_paths: std::collections::HashSet<&FsPath> = app
         .files
         .values()
@@ -4811,56 +5193,103 @@ fn collect_mention_candidates(
         .map(|f| f.path.as_path())
         .collect();
 
-    let mut scored: Vec<(i32, PathBuf, String, bool, bool)> = Vec::new();
-    for (full, insert_path, is_global, is_dir) in raw {
+    let mut scored: Vec<(i32, usize)> = Vec::new();
+    for (idx, entry) in corpus.iter().enumerate() {
         let base_score = if query.is_empty() {
             0
-        } else if let Some((s, _)) = fuzzy_match_path(query, &insert_path) {
+        } else if let Some((s, _)) = fuzzy_match_path(query, &entry.insert_path) {
             s
         } else {
             continue;
         };
         let mut score = base_score;
-        if open_paths.contains(full.as_path()) {
+        if open_paths.contains(entry.full_path.as_path()) {
             score += 25;
         }
-        if !is_global {
+        if !entry.is_global {
             score += 10;
         }
-        scored.push((score, full, insert_path, is_global, is_dir));
+        scored.push((score, idx));
     }
 
     scored.sort_by(|a, b| {
+        let ea = &corpus[a.1];
+        let eb = &corpus[b.1];
         b.0.cmp(&a.0)
-            .then_with(|| a.2.len().cmp(&b.2.len()))
-            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| ea.insert_path.len().cmp(&eb.insert_path.len()))
+            .then_with(|| ea.insert_path.cmp(&eb.insert_path))
     });
-    scored.dedup_by(|a, b| a.2 == b.2);
+    scored.dedup_by(|a, b| corpus[a.1].insert_path == corpus[b.1].insert_path);
     scored.truncate(max_items);
 
     scored
         .into_iter()
-        .map(|(_, full_path, insert_path, is_global, is_dir)| {
-            let trimmed = insert_path.trim_end_matches('/');
+        .map(|(_, idx)| {
+            let entry = &corpus[idx];
+            let trimmed = entry.insert_path.trim_end_matches('/');
             let (dir_label, base_name) = match trimmed.rsplit_once('/') {
                 Some((dir, name)) => (dir.to_owned(), name.to_owned()),
                 None => (String::new(), trimmed.to_owned()),
             };
-            let file_name = if is_dir {
+            let file_name = if entry.is_dir {
                 format!("{base_name}/")
             } else {
                 base_name
             };
             MentionCandidate {
-                full_path,
-                insert_path,
+                full_path: entry.full_path.clone(),
+                insert_path: entry.insert_path.clone(),
                 file_name,
                 dir_label,
-                is_global,
-                is_dir,
+                is_global: entry.is_global,
+                is_dir: entry.is_dir,
             }
         })
         .collect()
+}
+
+/// Memoizes both the flattened workspace `@mention` corpus and the ranked top-N results inside
+/// `ui.local_mut` keyed by an O(1) tree + open-tabs + query fingerprint so idle, hover, and ↑/↓
+/// keyboard navigation frames do zero recursive tree walks and zero re-sorting.
+fn get_or_collect_mention_candidates_cached(
+    ui: &mut Ui<'_>,
+    is_main_tab: bool,
+    app: &FloatSuiteApp,
+    query: &str,
+    max_items: usize,
+) -> Arc<Vec<MentionCandidate>> {
+    let (corpus_fp, open_fp) = compute_mention_fingerprints(app);
+    ui.local_mut(
+        ("ai_mention_candidates_cache", is_main_tab),
+        MentionCandidatesCache::default,
+        |cache| {
+            let corpus_changed = !cache.corpus_valid || cache.corpus_fp != corpus_fp;
+            if corpus_changed {
+                cache.corpus = build_mention_corpus(app);
+                cache.corpus_fp = corpus_fp;
+                cache.corpus_valid = true;
+                cache.ranked_valid = false;
+            }
+            if !cache.ranked_valid
+                || cache.open_fp != open_fp
+                || cache.max_items != max_items
+                || cache.query != query
+            {
+                cache.open_fp = open_fp;
+                cache.query.clear();
+                cache.query.push_str(query);
+                cache.max_items = max_items;
+                cache.ranked = Arc::new(rank_mention_candidates_from_corpus(
+                    &cache.corpus,
+                    app,
+                    query,
+                    max_items,
+                ));
+                cache.ranked_valid = true;
+            }
+            Arc::clone(&cache.ranked)
+        },
+    )
 }
 
 

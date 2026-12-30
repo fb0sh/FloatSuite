@@ -568,6 +568,7 @@ pub fn compute_table_column_widths(
 // Cached Parsed AST + Pre-lexed Syntax Spans
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, PartialEq)]
 struct CachedMdTable {
     aligns: Vec<TableAlign>,
     header: Vec<Vec<OwnedMdInline>>,
@@ -576,6 +577,7 @@ struct CachedMdTable {
     col_maxs: Vec<f32>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct CachedMdListItem {
     indent_level: u8,
     kind: MdListKind,
@@ -583,6 +585,7 @@ struct CachedMdListItem {
     inlines: Vec<OwnedMdInline>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct CachedMdCodeBlock {
     code: String,
     badge_label: String,
@@ -593,6 +596,7 @@ struct CachedMdCodeBlock {
     line_spans: Vec<Vec<HighlightSpan>>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
 enum CachedMdBlock {
     Heading {
         level: u8,
@@ -609,11 +613,35 @@ enum CachedMdBlock {
     CodeBlock(CachedMdCodeBlock),
 }
 
+#[derive(Debug, Clone)]
+struct StreamingOpenCodeState {
+    fence_char: u8,
+    fence_len: usize,
+    lang: String,
+    syntax_lang: SyntaxLang,
+    /// Byte offset inside `tail` up to which finalized lines have already been lexed.
+    lexed_lines_end_in_tail: usize,
+    /// Number of finalized (newline-terminated) code lines in `line_spans`.
+    finalized_line_count: usize,
+    /// Byte length of `cb.code` covering the first `finalized_line_count` lines.
+    finalized_code_byte_len: usize,
+}
+
 #[derive(Default)]
 struct CachedMarkdownState {
     src_len: usize,
     src_hash: u64,
-    blocks: Arc<Vec<CachedMdBlock>>,
+    was_streaming: bool,
+    /// Byte offset in `src` up to which `stable_blocks` are permanently frozen (always 0 or right after `\n`).
+    stable_byte_end: usize,
+    /// Fast sample hash of `&src[..stable_byte_end]` to verify append-only streaming.
+    stable_prefix_hash: u64,
+    /// Fast sample hash of `&tail[..lexed_lines_end_in_tail]` for open trailing code block verification.
+    open_code_prefix_hash: u64,
+    stable_blocks: Vec<Arc<CachedMdBlock>>,
+    tail_blocks: Vec<Arc<CachedMdBlock>>,
+    tail_open_code: Option<StreamingOpenCodeState>,
+    blocks: Arc<Vec<Arc<CachedMdBlock>>>,
 }
 
 fn fast_md_hash(src: &str) -> u64 {
@@ -644,6 +672,444 @@ fn fast_md_hash(src: &str) -> u64 {
         }
     }
     h
+}
+
+/// O(1) bounded sample hash (reads at most 768 bytes) for validating append-only streaming prefixes.
+fn fast_md_prefix_sample_hash(prefix: &str) -> u64 {
+    let bytes = prefix.as_bytes();
+    let mut h: u64 = 0xcbf29ce484222325 ^ (bytes.len() as u64);
+    let mix = |acc: &mut u64, chunk: &[u8]| {
+        let mut i = 0;
+        while i + 8 <= chunk.len() {
+            let v = u64::from_ne_bytes(chunk[i..i + 8].try_into().unwrap());
+            *acc = (*acc ^ v).wrapping_mul(0x100000001b3);
+            i += 8;
+        }
+        while i < chunk.len() {
+            *acc = (*acc ^ chunk[i] as u64).wrapping_mul(0x100000001b3);
+            i += 1;
+        }
+    };
+    if bytes.len() <= 768 {
+        mix(&mut h, bytes);
+    } else {
+        mix(&mut h, &bytes[..256]);
+        mix(&mut h, &bytes[bytes.len() - 256..]);
+        let stride = bytes.len() / 16;
+        for step in 1..16 {
+            let start = step * stride;
+            let end = (start + 16).min(bytes.len());
+            mix(&mut h, &bytes[start..end]);
+        }
+    }
+    h
+}
+
+fn parsed_block_line_range(blk: &ParsedBlock) -> (usize, usize) {
+    match blk {
+        ParsedBlock::Heading {
+            start_line,
+            end_line,
+            ..
+        }
+        | ParsedBlock::Paragraph {
+            start_line,
+            end_line,
+            ..
+        }
+        | ParsedBlock::Table {
+            start_line,
+            end_line,
+            ..
+        }
+        | ParsedBlock::List {
+            start_line,
+            end_line,
+            ..
+        }
+        | ParsedBlock::Blockquote {
+            start_line,
+            end_line,
+            ..
+        }
+        | ParsedBlock::CodeBlock {
+            start_line,
+            end_line,
+            ..
+        } => (*start_line, *end_line),
+        ParsedBlock::Rule { start_line } => (*start_line, *start_line),
+    }
+}
+
+fn parse_fence_open_local(trimmed: &str) -> Option<(u8, usize, String)> {
+    let bytes = trimmed.as_bytes();
+    let first = *bytes.first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let fence_len = bytes.iter().take_while(|&&b| b == first).count();
+    if fence_len < 3 {
+        return None;
+    }
+    let info = &trimmed[fence_len..];
+    if first == b'`' && info.contains('`') {
+        return None;
+    }
+    let lang = info.split_whitespace().next().unwrap_or("").to_owned();
+    Some((first, fence_len, lang))
+}
+
+fn is_fence_close_local(trimmed: &str, fence_char: u8, fence_len: usize) -> bool {
+    let close_len = trimmed.bytes().take_while(|&b| b == fence_char).count();
+    close_len >= fence_len && trimmed[close_len..].trim().is_empty()
+}
+
+fn code_badge_label(lang: &str, plugin_file: Option<&str>) -> String {
+    if let Some(fname) = plugin_file {
+        fname.to_owned()
+    } else if !lang.trim().is_empty() {
+        lang.trim().to_ascii_lowercase()
+    } else {
+        "code".to_owned()
+    }
+}
+
+fn collect_line_spans(s: &str) -> Vec<(usize, usize, bool)> {
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    for seg in s.split_inclusive('\n') {
+        let ended_nl = seg.ends_with('\n');
+        let end = offset + seg.len();
+        out.push((offset, end, ended_nl));
+        offset = end;
+    }
+    out
+}
+
+impl CachedMarkdownState {
+    fn rebuild_combined(&mut self) {
+        let mut combined = Vec::with_capacity(self.stable_blocks.len() + self.tail_blocks.len());
+        combined.extend(self.stable_blocks.iter().cloned());
+        combined.extend(self.tail_blocks.iter().cloned());
+        self.blocks = Arc::new(combined);
+    }
+
+    fn reset_full(&mut self, src: &str, src_hash: u64, is_streaming: bool) {
+        self.src_len = src.len();
+        self.src_hash = src_hash;
+        self.was_streaming = is_streaming;
+        self.stable_byte_end = 0;
+        self.stable_prefix_hash = 0;
+        self.open_code_prefix_hash = 0;
+        self.stable_blocks.clear();
+        self.tail_blocks.clear();
+        self.tail_open_code = None;
+        if is_streaming {
+            self.update_streaming_tail(src);
+        } else {
+            self.tail_blocks = build_cached_md_blocks(src)
+                .into_iter()
+                .map(Arc::new)
+                .collect();
+            self.rebuild_combined();
+        }
+    }
+
+    fn update(&mut self, src: &str, is_streaming: bool) -> Arc<Vec<Arc<CachedMdBlock>>> {
+        let src_len = src.len();
+        let src_hash = fast_md_hash(src);
+
+        if !is_streaming {
+            // Once streaming ends (or for static messages), ensure 100% parity with full parse
+            // and keep an O(1) cache hit on all subsequent steady frames.
+            if !self.was_streaming
+                && self.src_len == src_len
+                && self.src_hash == src_hash
+                && (!self.blocks.is_empty() || src.trim().is_empty())
+            {
+                return Arc::clone(&self.blocks);
+            }
+            self.reset_full(src, src_hash, false);
+            return Arc::clone(&self.blocks);
+        }
+
+        // Exact streaming cache hit (same text across convergence passes / idle frames)
+        if self.was_streaming
+            && self.src_len == src_len
+            && self.src_hash == src_hash
+            && (!self.blocks.is_empty() || src.trim().is_empty())
+        {
+            return Arc::clone(&self.blocks);
+        }
+
+        // Verify append-only prefix integrity before incremental update
+        let prefix_valid = self.was_streaming
+            && self.stable_byte_end <= src_len
+            && src.is_char_boundary(self.stable_byte_end)
+            && (self.stable_byte_end == 0 || src.as_bytes()[self.stable_byte_end - 1] == b'\n')
+            && fast_md_prefix_sample_hash(&src[..self.stable_byte_end]) == self.stable_prefix_hash;
+
+        if !prefix_valid {
+            self.reset_full(src, src_hash, true);
+            return Arc::clone(&self.blocks);
+        }
+
+        self.src_len = src_len;
+        self.src_hash = src_hash;
+        self.was_streaming = true;
+
+        // Fast path: incrementally lex newly appended lines of an open trailing CodeBlock!
+        if self.try_incremental_open_code_update(src) {
+            return Arc::clone(&self.blocks);
+        }
+
+        self.tail_open_code = None;
+        self.update_streaming_tail(src);
+        Arc::clone(&self.blocks)
+    }
+
+    fn try_incremental_open_code_update(&mut self, src: &str) -> bool {
+        let Some(st) = self.tail_open_code.as_mut() else {
+            return false;
+        };
+        if self.tail_blocks.len() != 1 {
+            return false;
+        }
+        let rel_tail = &src[self.stable_byte_end..];
+        if rel_tail.len() < st.lexed_lines_end_in_tail
+            || !rel_tail.is_char_boundary(st.lexed_lines_end_in_tail)
+            || fast_md_prefix_sample_hash(&rel_tail[..st.lexed_lines_end_in_tail])
+                != self.open_code_prefix_hash
+        {
+            return false;
+        }
+
+        let unlexed = &rel_tail[st.lexed_lines_end_in_tail..];
+        // If any newly arrived line closes the fence, fall back to full tail parse so the block
+        // closes and freezes into `stable_blocks`.
+        for seg in unlexed.split_inclusive('\n') {
+            let ended_nl = seg.ends_with('\n');
+            let raw = seg.strip_suffix('\n').unwrap_or(seg);
+            let line = if ended_nl {
+                raw.strip_suffix('\r').unwrap_or(raw)
+            } else {
+                raw
+            };
+            if is_fence_close_local(line.trim(), st.fence_char, st.fence_len) {
+                return false;
+            }
+        }
+
+        // Release our shared `blocks` Arc so `tail_blocks[0]` has strong_count == 1 (zero clone!).
+        self.blocks = Arc::new(Vec::new());
+        let CachedMdBlock::CodeBlock(cb) = Arc::make_mut(&mut self.tail_blocks[0]) else {
+            return false;
+        };
+
+        cb.code.truncate(st.finalized_code_byte_len);
+        cb.line_spans.truncate(st.finalized_line_count);
+
+        for seg in unlexed.split_inclusive('\n') {
+            let ended_nl = seg.ends_with('\n');
+            let raw = seg.strip_suffix('\n').unwrap_or(seg);
+            let line = if ended_nl {
+                raw.strip_suffix('\r').unwrap_or(raw)
+            } else {
+                raw
+            };
+            if !cb.line_spans.is_empty() {
+                cb.code.push('\n');
+            }
+            cb.code.push_str(line);
+            let mut spans = Vec::new();
+            if !line.is_empty() {
+                highlight_line(st.syntax_lang, line, &mut spans);
+            }
+            cb.line_spans.push(spans);
+            if ended_nl {
+                st.finalized_line_count = cb.line_spans.len();
+                st.finalized_code_byte_len = cb.code.len();
+                st.lexed_lines_end_in_tail += seg.len();
+            }
+        }
+
+        if cb.line_spans.is_empty() {
+            cb.line_spans.push(Vec::new());
+        }
+        cb.line_count = cb.line_spans.len().max(1);
+        cb.closed = false;
+        cb.plugin_file = detect_plugin_file(&st.lang, &cb.code);
+        cb.badge_label = code_badge_label(&st.lang, cb.plugin_file.as_deref());
+
+        let new_prefix_end = st.lexed_lines_end_in_tail;
+        self.open_code_prefix_hash = fast_md_prefix_sample_hash(&rel_tail[..new_prefix_end]);
+        self.rebuild_combined();
+        true
+    }
+
+    fn update_streaming_tail(&mut self, src: &str) {
+        let tail = &src[self.stable_byte_end..];
+        let tail_lines = collect_line_spans(tail);
+        let parsed_tail = parse_gfm_blocks(tail);
+
+        // Determine how many leading top-level blocks in `parsed_tail` are permanently finalized
+        // (cannot be altered or merged by any future appended streaming tokens).
+        let mut freeze_count = 0usize;
+        let mut cut_in_tail = 0usize;
+
+        for (k, blk) in parsed_tail.iter().enumerate() {
+            let (_start_line, end_line) = parsed_block_line_range(blk);
+            if end_line == 0 || end_line > tail_lines.len() || !tail_lines[end_line - 1].2 {
+                break;
+            }
+
+            let can_freeze_cut: Option<usize> = match blk {
+                ParsedBlock::CodeBlock { closed: true, .. }
+                | ParsedBlock::Heading { .. }
+                | ParsedBlock::Rule { .. } => Some(tail_lines[end_line - 1].1),
+                _ => {
+                    // Check if a complete blank line follows `end_line`
+                    let after_blank = tail_lines.get(end_line).and_then(|&(s, e, nl)| {
+                        (nl && tail[s..e].trim().is_empty()).then_some(e)
+                    });
+                    if let Some(blank_end) = after_blank {
+                        Some(blank_end)
+                    } else if let Some(next_blk) = parsed_tail.get(k + 1) {
+                        let (next_start, _) = parsed_block_line_range(next_blk);
+                        let req_line = if matches!(next_blk, ParsedBlock::Table { .. }) {
+                            next_start + 1
+                        } else {
+                            next_start
+                        };
+                        if req_line > 0
+                            && req_line <= tail_lines.len()
+                            && tail_lines[req_line - 1].2
+                            && next_start > 0
+                            && next_start <= tail_lines.len()
+                        {
+                            Some(tail_lines[next_start - 1].0)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+            };
+
+            if let Some(next_cut) = can_freeze_cut {
+                freeze_count = k + 1;
+                cut_in_tail = next_cut;
+            } else {
+                break;
+            }
+        }
+
+        let mut iter = parsed_tail.into_iter();
+        let frozen_parsed: Vec<ParsedBlock> = iter.by_ref().take(freeze_count).collect();
+        let remaining_parsed: Vec<ParsedBlock> = iter.collect();
+
+        if !frozen_parsed.is_empty() {
+            for blk in convert_parsed_blocks(frozen_parsed) {
+                self.stable_blocks.push(Arc::new(blk));
+            }
+            self.stable_byte_end += cut_in_tail;
+            self.stable_prefix_hash = fast_md_prefix_sample_hash(&src[..self.stable_byte_end]);
+        }
+
+        // Check if the sole remaining tail block is an unclosed fenced CodeBlock whose opening
+        // fence line already ended with `\n` — arm incremental per-line lexing for future tokens.
+        self.tail_open_code = None;
+        if remaining_parsed.len() == 1
+            && let ParsedBlock::CodeBlock {
+                closed: false,
+                start_line,
+                ..
+            } = &remaining_parsed[0]
+            && *start_line >= 1
+            && *start_line <= tail_lines.len()
+        {
+            let (open_s, open_e, open_nl) = tail_lines[*start_line - 1];
+            if open_nl && open_s >= cut_in_tail {
+                let open_line = tail[open_s..open_e]
+                    .strip_suffix('\n')
+                    .unwrap_or(&tail[open_s..open_e]);
+                let open_line = open_line.strip_suffix('\r').unwrap_or(open_line);
+                if let Some((fence_char, fence_len, lang)) =
+                    parse_fence_open_local(open_line.trim())
+                {
+                    let rel_tail = &src[self.stable_byte_end..];
+                    let body_start_in_tail = open_e - cut_in_tail;
+                    let mut finalized_line_count = 0usize;
+                    let mut finalized_code_byte_len = 0usize;
+                    let mut lexed_lines_end_in_tail = body_start_in_tail;
+                    for seg in rel_tail[body_start_in_tail..].split_inclusive('\n') {
+                        if !seg.ends_with('\n') {
+                            break;
+                        }
+                        let raw = seg.strip_suffix('\n').unwrap_or(seg);
+                        let line = raw.strip_suffix('\r').unwrap_or(raw);
+                        if finalized_line_count > 0 {
+                            finalized_code_byte_len += 1;
+                        }
+                        finalized_code_byte_len += line.len();
+                        finalized_line_count += 1;
+                        lexed_lines_end_in_tail += seg.len();
+                    }
+                    let syntax_lang = lang_from_fence(&lang);
+                    self.open_code_prefix_hash =
+                        fast_md_prefix_sample_hash(&rel_tail[..lexed_lines_end_in_tail]);
+                    self.tail_open_code = Some(StreamingOpenCodeState {
+                        fence_char,
+                        fence_len,
+                        lang,
+                        syntax_lang,
+                        lexed_lines_end_in_tail,
+                        finalized_line_count,
+                        finalized_code_byte_len,
+                    });
+                }
+            }
+        }
+
+        self.tail_blocks = convert_parsed_blocks(remaining_parsed)
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        self.rebuild_combined();
+    }
+}
+
+/// Verifies that incremental streaming Markdown parsing across `chunks` produces a 100% identical
+/// cached AST (including syntax-highlighted code spans) to a full parse of the concatenated source,
+/// returning `(final_stable_byte_end, frozen_block_count)` for regression tests.
+pub fn debug_verify_streaming_cache_parity(chunks: &[&str]) -> Result<(usize, usize), String> {
+    let mut state = CachedMarkdownState::default();
+    let mut acc = String::new();
+    for (step, chunk) in chunks.iter().enumerate() {
+        acc.push_str(chunk);
+        let streamed = state.update(&acc, true);
+        let full = build_cached_md_blocks(&acc);
+        let streamed_plain: Vec<CachedMdBlock> =
+            streamed.iter().map(|b| (**b).clone()).collect();
+        if streamed_plain != full {
+            return Err(format!(
+                "streaming mismatch at step {step} (len={}):\nstreamed={streamed_plain:?}\nfull={full:?}",
+                acc.len()
+            ));
+        }
+    }
+    let stable_end = state.stable_byte_end;
+    let frozen_count = state.stable_blocks.len();
+    let finished = state.update(&acc, false);
+    let full = build_cached_md_blocks(&acc);
+    let finished_plain: Vec<CachedMdBlock> = finished.iter().map(|b| (**b).clone()).collect();
+    if finished_plain != full {
+        return Err(format!(
+            "post-stream mismatch:\nfinished={finished_plain:?}\nfull={full:?}"
+        ));
+    }
+    Ok((stable_end, frozen_count))
 }
 
 fn convert_parsed_blocks(parsed: Vec<ParsedBlock>) -> Vec<CachedMdBlock> {
@@ -797,25 +1263,13 @@ pub fn show_markdown_streaming(
 ) {
     let t = ui.theme();
     let is_dark = t.is_dark();
-    let src_len = src.len();
-    let src_hash = fast_md_hash(src);
     let blocks = ui.local_mut(
         ("md_parse_cache", msg_id),
         CachedMarkdownState::default,
-        |cache| {
-            if cache.src_len != src_len
-                || cache.src_hash != src_hash
-                || (cache.blocks.is_empty() && !src.trim().is_empty())
-            {
-                cache.src_len = src_len;
-                cache.src_hash = src_hash;
-                cache.blocks = Arc::new(build_cached_md_blocks(src));
-            }
-            Arc::clone(&cache.blocks)
-        },
+        |cache| cache.update(src, is_streaming),
     );
 
-    render_blocks(
+    render_top_blocks(
         ui,
         msg_id,
         0,
@@ -842,9 +1296,9 @@ fn is_mergeable_prose_block(block: &CachedMdBlock) -> bool {
 /// Renders a contiguous slice of prose blocks (`Paragraph`, `H4..=H6`, plain `List`) inside one
 /// single `.selectable()` `RichText`, preserving exact inline styling (bold, italic, inline code
 /// pills, links, strikethrough, muted list markers) while allowing free multi-paragraph selection.
-fn render_merged_prose_blocks(
+fn render_merged_prose_blocks<B: std::ops::Deref<Target = CachedMdBlock>>(
     ui: &mut Ui<'_>,
-    blocks: &[CachedMdBlock],
+    blocks: &[B],
     in_muted_quote: bool,
     out_action: &mut Option<MarkdownAction>,
 ) {
@@ -872,11 +1326,12 @@ fn render_merged_prose_blocks(
         ui.rich_text::<String>(|rt| {
             for (i, blk) in blocks.iter().enumerate() {
                 if i > 0 {
-                    let prev_is_heading = matches!(blocks[i - 1], CachedMdBlock::Heading { .. });
+                    let prev_is_heading =
+                        matches!(&*blocks[i - 1], CachedMdBlock::Heading { .. });
                     let sep = if prev_is_heading { "\n" } else { "\n\n" };
                     rt.text(sep);
                 }
-                match blk {
+                match &**blk {
                     CachedMdBlock::Paragraph(inlines) => {
                         emit_inline_nodes(
                             rt,
@@ -977,11 +1432,67 @@ fn render_merged_prose_blocks(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn render_top_blocks(
+    ui: &mut Ui<'_>,
+    msg_id: u64,
+    scope_key: u64,
+    blocks: &[Arc<CachedMdBlock>],
+    is_dark: bool,
+    is_streaming: bool,
+    in_muted_quote: bool,
+    out_action: &mut Option<MarkdownAction>,
+) {
+    render_blocks_generic(
+        ui,
+        msg_id,
+        scope_key,
+        blocks,
+        is_dark,
+        is_streaming,
+        in_muted_quote,
+        out_action,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_blocks(
     ui: &mut Ui<'_>,
     msg_id: u64,
     scope_key: u64,
     blocks: &[CachedMdBlock],
+    is_dark: bool,
+    is_streaming: bool,
+    in_muted_quote: bool,
+    out_action: &mut Option<MarkdownAction>,
+) {
+    // Borrow each slice element without cloning by passing a thin Ref wrapper.
+    #[repr(transparent)]
+    struct BlockRef<'a>(&'a CachedMdBlock);
+    impl std::ops::Deref for BlockRef<'_> {
+        type Target = CachedMdBlock;
+        fn deref(&self) -> &Self::Target {
+            self.0
+        }
+    }
+    let refs: Vec<BlockRef<'_>> = blocks.iter().map(BlockRef).collect();
+    render_blocks_generic(
+        ui,
+        msg_id,
+        scope_key,
+        &refs,
+        is_dark,
+        is_streaming,
+        in_muted_quote,
+        out_action,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_blocks_generic<B: std::ops::Deref<Target = CachedMdBlock>>(
+    ui: &mut Ui<'_>,
+    msg_id: u64,
+    scope_key: u64,
+    blocks: &[B],
     is_dark: bool,
     is_streaming: bool,
     in_muted_quote: bool,
@@ -1006,7 +1517,7 @@ fn render_blocks(
                 });
                 continue;
             }
-            let block = &blocks[idx];
+            let block: &CachedMdBlock = &blocks[idx];
             idx += 1;
             ui.key(("md_blk", msg_id, block_key), |ui| match block {
                 CachedMdBlock::Heading { level, inlines } => {

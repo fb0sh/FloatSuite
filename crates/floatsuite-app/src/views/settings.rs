@@ -42,6 +42,8 @@ fn hash_path(p: &Path) -> u64 {
 
 /// Read-only host snapshot captured before borrowing `&mut FileTabState` for `TomlHostBridge`.
 struct HostSlotSnapshot {
+    doc_path_hash: u64,
+    is_standalone: bool,
     is_dark: bool,
     ca_cert_path: String,
     theme_mode: ThemeMode,
@@ -102,9 +104,21 @@ struct HostSlotEvents {
     revert_doc: bool,
 }
 
+#[derive(Default)]
+struct BrowserPathDraftState {
+    initialized: bool,
+    custom_path: String,
+    synced_custom_path: String,
+    moli_path: String,
+    synced_moli_path: String,
+    release_url: String,
+    synced_release_url: String,
+}
+
 fn capture_host_snapshot(
     app: &FloatSuiteApp,
     doc_path: &Path,
+    is_standalone: bool,
     doc_dirty: bool,
     is_dark: bool,
     need_ai: bool,
@@ -113,6 +127,8 @@ fn capture_host_snapshot(
     let doc_is_ai = app.settings_section_for_path(doc_path) == Some(SettingsSection::Ai);
     let include_ai = need_ai || doc_is_ai;
     HostSlotSnapshot {
+        doc_path_hash: hash_path(doc_path),
+        is_standalone,
         is_dark,
         ca_cert_path: app.backend.ca_cert_path().display().to_string(),
         theme_mode: app.theme_mode,
@@ -407,13 +423,40 @@ fn render_host_slot(
                 .iter()
                 .find(|b| b.kind == floatsuite_core::browser::BrowserKind::Moli);
 
-            let mut custom_path_buf = ui.local("wb_custom_browser_path", || {
-                snap.custom_browser_path.clone()
-            });
-            let mut moli_path_buf = ui.local("wb_moli_path", || snap.moli_path.clone());
-            let mut release_url_buf = ui.local("wb_moli_release_url", || {
-                snap.moli_release_base_url.clone()
-            });
+            let browser_draft_key = ("wb_browser_paths", snap.doc_path_hash, snap.is_standalone);
+            let (mut custom_path_buf, mut moli_path_buf, mut release_url_buf) = ui.local_mut(
+                browser_draft_key,
+                BrowserPathDraftState::default,
+                |d| {
+                    if !d.initialized {
+                        d.initialized = true;
+                        d.custom_path = snap.custom_browser_path.clone();
+                        d.synced_custom_path = snap.custom_browser_path.clone();
+                        d.moli_path = snap.moli_path.clone();
+                        d.synced_moli_path = snap.moli_path.clone();
+                        d.release_url = snap.moli_release_base_url.clone();
+                        d.synced_release_url = snap.moli_release_base_url.clone();
+                    } else {
+                        if d.synced_custom_path != snap.custom_browser_path {
+                            d.synced_custom_path = snap.custom_browser_path.clone();
+                            d.custom_path = snap.custom_browser_path.clone();
+                        }
+                        if d.synced_moli_path != snap.moli_path {
+                            d.synced_moli_path = snap.moli_path.clone();
+                            d.moli_path = snap.moli_path.clone();
+                        }
+                        if d.synced_release_url != snap.moli_release_base_url {
+                            d.synced_release_url = snap.moli_release_base_url.clone();
+                            d.release_url = snap.moli_release_base_url.clone();
+                        }
+                    }
+                    (
+                        d.custom_path.clone(),
+                        d.moli_path.clone(),
+                        d.release_url.clone(),
+                    )
+                },
+            );
 
             ui.column().w_fill().gap(14).children(|ui| {
                 // 1) System GUI browsers (reuse installed Chrome / Edge / Brave / Chromium)
@@ -668,14 +711,10 @@ fn render_host_slot(
                 }
             });
 
-            ui.local_mut("wb_custom_browser_path", String::new, |s| {
-                *s = custom_path_buf;
-            });
-            ui.local_mut("wb_moli_path", String::new, |s| {
-                *s = moli_path_buf;
-            });
-            ui.local_mut("wb_moli_release_url", String::new, |s| {
-                *s = release_url_buf;
+            ui.local_mut(browser_draft_key, BrowserPathDraftState::default, |d| {
+                d.custom_path = custom_path_buf;
+                d.moli_path = moli_path_buf;
+                d.release_url = release_url_buf;
             });
         }
         "workbench.shortcuts" => {
@@ -1474,8 +1513,6 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         // Suppress inner ghost button hover so the outer row supplies ONE clean full-width hover box.
         let mut rail_btn_theme = t;
         rail_btn_theme.muted = Color::hex(0x000000).alpha(0.0);
-        let mut active_rail_btn_theme = rail_btn_theme;
-        active_rail_btn_theme.foreground = t.accent;
 
         ui.column()
             .w(rail_w)
@@ -1497,37 +1534,48 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         for item in &nav_items {
                             let is_active = active_path.as_ref() == Some(&item.path);
                             ui.key(("settings_nav", &item.path), |ui| {
-                                let mut clicked = false;
-                                let btn_theme = if is_active {
-                                    active_rail_btn_theme
-                                } else {
-                                    rail_btn_theme
-                                };
-                                let row_resp = ui
-                                    .row()
+                                let mut row_clicked = false;
+                                ui.stack()
                                     .w_fill()
+                                    .min_w(0)
+                                    .overflow_hidden()
                                     .h(30)
-                                    .px(2)
-                                    .items_center()
                                     .rounded(7)
                                     .when(is_active, |r| r.bg(active_tab_bg(is_dark)))
                                     .when(!is_active, |r| r.hover(|s| s.bg(t.muted)))
-                                    .children_with_response(|ui| {
-                                        ui.with_theme(btn_theme, |ui| {
-                                            if ui
-                                                .button(item.label.as_str())
-                                                .icon(item.icon)
-                                                .small()
-                                                .ghost()
-                                                .aria_label(item.label.as_str())
-                                                .clicked()
-                                            {
-                                                clicked = true;
-                                            }
-                                        });
-                                    })
-                                    .1;
-                                if clicked || row_resp.clicked() {
+                                    .children(|ui| {
+                                        ui.row()
+                                            .w_fill()
+                                            .h_fill()
+                                            .min_w(0)
+                                            .overflow_hidden()
+                                            .px(8)
+                                            .gap(6)
+                                            .items_center()
+                                            .children(|ui| {
+                                                ui.icon(item.icon).size(13).text_color(
+                                                    if is_active {
+                                                        t.accent
+                                                    } else {
+                                                        t.muted_foreground
+                                                    },
+                                                );
+                                                ui.text(item.label.as_str())
+                                                    .text_size(12.0)
+                                                    .when(is_active, |txt| txt.text_color(t.accent))
+                                                    .w_fill()
+                                                    .truncate();
+                                            });
+                                        let hit = ui
+                                            .canvas(cpui::Sizing::FILL, cpui::Sizing::FILL)
+                                            .aria_role(cpui::accesskit::Role::Button)
+                                            .aria_label(item.label.as_str())
+                                            .paint(|_| {});
+                                        if hit.clicked() {
+                                            row_clicked = true;
+                                        }
+                                    });
+                                if row_clicked {
                                     next_path = Some((item.path.clone(), item.section));
                                 }
                             });
@@ -1567,30 +1615,42 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     }
 
                     let mut src_clicked = false;
-                    let src_row = ui
-                        .row()
+                    ui.stack()
                         .w_fill()
+                        .min_w(0)
+                        .overflow_hidden()
                         .h(28)
-                        .px(2)
-                        .items_center()
                         .rounded(7)
                         .hover(|s| s.bg(t.muted))
-                        .children_with_response(|ui| {
-                            ui.with_theme(rail_btn_theme, |ui| {
-                                if ui
-                                    .button(format_args!("查看 {active_cfg_name} 源码"))
-                                    .icon(IconName::FileCode)
-                                    .small()
-                                    .ghost()
-                                    .aria_label("查看当前配置文件源码")
-                                    .clicked()
-                                {
-                                    src_clicked = true;
-                                }
-                            });
-                        })
-                        .1;
-                    if src_clicked || src_row.clicked() {
+                        .children(|ui| {
+                            ui.row()
+                                .w_fill()
+                                .h_fill()
+                                .min_w(0)
+                                .overflow_hidden()
+                                .px(8)
+                                .gap(6)
+                                .items_center()
+                                .children(|ui| {
+                                    ui.icon(IconName::FileCode)
+                                        .size(13)
+                                        .text_color(t.muted_foreground);
+                                    ui.text(format_args!("查看 {active_cfg_name} 源码"))
+                                        .text_size(12.0)
+                                        .w_fill()
+                                        .truncate();
+                                });
+                            let hit = ui
+                                .canvas(cpui::Sizing::FILL, cpui::Sizing::FILL)
+                                .aria_role(cpui::accesskit::Role::Button)
+                                .aria_label("查看当前配置文件源码")
+                                .paint(|_| {});
+                            ui.tooltip(&hit, format_args!("查看 {active_cfg_name} 源码"));
+                            if hit.clicked() {
+                                src_clicked = true;
+                            }
+                        });
+                    if src_clicked {
                         open_source_toml = Some(cfg_path);
                     }
                 }
@@ -1634,19 +1694,22 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         ui.column().w(1).h_fill().bg(t.border).children(|_| {});
 
         // Right pane: 100% unified TOML visual renderer (identical to opening the `.toml` standalone!)
-        ui.column().fill().children(|ui| {
+        ui.column().fill().min_w(0).children(|ui| {
             if let Some(tab_id) = dirty_tab_id {
                 ui.row()
                     .w_fill()
+                    .min_w(0)
                     .px(28)
                     .pt(14)
                     .children(|ui| {
-                        ui.row()
+                        ui.flow()
                             .w_fill()
+                            .min_w(0)
                             .max_w(680)
                             .px(12)
                             .py(8)
-                            .gap(8)
+                            .gap_x(8)
+                            .gap_y(6)
                             .rounded(8)
                             .bg(t.warning.alpha(if is_dark { 0.16 } else { 0.10 }))
                             .items_center()
@@ -1654,8 +1717,7 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                 ui.text(format_args!(
                                     "{active_cfg_name} 在独立标签页存在未保存修改，已锁定设置编辑以防覆盖"
                                 ))
-                                .text_size(11.5)
-                                .w_fill();
+                                .text_size(11.5);
                                 if ui
                                     .button("跳转查看")
                                     .small()
@@ -1719,6 +1781,7 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     let snap = capture_host_snapshot(
                         app,
                         path,
+                        false,
                         doc_dirty,
                         is_dark,
                         need_ai,
@@ -1915,7 +1978,7 @@ pub fn show_standalone_config_toml_tab(
         .map(|f| get_or_parse_toml_cached(ui, hash_path(&doc_path), &f.content));
     let need_ai = cached_preview.as_ref().is_some_and(|c| c.uses_ai_models);
     let need_plugins = cached_preview.as_ref().is_some_and(|c| c.uses_plugins_slot);
-    let snap = capture_host_snapshot(app, &doc_path, doc_dirty, is_dark, need_ai, need_plugins);
+    let snap = capture_host_snapshot(app, &doc_path, true, doc_dirty, is_dark, need_ai, need_plugins);
     let mut slot_events = HostSlotEvents::default();
 
     let outcome = if let Some(file) = app.files.get_mut(&file_id) {

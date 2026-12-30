@@ -14,6 +14,7 @@
 //!   fallback renderer renders inline.
 
 use std::fmt;
+use std::sync::Arc;
 
 use cpui::{Rect, Ui};
 
@@ -32,7 +33,7 @@ pub(crate) fn theme_bg_rgba(bg: cpui::Color) -> (u8, u8, u8, u8) {
 pub struct PreviewWebViewSlot {
     pub rect: Rect,
     pub content_key: u64,
-    pub prepared_html: String,
+    pub prepared_html: Arc<str>,
 }
 
 /// Lazily-created child WebView host managed by [`crate::state::FloatSuiteApp`].
@@ -120,7 +121,7 @@ impl NativePreviewWebViewHost {
                         url.starts_with("about:blank") || url.starts_with("data:")
                     })
                     .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
-                    .with_html(&slot.prepared_html);
+                    .with_html(&*slot.prepared_html);
                 match builder.build_as_child(ui) {
                     Ok(wv) => {
                         self.webview = Some(wv);

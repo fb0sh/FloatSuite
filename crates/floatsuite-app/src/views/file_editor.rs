@@ -1247,45 +1247,38 @@ fn show_code_canvas_core(
                     }
                     // 4b) Occurrence ticks (when Find bar is closed)
                     if !find_open && !occurrences.is_empty() {
-                        let mut last_px: i32 = -10;
-                        for occ in occurrences.iter() {
-                            let li = match line_starts.binary_search(&occ.start) {
-                                Ok(i) => i,
-                                Err(i) => i.saturating_sub(1),
-                            };
-                            let ty =
-                                (track_top + ((li as f32 + 0.5) / denom_lines) * track_h).round();
-                            let py = ty as i32;
-                            if py >= last_px + 2 {
-                                last_px = py;
+                        for_each_bounded_ruler_tick(
+                            &occurrences,
+                            line_starts,
+                            track_top,
+                            track_h,
+                            denom_lines,
+                            |ty| {
                                 p.rounded(
                                     Rect::new(tick_x, ty, tick_w, 2.0),
                                     1.0,
                                     ruler_occurrence_col,
                                 );
-                            }
-                        }
+                            },
+                        );
                     }
-                    // 4c) Bright amber Find match ruler ticks (deduplicated per 2px row)
+                    // 4c) Bright amber Find match ruler ticks (bounded to <=300 iterations via
+                    // partition_point step-skipping regardless of match count)
                     if find_open && !file.find.matches.is_empty() {
-                        let mut last_px: i32 = -10;
-                        for mr in &file.find.matches {
-                            let li = match line_starts.binary_search(&mr.start) {
-                                Ok(i) => i,
-                                Err(i) => i.saturating_sub(1),
-                            };
-                            let ty =
-                                (track_top + ((li as f32 + 0.5) / denom_lines) * track_h).round();
-                            let py = ty as i32;
-                            if py >= last_px + 2 {
-                                last_px = py;
+                        for_each_bounded_ruler_tick(
+                            &file.find.matches,
+                            line_starts,
+                            track_top,
+                            track_h,
+                            denom_lines,
+                            |ty| {
                                 p.rounded(
                                     Rect::new(tick_x, ty, tick_w, 2.5),
                                     1.0,
                                     search_ruler_col,
                                 );
-                            }
-                        }
+                            },
+                        );
                     }
                 }
 
@@ -2671,11 +2664,12 @@ fn reveal_match_with_occlusion(
     let (li, _) = byte_to_line_col(&file.content, starts, file.cursor);
     let cy = TOP_PAD + (li as f32) * line_h;
     let bar_w = FIND_BAR_WIDTH.min((vw - 28.0).max(280.0));
+    let narrow_find_bar = bar_w < 430.0;
     let bar_h = if file.find.replace_open {
         FIND_BAR_HEIGHT_DOUBLE
     } else {
         FIND_BAR_HEIGHT_SINGLE
-    };
+    } + if narrow_find_bar { 30.0 } else { 0.0 };
     let bar_left = (vw - bar_w - 14.0).max(0.0);
     let gutter_w = gutter_width(decimal_digits(line_count).max(2), char_w);
     let text_origin_x = gutter_w + TEXT_LEFT_GAP;
@@ -3280,4 +3274,63 @@ fn duplicate_or_select_next(file: &mut FileTabState) -> (bool /* edited */, bool
     file.clamp_offsets();
     file.preferred_col = None;
     (true, true)
+}
+
+/// Emits overview-ruler Y coordinates for sorted byte-range matches while bounding work to at most
+/// 300 iterations regardless of match count (e.g. 10k-100k matches in a large file) by jumping
+/// directly past the next tick row via `partition_point`.
+///
+/// Returns the number of loop iterations executed.
+pub fn for_each_bounded_ruler_tick(
+    matches: &[Range<usize>],
+    line_starts: &[usize],
+    track_top: f32,
+    track_h: f32,
+    denom_lines: f32,
+    mut emit: impl FnMut(f32),
+) -> usize {
+    if matches.is_empty() || line_starts.is_empty() || track_h <= 0.0 || denom_lines <= 0.0 {
+        return 0;
+    }
+    const MAX_RULER_TICKS: usize = 300;
+    let min_step_px = ((track_h / (MAX_RULER_TICKS as f32 - 1.0)).ceil() as i32).max(2);
+    let mut idx = 0usize;
+    let mut last_px: i32 = i32::MIN / 2;
+    let mut iterations = 0usize;
+
+    while idx < matches.len() && iterations < MAX_RULER_TICKS {
+        iterations += 1;
+        let start_byte = matches[idx].start;
+        let li = match line_starts.binary_search(&start_byte) {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        };
+        let ty = (track_top + ((li as f32 + 0.5) / denom_lines) * track_h).round();
+        let py = ty as i32;
+        if py >= last_px + min_step_px {
+            last_px = py;
+            emit(ty);
+        }
+
+        let target_px = last_px + min_step_px;
+        let target_y = target_px as f32 - 0.5;
+        let est_li = ((((target_y - track_top) / track_h) * denom_lines) - 0.5)
+            .floor()
+            .max(0.0) as usize;
+        let mut next_li = est_li.max(li + 1);
+        while next_li < line_starts.len()
+            && ((track_top + ((next_li as f32 + 0.5) / denom_lines) * track_h).round() as i32)
+                < target_px
+        {
+            next_li += 1;
+        }
+        if next_li >= line_starts.len() {
+            break;
+        }
+        let next_byte = line_starts[next_li];
+        let step = matches[idx + 1..].partition_point(|m| m.start < next_byte);
+        idx += 1 + step;
+    }
+
+    iterations
 }

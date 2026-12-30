@@ -11,6 +11,8 @@
 //! Also provides a one-click "浏览器打开" action that hands off the decompressed payload to the
 //! OS default browser on a background thread.
 
+use std::sync::Arc;
+
 use base64::Engine as _;
 use cpui::{Bitmap, Color, IconName, Tone, Ui};
 use floatsuite_core::http_wire::{RawHttpResponse, decompress_body_prefix};
@@ -28,7 +30,6 @@ const MAX_HTML_BLOCKS: usize = 300;
 const MAX_JSON_NODES: usize = 250;
 const MAX_FORM_RECURSION_DEPTH: usize = 8;
 
-#[derive(Default)]
 struct CachedPreparedWebView {
     raw_len: usize,
     raw_ptr: usize,
@@ -37,7 +38,22 @@ struct CachedPreparedWebView {
     allow_external: bool,
     base_url: Option<String>,
     content_key: u64,
-    prepared_html: String,
+    prepared_html: Arc<str>,
+}
+
+impl Default for CachedPreparedWebView {
+    fn default() -> Self {
+        Self {
+            raw_len: 0,
+            raw_ptr: 0,
+            raw_hash: 0,
+            salt: 0,
+            allow_external: false,
+            base_url: None,
+            content_key: 0,
+            prepared_html: Arc::from(""),
+        }
+    }
 }
 
 fn fast_str_sample_hash(s: &str) -> u64 {
@@ -433,6 +449,7 @@ pub fn show_rendered_response(
         .bg(t.background)
         .children_with_response(|ui| {
         // Slim render info bar + external resource toggle (HTML WebView) + "浏览器打开" button
+        let render_bar_w = ui.available_width();
         ui.row()
             .w_fill()
             .min_w(0)
@@ -451,7 +468,7 @@ pub fn show_rendered_response(
                     .overflow_hidden()
                     .children(|ui| {
                         ui.text(summary_title.as_str()).text_size(11.5).truncate();
-                        if !summary_badge.is_empty() {
+                        if !summary_badge.is_empty() && render_bar_w >= 420.0 {
                             ui.text(summary_badge.as_str())
                                 .text_size(11.0)
                                 .muted()
@@ -460,9 +477,14 @@ pub fn show_rendered_response(
                     });
                 if use_native_webview {
                     let mut allow_ext = cfg.allow_external;
+                    let ext_label = if render_bar_w < 380.0 {
+                        "外链"
+                    } else {
+                        "外链样式/图片"
+                    };
                     crate::views::with_toolbar_controls(ui, |ui| {
                         if ui
-                            .checkbox(&mut allow_ext, "外链样式/图片")
+                            .checkbox(&mut allow_ext, ext_label)
                             .aria_label("允许加载外链样式和图片")
                             .tooltip("开启后使用目标站点 Base URL 加载外链 CSS 与图片（仍禁用 JS）；关闭则严格离线")
                             .changed()
@@ -471,17 +493,18 @@ pub fn show_rendered_response(
                         }
                     });
                 }
-                if cfg.base_url.is_some()
-                    && ui
+                if cfg.base_url.is_some() {
+                    let open_btn = ui
                         .button("浏览器打开")
                         .icon(IconName::Globe)
                         .small()
                         .outline()
+                        .when(render_bar_w < 320.0, |b| b.icon_only())
                         .aria_label("在系统浏览器中打开")
-                        .tooltip("在系统默认浏览器中打开当前请求的 URL")
-                        .clicked()
-                {
-                    action = Some(RenderViewAction::OpenInBrowser);
+                        .tooltip("在系统默认浏览器中打开当前请求的 URL");
+                    if open_btn.clicked() {
+                        action = Some(RenderViewAction::OpenInBrowser);
+                    }
                 }
             });
         ui.separator();
@@ -504,7 +527,7 @@ pub fn show_rendered_response(
                     .p(16)
                     .scrollbar_gutter()
                     .children(|ui| {
-                        let max_w = 560.0_f32;
+                        let max_w = (ui.available_width() - 56.0).clamp(160.0, 560.0);
                         let max_h = 460.0_f32;
                         let fw = (*width).max(1) as f32;
                         let fh = (*height).max(1) as f32;
@@ -559,13 +582,13 @@ pub fn show_rendered_response(
                                 cfg.base_url,
                                 &doc.raw_html,
                             );
-                            cache.prepared_html = prepare_webview_html(
+                            cache.prepared_html = Arc::from(prepare_webview_html(
                                 &doc.raw_html,
                                 cfg.base_url,
                                 cfg.allow_external,
-                            );
+                            ));
                         }
-                        (cache.content_key, cache.prepared_html.clone())
+                        (cache.content_key, Arc::clone(&cache.prepared_html))
                     },
                 );
                 webview_slot = Some(PreviewWebViewSlot {
