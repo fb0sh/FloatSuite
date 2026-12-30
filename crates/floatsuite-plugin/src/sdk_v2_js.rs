@@ -1213,7 +1213,7 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
     const raw = opts || {};
     const min = Number.isFinite(Number(raw.min)) && raw.min !== null && raw.min !== "" ? Number(raw.min) : 0;
     const max = Number.isFinite(Number(raw.max)) && raw.max !== null && raw.max !== "" ? Number(raw.max) : 100;
-    const value = raw.value !== undefined && raw.value !== null && Number.isFinite(Number(raw.value))
+    const value = raw.value !== undefined && raw.value !== null && raw.value !== "" && Number.isFinite(Number(raw.value))
       ? Number(raw.value)
       : min;
     return Object.assign({ type: "slider", id: String(id) }, raw, { min, max, value });
@@ -1432,7 +1432,7 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
     const raw = opts || {};
     const min = Number.isFinite(Number(raw.min)) && raw.min !== null && raw.min !== "" ? Number(raw.min) : 0;
     const max = Number.isFinite(Number(raw.max)) && raw.max !== null && raw.max !== "" ? Number(raw.max) : 100000;
-    const value = raw.value !== undefined && raw.value !== null && Number.isFinite(Number(raw.value))
+    const value = raw.value !== undefined && raw.value !== null && raw.value !== "" && Number.isFinite(Number(raw.value))
       ? Number(raw.value)
       : min;
     return Object.assign({ type: "numberInput", id: String(id) }, raw, { min, max, value });
@@ -1458,10 +1458,10 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
     const raw = opts || {};
     const min = Number.isFinite(Number(raw.min)) && raw.min !== null && raw.min !== "" ? Number(raw.min) : 0;
     const max = Number.isFinite(Number(raw.max)) && raw.max !== null && raw.max !== "" ? Number(raw.max) : 100;
-    const low = raw.low !== undefined && raw.low !== null && Number.isFinite(Number(raw.low))
+    const low = raw.low !== undefined && raw.low !== null && raw.low !== "" && Number.isFinite(Number(raw.low))
       ? Number(raw.low)
       : min;
-    const high = raw.high !== undefined && raw.high !== null && Number.isFinite(Number(raw.high))
+    const high = raw.high !== undefined && raw.high !== null && raw.high !== "" && Number.isFinite(Number(raw.high))
       ? Number(raw.high)
       : max;
     return Object.assign({ type: "rangeSlider", id: String(id) }, raw, { min, max, low, high });

@@ -1,5 +1,6 @@
 //! Async HTTP/HTTPS MITM proxy server with streaming oversized bypass and tunnel fallbacks.
 
+use std::borrow::Cow;
 use std::io;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::pin::Pin;
@@ -781,12 +782,19 @@ where
                 }
             };
             let started = Instant::now();
+            let (relay_raw_head, relay_body, hist_req) = if via_dedicated_tunnel {
+                (forward_head, body, None)
+            } else {
+                let raw_head_copy = forward_head.clone();
+                let body_copy = body.clone();
+                (raw_head_copy, body_copy, Some((forward_head, body)))
+            };
             let relay_req = BrowserRelayRequest {
                 target: target.clone(),
                 method: req_head.parsed.method.clone(),
                 origin_target: origin_target.clone(),
-                raw_head: forward_head.clone(),
-                body: body.clone(),
+                raw_head: relay_raw_head,
+                body: relay_body,
                 transport_override,
                 via_dedicated_tunnel,
             };
@@ -800,7 +808,7 @@ where
                     client.get_mut().write_all(&resp_wire).await?;
                     client.get_mut().flush().await?;
 
-                    if !via_dedicated_tunnel {
+                    if let Some((hist_head, hist_body)) = hist_req {
                         let duration_ms =
                             u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                         let (path, query) = split_path_and_query(&origin_target);
@@ -811,7 +819,7 @@ where
                             .and_then(|(_, ct)| ct.split(';').next())
                             .map(|s| s.trim().to_ascii_lowercase())
                             .unwrap_or_default();
-                        let req_raw = build_capped_raw_message(&forward_head, &body);
+                        let req_raw = build_capped_raw_message(&hist_head, &hist_body);
                         let mut resp_hist = resp_wire;
                         let resp_truncated = if resp_hist.len() > MAX_CAPTURE_BODY_BYTES {
                             resp_hist.truncate(MAX_CAPTURE_BODY_BYTES);
@@ -3129,15 +3137,27 @@ fn build_browser_relay_response_wire(
     resp: &BrowserRelayResponse,
     keep_alive: bool,
 ) -> Vec<u8> {
-    let reason = if resp.status_text.trim().is_empty() {
+    let clean_reason = if resp.status_text.contains(['\r', '\n']) {
+        Cow::Owned(resp.status_text.replace(['\r', '\n'], " "))
+    } else {
+        Cow::Borrowed(resp.status_text.as_str())
+    };
+    let trimmed_reason = clean_reason.trim();
+    let reason = if trimmed_reason.is_empty() {
         default_http_reason_phrase(resp.status)
     } else {
-        resp.status_text.trim()
+        trimmed_reason
     };
-    let omit_body = request_method.eq_ignore_ascii_case("HEAD")
-        || resp.status == 204
-        || resp.status == 304
-        || (100..200).contains(&resp.status);
+    let is_head = request_method.eq_ignore_ascii_case("HEAD");
+    let no_body_status =
+        resp.status == 204 || resp.status == 304 || (100..200).contains(&resp.status);
+    let omit_body = is_head || no_body_status;
+    let had_content_encoding = resp.headers.iter().any(|(k, v)| {
+        k.trim().eq_ignore_ascii_case("content-encoding")
+            && !v.trim().is_empty()
+            && !v.trim().eq_ignore_ascii_case("identity")
+    });
+    let strip_upstream_cl = !is_head || had_content_encoding || no_body_status;
 
     let mut out = Vec::with_capacity(256 + if omit_body { 0 } else { resp.body.len() });
     let _ = io::Write::write_fmt(&mut out, format_args!("HTTP/1.1 {} {}\r\n", resp.status, reason));
@@ -3146,7 +3166,7 @@ fn build_browser_relay_response_wire(
         if name.is_empty()
             || name.contains('\r')
             || name.contains('\n')
-            || name.eq_ignore_ascii_case("content-length")
+            || (strip_upstream_cl && name.eq_ignore_ascii_case("content-length"))
             || name.eq_ignore_ascii_case("transfer-encoding")
             || name.eq_ignore_ascii_case("content-encoding")
             || name.eq_ignore_ascii_case("connection")
@@ -3166,7 +3186,7 @@ fn build_browser_relay_response_wire(
         &mut out,
         format_args!("X-FloatSuite-Transport: {}\r\n", resp.transport_label),
     );
-    if resp.status != 204 && resp.status != 304 && !(100..200).contains(&resp.status) {
+    if !is_head && !no_body_status {
         let _ = io::Write::write_fmt(&mut out, format_args!("Content-Length: {}\r\n", resp.body.len()));
     }
     if keep_alive {
@@ -3401,5 +3421,70 @@ mod tests {
         assert!(has_expect_100_continue(expect_head));
         let no_expect_head = b"POST /up HTTP/1.1\r\nHost: a\r\nContent-Length: 5";
         assert!(!has_expect_100_continue(no_expect_head));
+    }
+
+    #[test]
+    fn build_browser_relay_response_wire_preserves_head_content_length_and_sanitizes_status_text() {
+        // 1) HEAD without Content-Encoding preserves upstream Content-Length instead of forcing 0.
+        let head_resp = BrowserRelayResponse {
+            status: 200,
+            status_text: "OK\r\nX-Injected: evil".to_owned(),
+            headers: vec![
+                ("Content-Type".to_owned(), "application/octet-stream".to_owned()),
+                ("Content-Length".to_owned(), "1048576".to_owned()),
+            ],
+            body: Vec::new(),
+            elapsed_ms: 4,
+            transport_label: "browser-tunnel-cdp",
+        };
+        let wire = build_browser_relay_response_wire("HEAD", &head_resp, true);
+        let text = String::from_utf8(wire).expect("utf8");
+        let first_line = text.split("\r\n").next().unwrap_or("");
+        assert_eq!(first_line, "HTTP/1.1 200 OK  X-Injected: evil");
+        assert!(
+            !text.contains("\r\nX-Injected:"),
+            "CRLF in status_text must never inject a header line: {text:?}"
+        );
+        assert!(
+            text.contains("\r\nContent-Length: 1048576\r\n"),
+            "HEAD must preserve upstream Content-Length: {text:?}"
+        );
+        assert!(
+            !text.contains("\r\nContent-Length: 0\r\n"),
+            "HEAD must not overwrite Content-Length with 0: {text:?}"
+        );
+        assert!(text.ends_with("\r\n\r\n"));
+
+        // 2) HEAD with Content-Encoding: gzip strips compressed Content-Length & Content-Encoding
+        //    and still omits synthetic Content-Length: 0.
+        let head_gzip = BrowserRelayResponse {
+            status: 200,
+            status_text: "\r\n  ".to_owned(),
+            headers: vec![
+                ("Content-Encoding".to_owned(), "gzip".to_owned()),
+                ("Content-Length".to_owned(), "512".to_owned()),
+            ],
+            body: Vec::new(),
+            elapsed_ms: 2,
+            transport_label: "browser-tunnel-cdp",
+        };
+        let wire_gzip = String::from_utf8(build_browser_relay_response_wire("HEAD", &head_gzip, false)).unwrap();
+        assert!(wire_gzip.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(!wire_gzip.to_ascii_lowercase().contains("content-encoding:"));
+        assert!(!wire_gzip.to_ascii_lowercase().contains("content-length:"));
+
+        // 3) GET still emits exact body Content-Length and strips upstream Content-Length.
+        let get_resp = BrowserRelayResponse {
+            status: 200,
+            status_text: "OK".to_owned(),
+            headers: vec![("Content-Length".to_owned(), "9999".to_owned())],
+            body: b"hello".to_vec(),
+            elapsed_ms: 1,
+            transport_label: "browser-tunnel-cdp",
+        };
+        let wire_get = String::from_utf8(build_browser_relay_response_wire("GET", &get_resp, false)).unwrap();
+        assert!(wire_get.contains("\r\nContent-Length: 5\r\n"));
+        assert!(!wire_get.contains("\r\nContent-Length: 9999\r\n"));
+        assert!(wire_get.ends_with("\r\n\r\nhello"));
     }
 }

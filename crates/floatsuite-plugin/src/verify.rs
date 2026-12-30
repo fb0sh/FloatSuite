@@ -2676,10 +2676,9 @@ fn strip_js_comments(src: &str) -> String {
         }
         if let Some(q) = in_quote {
             if b == b'\\' && i + 1 < bytes.len() {
-                let ch_end = (i + 2).min(bytes.len());
-                if let Ok(s) = std::str::from_utf8(&bytes[i..ch_end]) {
-                    out.push_str(s);
-                }
+                let esc_len = src[i + 1..].chars().next().map_or(0, char::len_utf8);
+                let ch_end = i + 1 + esc_len;
+                out.push_str(&src[i..ch_end]);
                 i = ch_end;
                 continue;
             }
@@ -4306,5 +4305,81 @@ export function onEvent(id) {
         let ev_chk = rep.event_check.as_ref().expect("event_check");
         assert!(ev_chk.ok, "ev_save must succeed: {ev_chk:?}");
         assert!(ev_chk.has_save_file, "saveFile with `path` alias must be recognized");
+    }
+
+    #[test]
+    fn strip_js_comments_handles_escaped_non_ascii_without_panicking() {
+        let js = "const a = \"\\中\"; // line comment\nconst b = `\\😀`; /* block */ const c = '\\é';";
+        let stripped = strip_js_comments(js);
+        assert!(stripped.contains("\"\\中\""));
+        assert!(stripped.contains("`\\😀`"));
+        assert!(stripped.contains("'\\é'"));
+        assert!(!stripped.contains("line comment"));
+        assert!(!stripped.contains("block"));
+
+        let plugin_src = r#"
+const ui = floatsuite.ui;
+export const manifest = { id: "escaped-utf8-test", name: "Escaped UTF8" };
+export function render() {
+  const s1 = "\中";
+  const s2 = `\😀`;
+  return ui.page({
+    title: "Escaped",
+    body: [
+      ui.text(s1 + s2),
+      ui.button("go", "Go"),
+    ]
+  });
+}
+export function onEvent(id) {
+  if (id === "go") return { notify: "\中" };
+  return {};
+}
+"#;
+        let rep = check_plugin_source(
+            PathBuf::from("escaped-utf8-test.plugin/index.js"),
+            plugin_src.to_owned(),
+            PluginCheckOptions::default(),
+        );
+        assert!(rep.ok, "plugin with escaped non-ASCII chars must verify cleanly: {rep:?}");
+    }
+
+    #[test]
+    fn sdk_v2_numeric_controls_guard_empty_string_values_and_preserve_zero() {
+        let src = r#"
+const ui = floatsuite.ui;
+export const manifest = { id: "empty-str-num-test", name: "Empty Str Num" };
+export function render() {
+  const sEmpty = ui.slider("s1", { min: 10, max: 100, value: "" });
+  const nEmpty = ui.numberInput("n1", { min: 5, max: 50, value: "" });
+  const rEmpty = ui.rangeSlider("r1", { min: 10, max: 100, low: "", high: "" });
+  const sZero = ui.slider("s2", { min: -10, max: 10, value: 0 });
+  const nZero = ui.numberInput("n2", { min: -5, max: 5, value: 0 });
+  const rZero = ui.rangeSlider("r2", { min: -10, max: 10, low: 0, high: 0 });
+
+  if (sEmpty.value !== 10) throw new Error("slider empty value expected 10, got " + sEmpty.value);
+  if (nEmpty.value !== 5) throw new Error("numberInput empty value expected 5, got " + nEmpty.value);
+  if (rEmpty.low !== 10 || rEmpty.high !== 100) {
+    throw new Error("rangeSlider empty low/high expected 10/100, got " + rEmpty.low + "/" + rEmpty.high);
+  }
+  if (sZero.value !== 0) throw new Error("slider explicit 0 expected 0, got " + sZero.value);
+  if (nZero.value !== 0) throw new Error("numberInput explicit 0 expected 0, got " + nZero.value);
+  if (rZero.low !== 0 || rZero.high !== 0) {
+    throw new Error("rangeSlider explicit 0 expected 0/0, got " + rZero.low + "/" + rZero.high);
+  }
+
+  return ui.page({
+    title: "Numeric Guards",
+    body: [sEmpty, nEmpty, rEmpty, sZero, nZero, rZero],
+  });
+}
+export function onEvent() { return {}; }
+"#;
+        let rep = check_plugin_source(
+            PathBuf::from("empty-str-num-test.plugin/index.js"),
+            src.to_owned(),
+            PluginCheckOptions::default(),
+        );
+        assert!(rep.ok, "numeric control empty-string guard test failed: {rep:?}");
     }
 }

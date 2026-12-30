@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::net::TcpListener;
+use std::net::{IpAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -280,8 +280,22 @@ impl Drop for ManagedMoliServer {
     }
 }
 
+fn is_loopback_cdp_host(host: &str) -> bool {
+    let h = host.trim();
+    h.eq_ignore_ascii_case("localhost") || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Validates that a CDP HTTP/WebSocket endpoint URL uses `http://` or `ws://` and targets
+/// a local loopback host (`localhost` or an [`IpAddr::is_loopback`] address).
+pub fn validate_local_cdp_url(raw: &str) -> Result<(), String> {
+    parse_local_http_or_ws_url(raw).map(|_| ())
+}
+
 fn parse_local_http_or_ws_url(raw: &str) -> Result<(String, u16, String), String> {
     let trimmed = raw.trim();
+    if trimmed.contains('\r') || trimmed.contains('\n') {
+        return Err("CDP 端点不能包含换行符".to_owned());
+    }
     let rest = trimmed
         .strip_prefix("http://")
         .or_else(|| trimmed.strip_prefix("ws://"))
@@ -295,10 +309,16 @@ fn parse_local_http_or_ws_url(raw: &str) -> Result<(String, u16, String), String
             .find(']')
             .ok_or_else(|| format!("无效 IPv6 地址: {authority}"))?;
         let h = &authority[1..end];
-        let p = authority[end + 1..]
-            .strip_prefix(':')
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(9222);
+        let after = &authority[end + 1..];
+        let p = if after.is_empty() {
+            9222
+        } else if let Some(p_str) = after.strip_prefix(':') {
+            p_str
+                .parse::<u16>()
+                .map_err(|_| format!("无效 CDP 端口: {authority}"))?
+        } else {
+            return Err(format!("无效 IPv6 地址: {authority}"));
+        };
         (h.to_owned(), p)
     } else if let Some((h, p_str)) = authority.rsplit_once(':')
         && let Ok(p) = p_str.parse::<u16>()
@@ -309,6 +329,11 @@ fn parse_local_http_or_ws_url(raw: &str) -> Result<(String, u16, String), String
     };
     if host.is_empty() {
         return Err(format!("CDP 端点缺少主机名: {trimmed}"));
+    }
+    if !is_loopback_cdp_host(&host) {
+        return Err(format!(
+            "CDP 端点仅允许本地回环地址 (localhost / 127.0.0.1 / ::1)，已拒绝: {host}"
+        ));
     }
     Ok((host, port, path.to_owned()))
 }
@@ -330,8 +355,13 @@ async fn cdp_http_request(
         let (rh, mut wh) = tokio::io::split(stream);
         let mut reader = BufReader::new(rh);
 
+        let host_hdr = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.clone()
+        };
         let req = format!(
-            "{method} {req_path} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+            "{method} {req_path} HTTP/1.1\r\nHost: {host_hdr}:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
         );
         wh.write_all(req.as_bytes())
             .await
@@ -604,8 +634,13 @@ impl CdpWsConn {
             rand::rng().fill_bytes(&mut key_raw);
             let ws_key = B64_STD.encode(key_raw);
 
+            let host_hdr = if host.contains(':') {
+                format!("[{host}]")
+            } else {
+                host.clone()
+            };
             let req = format!(
-                "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                "GET {path} HTTP/1.1\r\nHost: {host_hdr}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
             );
             wh.write_all(req.as_bytes())
                 .await
@@ -754,9 +789,22 @@ impl CdpWsConn {
                 }
                 0xA => {} // Pong
                 0x0..=0x2 => {
-                    assembled.extend_from_slice(&payload);
-                    if fin {
-                        return Ok(String::from_utf8_lossy(&assembled).into_owned());
+                    if assembled.is_empty() {
+                        if fin {
+                            return Ok(match String::from_utf8(payload) {
+                                Ok(s) => s,
+                                Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+                            });
+                        }
+                        assembled = payload;
+                    } else {
+                        assembled.extend_from_slice(&payload);
+                        if fin {
+                            return Ok(match String::from_utf8(assembled) {
+                                Ok(s) => s,
+                                Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+                            });
+                        }
                     }
                 }
                 _ => {}
@@ -968,11 +1016,19 @@ fn format_exception_details(details: &JsonValue) -> String {
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
+    if s.len() <= max_chars {
         return s.to_owned();
     }
-    let prefix: String = s.chars().take(max_chars).collect();
-    format!("{prefix}\n...[truncated]")
+    match s.char_indices().nth(max_chars) {
+        None => s.to_owned(),
+        Some((byte_idx, _)) => {
+            const SUFFIX: &str = "\n...[truncated]";
+            let mut out = String::with_capacity(byte_idx + SUFFIX.len());
+            out.push_str(&s[..byte_idx]);
+            out.push_str(SUFFIX);
+            out
+        }
+    }
 }
 
 /// Returns `true` if `name` is a valid JavaScript dot-access identifier.
@@ -1172,6 +1228,97 @@ pub async fn cdp_complete_properties(
 
     let props_val = props_res?;
     Ok(parse_cdp_get_properties_response(&props_val))
+}
+
+struct CdpDirectJsonEvalResult {
+    ok: bool,
+    value_json: Option<JsonValue>,
+    console_logs: Vec<CdpConsoleLog>,
+    exception: Option<String>,
+}
+
+/// Fast-path CDP evaluation for expressions guaranteed to return a plain JSON value (such as
+/// `cdp_fetch_in_page`): uses `returnByValue: true, generatePreview: false` in a single
+/// `Runtime.evaluate` RPC, skipping `Runtime.callFunctionOn` and avoiding multi-MB pretty-printing
+/// / truncation of unused `value_text`.
+async fn cdp_eval_json_direct(
+    ws_url: &str,
+    expression: &str,
+    await_promise: bool,
+    timeout: Duration,
+) -> CdpDirectJsonEvalResult {
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let mut console_logs = Vec::new();
+    let mut dialogs = Vec::new();
+
+    let mut conn = match CdpWsConn::connect(ws_url, timeout.min(Duration::from_secs(5))).await {
+        Ok(c) => c,
+        Err(err) => {
+            return CdpDirectJsonEvalResult {
+                ok: false,
+                value_json: None,
+                console_logs,
+                exception: Some(err),
+            };
+        }
+    };
+
+    let _ = conn
+        .send_command_with_events("Runtime.enable", json!({}), deadline, |m, p| {
+            collect_cdp_event(m, p, &mut console_logs, &mut dialogs, None);
+        })
+        .await;
+    let _ = conn
+        .send_command_with_events("Page.enable", json!({}), deadline, |m, p| {
+            collect_cdp_event(m, p, &mut console_logs, &mut dialogs, None);
+        })
+        .await;
+
+    let eval_res = conn
+        .send_command_with_events(
+            "Runtime.evaluate",
+            json!({
+                "expression": expression,
+                "awaitPromise": await_promise,
+                "returnByValue": true,
+                "replMode": false,
+                "includeCommandLineAPI": false,
+                "generatePreview": false,
+                "userGesture": true,
+            }),
+            deadline,
+            |m, p| {
+                collect_cdp_event(m, p, &mut console_logs, &mut dialogs, None);
+            },
+        )
+        .await;
+
+    match eval_res {
+        Ok(doc) => {
+            if let Some(ex) = doc.get("exceptionDetails") {
+                return CdpDirectJsonEvalResult {
+                    ok: false,
+                    value_json: None,
+                    console_logs,
+                    exception: Some(truncate_chars(&format_exception_details(ex), 8192)),
+                };
+            }
+            let value_json = doc.pointer("/result/value").cloned();
+            CdpDirectJsonEvalResult {
+                ok: true,
+                value_json,
+                console_logs,
+                exception: None,
+            }
+        }
+        Err(err) => CdpDirectJsonEvalResult {
+            ok: false,
+            value_json: None,
+            console_logs,
+            exception: Some(err),
+        },
+    }
 }
 
 /// Evaluates arbitrary JavaScript (supporting top-level `await` & Chrome DevTools Command Line API)
@@ -1506,7 +1653,8 @@ pub async fn cdp_fetch_in_page(
         spec.method.trim().to_ascii_uppercase()
     };
 
-    let mut clean_headers: HashMap<String, String> = HashMap::new();
+    let mut ordered_headers: Vec<(String, String)> = Vec::new();
+    let mut header_idx: HashMap<String, usize> = HashMap::new();
     let mut skipped_headers: Vec<String> = Vec::new();
     for (k, v) in &spec.headers {
         let key = k.trim();
@@ -1519,13 +1667,29 @@ pub async fn cdp_fetch_in_page(
             }
             continue;
         }
-        clean_headers.insert(key.to_owned(), v.clone());
+        let low = key.to_ascii_lowercase();
+        if let Some(&idx) = header_idx.get(&low) {
+            if !v.is_empty() {
+                if !ordered_headers[idx].1.is_empty() {
+                    ordered_headers[idx].1.push_str(", ");
+                }
+                ordered_headers[idx].1.push_str(v);
+            }
+        } else {
+            let idx = ordered_headers.len();
+            header_idx.insert(low, idx);
+            ordered_headers.push((key.to_owned(), v.clone()));
+        }
     }
+    let clean_headers: serde_json::Map<String, JsonValue> = ordered_headers
+        .into_iter()
+        .map(|(k, v)| (k, JsonValue::String(v)))
+        .collect();
 
     let req_json = serde_json::to_string(&json!({
         "method": method,
         "url": spec.url,
-        "headers": clean_headers,
+        "headers": JsonValue::Object(clean_headers),
         "body": spec.body,
         "bodyBase64": spec.body_base64,
     }))
@@ -1556,9 +1720,21 @@ pub async fn cdp_fetch_in_page(
     req.body = arr;
   }}
   {pre_runner}
+  let __headers = req.headers || {{}};
+  if (__headers && typeof __headers === "object" && !(typeof Headers !== "undefined" && __headers instanceof Headers) && !Array.isArray(__headers)) {{
+    const __norm = {{}};
+    const __seen = new Map();
+    for (const [k, v] of Object.entries(__headers)) {{
+      const lk = k.toLowerCase();
+      if (__seen.has(lk)) delete __norm[__seen.get(lk)];
+      __seen.set(lk, k);
+      __norm[k] = v;
+    }}
+    __headers = __norm;
+  }}
   const init = {{
     method: req.method || "GET",
-    headers: req.headers || {{}},
+    headers: __headers,
     credentials: "include",
   }};
   const mUp = String(init.method).toUpperCase();
@@ -1574,7 +1750,7 @@ pub async fn cdp_fetch_in_page(
   let body = "";
   let bodyBase64 = null;
   try {{
-    body = new TextDecoder("utf-8", {{ fatal: true }}).decode(bytes);
+    body = new TextDecoder("utf-8", {{ fatal: true, ignoreBOM: true }}).decode(bytes);
   }} catch (_) {{
     let bin = "";
     const step = 8192;
@@ -1582,7 +1758,7 @@ pub async fn cdp_fetch_in_page(
       bin += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
     }}
     bodyBase64 = btoa(bin);
-    body = new TextDecoder("utf-8", {{ fatal: false }}).decode(bytes.subarray(0, 65536));
+    body = new TextDecoder("utf-8", {{ fatal: false, ignoreBOM: true }}).decode(bytes.subarray(0, 65536));
   }}
   return {{
     status: resp.status,
@@ -1606,6 +1782,16 @@ pub async fn cdp_fetch_in_page(
     req.body = arr;
   }}
   {pre_runner}
+  const __normHdrs = {{}};
+  if (req.headers && typeof req.headers === "object") {{
+    const __seen = new Map();
+    for (const [k, v] of Object.entries(req.headers)) {{
+      const lk = k.toLowerCase();
+      if (__seen.has(lk)) delete __normHdrs[__seen.get(lk)];
+      __seen.set(lk, k);
+      __normHdrs[k] = v;
+    }}
+  }}
   const mUp = String(req.method || "GET").toUpperCase();
   const t0 = performance.now();
   const resp = await new Promise((resolve, reject) => {{
@@ -1613,7 +1799,7 @@ pub async fn cdp_fetch_in_page(
     xhr.open(mUp, req.url, true);
     xhr.withCredentials = true;
     xhr.responseType = "arraybuffer";
-    for (const [k, v] of Object.entries(req.headers || {{}})) {{
+    for (const [k, v] of Object.entries(__normHdrs)) {{
       try {{ xhr.setRequestHeader(k, String(v)); }} catch (_) {{}}
     }}
     xhr.onload = () => {{
@@ -1645,7 +1831,7 @@ pub async fn cdp_fetch_in_page(
   let body = "";
   let bodyBase64 = null;
   try {{
-    body = new TextDecoder("utf-8", {{ fatal: true }}).decode(bytes);
+    body = new TextDecoder("utf-8", {{ fatal: true, ignoreBOM: true }}).decode(bytes);
   }} catch (_) {{
     let bin = "";
     const step = 8192;
@@ -1653,7 +1839,7 @@ pub async fn cdp_fetch_in_page(
       bin += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
     }}
     bodyBase64 = btoa(bin);
-    body = new TextDecoder("utf-8", {{ fatal: false }}).decode(bytes.subarray(0, 65536));
+    body = new TextDecoder("utf-8", {{ fatal: false, ignoreBOM: true }}).decode(bytes.subarray(0, 65536));
   }}
   return {{
     status: resp.status,
@@ -1669,10 +1855,10 @@ pub async fn cdp_fetch_in_page(
         ),
     };
 
-    // IMPORTANT: `repl_mode = false` so Chromium V8 awaits the returned Promise directly instead
-    // of wrapping it in an outer REPL async function (which otherwise serializes the inner Promise
-    // as `{}` under `returnByValue: true`!).
-    let eval_res = cdp_eval_js_with_mode(ws_url, &expr, true, false, timeout).await;
+    // IMPORTANT: `replMode = false`, `returnByValue = true`, `generatePreview = false` so
+    // Chromium V8 awaits the returned Promise and serializes the plain JSON result in a single
+    // RPC without `Runtime.callFunctionOn` or multi-MB `value_text` pretty-printing.
+    let eval_res = cdp_eval_json_direct(ws_url, &expr, true, timeout).await;
     let elapsed_ms = started.elapsed().as_millis() as u64;
     if !eval_res.ok {
         return CdpHttpFetchResult {
@@ -2454,6 +2640,193 @@ mod tests {
         assert_eq!(eval_calls.load(Ordering::SeqCst), 2);
         assert_eq!(call_fn_calls.load(Ordering::SeqCst), 2);
 
+        let _ = srv.await;
+    }
+
+    #[test]
+    fn parse_local_http_or_ws_url_enforces_loopback_only() {
+        for ok in [
+            "http://127.0.0.1:9222",
+            "http://127.0.0.1:9222/json/list",
+            "ws://127.1.2.3:9333/devtools/page/1",
+            "http://localhost:9222",
+            "ws://LOCALHOST:9222/devtools/browser/abc",
+            "http://[::1]:9222/json/version",
+            "ws://[::1]/devtools/page/1",
+        ] {
+            assert!(
+                parse_local_http_or_ws_url(ok).is_ok(),
+                "loopback URL must be allowed: {ok}"
+            );
+            assert!(validate_local_cdp_url(ok).is_ok());
+        }
+
+        for bad in [
+            "http://169.254.169.254:80/latest/meta-data/",
+            "http://192.168.1.10:9222/json/list",
+            "http://10.0.0.1:9222",
+            "http://0.0.0.0:9222",
+            "http://[::]:9222",
+            "http://evil.example:9222",
+            "http://localhost.evil.example:9222",
+            "http://127.0.0.1@evil.example:9222",
+            "https://127.0.0.1:9222",
+            "http://127.0.0.1:9222/json\r\nX-Injected: 1",
+        ] {
+            assert!(
+                parse_local_http_or_ws_url(bad).is_err(),
+                "non-loopback or invalid URL must be rejected: {bad}"
+            );
+            assert!(validate_local_cdp_url(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn truncate_chars_handles_ascii_and_multibyte_utf8() {
+        assert_eq!(truncate_chars("", 0), "");
+        assert_eq!(truncate_chars("abc", 3), "abc");
+        assert_eq!(truncate_chars("abc", 10), "abc");
+        assert_eq!(truncate_chars("abc", 0), "\n...[truncated]");
+        assert_eq!(truncate_chars("abcdef", 3), "abc\n...[truncated]");
+        assert_eq!(truncate_chars("你好世界", 4), "你好世界");
+        assert_eq!(truncate_chars("你好世界", 2), "你好\n...[truncated]");
+        assert_eq!(truncate_chars("a😀b😀c", 3), "a😀b\n...[truncated]");
+    }
+
+    async fn write_server_ws_fragmented_text(stream: &mut TcpStream, text: &str) {
+        let bytes = text.as_bytes();
+        let mid = bytes.len() / 2;
+        for (chunk, head_byte) in [(&bytes[..mid], 0x01u8), (&bytes[mid..], 0x80u8)] {
+            let mut frame = Vec::with_capacity(chunk.len() + 10);
+            frame.push(head_byte); // frame 1: FIN=0 opcode=Text; frame 2: FIN=1 opcode=Continuation
+            if chunk.len() < 126 {
+                frame.push(chunk.len() as u8);
+            } else {
+                frame.push(126);
+                frame.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+            }
+            frame.extend_from_slice(chunk);
+            stream.write_all(&frame).await.unwrap();
+        }
+        stream.flush().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cdp_fetch_in_page_direct_eval_merges_headers_ci_preserves_bom_and_reads_fragmented_ws() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_url = format!("ws://{addr}/devtools/page/DIRECT1");
+        let call_fn_calls = Arc::new(AtomicUsize::new(0));
+        let call_fn_calls_srv = Arc::clone(&call_fn_calls);
+
+        let srv = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                accept_ws_handshake(&mut stream).await;
+                while let Some(txt) = read_client_ws_text(&mut stream).await {
+                    let Ok(cmd) = serde_json::from_str::<JsonValue>(&txt) else {
+                        break;
+                    };
+                    let id = cmd["id"].as_u64().unwrap_or(0);
+                    let method = cmd["method"].as_str().unwrap_or("");
+                    match method {
+                        "Runtime.evaluate" => {
+                            assert_eq!(cmd["params"]["returnByValue"], true);
+                            assert_eq!(cmd["params"]["generatePreview"], false);
+                            assert_eq!(cmd["params"]["replMode"], false);
+                            let expr = cmd["params"]["expression"].as_str().unwrap_or("");
+                            assert!(
+                                expr.contains("\"X-Forwarded-For\":\"1.1.1.1, 2.2.2.2\""),
+                                "duplicate headers must be merged case-insensitively with ', ': {expr}"
+                            );
+                            assert!(
+                                !expr.contains("\"x-forwarded-for\""),
+                                "mixed-case duplicate header key must not remain: {expr}"
+                            );
+                            assert!(
+                                expr.contains("ignoreBOM: true"),
+                                "TextDecoder must set ignoreBOM: true in transport #{idx}: {expr}"
+                            );
+                            let resp = json!({
+                                "id": id,
+                                "result": {
+                                    "result": {
+                                        "type": "object",
+                                        "value": {
+                                            "status": 200,
+                                            "statusText": "OK",
+                                            "responseType": "basic",
+                                            "url": "https://bom.test/data",
+                                            "headers": [["content-type", "application/json"]],
+                                            "body": "\u{feff}{\"ok\":true}",
+                                            "bodyBase64": null,
+                                            "elapsedMs": 3
+                                        }
+                                    }
+                                }
+                            })
+                            .to_string();
+                            if idx == 0 {
+                                write_server_ws_text(&mut stream, &resp).await;
+                            } else {
+                                write_server_ws_fragmented_text(&mut stream, &resp).await;
+                            }
+                        }
+                        "Runtime.callFunctionOn" => {
+                            call_fn_calls_srv.fetch_add(1, Ordering::SeqCst);
+                            write_server_ws_text(
+                                &mut stream,
+                                &json!({ "id": id, "result": {} }).to_string(),
+                            )
+                            .await;
+                        }
+                        _ => {
+                            write_server_ws_text(
+                                &mut stream,
+                                &json!({ "id": id, "result": {} }).to_string(),
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+        });
+
+        for transport in [CdpHttpTransport::Fetch, CdpHttpTransport::Xhr] {
+            let res = cdp_fetch_in_page(
+                &ws_url,
+                &CdpHttpFetchSpec {
+                    method: "POST".to_owned(),
+                    url: "https://bom.test/data".to_owned(),
+                    headers: vec![
+                        ("X-Forwarded-For".to_owned(), "1.1.1.1".to_owned()),
+                        ("x-forwarded-for".to_owned(), "2.2.2.2".to_owned()),
+                        ("content-type".to_owned(), "application/json".to_owned()),
+                    ],
+                    body: Some("{}".to_owned()),
+                    body_base64: None,
+                    transport,
+                },
+                None,
+                Duration::from_secs(3),
+            )
+            .await;
+            assert!(res.ok, "transport {transport:?} must succeed: {res:?}");
+            assert_eq!(res.status, 200);
+            assert!(
+                res.body.starts_with('\u{feff}'),
+                "UTF-8 BOM must be preserved in body"
+            );
+        }
+
+        assert_eq!(
+            call_fn_calls.load(Ordering::SeqCst),
+            0,
+            "cdp_fetch_in_page must skip Runtime.callFunctionOn via direct returnByValue"
+        );
         let _ = srv.await;
     }
 }

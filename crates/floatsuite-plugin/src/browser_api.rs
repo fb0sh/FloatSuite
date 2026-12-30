@@ -19,6 +19,7 @@ use floatsuite_core::browser::{
 use floatsuite_core::browser_cdp::{
     CdpHttpFetchSpec, CdpHttpTransport, ManagedMoliServer, cdp_create_target, cdp_eval_js,
     cdp_fetch_in_page, cdp_list_targets, cdp_navigate, cdp_send_raw_command,
+    validate_local_cdp_url,
 };
 use floatsuite_core::proxy_rules::UpstreamProxyKind;
 use rquickjs::function::Opt;
@@ -1146,6 +1147,10 @@ pub(crate) fn install_browser_api<'js>(
                         }
                     }
 
+                    if let Some(ref cdp_url) = cdp_url_opt {
+                        validate_local_cdp_url(cdp_url).map_err(|e| throw_err(&ctx, e))?;
+                    }
+
                     if st.is_dry_run() {
                         let inner = Arc::new(Mutex::new(PluginCdpSessionInner {
                             cdp_http_url: "http://127.0.0.1:0".to_owned(),
@@ -1206,6 +1211,7 @@ pub(crate) fn install_browser_api<'js>(
                                     "floatsuite.browser.session({ mode: 'cdp' }) 需要 cdpUrl 参数",
                                 )
                             })?;
+                            validate_local_cdp_url(&cdp_url).map_err(|e| throw_err(&ctx, e))?;
                             PluginCdpSessionInner {
                                 cdp_http_url: cdp_url,
                                 target_id: target_id_opt,
@@ -1227,6 +1233,7 @@ pub(crate) fn install_browser_api<'js>(
                                         "当前工作台未连接 Browser Console：请先在 console.browser 中启动浏览器或连接 CDP，或传入 mode: 'moli' / mode: 'cdp'",
                                     )
                                 })?;
+                            validate_local_cdp_url(&cdp_url).map_err(|e| throw_err(&ctx, e))?;
                             let ws_url = if target_id_opt.is_none() {
                                 cfg.active_cdp_ws_url.clone()
                             } else {
@@ -1565,5 +1572,54 @@ mod tests {
             abort_latency < Duration::from_millis(250),
             "cancelled session.eval took too long to abort after cancel signal: {abort_latency:?}"
         );
+    }
+
+    #[test]
+    fn browser_session_rejects_non_loopback_cdp_urls() {
+        let live_state = PluginStateStore::new();
+        for bad_url in [
+            "http://169.254.169.254:80",
+            "http://192.168.1.50:9222",
+            "http://evil.example:9222",
+            "http://0.0.0.0:9222",
+            "http://[::]:9222",
+        ] {
+            let script = format!(
+                r#"floatsuite.browser.session({{ mode: "cdp", cdpUrl: {bad_url:?} }}); true"#
+            );
+            let err = run_js_with_state::<bool>(live_state.clone(), HookKind::Task, 5_000, &script)
+                .expect_err("non-loopback cdpUrl must be rejected");
+            assert!(
+                err.contains("回环") || err.contains("localhost"),
+                "expected loopback error for {bad_url}, got: {err}"
+            );
+        }
+
+        // Non-loopback cdpUrl must also be rejected in mode: "active" and DryRun mode.
+        let dry_state = PluginStateStore::new();
+        dry_state.set_mode(PluginHostMode::DryRun);
+        let err = run_js_with_state::<bool>(
+            dry_state.clone(),
+            HookKind::Task,
+            5_000,
+            r#"floatsuite.browser.session({ mode: "active", cdpUrl: "http://169.254.169.254:80" }); true"#,
+        )
+        .expect_err("non-loopback cdpUrl in active/dry-run mode must be rejected");
+        assert!(err.contains("回环") || err.contains("localhost"));
+
+        // Loopback URLs are accepted cleanly.
+        for ok_url in [
+            "http://127.0.0.1:9222",
+            "http://localhost:9222",
+            "http://[::1]:9222",
+        ] {
+            let script = format!(
+                r#"const s = floatsuite.browser.session({{ mode: "cdp", cdpUrl: {ok_url:?} }}); s.close()"#
+            );
+            let closed =
+                run_js_with_state::<bool>(live_state.clone(), HookKind::Task, 5_000, &script)
+                    .expect("loopback cdpUrl must be accepted");
+            assert!(closed);
+        }
     }
 }

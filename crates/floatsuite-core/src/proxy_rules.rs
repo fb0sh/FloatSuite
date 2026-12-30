@@ -775,29 +775,72 @@ fn replace_pattern_in_text(
     }
 }
 
+fn find_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let nlen = needle.len();
+    if nlen == 0 || nlen > haystack.len() {
+        return None;
+    }
+    let first = needle[0];
+    let first_low = first.to_ascii_lowercase();
+    let first_up = first.to_ascii_uppercase();
+    let end = haystack.len() - nlen;
+    let mut i = 0;
+    if first_low == first_up {
+        while i <= end {
+            if haystack[i] == first
+                && haystack[i + 1..i + nlen].eq_ignore_ascii_case(&needle[1..])
+            {
+                return Some(i);
+            }
+            i += 1;
+        }
+    } else {
+        while i <= end {
+            let b = haystack[i];
+            if (b == first_low || b == first_up)
+                && haystack[i + 1..i + nlen].eq_ignore_ascii_case(&needle[1..])
+            {
+                return Some(i);
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
 fn replace_ascii_case_insensitive(
     text: &str,
     needle: &str,
     replacement: &str,
 ) -> Option<String> {
-    let lower_text = text.to_ascii_lowercase();
-    let lower_needle = needle.to_ascii_lowercase();
-    if lower_needle.is_empty() || !lower_text.contains(&lower_needle) {
-        return None;
-    }
-    // Only safe to index `text` by byte offsets from `lower_text` when lengths match.
-    if lower_text.len() != text.len() {
-        return None;
-    }
+    let hay = text.as_bytes();
+    let ned = needle.as_bytes();
+    let first_pos = find_ascii_case_insensitive(hay, ned)?;
     let mut out = String::with_capacity(text.len());
-    let mut last = 0;
-    for (pos, _) in lower_text.match_indices(&lower_needle) {
-        if pos < last || !text.is_char_boundary(pos) || !text.is_char_boundary(pos + lower_needle.len()) {
-            continue;
+    let mut last = 0usize;
+    let mut pos = first_pos;
+    loop {
+        if pos >= last && text.is_char_boundary(pos) && text.is_char_boundary(pos + ned.len()) {
+            out.push_str(&text[last..pos]);
+            out.push_str(replacement);
+            last = pos + ned.len();
+        } else {
+            let next = pos.saturating_add(1);
+            if next >= hay.len() {
+                break;
+            }
+            match find_ascii_case_insensitive(&hay[next..], ned) {
+                Some(rel) => {
+                    pos = next + rel;
+                    continue;
+                }
+                None => break,
+            }
         }
-        out.push_str(&text[last..pos]);
-        out.push_str(replacement);
-        last = pos + lower_needle.len();
+        match find_ascii_case_insensitive(&hay[last..], ned) {
+            Some(rel) => pos = last + rel,
+            None => break,
+        }
     }
     if last == 0 {
         return None;
@@ -839,6 +882,47 @@ pub fn host_matches_pattern(host: &str, pattern: &str) -> bool {
 
 /// Glob wildcard match supporting `*` (0+ chars) and `?` (1 char).
 pub fn wildcard_match(pattern: &str, text: &str, case_sensitive: bool) -> bool {
+    if pattern.is_ascii() && text.is_ascii() {
+        return wildcard_match_ascii(pattern.as_bytes(), text.as_bytes(), case_sensitive);
+    }
+    wildcard_match_unicode(pattern, text, case_sensitive)
+}
+
+fn wildcard_match_ascii(p: &[u8], s: &[u8], case_sensitive: bool) -> bool {
+    let (mut pi, mut si) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_si = 0usize;
+
+    while si < s.len() {
+        if pi < p.len()
+            && (p[pi] == b'?'
+                || if case_sensitive {
+                    p[pi] == s[si]
+                } else {
+                    p[pi].eq_ignore_ascii_case(&s[si])
+                })
+        {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_si = si;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_si += 1;
+            si = star_si;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn wildcard_match_unicode(pattern: &str, text: &str, case_sensitive: bool) -> bool {
     let p: Vec<char> = if case_sensitive {
         pattern.chars().collect()
     } else {
@@ -1224,5 +1308,48 @@ mod tests {
         let resolved = single.resolve_upstream("example.com").expect("routes *");
         assert_eq!(resolved.kind, UpstreamProxyKind::Socks5);
         assert_eq!(resolved.proxy_port, 1080);
+    }
+
+    #[test]
+    fn wildcard_match_ascii_fast_path_and_unicode_parity() {
+        // ASCII fast-path cases
+        assert!(wildcard_match("*.example.com", "api.EXAMPLE.com", false));
+        assert!(!wildcard_match("*.example.com", "api.EXAMPLE.com", true));
+        assert!(wildcard_match("a?c*e", "AbC12345E", false));
+        assert!(!wildcard_match("a?c*e", "Ac12345E", false));
+        assert!(wildcard_match("***", "", true));
+        assert!(wildcard_match("a*b*c", "axxxbyyybzzzbc", true));
+        assert!(!wildcard_match("a*b*c", "axxxbyyybzzzb", true));
+
+        // Unicode fallback cases (`?` matches one full Unicode char, not one byte)
+        assert!(wildcard_match("你?世界", "你好世界", true));
+        assert!(!wildcard_match("你?世界", "你好吗世界", true));
+        assert!(wildcard_match("USER-*: 你*!", "user-agent: 你好世界!", false));
+        assert!(!wildcard_match("USER-*: 你*!", "user-agent: 你好世界!", true));
+    }
+
+    #[test]
+    fn replace_ascii_case_insensitive_in_place_handles_misses_multi_hits_and_utf8() {
+        assert_eq!(replace_ascii_case_insensitive("hello world", "xyz", "123"), None);
+        assert_eq!(replace_ascii_case_insensitive("hello world", "", "123"), None);
+        assert_eq!(replace_ascii_case_insensitive("hello", "hello", "hello"), None);
+        assert_eq!(
+            replace_ascii_case_insensitive("Role=GUEST&role=Guest&ROLE=guest", "role=guest", "role=admin"),
+            Some("role=admin&role=admin&role=admin".to_owned())
+        );
+        // Non-overlapping left-to-right semantics
+        assert_eq!(
+            replace_ascii_case_insensitive("AAAA", "aa", "b"),
+            Some("bb".to_owned())
+        );
+        // Multi-byte UTF-8 surrounding ASCII needle and inside needle
+        assert_eq!(
+            replace_ascii_case_insensitive("前缀 Token=ABC 后缀 token=abc", "TOKEN=abc", "TOKEN=ok"),
+            Some("前缀 TOKEN=ok 后缀 TOKEN=ok".to_owned())
+        );
+        assert_eq!(
+            replace_ascii_case_insensitive("中文Key=Val结束", "中文key=val", "中文Key=NEW"),
+            Some("中文Key=NEW结束".to_owned())
+        );
     }
 }

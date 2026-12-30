@@ -3787,3 +3787,93 @@ async fn main_proxy_header_trigger_relays_strips_header_and_respects_live_toggle
     .await
     .expect("timeout");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dedicated_browser_tunnel_preserves_head_content_length_and_sanitizes_reason() {
+    use floatsuite_proxy::{
+        BrowserRelayMode, BrowserRelayRequest, BrowserRelayResponse, ProxyBrowserRelay,
+    };
+    use std::future::Future;
+    use std::pin::Pin;
+
+    struct HeadRelay;
+    impl ProxyBrowserRelay for HeadRelay {
+        fn relay(
+            &self,
+            req: BrowserRelayRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<BrowserRelayResponse, String>> + Send>> {
+            Box::pin(async move {
+                assert!(req.via_dedicated_tunnel);
+                assert_eq!(req.method, "HEAD");
+                Ok(BrowserRelayResponse {
+                    status: 200,
+                    status_text: "OK\r\nX-Evil: injected".to_owned(),
+                    headers: vec![
+                        ("Content-Type".to_owned(), "application/octet-stream".to_owned()),
+                        ("Content-Length".to_owned(), "987654".to_owned()),
+                    ],
+                    body: Vec::new(),
+                    elapsed_ms: 2,
+                    transport_label: "browser-tunnel-cdp",
+                })
+            })
+        }
+    }
+
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let (_dir, ca, store) = setup_ca_and_store();
+        let (tx, _rx) = unbounded();
+        let tunnel = start_proxy(
+            ProxyConfig {
+                listen_addr: "127.0.0.1:0".to_owned(),
+                strict_upstream_tls: false,
+                plugin_hook: None,
+                rules: Default::default(),
+                browser_relay: Some(Arc::new(HeadRelay)),
+                browser_relay_mode: BrowserRelayMode::Always,
+            },
+            ca,
+            store,
+            tx,
+            Arc::new(|| {}),
+        )
+        .await
+        .expect("start tunnel");
+
+        let sock = TcpStream::connect(tunnel.listen_addr).await.unwrap();
+        let mut client = BufReader::new(sock);
+        client
+            .get_mut()
+            .write_all(
+                b"HEAD http://nonexistent.invalid/large.bin HTTP/1.1\r\n\
+                  Host: nonexistent.invalid\r\n\
+                  Connection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        client.get_mut().flush().await.unwrap();
+
+        let resp = read_raw_response(&mut client, "HEAD", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .expect("read HEAD response");
+        assert_eq!(resp.status_code, 200);
+        assert!(resp.body.is_empty());
+        let head = String::from_utf8_lossy(&resp.raw_head);
+        assert!(
+            head.contains("Content-Length: 987654"),
+            "HEAD response must preserve upstream Content-Length: {head}"
+        );
+        assert!(
+            !head.contains("Content-Length: 0"),
+            "HEAD response must not clobber Content-Length to 0: {head}"
+        );
+        assert!(
+            !head.contains("\r\nX-Evil:"),
+            "CRLF in status_text must not inject response headers: {head}"
+        );
+
+        tunnel.stop().await;
+    })
+    .await
+    .expect("timeout");
+}
