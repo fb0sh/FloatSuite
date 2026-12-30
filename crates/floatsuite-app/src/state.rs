@@ -4210,6 +4210,17 @@ pub struct BrowserConsoleState {
     pub cached_filtered_indices: Vec<usize>,
     /// Monotonic connection generation guarding async CDP connect/Moli boot/nav/completions.
     pub session_gen: u64,
+    /// Dedicated Browser Tunnel HTTP/HTTPS MITM proxy state.
+    pub tunnel_running: bool,
+    pub tunnel_starting: bool,
+    pub tunnel_bound_addr: Option<String>,
+    pub tunnel_addr_input: String,
+    pub tunnel_transport: floatsuite_core::browser_cdp::CdpHttpTransport,
+    pub tunnel_header_trigger: bool,
+    pub tunnel_use_pre_request: bool,
+    pub tunnel_gen: u64,
+    pub tunnel_last_error: Option<String>,
+    pub tunnel_request_count: u64,
 }
 
 impl Default for BrowserConsoleState {
@@ -4291,6 +4302,16 @@ impl Default for BrowserConsoleState {
             cached_filter_key: None,
             cached_filtered_indices: Vec::new(),
             session_gen: 0,
+            tunnel_running: false,
+            tunnel_starting: false,
+            tunnel_bound_addr: None,
+            tunnel_addr_input: cfg.tunnel_addr,
+            tunnel_transport: cfg.tunnel_transport,
+            tunnel_header_trigger: cfg.tunnel_header_trigger,
+            tunnel_use_pre_request: cfg.tunnel_use_pre_request,
+            tunnel_gen: 0,
+            tunnel_last_error: None,
+            tunnel_request_count: 0,
         }
     }
 }
@@ -7498,7 +7519,8 @@ impl FloatSuiteApp {
         self.browser_console.editor_tab = BrowserConsoleEditorTab::PreRequest;
     }
 
-    /// Reloads `.floatsuite/console.browser` snippets & `pre_request_js` into `self.browser_console`.
+    /// Reloads `.floatsuite/console.browser` snippets, `pre_request_js`, and Browser Tunnel
+    /// preferences into `self.browser_console`.
     pub fn refresh_browser_console_file(&mut self) {
         let Some(ws) = self.workspace.as_ref() else {
             return;
@@ -7511,14 +7533,22 @@ impl FloatSuiteApp {
         if !cfg.pre_request_js.trim().is_empty() {
             self.browser_console.pre_request_js = cfg.pre_request_js;
         }
+        if !cfg.tunnel_addr.trim().is_empty() {
+            self.browser_console.tunnel_addr_input = cfg.tunnel_addr;
+        }
+        self.browser_console.tunnel_transport = cfg.tunnel_transport;
+        self.browser_console.tunnel_header_trigger = cfg.tunnel_header_trigger;
+        self.browser_console.tunnel_use_pre_request = cfg.tunnel_use_pre_request;
         if !cfg.snippets.is_empty() {
             self.browser_console.snippets = cfg.snippets;
         }
+        self.sync_plugin_browser_config();
     }
 
-    /// Persists current `console.browser` settings (`cdp_url`, `pre_request_js`, `snippets`) back
-    /// to `<workspace>/.floatsuite/console.browser`.
+    /// Persists current `console.browser` settings (`cdp_url`, `pre_request_js`, tunnel settings,
+    /// `snippets`) back to `<workspace>/.floatsuite/console.browser`.
     pub fn save_browser_console_file(&mut self) {
+        self.sync_plugin_browser_config();
         let Some(ws) = self.workspace.as_ref() else {
             return;
         };
@@ -7526,11 +7556,75 @@ impl FloatSuiteApp {
             cdp_url: self.browser_console.cdp_url_input.trim().to_owned(),
             pre_request_enabled: self.browser_console.pre_request_enabled,
             pre_request_js: self.browser_console.pre_request_js.clone(),
+            tunnel_addr: self.browser_console.tunnel_addr_input.trim().to_owned(),
+            tunnel_transport: self.browser_console.tunnel_transport,
+            tunnel_header_trigger: self.browser_console.tunnel_header_trigger,
+            tunnel_use_pre_request: self.browser_console.tunnel_use_pre_request,
             snippets: self.browser_console.snippets.clone(),
         };
         if let Err(err) = ws.save_console_browser_config(&cfg) {
             self.browser_console.last_error = Some(format!("保存 console.browser 失败: {err}"));
         }
+    }
+
+    /// Starts the dedicated Browser Tunnel HTTP/HTTPS MITM listener on `tunnel_addr_input`.
+    pub fn browser_console_start_tunnel(&mut self) {
+        self.sync_plugin_browser_config();
+        let addr = self.browser_console.tunnel_addr_input.trim().to_owned();
+        match self.backend.start_browser_tunnel(addr) {
+            Ok(gen_id) => {
+                self.browser_console.tunnel_gen = gen_id;
+                self.browser_console.tunnel_starting = true;
+                self.browser_console.tunnel_running = false;
+                self.browser_console.tunnel_bound_addr = None;
+                self.browser_console.tunnel_last_error = None;
+                self.save_browser_console_file();
+            }
+            Err(err) => {
+                self.browser_console.tunnel_starting = false;
+                self.browser_console.tunnel_running = false;
+                self.browser_console.tunnel_last_error = Some(err);
+            }
+        }
+    }
+
+    /// Stops the dedicated Browser Tunnel listener.
+    pub fn browser_console_stop_tunnel(&mut self) {
+        self.browser_console.tunnel_gen = self.backend.stop_browser_tunnel();
+        self.browser_console.tunnel_starting = false;
+        self.browser_console.tunnel_running = false;
+        self.browser_console.tunnel_bound_addr = None;
+        self.browser_console.tunnel_last_error = None;
+    }
+
+    /// Toggles the dedicated Browser Tunnel listener ON/OFF.
+    pub fn browser_console_toggle_tunnel(&mut self) {
+        if self.browser_console.tunnel_running || self.browser_console.tunnel_starting {
+            self.browser_console_stop_tunnel();
+        } else {
+            self.browser_console_start_tunnel();
+        }
+    }
+
+    /// Updates Browser Tunnel default in-page transport (`Fetch` or `XHR`) live.
+    pub fn browser_console_set_tunnel_transport(
+        &mut self,
+        transport: floatsuite_core::browser_cdp::CdpHttpTransport,
+    ) {
+        self.browser_console.tunnel_transport = transport;
+        self.save_browser_console_file();
+    }
+
+    /// Toggles whether the main proxy (`:8080`) relays requests carrying `X-FloatSuite-Browser`.
+    pub fn browser_console_set_tunnel_header_trigger(&mut self, enabled: bool) {
+        self.browser_console.tunnel_header_trigger = enabled;
+        self.save_browser_console_file();
+    }
+
+    /// Toggles whether Browser Tunnel requests invoke the `pre_request_js` signing script.
+    pub fn browser_console_set_tunnel_use_pre_request(&mut self, enabled: bool) {
+        self.browser_console.tunnel_use_pre_request = enabled;
+        self.save_browser_console_file();
     }
 
     /// Connects `console.browser` to an explicit or auto-launched CDP HTTP endpoint.
@@ -7738,6 +7832,10 @@ impl FloatSuiteApp {
     pub fn browser_console_push_entry(&mut self, mut entry: crate::backend::BrowserConsoleEntry) {
         let prev_latest_id = self.browser_console.entries.last().map(|e| e.id);
         let is_manual = entry.source == crate::backend::BrowserConsoleSource::Manual;
+        if entry.source == crate::backend::BrowserConsoleSource::Tunnel {
+            self.browser_console.tunnel_request_count =
+                self.browser_console.tunnel_request_count.saturating_add(1);
+        }
         entry.id = self.browser_console.next_entry_id;
         let new_id = entry.id;
         self.browser_console.next_entry_id = self.browser_console.next_entry_id.saturating_add(1);
@@ -9739,6 +9837,7 @@ impl FloatSuiteApp {
                 strict_upstream_tls: self.proxy.strict_upstream_tls,
                 plugin_hook: None,
                 rules: self.proxy.rules.clone(),
+                ..Default::default()
             };
             if let Err(err) = self.backend.start_proxy(cfg) {
                 self.proxy.last_error = Some(err.clone());
@@ -10291,7 +10390,17 @@ impl FloatSuiteApp {
                 selected_target_ws_url: ws_url.clone(),
                 selected_target_title: target_title.clone(),
                 engine_label: self.browser_console.engine_label.clone(),
+                targets: self.browser_console.targets.clone(),
+                pre_request_enabled: self.browser_console.pre_request_enabled,
+                pre_request_js: self.browser_console.pre_request_js.clone(),
             });
+        self.backend.set_browser_tunnel_config(
+            crate::backend::BrowserTunnelRuntimeConfig {
+                transport: self.browser_console.tunnel_transport,
+                header_trigger_enabled: self.browser_console.tunnel_header_trigger,
+                use_pre_request: self.browser_console.tunnel_use_pre_request,
+            },
+        );
         self.backend
             .set_plugin_browser_config(floatsuite_plugin::PluginBrowserHostConfig {
                 browsers: self.browser.detected.clone(),
@@ -16599,6 +16708,7 @@ impl FloatSuiteApp {
             strict_upstream_tls: self.proxy.strict_upstream_tls,
             plugin_hook: None,
             rules: self.proxy.rules.clone(),
+            ..Default::default()
         };
         if let Err(err) = self.backend.start_proxy(cfg) {
             self.proxy.last_error = Some(err.clone());
@@ -22845,6 +22955,38 @@ impl FloatSuiteApp {
                     self.browser_console.completion_cache.insert(key, items);
                     self.browser_console.completion_cache_rev =
                         self.browser_console.completion_cache_rev.wrapping_add(1);
+                }
+                BackendEvent::BrowserTunnelStarted {
+                    tunnel_gen,
+                    listen_addr,
+                } => {
+                    if tunnel_gen != self.browser_console.tunnel_gen {
+                        continue;
+                    }
+                    let addr_str = listen_addr.to_string();
+                    self.browser_console.tunnel_starting = false;
+                    self.browser_console.tunnel_running = true;
+                    self.browser_console.tunnel_bound_addr = Some(addr_str.clone());
+                    self.browser_console.tunnel_last_error = None;
+                    self.set_status_message(format!("Browser Tunnel 已启动：{addr_str}"));
+                }
+                BackendEvent::BrowserTunnelStopped { tunnel_gen } => {
+                    if tunnel_gen != self.browser_console.tunnel_gen {
+                        continue;
+                    }
+                    self.browser_console.tunnel_starting = false;
+                    self.browser_console.tunnel_running = false;
+                    self.browser_console.tunnel_bound_addr = None;
+                }
+                BackendEvent::BrowserTunnelError { tunnel_gen, error } => {
+                    if tunnel_gen != self.browser_console.tunnel_gen {
+                        continue;
+                    }
+                    self.browser_console.tunnel_starting = false;
+                    self.browser_console.tunnel_running = false;
+                    self.browser_console.tunnel_bound_addr = None;
+                    self.browser_console.tunnel_last_error = Some(error.clone());
+                    self.set_status_message(format!("Browser Tunnel 启动失败：{error}"));
                 }
                 BackendEvent::GlobalConfigMtimeChecked {
                     fingerprint,

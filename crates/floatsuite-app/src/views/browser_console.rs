@@ -20,8 +20,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cpui::accesskit::Role;
-use cpui::{Color, FontKind, IconName, Key, Sizing, Tone, Ui};
-use floatsuite_core::browser_cdp::{CdpCompletionItem, CdpCompletionKind};
+use cpui::{Align, Color, FontKind, IconName, Key, Side, Sizing, Tone, Ui};
+use floatsuite_core::browser_cdp::{CdpCompletionItem, CdpCompletionKind, CdpHttpTransport};
 
 use crate::backend::{BrowserConsoleJumpTarget, BrowserConsoleSource};
 use crate::state::{
@@ -76,6 +76,11 @@ enum ConsoleAction {
     SetFilter(Option<BrowserConsoleSource>),
     ClearFilterText,
     TogglePreRequestEnabled(bool),
+    ToggleTunnel,
+    StartOrRestartTunnel,
+    SetTunnelTransport(CdpHttpTransport),
+    SetTunnelHeaderTrigger(bool),
+    SetTunnelUsePreRequest(bool),
     SaveConsoleFile,
     ClearEntries,
     DismissError,
@@ -525,6 +530,7 @@ fn source_tone(src: BrowserConsoleSource) -> Tone {
         BrowserConsoleSource::Repeater => Tone::Success,
         BrowserConsoleSource::Fuzzer => Tone::Warning,
         BrowserConsoleSource::Proxy => Tone::Accent,
+        BrowserConsoleSource::Tunnel => Tone::Success,
         BrowserConsoleSource::Agent => Tone::Accent,
         BrowserConsoleSource::Plugin => Tone::Neutral,
     }
@@ -1262,6 +1268,34 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let nav_busy = app.browser_console.nav_busy;
     let source_filter = app.browser_console.source_filter;
     let pre_enabled = app.browser_console.pre_request_enabled;
+    let tunnel_running = app.browser_console.tunnel_running;
+    let tunnel_starting = app.browser_console.tunnel_starting;
+    let tunnel_bound_addr = app.browser_console.tunnel_bound_addr.clone();
+    let tunnel_transport = app.browser_console.tunnel_transport;
+    let tunnel_header_trigger = app.browser_console.tunnel_header_trigger;
+    let tunnel_use_pre_request = app.browser_console.tunnel_use_pre_request;
+    let tunnel_last_error = app.browser_console.tunnel_last_error.clone();
+    let tunnel_request_count = app.browser_console.tunnel_request_count;
+    let main_proxy_addr = app
+        .proxy
+        .bound_addr
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            let trimmed = app.proxy.listen_addr_input.trim();
+            if trimmed.is_empty() {
+                "127.0.0.1:8080".to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        });
+    let example_target_url = app
+        .browser_console
+        .selected_target()
+        .map(|tg| tg.url.trim())
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        .map(str::to_owned)
+        .unwrap_or_else(|| "https://target.example.com/api".to_owned());
     let layout_mode = app.browser_console.layout_mode;
     let editor_tab = app.browser_console.editor_tab;
     let output_tab = app.browser_console.output_tab;
@@ -1748,6 +1782,256 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             }
                         });
 
+                    let tunnel_active_addr = tunnel_bound_addr
+                        .clone()
+                        .unwrap_or_else(|| {
+                            let s = app.browser_console.tunnel_addr_input.trim();
+                            if s.is_empty() {
+                                "127.0.0.1:8081".to_owned()
+                            } else {
+                                s.to_owned()
+                            }
+                        });
+                    let tunnel_port_tag = tunnel_active_addr
+                        .rsplit_once(':')
+                        .map(|(_, p)| format!(":{p}"))
+                        .unwrap_or_else(|| tunnel_active_addr.clone());
+                    let tunnel_btn_label = if tunnel_running {
+                        format!("● 隧道 {tunnel_port_tag} ▾")
+                    } else if tunnel_starting {
+                        "◌ 隧道启动中...".to_owned()
+                    } else {
+                        "隧道 ▾".to_owned()
+                    };
+                    let tunnel_btn_tip = if tunnel_running {
+                        format!(
+                            "Browser Tunnel 运行中 ({tunnel_active_addr} · {})，点击配置或复制代理命令",
+                            match tunnel_transport {
+                                CdpHttpTransport::Fetch => "Fetch",
+                                CdpHttpTransport::Xhr => "XHR",
+                            }
+                        )
+                    } else {
+                        "Browser Tunnel：将 curl / Python / 外部代理流量经真实浏览器上下文发包".to_owned()
+                    };
+                    let tunnel_btn = ui
+                        .button(&tunnel_btn_label)
+                        .icon(IconName::Link)
+                        .outline()
+                        .small()
+                        .aria_label("配置与启停 Browser Tunnel 浏览器隧道")
+                        .tooltip(tunnel_btn_tip)
+                        .response();
+                    ui.popover(&tunnel_btn)
+                        .side(Side::Bottom)
+                        .align(Align::End)
+                        .children(|ui| {
+                            ui.column()
+                                .w(340)
+                                .p(14)
+                                .gap(10)
+                                .bg(t.background)
+                                .children(|ui| {
+                                    ui.row()
+                                        .w_fill()
+                                        .items_center()
+                                        .gap(8)
+                                        .children(|ui| {
+                                            ui.text("Browser Tunnel")
+                                                .text_size(13)
+                                                .font_semibold()
+                                                .text_color(t.foreground);
+                                            if tunnel_running {
+                                                ui.badge("运行中").tone(Tone::Success);
+                                            } else if tunnel_starting {
+                                                ui.badge("启动中...").tone(Tone::Accent);
+                                            } else {
+                                                ui.badge("未启动").tone(Tone::Neutral);
+                                            }
+                                            ui.spacer();
+                                            if tunnel_running || tunnel_starting {
+                                                if ui
+                                                    .button("停止")
+                                                    .outline()
+                                                    .small()
+                                                    .aria_label("停止 Browser Tunnel")
+                                                    .clicked()
+                                                {
+                                                    action = Some(ConsoleAction::ToggleTunnel);
+                                                }
+                                            } else if ui
+                                                .button("启动隧道")
+                                                .primary()
+                                                .small()
+                                                .aria_label("启动 Browser Tunnel")
+                                                .clicked()
+                                            {
+                                                action = Some(ConsoleAction::ToggleTunnel);
+                                            }
+                                        });
+
+                                    ui.text(
+                                        "无页面注入 · 零改 CSP：将外部 HTTP/HTTPS 代理请求转交浏览器原生 Fetch/XHR 执行，自动复用登录态与前端签名。",
+                                    )
+                                    .text_size(11.5)
+                                    .text_color(t.muted);
+
+                                    if !connected {
+                                        ui.text("提示：隧道转发请求前请先在顶部启动浏览器或连接 CDP。")
+                                            .text_size(11.5)
+                                            .text_color(t.warning);
+                                    }
+
+                                    if let Some(err) = &tunnel_last_error {
+                                        ui.text(err)
+                                            .text_size(11.5)
+                                            .text_color(t.danger);
+                                    }
+
+                                    ui.row().w_fill().h(1).bg(divider_color).children(|_| {});
+
+                                    ui.row()
+                                        .w_fill()
+                                        .items_center()
+                                        .gap(8)
+                                        .children(|ui| {
+                                            ui.text("监听地址")
+                                                .text_size(12)
+                                                .text_color(t.muted)
+                                                .w(64);
+                                            let addr_resp = ui
+                                                .text_input(&mut app.browser_console.tunnel_addr_input)
+                                                .placeholder("127.0.0.1:8081")
+                                                .w(Sizing::Grow(1.0))
+                                                .aria_label("Browser Tunnel 监听地址")
+                                                .response();
+                                            if addr_resp.submitted() {
+                                                action = Some(ConsoleAction::StartOrRestartTunnel);
+                                            }
+                                            if tunnel_running
+                                                && tunnel_bound_addr.as_deref()
+                                                    != Some(app.browser_console.tunnel_addr_input.trim())
+                                                && ui
+                                                    .button("应用")
+                                                    .outline()
+                                                    .small()
+                                                    .aria_label("按新地址重启 Browser Tunnel")
+                                                    .clicked()
+                                            {
+                                                action = Some(ConsoleAction::StartOrRestartTunnel);
+                                            }
+                                        });
+
+                                    ui.row()
+                                        .w_fill()
+                                        .items_center()
+                                        .gap(8)
+                                        .children(|ui| {
+                                            ui.text("执行引擎")
+                                                .text_size(12)
+                                                .text_color(t.muted)
+                                                .w(64);
+                                            let mut cur_transport = tunnel_transport;
+                                            if ui
+                                                .segmented(&mut cur_transport)
+                                                .small()
+                                                .aria_label("切换 Browser Tunnel 默认传输引擎")
+                                                .children(|g| {
+                                                    g.item(CdpHttpTransport::Fetch, "Fetch");
+                                                    g.item(CdpHttpTransport::Xhr, "XHR");
+                                                })
+                                            {
+                                                action = Some(ConsoleAction::SetTunnelTransport(
+                                                    cur_transport,
+                                                ));
+                                            }
+                                        });
+
+                                    let mut hdr_trig = tunnel_header_trigger;
+                                    if ui
+                                        .checkbox(
+                                            &mut hdr_trig,
+                                            "主代理支持 X-FloatSuite-Browser 请求头按需触发",
+                                        )
+                                        .changed()
+                                    {
+                                        action = Some(ConsoleAction::SetTunnelHeaderTrigger(hdr_trig));
+                                    }
+
+                                    let mut use_pre = tunnel_use_pre_request;
+                                    let pre_cb_label = if pre_enabled {
+                                        "转发前执行工作区「前置签名」脚本（已启用）"
+                                    } else {
+                                        "转发前执行工作区「前置签名」脚本（当前未开启）"
+                                    };
+                                    if ui.checkbox(&mut use_pre, pre_cb_label).changed() {
+                                        action = Some(ConsoleAction::SetTunnelUsePreRequest(use_pre));
+                                    }
+
+                                    ui.row().w_fill().h(1).bg(divider_color).children(|_| {});
+
+                                    ui.flow()
+                                        .w_fill()
+                                        .gap_x(6)
+                                        .gap_y(6)
+                                        .children(|ui| {
+                                            let proxy_url = format!("http://{tunnel_active_addr}");
+                                            if ui
+                                                .button("复制代理地址")
+                                                .icon(IconName::Copy)
+                                                .outline()
+                                                .small()
+                                                .aria_label("复制 Browser Tunnel 代理地址")
+                                                .clicked()
+                                            {
+                                                action = Some(ConsoleAction::CopyText(proxy_url));
+                                            }
+
+                                            let curl_cmd = format!(
+                                                "curl -k -x http://{tunnel_active_addr} {example_target_url}"
+                                            );
+                                            if ui
+                                                .button("复制 curl 示例")
+                                                .icon(IconName::Copy)
+                                                .outline()
+                                                .small()
+                                                .aria_label("复制独立隧道 curl 示例命令")
+                                                .clicked()
+                                            {
+                                                action = Some(ConsoleAction::CopyText(curl_cmd));
+                                            }
+
+                                            let mode_val = match tunnel_transport {
+                                                CdpHttpTransport::Fetch => "fetch",
+                                                CdpHttpTransport::Xhr => "xhr",
+                                            };
+                                            let hdr_curl = format!(
+                                                "curl -k -x http://{main_proxy_addr} -H \"X-FloatSuite-Browser: {mode_val}\" {example_target_url}"
+                                            );
+                                            if ui
+                                                .button("复制头触发示例")
+                                                .icon(IconName::Copy)
+                                                .ghost()
+                                                .small()
+                                                .aria_label("复制主代理请求头触发 curl 示例命令")
+                                                .clicked()
+                                            {
+                                                action = Some(ConsoleAction::CopyText(hdr_curl));
+                                            }
+                                        });
+
+                                    let foot_note = if tunnel_request_count > 0 {
+                                        format!(
+                                            "自动按 Origin 匹配同源标签页 · 本会话已转发 {tunnel_request_count} 次"
+                                        )
+                                    } else {
+                                        "自动按 Origin 匹配同源标签页，建议在目标站点登录后保持页面打开"
+                                            .to_owned()
+                                    };
+                                    ui.text(foot_note).text_size(11).text_color(t.muted);
+                                });
+                        });
+
                     let mut cur_layout = layout_mode;
                     if ui
                         .segmented(&mut cur_layout)
@@ -1857,6 +2141,7 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                 ui.menu_separator();
                                 for src in [
                                     BrowserConsoleSource::Manual,
+                                    BrowserConsoleSource::Tunnel,
                                     BrowserConsoleSource::Repeater,
                                     BrowserConsoleSource::Fuzzer,
                                     BrowserConsoleSource::Proxy,
@@ -4036,6 +4321,21 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             ConsoleAction::TogglePreRequestEnabled(en) => {
                 app.browser_console.pre_request_enabled = en;
                 app.save_browser_console_file();
+            }
+            ConsoleAction::ToggleTunnel => {
+                app.browser_console_toggle_tunnel();
+            }
+            ConsoleAction::StartOrRestartTunnel => {
+                app.browser_console_start_tunnel();
+            }
+            ConsoleAction::SetTunnelTransport(tr) => {
+                app.browser_console_set_tunnel_transport(tr);
+            }
+            ConsoleAction::SetTunnelHeaderTrigger(en) => {
+                app.browser_console_set_tunnel_header_trigger(en);
+            }
+            ConsoleAction::SetTunnelUsePreRequest(en) => {
+                app.browser_console_set_tunnel_use_pre_request(en);
             }
             ConsoleAction::SaveConsoleFile => {
                 app.save_browser_console_file();

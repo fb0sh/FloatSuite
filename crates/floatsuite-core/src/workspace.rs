@@ -542,10 +542,19 @@ pub struct BrowserConsoleSnippet {
     pub code: String,
 }
 
+fn default_browser_tunnel_addr() -> String {
+    "127.0.0.1:8081".to_owned()
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
 /// Persisted workspace configuration for `.floatsuite/console.browser` (Browser Console).
 ///
-/// Stores the workspace's reusable JS snippets, optional manual CDP endpoint override, and the
-/// shared `pre_request_js` signing/auth hook executed before Repeater or Fuzzer browser requests.
+/// Stores the workspace's reusable JS snippets, optional manual CDP endpoint override, the
+/// shared `pre_request_js` signing/auth hook executed before Repeater, Fuzzer, or Browser Tunnel
+/// requests, and Browser Tunnel proxy relay settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BrowserConsoleWorkspaceFile {
@@ -555,6 +564,18 @@ pub struct BrowserConsoleWorkspaceFile {
     pub pre_request_enabled: bool,
     /// JavaScript body executed inside the browser page context as `async (req) => { ... }`.
     pub pre_request_js: String,
+    /// Dedicated Browser Tunnel HTTP/HTTPS proxy listen address (default `127.0.0.1:8081`).
+    #[serde(default = "default_browser_tunnel_addr")]
+    pub tunnel_addr: String,
+    /// Default in-page HTTP engine used by Browser Tunnel (`fetch` or `xhr`).
+    #[serde(default)]
+    pub tunnel_transport: crate::browser_cdp::CdpHttpTransport,
+    /// When `true`, the main proxy (`:8080`) also relays requests carrying `X-FloatSuite-Browser`.
+    #[serde(default = "default_true_flag")]
+    pub tunnel_header_trigger: bool,
+    /// When `true`, Browser Tunnel requests also invoke `pre_request_js` (if enabled).
+    #[serde(default = "default_true_flag")]
+    pub tunnel_use_pre_request: bool,
     /// Quick-run JavaScript snippets displayed inside the `console.browser` toolbar.
     pub snippets: Vec<BrowserConsoleSnippet>,
 }
@@ -565,6 +586,10 @@ impl Default for BrowserConsoleWorkspaceFile {
             cdp_url: String::new(),
             pre_request_enabled: false,
             pre_request_js: DEFAULT_BROWSER_PRE_REQUEST_JS.to_owned(),
+            tunnel_addr: default_browser_tunnel_addr(),
+            tunnel_transport: crate::browser_cdp::CdpHttpTransport::Fetch,
+            tunnel_header_trigger: true,
+            tunnel_use_pre_request: true,
             snippets: vec![
                 BrowserConsoleSnippet {
                     name: "Cookie".to_owned(),

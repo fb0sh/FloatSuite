@@ -32,6 +32,10 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
+use crate::browser_relay::{
+    BROWSER_RELAY_HEADER, BrowserRelayMode, BrowserRelayRequest, BrowserRelayResponse,
+    BrowserRelayTransport, ProxyBrowserRelay,
+};
 use crate::intercept::{InterceptController, InterceptDecision};
 use crate::plugin_hook::{
     ProxyPluginHook, ProxyRequestDecision, ProxyRequestHookInput, ProxyRequestMeta,
@@ -100,6 +104,21 @@ pub struct ProxyConfig {
     pub strict_upstream_tls: bool,
     pub plugin_hook: Option<Arc<dyn ProxyPluginHook>>,
     pub rules: ProxyRuntimeRules,
+    pub browser_relay: Option<Arc<dyn ProxyBrowserRelay>>,
+    pub browser_relay_mode: BrowserRelayMode,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            listen_addr: "127.0.0.1:8080".to_owned(),
+            strict_upstream_tls: false,
+            plugin_hook: None,
+            rules: ProxyRuntimeRules::default(),
+            browser_relay: None,
+            browser_relay_mode: BrowserRelayMode::HeaderTriggered,
+        }
+    }
 }
 
 impl std::fmt::Debug for ProxyConfig {
@@ -109,6 +128,8 @@ impl std::fmt::Debug for ProxyConfig {
             .field("strict_upstream_tls", &self.strict_upstream_tls)
             .field("has_plugin_hook", &self.plugin_hook.is_some())
             .field("rules", &self.rules)
+            .field("has_browser_relay", &self.browser_relay.is_some())
+            .field("browser_relay_mode", &self.browser_relay_mode)
             .finish()
     }
 }
@@ -172,6 +193,8 @@ struct ProxyContext {
     plugin_internal_token: String,
     enforce_plugin_internal_token: Arc<AtomicBool>,
     plugin_hook: Option<Arc<dyn ProxyPluginHook>>,
+    browser_relay: Option<Arc<dyn ProxyBrowserRelay>>,
+    browser_relay_mode: BrowserRelayMode,
     history_tx: Mutex<Option<mpsc::Sender<NewHistoryEntry>>>,
     events: Sender<ProxyEvent>,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -405,6 +428,37 @@ pub async fn start_proxy(
     events: Sender<ProxyEvent>,
     wake: Arc<dyn Fn() + Send + Sync>,
 ) -> Result<ProxyHandle, ProxyError> {
+    start_proxy_inner(cfg, ca, Some(store), events, wake).await
+}
+
+/// Starts a dedicated HTTP/HTTPS MITM Browser Tunnel listener on `listen_addr` that routes every
+/// incoming request directly into [`ProxyBrowserRelay`] without writing duplicate History entries
+/// or ever opening direct upstream TCP connections.
+pub async fn start_browser_tunnel_proxy(
+    listen_addr: String,
+    ca: Arc<CaAuthority>,
+    relay: Arc<dyn ProxyBrowserRelay>,
+    events: Sender<ProxyEvent>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) -> Result<ProxyHandle, ProxyError> {
+    let cfg = ProxyConfig {
+        listen_addr,
+        strict_upstream_tls: false,
+        plugin_hook: None,
+        rules: ProxyRuntimeRules::default(),
+        browser_relay: Some(relay),
+        browser_relay_mode: BrowserRelayMode::Always,
+    };
+    start_proxy_inner(cfg, ca, None, events, wake).await
+}
+
+async fn start_proxy_inner(
+    cfg: ProxyConfig,
+    ca: Arc<CaAuthority>,
+    store: Option<Arc<HistoryStore>>,
+    events: Sender<ProxyEvent>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) -> Result<ProxyHandle, ProxyError> {
     let listener = TcpListener::bind(&cfg.listen_addr)
         .await
         .map_err(|source| ProxyError::Bind {
@@ -418,38 +472,43 @@ pub async fn start_proxy(
     let plugin_internal_token = generate_plugin_internal_token();
     let enforce_plugin_internal_token = Arc::new(AtomicBool::new(false));
 
-    let (history_tx, mut history_rx) = mpsc::channel::<NewHistoryEntry>(HISTORY_WRITER_QUEUE_CAP);
-    let writer_store = Arc::clone(&store);
-    let writer_events = events.clone();
-    let writer_wake = Arc::clone(&wake);
-    let writer_task = tokio::task::spawn_blocking(move || {
-        let mut batch = Vec::with_capacity(HISTORY_WRITER_MAX_BATCH);
-        while let Some(first) = history_rx.blocking_recv() {
-            batch.clear();
-            batch.push(first);
-            while batch.len() < HISTORY_WRITER_MAX_BATCH {
-                match history_rx.try_recv() {
-                    Ok(item) => batch.push(item),
-                    Err(_) => break,
-                }
-            }
-            let entries = std::mem::take(&mut batch);
-            match writer_store.insert_batch(entries) {
-                Ok(summaries) => {
-                    for summary in summaries {
-                        let _ = writer_events.send(ProxyEvent::HistoryAdded(summary));
+    let (history_tx, writer_task) = if let Some(writer_store) = store {
+        let (history_tx, mut history_rx) =
+            mpsc::channel::<NewHistoryEntry>(HISTORY_WRITER_QUEUE_CAP);
+        let writer_events = events.clone();
+        let writer_wake = Arc::clone(&wake);
+        let task = tokio::task::spawn_blocking(move || {
+            let mut batch = Vec::with_capacity(HISTORY_WRITER_MAX_BATCH);
+            while let Some(first) = history_rx.blocking_recv() {
+                batch.clear();
+                batch.push(first);
+                while batch.len() < HISTORY_WRITER_MAX_BATCH {
+                    match history_rx.try_recv() {
+                        Ok(item) => batch.push(item),
+                        Err(_) => break,
                     }
-                    (writer_wake)();
                 }
-                Err(err) => {
-                    let _ = writer_events.send(ProxyEvent::Error(format!(
-                        "history batch insert failed: {err}"
-                    )));
-                    (writer_wake)();
+                let entries = std::mem::take(&mut batch);
+                match writer_store.insert_batch(entries) {
+                    Ok(summaries) => {
+                        for summary in summaries {
+                            let _ = writer_events.send(ProxyEvent::HistoryAdded(summary));
+                        }
+                        (writer_wake)();
+                    }
+                    Err(err) => {
+                        let _ = writer_events.send(ProxyEvent::Error(format!(
+                            "history batch insert failed: {err}"
+                        )));
+                        (writer_wake)();
+                    }
                 }
             }
-        }
-    });
+        });
+        (Some(history_tx), Some(task))
+    } else {
+        (None, None)
+    };
 
     let ctx = Arc::new(ProxyContext {
         ca,
@@ -459,7 +518,9 @@ pub async fn start_proxy(
         plugin_internal_token: plugin_internal_token.clone(),
         enforce_plugin_internal_token: Arc::clone(&enforce_plugin_internal_token),
         plugin_hook: cfg.plugin_hook,
-        history_tx: Mutex::new(Some(history_tx)),
+        browser_relay: cfg.browser_relay,
+        browser_relay_mode: cfg.browser_relay_mode,
+        history_tx: Mutex::new(history_tx),
         events,
         wake,
     });
@@ -507,7 +568,9 @@ pub async fn start_proxy(
 
         tasks.shutdown().await;
         task_ctx.close_history_writer();
-        let _ = writer_task.await;
+        if let Some(task) = writer_task {
+            let _ = task.await;
+        }
         task_ctx.emit(ProxyEvent::Stopped);
     });
 
@@ -572,7 +635,12 @@ async fn handle_connection(stream: TcpStream, ctx: Arc<ProxyContext>) -> Result<
         }
 
         let (rules_snap, _) = ctx.rules_snapshot();
-        if peeked[0] != 0x16 || rules_snap.matches_tls_passthrough(&host, port) {
+        if ctx.browser_relay_mode == BrowserRelayMode::Always {
+            if peeked[0] != 0x16 {
+                let _ = write_simple_response(client.get_mut(), "400 Bad Request").await;
+                return Ok(());
+            }
+        } else if peeked[0] != 0x16 || rules_snap.matches_tls_passthrough(&host, port) {
             let mut upstream = tokio::time::timeout(
                 UPSTREAM_CONNECT_TIMEOUT,
                 crate::upstream::connect_raw_tcp(&host, port, &rules_snap),
@@ -653,6 +721,25 @@ where
             };
 
         let is_plugin_internal = ctx.is_plugin_internal_request(&req_head.raw_head);
+        let relay_header = parse_browser_relay_header(&req_head.raw_head);
+        let active_browser_relay = ctx.browser_relay.as_ref().and_then(|relay| {
+            match ctx.browser_relay_mode {
+                BrowserRelayMode::Always => {
+                    let transport_override = relay_header.flatten();
+                    Some((Arc::clone(relay), transport_override, true))
+                }
+                BrowserRelayMode::HeaderTriggered => {
+                    if !is_plugin_internal
+                        && let Some(transport_override) = relay_header
+                        && relay.should_relay_on_header()
+                    {
+                        Some((Arc::clone(relay), transport_override, false))
+                    } else {
+                        None
+                    }
+                }
+            }
+        });
         let (rules_snap, rules_ver) = ctx.rules_snapshot();
         let has_req_body = req_head.parsed.framing.is_chunked
             || req_head
@@ -678,6 +765,97 @@ where
                 None
             },
         );
+
+        if let Some((relay, transport_override, via_dedicated_tunnel)) = active_browser_relay {
+            let body = match read_buffered_request_body_for_relay(client, &req_head.parsed).await {
+                Ok(b) => b,
+                Err(RelayBodyError::TooLarge) => {
+                    let _ = write_simple_response(client.get_mut(), "413 Payload Too Large").await;
+                    return Ok(());
+                }
+                Err(RelayBodyError::Conn(err)) => {
+                    if matches!(err, ConnError::Wire(_)) {
+                        let _ = write_simple_response(client.get_mut(), "400 Bad Request").await;
+                    }
+                    return Err(err);
+                }
+            };
+            let started = Instant::now();
+            let relay_req = BrowserRelayRequest {
+                target: target.clone(),
+                method: req_head.parsed.method.clone(),
+                origin_target: origin_target.clone(),
+                raw_head: forward_head.clone(),
+                body: body.clone(),
+                transport_override,
+                via_dedicated_tunnel,
+            };
+            match relay.relay(relay_req).await {
+                Ok(relay_resp) => {
+                    let resp_wire = build_browser_relay_response_wire(
+                        &req_head.parsed.method,
+                        &relay_resp,
+                        req_head.parsed.keep_alive,
+                    );
+                    client.get_mut().write_all(&resp_wire).await?;
+                    client.get_mut().flush().await?;
+
+                    if !via_dedicated_tunnel {
+                        let duration_ms =
+                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        let (path, query) = split_path_and_query(&origin_target);
+                        let mime_type = relay_resp
+                            .headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                            .and_then(|(_, ct)| ct.split(';').next())
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .unwrap_or_default();
+                        let req_raw = build_capped_raw_message(&forward_head, &body);
+                        let mut resp_hist = resp_wire;
+                        let resp_truncated = if resp_hist.len() > MAX_CAPTURE_BODY_BYTES {
+                            resp_hist.truncate(MAX_CAPTURE_BODY_BYTES);
+                            true
+                        } else {
+                            false
+                        };
+                        ctx.record_history(NewHistoryEntry {
+                            timestamp_ms: now_unix_ms(),
+                            scheme: target.scheme.clone(),
+                            host: target.host.clone(),
+                            port: target.port,
+                            method: req_head.parsed.method.clone(),
+                            path,
+                            query,
+                            status_code: relay_resp.status,
+                            mime_type,
+                            duration_ms,
+                            tls: is_tls || target.scheme.eq_ignore_ascii_case("https"),
+                            edited: false,
+                            truncated: resp_truncated,
+                            tags: vec!["browser-tunnel".to_owned()],
+                            note: format!(
+                                "Relayed via Browser Console ({})",
+                                relay_resp.transport_label
+                            ),
+                            request_raw: req_raw,
+                            response_raw: resp_hist,
+                            response_content_encoding: None,
+                        })
+                        .await;
+                    }
+
+                    if !req_head.parsed.keep_alive {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                Err(msg) => {
+                    let _ = write_browser_relay_error_response(client.get_mut(), &msg).await;
+                    return Ok(());
+                }
+            }
+        }
 
         let body_outcome = read_and_maybe_stream_request_body(
             client,
@@ -2800,10 +2978,231 @@ fn is_proxy_authorization_header(line: &[u8]) -> bool {
         .eq_ignore_ascii_case(b"proxy-authorization")
 }
 
+fn is_browser_relay_header_line(line: &[u8]) -> bool {
+    let Some(colon) = line.iter().position(|&b| b == b':') else {
+        return false;
+    };
+    line[..colon]
+        .trim_ascii()
+        .eq_ignore_ascii_case(BROWSER_RELAY_HEADER.as_bytes())
+}
+
+/// Parses [`BROWSER_RELAY_HEADER`] from a raw HTTP request head.
+///
+/// Returns `None` when absent or explicitly disabled (`0` / `false` / `off`), `Some(None)` when
+/// enabled with the default transport (`1` / `true` / `yes` / `auto`), and `Some(Some(t))` when a
+/// specific in-page transport (`fetch` / `xhr`) was requested.
+fn parse_browser_relay_header(raw_head: &[u8]) -> Option<Option<BrowserRelayTransport>> {
+    let mut pos = 0usize;
+    let mut line_index = 0usize;
+    while pos <= raw_head.len() {
+        let rel_nl = raw_head[pos..].iter().position(|&b| b == b'\n');
+        let (line_end, next_pos) = match rel_nl {
+            Some(off) => {
+                let end = pos + off;
+                let trimmed = if end > pos && raw_head[end - 1] == b'\r' {
+                    end - 1
+                } else {
+                    end
+                };
+                (trimmed, end + 1)
+            }
+            None => (raw_head.len(), raw_head.len() + 1),
+        };
+        if line_index > 0 {
+            let line = &raw_head[pos..line_end];
+            if let Some(colon) = line.iter().position(|&b| b == b':')
+                && line[..colon]
+                    .trim_ascii()
+                    .eq_ignore_ascii_case(BROWSER_RELAY_HEADER.as_bytes())
+            {
+                let value = line[colon + 1..].trim_ascii();
+                if value.eq_ignore_ascii_case(b"0")
+                    || value.eq_ignore_ascii_case(b"false")
+                    || value.eq_ignore_ascii_case(b"off")
+                {
+                    return None;
+                }
+                if value.eq_ignore_ascii_case(b"xhr") || value.eq_ignore_ascii_case(b"xmlhttprequest")
+                {
+                    return Some(Some(BrowserRelayTransport::Xhr));
+                }
+                if value.eq_ignore_ascii_case(b"fetch") {
+                    return Some(Some(BrowserRelayTransport::Fetch));
+                }
+                return Some(None);
+            }
+        }
+        line_index += 1;
+        pos = next_pos;
+    }
+    None
+}
+
+enum RelayBodyError {
+    TooLarge,
+    Conn(ConnError),
+}
+
+async fn read_buffered_request_body_for_relay<S>(
+    client: &mut BufReader<S>,
+    parsed: &ParsedRequestHead,
+) -> Result<Vec<u8>, RelayBodyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if parsed.framing.is_chunked {
+        let mut body = Vec::new();
+        let mut raw_trailers = Vec::new();
+        loop {
+            let size_line =
+                read_line_crlf_capped(client, MAX_CHUNK_SIZE_LINE_BYTES, chunk_size_line_too_large)
+                    .await
+                    .map_err(|e| RelayBodyError::Conn(e.into()))?;
+            let chunk_size = parse_chunk_size(&size_line)
+                .map_err(|e| RelayBodyError::Conn(e.into()))?;
+            if chunk_size == 0 {
+                read_trailers_buffered(client, &mut raw_trailers)
+                    .await
+                    .map_err(|e| RelayBodyError::Conn(e.into()))?;
+                return Ok(body);
+            }
+            if body
+                .len()
+                .checked_add(chunk_size)
+                .is_none_or(|total| total > MAX_CAPTURE_BODY_BYTES)
+            {
+                return Err(RelayBodyError::TooLarge);
+            }
+            read_exact_into(client, chunk_size, &mut body)
+                .await
+                .map_err(|e| RelayBodyError::Conn(e.into()))?;
+            consume_chunk_terminator(client)
+                .await
+                .map_err(|e| RelayBodyError::Conn(e.into()))?;
+        }
+    }
+
+    let Some(content_length) = parsed.framing.content_length else {
+        return Ok(Vec::new());
+    };
+    if content_length > MAX_CAPTURE_BODY_BYTES {
+        return Err(RelayBodyError::TooLarge);
+    }
+    let mut body = Vec::with_capacity(content_length.min(INITIAL_BODY_CAP_BYTES));
+    read_exact_into(client, content_length, &mut body)
+        .await
+        .map_err(|e| RelayBodyError::Conn(e.into()))?;
+    Ok(body)
+}
+
+fn default_http_reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "OK",
+    }
+}
+
+fn build_browser_relay_response_wire(
+    request_method: &str,
+    resp: &BrowserRelayResponse,
+    keep_alive: bool,
+) -> Vec<u8> {
+    let reason = if resp.status_text.trim().is_empty() {
+        default_http_reason_phrase(resp.status)
+    } else {
+        resp.status_text.trim()
+    };
+    let omit_body = request_method.eq_ignore_ascii_case("HEAD")
+        || resp.status == 204
+        || resp.status == 304
+        || (100..200).contains(&resp.status);
+
+    let mut out = Vec::with_capacity(256 + if omit_body { 0 } else { resp.body.len() });
+    let _ = io::Write::write_fmt(&mut out, format_args!("HTTP/1.1 {} {}\r\n", resp.status, reason));
+    for (k, v) in &resp.headers {
+        let name = k.trim();
+        if name.is_empty()
+            || name.contains('\r')
+            || name.contains('\n')
+            || name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("transfer-encoding")
+            || name.eq_ignore_ascii_case("content-encoding")
+            || name.eq_ignore_ascii_case("connection")
+            || name.eq_ignore_ascii_case("keep-alive")
+            || name.eq_ignore_ascii_case("proxy-connection")
+            || name.eq_ignore_ascii_case("proxy-authenticate")
+            || name.eq_ignore_ascii_case("te")
+            || name.eq_ignore_ascii_case("trailers")
+            || name.eq_ignore_ascii_case("upgrade")
+        {
+            continue;
+        }
+        let clean_val = v.replace(['\r', '\n'], " ");
+        let _ = io::Write::write_fmt(&mut out, format_args!("{name}: {clean_val}\r\n"));
+    }
+    let _ = io::Write::write_fmt(
+        &mut out,
+        format_args!("X-FloatSuite-Transport: {}\r\n", resp.transport_label),
+    );
+    if resp.status != 204 && resp.status != 304 && !(100..200).contains(&resp.status) {
+        let _ = io::Write::write_fmt(&mut out, format_args!("Content-Length: {}\r\n", resp.body.len()));
+    }
+    if keep_alive {
+        out.extend_from_slice(b"Connection: keep-alive\r\n\r\n");
+    } else {
+        out.extend_from_slice(b"Connection: close\r\n\r\n");
+    }
+    if !omit_body {
+        out.extend_from_slice(&resp.body);
+    }
+    out
+}
+
+async fn write_browser_relay_error_response<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    message: &str,
+) -> io::Result<()> {
+    let body = message.as_bytes();
+    let head = format!(
+        "HTTP/1.1 502 Bad Gateway\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\
+         X-FloatSuite-Transport: browser-tunnel-error\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    );
+    writer.write_all(head.as_bytes()).await?;
+    writer.write_all(body).await?;
+    writer.flush().await
+}
+
 fn is_stripped_proxy_header(line: &[u8]) -> bool {
     is_proxy_connection_header(line)
         || is_proxy_authorization_header(line)
         || is_plugin_internal_header_line(line)
+        || is_browser_relay_header_line(line)
 }
 
 fn write_rewritten_request_line(out: &mut Vec<u8>, line: &[u8], new_target: &str) {

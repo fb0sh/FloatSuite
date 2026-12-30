@@ -50,6 +50,7 @@ async fn setup_proxy_with_hook(plugin_hook: Option<Arc<dyn ProxyPluginHook>>) ->
             strict_upstream_tls: false,
             plugin_hook,
             rules: Default::default(),
+            ..Default::default()
         },
         ca,
         Arc::clone(&store),
@@ -414,6 +415,7 @@ async fn https_connect_mitm_with_dynamic_leaf_cert() {
                 strict_upstream_tls: false,
                 plugin_hook: None,
                 rules: Default::default(),
+                ..Default::default()
             },
             Arc::clone(&ca),
             Arc::clone(&store),
@@ -1927,6 +1929,7 @@ async fn plugin_on_request_rewrites_headers_path_query_body_and_can_drop() {
                 strict_upstream_tls: false,
                 plugin_hook: Some(Arc::new(TestReqHook)),
                 rules: Default::default(),
+                ..Default::default()
             },
             ca,
             Arc::clone(&store),
@@ -2043,6 +2046,7 @@ async fn plugin_on_response_modifies_body_attaches_tags_and_skips_unmatched_over
                 strict_upstream_tls: false,
                 plugin_hook: Some(Arc::new(TestRespHook)),
                 rules: Default::default(),
+                ..Default::default()
             },
             ca,
             Arc::clone(&store),
@@ -2174,6 +2178,7 @@ async fn plugin_internal_header_bypasses_intercept_and_hooks_and_is_stripped_ups
                 strict_upstream_tls: false,
                 plugin_hook: Some(Arc::new(CountingHook(Arc::clone(&hook_hits)))),
                 rules: Default::default(),
+                ..Default::default()
             },
             ca,
             Arc::clone(&store),
@@ -3423,6 +3428,361 @@ async fn refused_target_returns_502_without_emitting_proxy_runtime_error() {
             proxy_errors.is_empty(),
             "per-request target connection refusal must not emit ProxyEvent::Error, got: {proxy_errors:?}"
         );
+    })
+    .await
+    .expect("timeout");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_tunnel_dedicated_listener_relays_http_and_https_mitm_without_upstream_tcp_and_strips_encoding()
+{
+    use floatsuite_proxy::{
+        BROWSER_RELAY_HEADER, BrowserRelayRequest, BrowserRelayResponse, BrowserRelayTransport,
+        ProxyBrowserRelay, start_browser_tunnel_proxy,
+    };
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+
+    struct MockRelay {
+        seen: Arc<Mutex<Vec<BrowserRelayRequest>>>,
+    }
+
+    impl ProxyBrowserRelay for MockRelay {
+        fn relay(
+            &self,
+            req: BrowserRelayRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<BrowserRelayResponse, String>> + Send>> {
+            let seen = Arc::clone(&self.seen);
+            Box::pin(async move {
+                let fail = req.origin_target == "/fail";
+                let transport_label = match req.transport_override {
+                    Some(BrowserRelayTransport::Xhr) => "browser-tunnel-cdp-xhr",
+                    _ => "browser-tunnel-cdp",
+                };
+                seen.lock().unwrap().push(req);
+                if fail {
+                    return Err("Browser Console 未连接".to_owned());
+                }
+                Ok(BrowserRelayResponse {
+                    status: 200,
+                    status_text: "OK".to_owned(),
+                    headers: vec![
+                        ("Content-Type".to_owned(), "application/json".to_owned()),
+                        // Deliberately stale encoding & length headers as returned by browser
+                        // fetch() after transparent decompression — proxy MUST strip/recompute.
+                        ("Content-Encoding".to_owned(), "gzip".to_owned()),
+                        ("Content-Length".to_owned(), "9999".to_owned()),
+                        ("X-From-Browser".to_owned(), "yes".to_owned()),
+                    ],
+                    body: br#"{"signed":true}"#.to_vec(),
+                    elapsed_ms: 7,
+                    transport_label,
+                })
+            })
+        }
+    }
+
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let (_dir, ca, _store) = setup_ca_and_store();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = unbounded();
+        let tunnel = start_browser_tunnel_proxy(
+            "127.0.0.1:0".to_owned(),
+            Arc::clone(&ca),
+            Arc::new(MockRelay {
+                seen: Arc::clone(&seen),
+            }),
+            tx,
+            Arc::new(|| {}),
+        )
+        .await
+        .expect("start browser tunnel");
+
+        // 1) Plain HTTP POST to an unresolvable host — must never touch upstream TCP.
+        let sock = TcpStream::connect(tunnel.listen_addr).await.unwrap();
+        let mut client = BufReader::new(sock);
+        let req = "POST http://nonexistent.invalid/api/sign HTTP/1.1\r\n\
+                   Host: nonexistent.invalid\r\n\
+                   Content-Type: application/json\r\n\
+                   Content-Length: 10\r\n\
+                   Connection: close\r\n\r\n\
+                   {\"a\":1234}";
+        client.get_mut().write_all(req.as_bytes()).await.unwrap();
+        client.get_mut().flush().await.unwrap();
+
+        let resp = read_raw_response(&mut client, "POST", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .expect("http tunnel response");
+        assert_eq!(resp.status_code, 200);
+        assert_eq!(resp.body, br#"{"signed":true}"#);
+        let head_lower = String::from_utf8_lossy(&resp.raw_head).to_ascii_lowercase();
+        assert!(head_lower.contains("x-from-browser: yes"));
+        assert!(head_lower.contains("x-floatsuite-transport: browser-tunnel-cdp"));
+        assert!(
+            !head_lower.contains("content-encoding:"),
+            "decompressed browser body must not carry stale Content-Encoding: {head_lower}"
+        );
+        assert!(head_lower.contains("content-length: 15"));
+
+        // 2) HTTPS CONNECT MITM with per-request XHR override header (which must be stripped).
+        let sock_tls = TcpStream::connect(tunnel.listen_addr).await.unwrap();
+        let mut raw_client = BufReader::new(sock_tls);
+        raw_client
+            .get_mut()
+            .write_all(
+                b"CONNECT nonexistent.invalid:443 HTTP/1.1\r\nHost: nonexistent.invalid:443\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        raw_client.get_mut().flush().await.unwrap();
+        let mut connect_line = String::new();
+        raw_client.read_line(&mut connect_line).await.unwrap();
+        assert!(connect_line.starts_with("HTTP/1.1 200"));
+        let mut blank = String::new();
+        raw_client.read_line(&mut blank).await.unwrap();
+
+        let connector = TlsConnector::from(client_config_trusting_ca(ca.ca_cert_der()));
+        let server_name = ServerName::try_from("nonexistent.invalid".to_owned()).unwrap();
+        let tls_stream = connector
+            .connect(server_name, raw_client.into_inner())
+            .await
+            .expect("tls connect to browser tunnel");
+        let mut tls_client = BufReader::new(tls_stream);
+        let https_req = format!(
+            "GET /secure/xhr HTTP/1.1\r\n\
+             Host: nonexistent.invalid\r\n\
+             {BROWSER_RELAY_HEADER}: xhr\r\n\
+             Connection: close\r\n\r\n"
+        );
+        tls_client
+            .get_mut()
+            .write_all(https_req.as_bytes())
+            .await
+            .unwrap();
+        tls_client.get_mut().flush().await.unwrap();
+        let https_resp = read_raw_response(&mut tls_client, "GET", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .expect("https tunnel response");
+        assert_eq!(https_resp.status_code, 200);
+        assert_eq!(https_resp.body, br#"{"signed":true}"#);
+        let https_head = String::from_utf8_lossy(&https_resp.raw_head).to_ascii_lowercase();
+        assert!(https_head.contains("x-floatsuite-transport: browser-tunnel-cdp-xhr"));
+
+        // 3) Relay error returns informative 502 Bad Gateway without emitting ProxyEvent::Error.
+        let sock_err = TcpStream::connect(tunnel.listen_addr).await.unwrap();
+        let mut err_client = BufReader::new(sock_err);
+        err_client
+            .get_mut()
+            .write_all(
+                b"GET http://nonexistent.invalid/fail HTTP/1.1\r\nHost: nonexistent.invalid\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        err_client.get_mut().flush().await.unwrap();
+        let err_resp = read_raw_response(&mut err_client, "GET", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .expect("502 relay error response");
+        assert_eq!(err_resp.status_code, 502);
+        assert_eq!(
+            String::from_utf8_lossy(&err_resp.body),
+            "Browser Console 未连接"
+        );
+
+        let recorded = seen.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 3);
+        assert!(recorded[0].via_dedicated_tunnel);
+        assert_eq!(recorded[0].target.scheme, "http");
+        assert_eq!(recorded[0].body, br#"{"a":1234}"#);
+        assert!(recorded[1].via_dedicated_tunnel);
+        assert_eq!(recorded[1].target.scheme, "https");
+        assert_eq!(recorded[1].transport_override, Some(BrowserRelayTransport::Xhr));
+        assert!(
+            !String::from_utf8_lossy(&recorded[1].raw_head)
+                .to_ascii_lowercase()
+                .contains("x-floatsuite-browser"),
+            "trigger header must be stripped before reaching browser relay"
+        );
+
+        tunnel.stop().await;
+        while let Ok(ev) = rx.try_recv() {
+            assert!(
+                !matches!(ev, ProxyEvent::Error(_)),
+                "unexpected ProxyEvent::Error: {ev:?}"
+            );
+        }
+    })
+    .await
+    .expect("timeout");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn main_proxy_header_trigger_relays_strips_header_and_respects_live_toggle() {
+    use floatsuite_proxy::{
+        BROWSER_RELAY_HEADER, BrowserRelayMode, BrowserRelayRequest, BrowserRelayResponse,
+        BrowserRelayTransport, ProxyBrowserRelay,
+    };
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::AtomicBool;
+
+    struct ToggleRelay {
+        enabled: Arc<AtomicBool>,
+        hits: Arc<AtomicUsize>,
+    }
+
+    impl ProxyBrowserRelay for ToggleRelay {
+        fn should_relay_on_header(&self) -> bool {
+            self.enabled.load(Ordering::Acquire)
+        }
+        fn relay(
+            &self,
+            req: BrowserRelayRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<BrowserRelayResponse, String>> + Send>> {
+            let hits = Arc::clone(&self.hits);
+            Box::pin(async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                assert!(!req.via_dedicated_tunnel);
+                assert_eq!(req.transport_override, Some(BrowserRelayTransport::Xhr));
+                assert!(
+                    !String::from_utf8_lossy(&req.raw_head)
+                        .to_ascii_lowercase()
+                        .contains("x-floatsuite-browser")
+                );
+                Ok(BrowserRelayResponse {
+                    status: 200,
+                    status_text: "OK".to_owned(),
+                    headers: vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                    body: b"FROM_BROWSER_XHR".to_vec(),
+                    elapsed_ms: 5,
+                    transport_label: "browser-tunnel-cdp-xhr",
+                })
+            })
+        }
+    }
+
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+        let upstream_hits_srv = Arc::clone(&upstream_hits);
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (sock, _) = listener.accept().await.unwrap();
+                upstream_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut reader = BufReader::new(sock);
+                let (req, _) = read_raw_request(&mut reader, MAX_CAPTURE_BODY_BYTES)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let head_lower = String::from_utf8_lossy(&req.raw_head).to_ascii_lowercase();
+                assert!(
+                    !head_lower.contains("x-floatsuite-browser"),
+                    "X-FloatSuite-Browser must NEVER leak upstream even when header trigger is disabled: {head_lower}"
+                );
+                reader
+                    .get_mut()
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\nFROM_UPSTREAM",
+                    )
+                    .await
+                    .unwrap();
+                reader.get_mut().flush().await.unwrap();
+            }
+        });
+
+        let relay_enabled = Arc::new(AtomicBool::new(true));
+        let relay_hits = Arc::new(AtomicUsize::new(0));
+        let (_dir, ca, store) = setup_ca_and_store();
+        let (tx, rx) = unbounded();
+        let proxy = start_proxy(
+            ProxyConfig {
+                listen_addr: "127.0.0.1:0".to_owned(),
+                strict_upstream_tls: false,
+                plugin_hook: None,
+                rules: Default::default(),
+                browser_relay: Some(Arc::new(ToggleRelay {
+                    enabled: Arc::clone(&relay_enabled),
+                    hits: Arc::clone(&relay_hits),
+                })),
+                browser_relay_mode: BrowserRelayMode::HeaderTriggered,
+            },
+            ca,
+            Arc::clone(&store),
+            tx,
+            Arc::new(|| {}),
+        )
+        .await
+        .expect("start main proxy");
+
+        // 1) With header + enabled -> relayed via browser, upstream untouched.
+        let sock1 = TcpStream::connect(proxy.listen_addr).await.unwrap();
+        let mut c1 = BufReader::new(sock1);
+        let r1 = format!(
+            "GET http://127.0.0.1:{port}/via-browser HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             {BROWSER_RELAY_HEADER}: xhr\r\n\
+             Connection: close\r\n\r\n"
+        );
+        c1.get_mut().write_all(r1.as_bytes()).await.unwrap();
+        c1.get_mut().flush().await.unwrap();
+        let resp1 = read_raw_response(&mut c1, "GET", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(resp1.status_code, 200);
+        assert_eq!(resp1.body, b"FROM_BROWSER_XHR");
+        assert_eq!(relay_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
+
+        // 2) Normal request without header -> goes straight to upstream.
+        let sock2 = TcpStream::connect(proxy.listen_addr).await.unwrap();
+        let mut c2 = BufReader::new(sock2);
+        let r2 = format!(
+            "GET http://127.0.0.1:{port}/normal HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        );
+        c2.get_mut().write_all(r2.as_bytes()).await.unwrap();
+        c2.get_mut().flush().await.unwrap();
+        let resp2 = read_raw_response(&mut c2, "GET", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(resp2.body, b"FROM_UPSTREAM");
+
+        // 3) Live disable header trigger -> header request goes upstream with header stripped!
+        relay_enabled.store(false, Ordering::Release);
+        let sock3 = TcpStream::connect(proxy.listen_addr).await.unwrap();
+        let mut c3 = BufReader::new(sock3);
+        let r3 = format!(
+            "GET http://127.0.0.1:{port}/disabled HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             {BROWSER_RELAY_HEADER}: fetch\r\n\
+             Connection: close\r\n\r\n"
+        );
+        c3.get_mut().write_all(r3.as_bytes()).await.unwrap();
+        c3.get_mut().flush().await.unwrap();
+        let resp3 = read_raw_response(&mut c3, "GET", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(resp3.body, b"FROM_UPSTREAM");
+        assert_eq!(relay_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 2);
+
+        server.await.unwrap();
+
+        let mut tagged_tunnel = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !tagged_tunnel && std::time::Instant::now() < deadline {
+            if let Ok(ProxyEvent::HistoryAdded(s)) = rx.recv_timeout(Duration::from_millis(50))
+                && s.path == "/via-browser"
+                && s.tags.iter().any(|t| t == "browser-tunnel")
+            {
+                tagged_tunnel = true;
+            }
+        }
+        assert!(
+            tagged_tunnel,
+            "header-triggered browser relay should be recorded in History with browser-tunnel tag"
+        );
+        proxy.stop().await;
     })
     .await
     .expect("timeout");

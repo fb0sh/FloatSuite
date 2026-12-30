@@ -13664,6 +13664,94 @@ fn browser_xhr_mode_and_ai_workbench_tools_mutate_repeater_console_proxy_and_fuz
     );
 }
 
+#[test]
+fn browser_console_tunnel_popover_controls_persistence_and_tunnel_source_filter() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+    let mut h = Harness::with(Setup::new().size(1280, 820), app);
+    h.frame();
+
+    h.app.open_browser_console_tab();
+    h.frame();
+
+    // 1) Open the Browser Tunnel popover from the top bar.
+    assert!(h.find(Role::Button, "配置与启停 Browser Tunnel 浏览器隧道").is_some());
+    h.click(Role::Button, "配置与启停 Browser Tunnel 浏览器隧道");
+    h.frame();
+
+    assert!(h.find(Role::Button, "启动 Browser Tunnel").is_some());
+    assert!(h.find(Role::Button, "复制 Browser Tunnel 代理地址").is_some());
+    assert!(h.find(Role::Button, "复制独立隧道 curl 示例命令").is_some());
+    assert!(h.find(Role::Button, "复制主代理请求头触发 curl 示例命令").is_some());
+
+    // 2) Switch transport to XHR, toggle header trigger, and start dedicated tunnel on an
+    //    ephemeral loopback port (`127.0.0.1:0`).
+    h.app.browser_console_set_tunnel_transport(
+        floatsuite_core::browser_cdp::CdpHttpTransport::Xhr,
+    );
+    h.app.browser_console_set_tunnel_header_trigger(false);
+    h.app.browser_console.tunnel_addr_input = "127.0.0.1:0".to_owned();
+    h.frame();
+
+    h.click(Role::Button, "启动 Browser Tunnel");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !h.app.browser_console.tunnel_running {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for Browser Tunnel to bind: err={:?}",
+            h.app.browser_console.tunnel_last_error
+        );
+        h.app.poll_backend();
+        h.frame();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    assert!(h.app.browser_console.tunnel_bound_addr.is_some());
+
+    // Verify settings persisted to `.floatsuite/console.browser`.
+    let persisted = h
+        .app
+        .workspace
+        .as_ref()
+        .expect("workspace")
+        .read_console_browser_config();
+    assert_eq!(
+        persisted.tunnel_transport,
+        floatsuite_core::browser_cdp::CdpHttpTransport::Xhr
+    );
+    assert!(!persisted.tunnel_header_trigger);
+    assert_eq!(persisted.tunnel_addr, "127.0.0.1:0");
+
+    // 3) Push a Tunnel-sourced entry and verify request counter + Tunnel source filter work.
+    h.app
+        .browser_console_push_entry(floatsuite_app::BrowserConsoleEntry {
+            id: 0,
+            timestamp_ms: 1_700_000_000_123,
+            source: floatsuite_app::BrowserConsoleSource::Tunnel,
+            source_label: "隧道 · XHR".to_owned(),
+            target_title: "Demo Portal".to_owned(),
+            code_or_summary: "GET https://portal.example.test/api/me".to_owned(),
+            result_text: "HTTP 200 OK (64 B · 12 ms)".to_owned(),
+            value_type: "http".to_owned(),
+            console_logs: Vec::new(),
+            dialogs: Vec::new(),
+            ok: true,
+            elapsed_ms: 12,
+            detail_text: Some("通道: Browser XHR".to_owned()),
+            replay_js: None,
+            jump_target: Some(floatsuite_app::BrowserConsoleJumpTarget::History),
+        });
+    assert_eq!(h.app.browser_console.tunnel_request_count, 1);
+
+    h.app.browser_console.source_filter = Some(floatsuite_app::BrowserConsoleSource::Tunnel);
+    h.frame();
+    assert_eq!(h.app.browser_console.cached_filtered_indices.len(), 1);
+
+    // 4) Stop the tunnel cleanly.
+    h.app.browser_console_stop_tunnel();
+    h.frame();
+    assert!(!h.app.browser_console.tunnel_running);
+}
+
 
 
 

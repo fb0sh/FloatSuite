@@ -2,7 +2,10 @@
 //! `HistoryStore`, and background dispatchers for History, Repeater, and Terminal.
 
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
@@ -48,9 +51,11 @@ use floatsuite_plugin::{
     RequestHookMeta, RequestPatch, ResponseHookInput, ResponseHookMeta,
 };
 use floatsuite_proxy::{
-    InterceptController, InterceptDecision, ProxyConfig, ProxyEvent, ProxyHandle, ProxyPluginHook,
-    ProxyRequestDecision, ProxyRequestHookInput, ProxyRequestMeta, ProxyRequestMutation,
-    ProxyResponseDecision, ProxyResponseHookInput, ProxyResponseMeta, start_proxy,
+    BrowserRelayMode, BrowserRelayRequest, BrowserRelayResponse, BrowserRelayTransport,
+    InterceptController, InterceptDecision, ProxyBrowserRelay, ProxyConfig, ProxyEvent,
+    ProxyHandle, ProxyPluginHook, ProxyRequestDecision, ProxyRequestHookInput, ProxyRequestMeta,
+    ProxyRequestMutation, ProxyResponseDecision, ProxyResponseHookInput, ProxyResponseMeta,
+    start_browser_tunnel_proxy, start_proxy,
 };
 use floatsuite_terminal::{TerminalConfig, TerminalSession};
 use tokio::runtime::{Builder, Runtime};
@@ -125,6 +130,7 @@ pub enum BrowserConsoleSource {
     Repeater,
     Fuzzer,
     Proxy,
+    Tunnel,
     Agent,
     Plugin,
 }
@@ -136,6 +142,7 @@ impl BrowserConsoleSource {
             Self::Repeater => "Repeater",
             Self::Fuzzer => "Fuzzer",
             Self::Proxy => "Proxy",
+            Self::Tunnel => "隧道",
             Self::Agent => "AI Agent",
             Self::Plugin => "插件",
         }
@@ -283,8 +290,8 @@ pub fn build_cdp_replay_js(req: &floatsuite_core::browser_cdp::CdpHttpFetchSpec)
     }
 }
 
-/// Live CDP session snapshot shared across `console.browser`, Repeater, Fuzzer, Proxy, AI Agent,
-/// and QuickJS plugins (`floatsuite.browser.session()`).
+/// Live CDP session snapshot shared across `console.browser`, Repeater, Fuzzer, Proxy, Browser
+/// Tunnel, AI Agent, and QuickJS plugins (`floatsuite.browser.session()`).
 #[derive(Debug, Clone, Default)]
 pub struct ActiveCdpSession {
     pub cdp_http_url: Option<String>,
@@ -292,6 +299,27 @@ pub struct ActiveCdpSession {
     pub selected_target_ws_url: Option<String>,
     pub selected_target_title: String,
     pub engine_label: String,
+    pub targets: Vec<CdpTarget>,
+    pub pre_request_enabled: bool,
+    pub pre_request_js: String,
+}
+
+/// Live runtime settings for Browser Tunnel (`:8081` dedicated listener + `:8080` header trigger).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrowserTunnelRuntimeConfig {
+    pub transport: CdpHttpTransport,
+    pub header_trigger_enabled: bool,
+    pub use_pre_request: bool,
+}
+
+impl Default for BrowserTunnelRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            transport: CdpHttpTransport::Fetch,
+            header_trigger_enabled: true,
+            use_pre_request: true,
+        }
+    }
 }
 
 /// Execution transport used by Fuzzer runs.
@@ -727,6 +755,20 @@ pub enum BackendEvent {
         target_id: String,
         receiver: String,
         items: Vec<CdpCompletionItem>,
+    },
+    /// Dedicated Browser Tunnel HTTP/HTTPS MITM listener bound and ready.
+    BrowserTunnelStarted {
+        tunnel_gen: u64,
+        listen_addr: SocketAddr,
+    },
+    /// Dedicated Browser Tunnel listener stopped cleanly.
+    BrowserTunnelStopped {
+        tunnel_gen: u64,
+    },
+    /// Dedicated Browser Tunnel listener failed to start or encountered a runtime error.
+    BrowserTunnelError {
+        tunnel_gen: u64,
+        error: String,
     },
     /// Background `mtime` check for `~/.floatsuite/config/*.toml` detected external edits.
     GlobalConfigMtimeChecked {
@@ -3423,6 +3465,423 @@ enum ProxyControlMsg {
     },
 }
 
+enum BrowserTunnelActorCmd {
+    Start {
+        generation: u64,
+        listen_addr: String,
+        ca: Arc<CaAuthority>,
+        relay: Arc<dyn ProxyBrowserRelay>,
+        event_tx: Sender<RawBackendEvent>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    },
+    Stop {
+        done: Option<oneshot::Sender<()>>,
+    },
+}
+
+struct ActiveBrowserTunnel {
+    generation: u64,
+    handle: ProxyHandle,
+    event_tx: Sender<RawBackendEvent>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+async fn run_browser_tunnel_actor(
+    mut rx: mpsc::UnboundedReceiver<BrowserTunnelActorCmd>,
+    latest_gen: Arc<AtomicU64>,
+) {
+    let mut active: Option<ActiveBrowserTunnel> = None;
+    while let Some(cmd) = rx.recv().await {
+        match cmd {
+            BrowserTunnelActorCmd::Stop { done } => {
+                if let Some(t) = active.take() {
+                    t.handle.stop().await;
+                    let _ = t.event_tx.send(RawBackendEvent::Other(
+                        BackendEvent::BrowserTunnelStopped {
+                            tunnel_gen: t.generation,
+                        },
+                    ));
+                    (t.wake)();
+                }
+                if let Some(tx) = done {
+                    let _ = tx.send(());
+                }
+            }
+            BrowserTunnelActorCmd::Start {
+                generation,
+                listen_addr,
+                ca,
+                relay,
+                event_tx,
+                wake,
+            } => {
+                if let Some(prev) = active.take() {
+                    prev.handle.stop().await;
+                }
+                if generation != latest_gen.load(Ordering::Acquire) {
+                    continue;
+                }
+                let (proxy_ev_tx, proxy_ev_rx) = unbounded::<ProxyEvent>();
+                let ev_tx_fwd = event_tx.clone();
+                let wake_fwd = Arc::clone(&wake);
+                let latest_fwd = Arc::clone(&latest_gen);
+                tokio::task::spawn_blocking(move || {
+                    while let Ok(ev) = proxy_ev_rx.recv() {
+                        if generation != latest_fwd.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        if let ProxyEvent::Error(err) = ev {
+                            let _ = ev_tx_fwd.send(RawBackendEvent::Other(
+                                BackendEvent::BrowserTunnelError {
+                                    tunnel_gen: generation,
+                                    error: err,
+                                },
+                            ));
+                            wake_fwd();
+                        }
+                    }
+                });
+                match start_browser_tunnel_proxy(
+                    listen_addr,
+                    ca,
+                    relay,
+                    proxy_ev_tx,
+                    Arc::clone(&wake),
+                )
+                .await
+                {
+                    Ok(handle) => {
+                        if generation != latest_gen.load(Ordering::Acquire) {
+                            handle.stop().await;
+                            continue;
+                        }
+                        let bound = handle.listen_addr;
+                        active = Some(ActiveBrowserTunnel {
+                            generation,
+                            handle,
+                            event_tx: event_tx.clone(),
+                            wake: Arc::clone(&wake),
+                        });
+                        let _ = event_tx.send(RawBackendEvent::Other(
+                            BackendEvent::BrowserTunnelStarted {
+                                tunnel_gen: generation,
+                                listen_addr: bound,
+                            },
+                        ));
+                        wake();
+                    }
+                    Err(err) => {
+                        let _ = event_tx.send(RawBackendEvent::Other(
+                            BackendEvent::BrowserTunnelError {
+                                tunnel_gen: generation,
+                                error: err.to_string(),
+                            },
+                        ));
+                        wake();
+                    }
+                }
+            }
+        }
+    }
+    if let Some(t) = active.take() {
+        t.handle.stop().await;
+    }
+}
+
+struct AppBrowserRelay {
+    active_cdp: Arc<RwLock<ActiveCdpSession>>,
+    tunnel_cfg: Arc<RwLock<BrowserTunnelRuntimeConfig>>,
+    log_sink: Arc<dyn Fn(BrowserConsoleEntry) + Send + Sync>,
+}
+
+impl AppBrowserRelay {
+    fn build_fetch_spec(
+        req: &BrowserRelayRequest,
+        transport: CdpHttpTransport,
+    ) -> CdpHttpFetchSpec {
+        let scheme = if req.target.scheme.eq_ignore_ascii_case("https") {
+            "https"
+        } else {
+            "http"
+        };
+        let default_port = if scheme == "https" { 443 } else { 80 };
+        let host_str = if req.target.host.contains(':')
+            && !(req.target.host.starts_with('[') && req.target.host.ends_with(']'))
+        {
+            format!("[{}]", req.target.host)
+        } else {
+            req.target.host.clone()
+        };
+        let host_port = if req.target.port == default_port {
+            host_str
+        } else {
+            format!("{host_str}:{}", req.target.port)
+        };
+        let path = if req.origin_target.starts_with('/') {
+            req.origin_target.clone()
+        } else {
+            format!("/{}", req.origin_target)
+        };
+        let url = format!("{scheme}://{host_port}{path}");
+
+        let head_str = String::from_utf8_lossy(&req.raw_head);
+        let mut headers = Vec::new();
+        for line in head_str.lines().skip(1) {
+            if let Some((name, val)) = line.split_once(':') {
+                let k = name.trim();
+                if !k.is_empty() {
+                    headers.push((k.to_owned(), val.trim().to_owned()));
+                }
+            }
+        }
+
+        let method = req.method.to_ascii_uppercase();
+        let (body, body_base64) =
+            if req.body.is_empty() || matches!(method.as_str(), "GET" | "HEAD") {
+                (None, None)
+            } else if let Ok(text) = std::str::from_utf8(&req.body) {
+                (Some(text.to_owned()), None)
+            } else {
+                use base64::Engine as _;
+                (
+                    None,
+                    Some(base64::engine::general_purpose::STANDARD.encode(&req.body)),
+                )
+            };
+
+        CdpHttpFetchSpec {
+            method,
+            url,
+            headers,
+            body,
+            body_base64,
+            transport,
+        }
+    }
+}
+
+impl ProxyBrowserRelay for AppBrowserRelay {
+    fn should_relay_on_header(&self) -> bool {
+        self.tunnel_cfg
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .header_trigger_enabled
+    }
+
+    fn relay(
+        &self,
+        req: BrowserRelayRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<BrowserRelayResponse, String>> + Send>> {
+        let active_cdp = Arc::clone(&self.active_cdp);
+        let tunnel_cfg = Arc::clone(&self.tunnel_cfg);
+        let log_sink = Arc::clone(&self.log_sink);
+
+        Box::pin(async move {
+            let session = active_cdp
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            let cfg = *tunnel_cfg
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+
+            let transport = match req.transport_override {
+                Some(BrowserRelayTransport::Fetch) => CdpHttpTransport::Fetch,
+                Some(BrowserRelayTransport::Xhr) => CdpHttpTransport::Xhr,
+                None => cfg.transport,
+            };
+            let spec = Self::build_fetch_spec(&req, transport);
+            let mode_tag = match (req.via_dedicated_tunnel, transport) {
+                (true, CdpHttpTransport::Fetch) => "隧道 · Fetch",
+                (true, CdpHttpTransport::Xhr) => "隧道 · XHR",
+                (false, CdpHttpTransport::Fetch) => "头触发 · Fetch",
+                (false, CdpHttpTransport::Xhr) => "头触发 · XHR",
+            };
+            let transport_label = match transport {
+                CdpHttpTransport::Fetch => "browser-tunnel-cdp",
+                CdpHttpTransport::Xhr => "browser-tunnel-cdp-xhr",
+            };
+
+            let Some(cdp_http_url) = session
+                .cdp_http_url
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+            else {
+                let err = "Browser Tunnel 未连接浏览器：请先在 FloatSuite 中打开 console.browser 启动浏览器或连接 CDP"
+                    .to_owned();
+                log_sink(BrowserConsoleEntry {
+                    id: 0,
+                    timestamp_ms: now_unix_ms(),
+                    source: BrowserConsoleSource::Tunnel,
+                    source_label: mode_tag.to_owned(),
+                    target_title: String::new(),
+                    code_or_summary: format!("{} {}", spec.method, spec.url),
+                    result_text: err.clone(),
+                    value_type: "error".to_owned(),
+                    console_logs: Vec::new(),
+                    dialogs: Vec::new(),
+                    ok: false,
+                    elapsed_ms: 0,
+                    detail_text: Some(format_cdp_http_detail(&spec, "", None, Some(&err))),
+                    replay_js: Some(build_cdp_replay_js(&spec)),
+                    jump_target: None,
+                });
+                return Err(err);
+            };
+
+            let req_origin = crate::state::normalize_url_origin(&spec.url);
+            let mut resolved = crate::state::resolve_browser_target_in_list(
+                true,
+                &session.targets,
+                session.selected_target_id.as_deref(),
+                &crate::state::BrowserTargetSelection::AutoOrigin,
+                req_origin.as_deref(),
+            );
+            // If cached tabs did not include a same-origin page (or cache is empty), refresh live
+            // targets once so newly opened tabs in the browser are matched automatically.
+            if (!resolved.origin_matched || resolved.target.is_none())
+                && let Ok(live_targets) =
+                    cdp_list_targets(&cdp_http_url, Duration::from_secs(2)).await
+                && !live_targets.is_empty()
+            {
+                let live_resolved = crate::state::resolve_browser_target_in_list(
+                    true,
+                    &live_targets,
+                    session.selected_target_id.as_deref(),
+                    &crate::state::BrowserTargetSelection::AutoOrigin,
+                    req_origin.as_deref(),
+                );
+                if live_resolved.origin_matched || resolved.target.is_none() {
+                    resolved = live_resolved;
+                }
+            }
+
+            let (ws_url, target_title) = if let Some(t) = resolved.target {
+                let title = if !t.title.trim().is_empty() {
+                    t.title
+                } else if !t.url.trim().is_empty() {
+                    t.url
+                } else {
+                    t.id
+                };
+                (t.ws_debugger_url, title)
+            } else if let Some(ws) = session
+                .selected_target_ws_url
+                .filter(|s| !s.trim().is_empty())
+            {
+                (ws, session.selected_target_title.clone())
+            } else {
+                let err = "Browser Tunnel 未找到可用的浏览器页面标签：请先在已连接的浏览器中打开任意网页标签页"
+                    .to_owned();
+                log_sink(BrowserConsoleEntry {
+                    id: 0,
+                    timestamp_ms: now_unix_ms(),
+                    source: BrowserConsoleSource::Tunnel,
+                    source_label: mode_tag.to_owned(),
+                    target_title: String::new(),
+                    code_or_summary: format!("{} {}", spec.method, spec.url),
+                    result_text: err.clone(),
+                    value_type: "error".to_owned(),
+                    console_logs: Vec::new(),
+                    dialogs: Vec::new(),
+                    ok: false,
+                    elapsed_ms: 0,
+                    detail_text: Some(format_cdp_http_detail(&spec, "", None, Some(&err))),
+                    replay_js: Some(build_cdp_replay_js(&spec)),
+                    jump_target: None,
+                });
+                return Err(err);
+            };
+
+            let pre_script = if cfg.use_pre_request
+                && session.pre_request_enabled
+                && !session.pre_request_js.trim().is_empty()
+            {
+                Some(session.pre_request_js)
+            } else {
+                None
+            };
+
+            let res =
+                cdp_fetch_in_page(&ws_url, &spec, pre_script.as_deref(), Duration::from_secs(30))
+                    .await;
+            let logs: Vec<String> = res
+                .console_logs
+                .iter()
+                .map(|l| format!("[{}] {}", l.level, l.text))
+                .collect();
+
+            if res.ok {
+                let body_bytes = if let Some(b64) =
+                    res.body_base64.as_deref().filter(|s| !s.is_empty())
+                {
+                    use base64::Engine as _;
+                    base64::engine::general_purpose::STANDARD
+                        .decode(b64)
+                        .unwrap_or_else(|_| res.body.as_bytes().to_vec())
+                } else {
+                    res.body.as_bytes().to_vec()
+                };
+                let summary_body_len = body_bytes.len();
+                let detail = format_cdp_http_detail(&spec, &target_title, Some(&res), None);
+                log_sink(BrowserConsoleEntry {
+                    id: 0,
+                    timestamp_ms: now_unix_ms(),
+                    source: BrowserConsoleSource::Tunnel,
+                    source_label: mode_tag.to_owned(),
+                    target_title,
+                    code_or_summary: format!("{} {}", spec.method, spec.url),
+                    result_text: format!(
+                        "HTTP {} {} ({} B · {} ms)",
+                        res.status, res.status_text, summary_body_len, res.elapsed_ms
+                    ),
+                    value_type: "http".to_owned(),
+                    console_logs: logs,
+                    dialogs: Vec::new(),
+                    ok: true,
+                    elapsed_ms: res.elapsed_ms,
+                    detail_text: Some(detail),
+                    replay_js: Some(build_cdp_replay_js(&spec)),
+                    jump_target: Some(BrowserConsoleJumpTarget::History),
+                });
+                Ok(BrowserRelayResponse {
+                    status: res.status,
+                    status_text: res.status_text,
+                    headers: res.headers,
+                    body: body_bytes,
+                    elapsed_ms: res.elapsed_ms,
+                    transport_label,
+                })
+            } else {
+                let err = res
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "Browser Tunnel CDP 请求执行失败".to_owned());
+                let detail = format_cdp_http_detail(&spec, &target_title, None, Some(&err));
+                log_sink(BrowserConsoleEntry {
+                    id: 0,
+                    timestamp_ms: now_unix_ms(),
+                    source: BrowserConsoleSource::Tunnel,
+                    source_label: mode_tag.to_owned(),
+                    target_title,
+                    code_or_summary: format!("{} {}", spec.method, spec.url),
+                    result_text: err.clone(),
+                    value_type: "error".to_owned(),
+                    console_logs: logs,
+                    dialogs: Vec::new(),
+                    ok: false,
+                    elapsed_ms: res.elapsed_ms,
+                    detail_text: Some(detail),
+                    replay_js: Some(build_cdp_replay_js(&spec)),
+                    jump_target: None,
+                });
+                Err(err)
+            }
+        })
+    }
+}
+
 enum ProxyActorCmd {
     Start {
         generation: u64,
@@ -3745,6 +4204,10 @@ pub struct BackendBridge {
     browser_console_gen: Arc<AtomicU64>,
     config_mtime_checking: Arc<AtomicBool>,
     active_cdp: Arc<RwLock<ActiveCdpSession>>,
+    browser_tunnel_cfg: Arc<RwLock<BrowserTunnelRuntimeConfig>>,
+    browser_tunnel_actor_tx: mpsc::UnboundedSender<BrowserTunnelActorCmd>,
+    browser_tunnel_latest_gen: Arc<AtomicU64>,
+    browser_tunnel_gen: u64,
 }
 
 impl BackendBridge {
@@ -3772,6 +4235,15 @@ impl BackendBridge {
         let workspace_gen = Arc::new(AtomicU64::new(0));
         let proxy_latest_gen = Arc::new(AtomicU64::new(0));
         let (proxy_actor_tx, proxy_actor_rx) = mpsc::unbounded_channel();
+        let browser_tunnel_latest_gen = Arc::new(AtomicU64::new(0));
+        let (browser_tunnel_actor_tx, browser_tunnel_actor_rx) = mpsc::unbounded_channel();
+        {
+            let latest_gen = Arc::clone(&browser_tunnel_latest_gen);
+            runtime.spawn(run_browser_tunnel_actor(
+                browser_tunnel_actor_rx,
+                latest_gen,
+            ));
+        }
         {
             let latest_gen = Arc::clone(&proxy_latest_gen);
             let ctl_tx = proxy_ctl_tx.clone();
@@ -3863,6 +4335,10 @@ impl BackendBridge {
             browser_console_gen: Arc::new(AtomicU64::new(0)),
             config_mtime_checking: Arc::new(AtomicBool::new(false)),
             active_cdp: Arc::new(RwLock::new(ActiveCdpSession::default())),
+            browser_tunnel_cfg: Arc::new(RwLock::new(BrowserTunnelRuntimeConfig::default())),
+            browser_tunnel_actor_tx,
+            browser_tunnel_latest_gen,
+            browser_tunnel_gen: 0,
         };
         bridge.start_global_watch(&global_root);
         bridge
@@ -4149,6 +4625,61 @@ impl BackendBridge {
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         *guard = session;
+    }
+
+    /// Updates the shared live Browser Tunnel runtime settings (`Fetch/XHR`, `:8080` header
+    /// trigger, and `pre_request_js` toggle) immediately without restarting listeners.
+    pub fn set_browser_tunnel_config(&self, cfg: BrowserTunnelRuntimeConfig) {
+        let mut guard = self
+            .browser_tunnel_cfg
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = cfg;
+    }
+
+    fn build_browser_relay(&self) -> Arc<dyn ProxyBrowserRelay> {
+        Arc::new(AppBrowserRelay {
+            active_cdp: Arc::clone(&self.active_cdp),
+            tunnel_cfg: Arc::clone(&self.browser_tunnel_cfg),
+            log_sink: self.browser_console_log_sink(),
+        })
+    }
+
+    /// Starts the dedicated Browser Tunnel HTTP/HTTPS MITM listener on `listen_addr`.
+    pub fn start_browser_tunnel(&mut self, listen_addr: String) -> Result<u64, String> {
+        let trimmed = listen_addr.trim().to_owned();
+        if trimmed.is_empty() {
+            return Err("请输入有效的隧道监听地址（如 127.0.0.1:8081）".to_owned());
+        }
+        let ca = self.ensure_ca()?;
+        self.browser_tunnel_gen = self.browser_tunnel_gen.saturating_add(1);
+        let generation = self.browser_tunnel_gen;
+        self.browser_tunnel_latest_gen
+            .store(generation, Ordering::Release);
+        let relay = self.build_browser_relay();
+        let _ = self
+            .browser_tunnel_actor_tx
+            .send(BrowserTunnelActorCmd::Start {
+                generation,
+                listen_addr: trimmed,
+                ca,
+                relay,
+                event_tx: self.event_tx.clone(),
+                wake: self.wake_callback(),
+            });
+        Ok(generation)
+    }
+
+    /// Stops the dedicated Browser Tunnel listener asynchronously without blocking the UI thread.
+    pub fn stop_browser_tunnel(&mut self) -> u64 {
+        self.browser_tunnel_gen = self.browser_tunnel_gen.saturating_add(1);
+        let generation = self.browser_tunnel_gen;
+        self.browser_tunnel_latest_gen
+            .store(generation, Ordering::Release);
+        let _ = self
+            .browser_tunnel_actor_tx
+            .send(BrowserTunnelActorCmd::Stop { done: None });
+        generation
     }
 
     /// Returns a thread-safe sink callback that appends a [`BrowserConsoleEntry`] to the UI stream.
@@ -5886,6 +6417,10 @@ impl BackendBridge {
             cfg.plugin_hook = Some(Arc::new(ProxyPluginAdapter(Arc::clone(
                 &self.plugin_manager,
             ))));
+        }
+        if cfg.browser_relay.is_none() {
+            cfg.browser_relay = Some(self.build_browser_relay());
+            cfg.browser_relay_mode = BrowserRelayMode::HeaderTriggered;
         }
 
         self.desired_proxy_rules = cfg.rules.clone();
@@ -7732,8 +8267,13 @@ impl Drop for BackendBridge {
         let _ = self
             .proxy_actor_tx
             .send(ProxyActorCmd::Stop { done: Some(done_tx) });
+        let (tunnel_done_tx, tunnel_done_rx) = oneshot::channel();
+        let _ = self.browser_tunnel_actor_tx.send(BrowserTunnelActorCmd::Stop {
+            done: Some(tunnel_done_tx),
+        });
         self.runtime.block_on(async move {
             let _ = tokio::time::timeout(Duration::from_millis(300), done_rx).await;
+            let _ = tokio::time::timeout(Duration::from_millis(300), tunnel_done_rx).await;
         });
         // Replace runtime? We can't move out of &mut self in Drop, so Tokio shuts down on field drop.
         // All child PTYs live in `FloatSuiteApp::terminals` / `bottom_terminal` and terminate on Drop.
@@ -8010,6 +8550,7 @@ mod tests {
                 strict_upstream_tls: false,
                 plugin_hook: None,
                 rules: Default::default(),
+                ..Default::default()
             })
             .expect("start proxy");
 
@@ -8069,6 +8610,7 @@ mod tests {
                 strict_upstream_tls: false,
                 plugin_hook: None,
                 rules: Default::default(),
+                ..Default::default()
             })
             .expect("start proxy");
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -8293,6 +8835,7 @@ mod tests {
             strict_upstream_tls: false,
             plugin_hook: None,
             rules: Default::default(),
+            ..Default::default()
         };
 
         // Trigger rapid start -> stop -> start -> start on the exact same port while starting.
