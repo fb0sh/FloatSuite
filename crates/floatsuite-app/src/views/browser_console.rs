@@ -721,16 +721,24 @@ pub fn format_devtools_inline_preview(val: &serde_json::Value, max_chars: usize)
                 return "Array(0) []".to_owned();
             }
             let mut out = format!("Array({}) [", arr.len());
+            let mut char_count = out.chars().count();
             for (idx, item) in arr.iter().enumerate() {
-                if idx > 0 {
-                    out.push_str(", ");
-                }
+                let sep_len = if idx > 0 { 2 } else { 0 };
                 let piece = format_json_scalar_short(item, 24);
-                if out.chars().count() + piece.chars().count() + 4 > limit {
+                let piece_chars = piece.chars().count();
+                if char_count + sep_len + piece_chars + 4 > limit {
+                    if idx > 0 {
+                        out.push_str(", ");
+                    }
                     out.push('…');
                     break;
                 }
+                if idx > 0 {
+                    out.push_str(", ");
+                    char_count += 2;
+                }
                 out.push_str(&piece);
+                char_count += piece_chars;
             }
             out.push(']');
             out
@@ -740,16 +748,24 @@ pub fn format_devtools_inline_preview(val: &serde_json::Value, max_chars: usize)
                 return "{}".to_owned();
             }
             let mut out = String::from("{");
+            let mut char_count = 1usize;
             for (idx, (k, v)) in map.iter().enumerate() {
-                if idx > 0 {
-                    out.push_str(", ");
-                }
+                let sep_len = if idx > 0 { 2 } else { 0 };
                 let piece = format!("{k}: {}", format_json_scalar_short(v, 24));
-                if out.chars().count() + piece.chars().count() + 4 > limit {
+                let piece_chars = piece.chars().count();
+                if char_count + sep_len + piece_chars + 4 > limit {
+                    if idx > 0 {
+                        out.push_str(", ");
+                    }
                     out.push('…');
                     break;
                 }
+                if idx > 0 {
+                    out.push_str(", ");
+                    char_count += 2;
+                }
                 out.push_str(&piece);
+                char_count += piece_chars;
             }
             out.push('}');
             out
@@ -882,7 +898,6 @@ fn render_devtools_json_node(
 
     ui.key(("bc_json", entry_id, path), |ui| {
         if is_container {
-            let preview = format_devtools_inline_preview(val, 84);
             let arrow = if container_len == 0 {
                 " "
             } else if is_expanded {
@@ -921,10 +936,10 @@ fn render_devtools_json_node(
                                 match val {
                                     serde_json::Value::Array(a) => format!("Array({})", a.len()),
                                     serde_json::Value::Object(m) => format!("Object ({})", m.len()),
-                                    _ => preview.clone(),
+                                    _ => format_devtools_inline_preview(val, 84),
                                 }
                             } else {
-                                preview.clone()
+                                format_devtools_inline_preview(val, 84)
                             };
                             ui.text(label)
                                 .font(FontKind::Mono)
@@ -1153,6 +1168,8 @@ fn render_completion_row(
         .children(|ui| {
             ui.row()
                 .fill()
+                .min_w(0)
+                .overflow_hidden()
                 .px(7)
                 .gap(7)
                 .items_center()
@@ -1167,34 +1184,46 @@ fn render_completion_row(
                                 .text_size(11.0)
                                 .text_color(glyph_col);
                         });
-                    if prefix_match_len > 0 && item.label.is_char_boundary(prefix_match_len) {
-                        let head = &item.label[..prefix_match_len];
-                        let tail = &item.label[prefix_match_len..];
-                        ui.row().min_w(0).items_center().children(|ui| {
-                            ui.text(head)
-                                .font(FontKind::Mono)
-                                .text_size(12.0)
-                                .font_semibold()
-                                .text_color(t.accent);
-                            if !tail.is_empty() {
-                                ui.text(tail)
+                    ui.row()
+                        .w(Sizing::Grow(1.0))
+                        .min_w(0)
+                        .overflow_hidden()
+                        .items_center()
+                        .children(|ui| {
+                            if prefix_match_len > 0 && item.label.is_char_boundary(prefix_match_len)
+                            {
+                                let head = &item.label[..prefix_match_len];
+                                let tail = &item.label[prefix_match_len..];
+                                ui.text(head)
+                                    .font(FontKind::Mono)
+                                    .text_size(12.0)
+                                    .font_semibold()
+                                    .text_color(t.accent);
+                                if !tail.is_empty() {
+                                    ui.text(tail)
+                                        .font(FontKind::Mono)
+                                        .text_size(12.0)
+                                        .truncate();
+                                }
+                            } else {
+                                ui.text(&item.label)
                                     .font(FontKind::Mono)
                                     .text_size(12.0)
                                     .truncate();
                             }
                         });
-                    } else {
-                        ui.text(&item.label)
-                            .font(FontKind::Mono)
-                            .text_size(12.0)
-                            .truncate();
-                    }
-                    ui.spacer();
                     if !item.detail.is_empty() {
-                        ui.text(&item.detail)
-                            .font(FontKind::Mono)
-                            .text_size(10.5)
-                            .muted();
+                        ui.row()
+                            .max_w(108)
+                            .min_w(0)
+                            .overflow_hidden()
+                            .children(|ui| {
+                                ui.text(&item.detail)
+                                    .font(FontKind::Mono)
+                                    .text_size(10.5)
+                                    .muted()
+                                    .truncate();
+                            });
                     }
                 });
             let hit = ui
@@ -1255,10 +1284,6 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let browser_product = app.browser_console.browser_product.clone();
     let cdp_http_url = app.browser_console.cdp_http_url.clone();
     let selected_target_id = app.browser_console.selected_target_id.clone();
-    let active_target_id = app
-        .browser_console
-        .selected_target()
-        .map(|tg| tg.id.clone());
     let selected_target_label = app
         .browser_console
         .selected_target()
@@ -1311,9 +1336,14 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         None
     };
 
-    // Read editor focus state at top scope (and write back at the exact same scope at the bottom).
+    // Read editor focus & Split overlay interaction state at top scope (and write back at the
+    // exact same scope at the bottom).
     let editor_was_focused = ui.local("bc_editor_focused", || false);
+    let overlay_interacting = ui.local("bc_split_overlay_interacting", || false);
+    let prev_overlay_rect = ui.local("bc_split_overlay_rect", || Option::<cpui::Rect>::None);
     let mut editor_focused = false;
+    let mut next_overlay_interacting = false;
+    let mut next_overlay_rect: Option<cpui::Rect> = None;
 
     // Caret-aware byte offset for live V8 autocomplete (end of buffer in Console mode; exact
     // Winc Code Editor caret position in Split mode).
@@ -1333,9 +1363,16 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         app.browser_console.js_input.len()
     };
 
-    // O(1) memoized V8 completion refresh — ZERO sorting/hashing on idle frames!
-    let prev_input = ui.local("bc_prev_js_input", String::new);
-    let input_changed = prev_input != app.browser_console.js_input;
+    // O(1) memoized V8 completion refresh — ZERO sorting/hashing/cloning on idle frames!
+    let input_changed = ui.local_mut("bc_prev_js_input", String::new, |slot| {
+        if slot.as_str() != app.browser_console.js_input.as_str() {
+            slot.clear();
+            slot.push_str(&app.browser_console.js_input);
+            true
+        } else {
+            false
+        }
+    });
     if input_changed {
         app.browser_console.completion_selected_idx = 0;
         app.browser_console.completion_navigated = false;
@@ -1344,8 +1381,6 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         {
             app.browser_console.completion_dismissed_for = None;
         }
-        let cur_copy = app.browser_console.js_input.clone();
-        ui.local_mut("bc_prev_js_input", String::new, |slot| *slot = cur_copy);
         if layout_mode == BrowserConsoleLayoutMode::Console {
             app.browser_console.auto_scroll_bottom = true;
         }
@@ -1358,13 +1393,25 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let mut dispatch_completion_receiver: Option<String> = None;
 
     if script_editor_active && !completion_dismissed {
-        let memo_key = (
-            active_target_id.clone(),
-            app.browser_console.js_input.clone(),
-            completion_caret_pos,
-            app.browser_console.completion_cache_rev,
-        );
-        if app.browser_console.completion_memo_key.as_ref() != Some(&memo_key) {
+        let memo_hit = {
+            let active_tid = app
+                .browser_console
+                .selected_target()
+                .map(|tg| tg.id.as_str());
+            app.browser_console.completion_memo_key.as_ref().is_some_and(
+                |(k_tid, k_input, k_caret, k_rev)| {
+                    k_tid.as_deref() == active_tid
+                        && k_input.as_str() == app.browser_console.js_input.as_str()
+                        && *k_caret == completion_caret_pos
+                        && *k_rev == app.browser_console.completion_cache_rev
+                },
+            )
+        };
+        if !memo_hit {
+            let active_target_id = app
+                .browser_console
+                .selected_target()
+                .map(|tg| tg.id.clone());
             let prefix_slice = &app.browser_console.js_input[..completion_caret_pos];
             if let Some(ctx) = parse_js_completion_context(prefix_slice) {
                 let cached = active_target_id.as_ref().and_then(|tid| {
@@ -1400,7 +1447,12 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 app.browser_console.completion_debounce_receiver = None;
                 app.browser_console.completion_debounce_due_at = None;
             }
-            app.browser_console.completion_memo_key = Some(memo_key);
+            app.browser_console.completion_memo_key = Some((
+                active_target_id,
+                app.browser_console.js_input.clone(),
+                completion_caret_pos,
+                app.browser_console.completion_cache_rev,
+            ));
         }
         // Fire debounced CDP fetch once typing pauses for 120ms.
         if let Some(due) = app.browser_console.completion_debounce_due_at {
@@ -1449,7 +1501,12 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         }
         _ => String::new(),
     };
-    let ghost_completion_suffix: Option<String> = if popup_open {
+    let split_editor_active_focus = editor_was_focused
+        || app.browser_console.focus_js_input
+        || app.browser_console.script_editor.pending_focus_editor;
+    let ghost_completion_suffix: Option<String> = if popup_open
+        && (layout_mode != BrowserConsoleLayoutMode::Split || split_editor_active_focus)
+    {
         app.browser_console
             .completion_memo_items
             .get(selected_completion_idx)
@@ -1466,9 +1523,9 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     } else {
         None
     };
-    let cached_split_caret = ui.local("bc_split_caret_rect", || Option::<cpui::Rect>::None);
-    let mut split_caret_rect: Option<cpui::Rect> = cached_split_caret;
+    let mut split_caret_rect: Option<cpui::Rect> = None;
     let mut split_canvas_rect = cpui::Rect::default();
+    let mut sync_browser_cfg = false;
 
     if app.browser_console.cached_distinct_sources_rev != app.browser_console.entries_rev {
         let mut seen: Vec<BrowserConsoleSource> = Vec::new();
@@ -1585,24 +1642,21 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         .min_h(0)
         .bg(t.background)
         .children(|ui| {
-            // 1) Compact single-row Winc top bar (zero gray bar) with `控制台 | 分栏` mode switch.
-            ui.row()
+            // 1) Compact wrapping Winc top bar (zero gray bar) with `控制台 | 分栏` mode switch.
+            let top_bar_w = ui.available_width();
+            let cdp_input_w = (top_bar_w - 40.0).clamp(130.0, 196.0);
+            let nav_input_w = (top_bar_w - 40.0).clamp(130.0, 220.0);
+            ui.flow()
                 .w_fill()
                 .min_w(0)
                 .px(14)
                 .py(7)
-                .gap(8)
-                .items_start()
+                .gap_x(8)
+                .gap_y(6)
+                .items_center()
                 .bg(t.background)
                 .children(|ui| {
-                    ui.flow()
-                        .w(Sizing::Grow(1.0))
-                        .min_w(0)
-                        .gap_x(8)
-                        .gap_y(6)
-                        .items_center()
-                        .children(|ui| {
-                            if connected {
+                    if connected {
                                 let label = if !engine_label.is_empty() {
                                     format!("● {engine_label}")
                                 } else if !browser_product.is_empty() {
@@ -1687,7 +1741,7 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                 let resp = ui
                                     .text_input(&mut app.browser_console.cdp_url_input)
                                     .placeholder("http://127.0.0.1:9222")
-                                    .w(196)
+                                    .w(cdp_input_w)
                                     .aria_label("CDP 调试端点 URL")
                                     .response();
                                 if resp.submitted() {
@@ -1749,7 +1803,7 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                 let nav_resp = ui
                                     .text_input(&mut app.browser_console.nav_url_input)
                                     .placeholder("https://target.example.com")
-                                    .w(220)
+                                    .w(nav_input_w)
                                     .aria_label("浏览器导航 URL")
                                     .response();
                                 if nav_resp.submitted() {
@@ -1780,7 +1834,10 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                     action = Some(ConsoleAction::Disconnect);
                                 }
                             }
-                        });
+
+                    if top_bar_w >= if connected { 920.0 } else { 760.0 } {
+                        ui.spacer();
+                    }
 
                     let tunnel_active_addr = tunnel_bound_addr
                         .clone()
@@ -1945,13 +2002,21 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                             }
                                         });
 
+                                    let main_proxy_port_tag = main_proxy_addr
+                                        .rsplit_once(':')
+                                        .map(|(_, p)| format!(":{p}"))
+                                        .unwrap_or_else(|| main_proxy_addr.clone());
                                     let mut hdr_trig = tunnel_header_trigger;
                                     if ui
                                         .checkbox(
                                             &mut hdr_trig,
-                                            "同时允许主代理 :8080 按头触发（可选）",
+                                            format!(
+                                                "同时允许主代理 {main_proxy_port_tag} 按头触发（可选）"
+                                            ),
                                         )
-                                        .tooltip("开启后，向主代理发包时加 X-FloatSuite-Browser: fetch/xhr 也可走浏览器；直接用 :8081 隧道时无需加头")
+                                        .tooltip(format!(
+                                            "开启后，向主代理 ({main_proxy_addr}) 发包时加 X-FloatSuite-Browser: fetch/xhr 也可走浏览器；直接用 {tunnel_port_tag} 隧道时无需加头"
+                                        ))
                                         .changed()
                                     {
                                         action = Some(ConsoleAction::SetTunnelHeaderTrigger(hdr_trig));
@@ -2252,712 +2317,766 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         app.browser_console.cached_wrap_cols = wrap_cols;
                     }
 
-                    // Lazily populate per-(entry.id, wrap_cols) presentation & wrap caches
-                    // (cap >= 1024; steady frames perform zero wrapping or preview work).
                     const STREAM_WRAP_CACHE_CAP: usize = 1536;
+                    const STREAM_JSON_CACHE_CAP: usize = 512;
                     let filtered_len = app.browser_console.cached_filtered_indices.len();
-                    for fi in 0..filtered_len {
-                        let idx = app.browser_console.cached_filtered_indices[fi];
-                        let entry = &app.browser_console.entries[idx];
-                        let entry_id = entry.id;
-                        let expanded = app.browser_console.expanded_entries.contains(&entry_id);
-                        let key = (entry_id, wrap_cols);
-
-                        let is_large = if let Some(cached) =
-                            app.browser_console.stream_entry_cache.get(&key)
-                        {
-                            cached.is_large
-                        } else {
-                            if app.browser_console.stream_entry_cache.len() >= STREAM_WRAP_CACHE_CAP
-                            {
-                                app.browser_console.stream_entry_cache.clear();
+                    let filtered_ids: Arc<Vec<u64>> = ui.local_mut(
+                        "bc_stream_filtered_ids",
+                        || {
+                            (
+                                Option::<(u64, Option<BrowserConsoleSource>, usize, u64)>::None,
+                                Arc::new(Vec::new()),
+                            )
+                        },
+                        |cache| {
+                            if cache.0 != Some(filter_key) {
+                                let ids: Vec<u64> = app
+                                    .browser_console
+                                    .cached_filtered_indices
+                                    .iter()
+                                    .map(|&idx| app.browser_console.entries[idx].id)
+                                    .collect();
+                                cache.0 = Some(filter_key);
+                                cache.1 = Arc::new(ids);
                             }
-                            let is_large = is_large_stream_output(&entry.result_text);
-                            let reserve_w =
-                                if entry.jump_target.is_some() || entry.replay_js.is_some() {
-                                    240.0
+                            Arc::clone(&cache.1)
+                        },
+                    );
+
+                    // Virtualized Chrome DevTools output stream (O(visible rows) widgets + lazy
+                    // per-visible-row wrap/JSON caching; zero O(N) pre-pass and zero re-layout of
+                    // off-screen entries on every keystroke in the `›` prompt).
+                    if filtered_len > 0 {
+                        let list_resp = ui
+                            .column()
+                            .w_fill()
+                            .min_w(0)
+                            .min_h(0)
+                            .h(Sizing::Grow(1.0))
+                            .children(|ui| {
+                                ui.list(filtered_len)
+                                    .estimated_row_height(68.0)
+                                    .fill()
+                                    .scrollbar_gutter()
+                                    .row_key(|fi| filtered_ids[fi])
+                                    .show(|ui, fi| {
+                                let idx = app.browser_console.cached_filtered_indices[fi];
+                                let entry_id = app.browser_console.entries[idx].id;
+                                let expanded =
+                                    app.browser_console.expanded_entries.contains(&entry_id);
+                                let cache_key = (entry_id, wrap_cols);
+
+                                // Lazy cache population strictly for visible rows.
+                                let is_large = if let Some(cached) =
+                                    app.browser_console.stream_entry_cache.get(&cache_key)
+                                {
+                                    cached.is_large
                                 } else {
-                                    120.0
+                                    if app.browser_console.stream_entry_cache.len()
+                                        >= STREAM_WRAP_CACHE_CAP
+                                    {
+                                        app.browser_console.stream_entry_cache.clear();
+                                    }
+                                    let entry = &app.browser_console.entries[idx];
+                                    let is_large = is_large_stream_output(&entry.result_text);
+                                    let reserve_w = if entry.jump_target.is_some()
+                                        || entry.replay_js.is_some()
+                                    {
+                                        240.0
+                                    } else {
+                                        120.0
+                                    };
+                                    let code_wrap_cols =
+                                        (((stream_avail_w - reserve_w).max(120.0) / 7.5).floor()
+                                            as usize)
+                                            .clamp(18, 160);
+                                    let code_display = if entry.code_or_summary.len() > 280
+                                        || entry.code_or_summary.lines().count() > 4
+                                    {
+                                        let mut s = String::new();
+                                        for (li, line) in
+                                            entry.code_or_summary.lines().take(4).enumerate()
+                                        {
+                                            if li > 0 {
+                                                s.push('\n');
+                                            }
+                                            s.push_str(&truncate_chars(
+                                                line,
+                                                code_wrap_cols.min(110),
+                                            ));
+                                        }
+                                        s.push_str(" …");
+                                        s
+                                    } else {
+                                        soft_wrap_long_lines(
+                                            &entry.code_or_summary,
+                                            code_wrap_cols,
+                                        )
+                                    };
+                                    let compact_preview = if is_large {
+                                        Some(compact_stream_preview(
+                                            &entry.result_text,
+                                            wrap_cols,
+                                        ))
+                                    } else {
+                                        None
+                                    };
+                                    app.browser_console.stream_entry_cache.insert(
+                                        cache_key,
+                                        crate::state::BrowserConsoleStreamEntryCache {
+                                            is_large,
+                                            code_display,
+                                            compact_preview,
+                                        },
+                                    );
+                                    is_large
                                 };
-                            let code_wrap_cols =
-                                (((stream_avail_w - reserve_w).max(120.0) / 7.5).floor() as usize)
-                                    .clamp(18, 160);
-                            let code_display = if entry.code_or_summary.len() > 280
-                                || entry.code_or_summary.lines().count() > 4
-                            {
-                                let mut s = String::new();
-                                for (li, line) in
-                                    entry.code_or_summary.lines().take(4).enumerate()
+
+                                if (!is_large || expanded)
+                                    && !app.browser_console.stream_wrap_cache.contains_key(&cache_key)
                                 {
-                                    if li > 0 {
-                                        s.push('\n');
+                                    if app.browser_console.stream_wrap_cache.len()
+                                        >= STREAM_WRAP_CACHE_CAP
+                                    {
+                                        app.browser_console.stream_wrap_cache.clear();
                                     }
-                                    s.push_str(&truncate_chars(line, code_wrap_cols.min(110)));
+                                    let raw = &app.browser_console.entries[idx].result_text;
+                                    let capped = if raw.chars().nth(65_536).is_some() {
+                                        let pfx: String = raw.chars().take(65_536).collect();
+                                        format!(
+                                            "{pfx}\n…（内容超过 64 KB，请点击右侧「复制」获取完整文本）"
+                                        )
+                                    } else {
+                                        raw.clone()
+                                    };
+                                    let wrapped = soft_wrap_long_lines(&capped, wrap_cols);
+                                    app.browser_console
+                                        .stream_wrap_cache
+                                        .insert(cache_key, wrapped);
                                 }
-                                s.push_str(" …");
-                                s
-                            } else {
-                                soft_wrap_long_lines(&entry.code_or_summary, code_wrap_cols)
-                            };
-                            let compact_preview = if is_large {
-                                Some(compact_stream_preview(&entry.result_text, wrap_cols))
-                            } else {
-                                None
-                            };
-                            app.browser_console.stream_entry_cache.insert(
-                                key,
-                                crate::state::BrowserConsoleStreamEntryCache {
-                                    is_large,
-                                    code_display,
-                                    compact_preview,
-                                },
-                            );
-                            is_large
-                        };
-
-                        if (!is_large || expanded)
-                            && !app.browser_console.stream_wrap_cache.contains_key(&key)
-                        {
-                            if app.browser_console.stream_wrap_cache.len() >= STREAM_WRAP_CACHE_CAP
-                            {
-                                app.browser_console.stream_wrap_cache.clear();
-                            }
-                            let capped = if entry.result_text.chars().count() > 65_536 {
-                                let pfx: String = entry.result_text.chars().take(65_536).collect();
-                                format!("{pfx}\n…（内容超过 64 KB，请点击右侧「复制」获取完整文本）")
-                            } else {
-                                entry.result_text.clone()
-                            };
-                            let wrapped = soft_wrap_long_lines(&capped, wrap_cols);
-                            app.browser_console.stream_wrap_cache.insert(key, wrapped);
-                        }
-                        if expanded
-                            && let Some(detail) = &entry.detail_text
-                        {
-                            let detail_key = (entry_id | (1u64 << 63), wrap_cols);
-                            if !app.browser_console.stream_wrap_cache.contains_key(&detail_key) {
-                                if app.browser_console.stream_wrap_cache.len()
-                                    >= STREAM_WRAP_CACHE_CAP
+                                if expanded
+                                    && app.browser_console.entries[idx].detail_text.is_some()
                                 {
-                                    app.browser_console.stream_wrap_cache.clear();
-                                }
-                                let wrapped_detail = soft_wrap_long_lines(detail, wrap_cols);
-                                app.browser_console
-                                    .stream_wrap_cache
-                                    .insert(detail_key, wrapped_detail);
-                            }
-                        }
-                    }
-
-                    // Main flat Chrome DevTools scrollable canvas
-                    let (_, stream_scroll) = ui
-                        .scroll()
-                        .w_fill()
-                        .min_w(0)
-                        .min_h(0)
-                        .h(Sizing::Grow(1.0))
-                        .scrollbar_gutter()
-                        .bg(t.background)
-                        .children_with_response(|ui| {
-                            ui.column()
-                                .w_fill()
-                                .min_w(0)
-                                .bg(t.background)
-                                .children(|ui| {
-                                    // Subtle Chrome DevTools "已清除控制台" banner
-                                    if console_cleared_notice && filtered_len == 0 {
-                                        ui.row()
-                                            .w_fill()
-                                            .min_w(0)
-                                            .px(14)
-                                            .py(5)
-                                            .items_center()
-                                            .justify_between()
-                                            .children(|ui| {
-                                                ui.rich_text::<()>(|rt| {
-                                                    rt.text("已清除控制台")
-                                                        .italic()
-                                                        .text_color(t.muted_foreground);
-                                                });
-                                                ui.text("Console")
-                                                    .font(FontKind::Mono)
-                                                    .text_size(11.0)
-                                                    .muted();
-                                            });
-                                        ui.row().w_fill().h(1).bg(row_hairline).children(|_| {});
-                                    }
-
-                                    // Chronological `› input` + `‹ result` pairs
-                                    for fi in 0..filtered_len {
-                                        let idx = app.browser_console.cached_filtered_indices[fi];
-                                        let entry = &app.browser_console.entries[idx];
-                                        let entry_id = entry.id;
-                                        let entry_ok = entry.ok;
-                                        let entry_vtype = entry.value_type.as_str();
-                                        let entry_is_fn = entry_vtype == "function"
-                                            || entry.result_text.starts_with("ƒ ")
-                                            || entry.result_text.starts_with("function ");
-                                        let entry_is_empty_str = entry_ok
-                                            && entry_vtype == "string"
-                                            && entry.result_text.is_empty();
-                                        let val_color = if entry_is_empty_str {
-                                            t.muted_foreground
-                                        } else {
-                                            result_value_color(
-                                                &t,
-                                                if entry_is_fn { "function" } else { entry_vtype },
-                                                entry_ok,
-                                            )
-                                        };
-                                        let cache_key = (entry_id, wrap_cols);
-                                        let entry_cache = app
-                                            .browser_console
-                                            .stream_entry_cache
-                                            .get(&cache_key);
-                                        let code_display: &str = entry_cache
-                                            .map(|c| c.code_display.as_str())
-                                            .unwrap_or(entry.code_or_summary.as_str());
-                                        let is_large = entry_cache
-                                            .map(|c| c.is_large)
-                                            .unwrap_or(false);
-                                        let expanded = app
-                                            .browser_console
-                                            .expanded_entries
-                                            .contains(&entry_id);
-                                        let res_bg = if entry_ok { t.background } else { err_bg };
-                                        let res_border = if entry_ok {
-                                            row_hairline
-                                        } else {
-                                            err_border
-                                        };
-                                        let display_text: &str = if entry_is_empty_str {
-                                            "\"\""
-                                        } else if is_large && !expanded {
-                                            entry_cache
-                                                .and_then(|c| c.compact_preview.as_deref())
-                                                .unwrap_or(entry.result_text.as_str())
-                                        } else {
+                                    let detail_key = (entry_id | (1u64 << 63), wrap_cols);
+                                    if !app
+                                        .browser_console
+                                        .stream_wrap_cache
+                                        .contains_key(&detail_key)
+                                    {
+                                        if app.browser_console.stream_wrap_cache.len()
+                                            >= STREAM_WRAP_CACHE_CAP
+                                        {
+                                            app.browser_console.stream_wrap_cache.clear();
+                                        }
+                                        if let Some(detail) =
+                                            app.browser_console.entries[idx].detail_text.as_deref()
+                                        {
+                                            let wrapped_detail =
+                                                soft_wrap_long_lines(detail, wrap_cols);
                                             app.browser_console
                                                 .stream_wrap_cache
-                                                .get(&cache_key)
-                                                .map(String::as_str)
-                                                .unwrap_or(entry.result_text.as_str())
-                                        };
-
-                                        ui.key(("bc_entry", entry_id), |ui| {
-                                            // ── Input line: `› code` ──
-                                            ui.row()
-                                                .w_fill()
-                                                .min_w(0)
-                                                .px(12)
-                                                .py(5)
-                                                .gap(8)
-                                                .items_start()
-                                                .bg(t.background)
-                                                .children(|ui| {
-                                                    ui.text("›")
-                                                        .font(FontKind::Mono)
-                                                        .text_size(12.5)
-                                                        .muted();
-                                                    ui.column()
-                                                        .w(Sizing::Grow(1.0))
-                                                        .min_w(0)
-                                                        .children(|ui| {
-                                                            ui.text(code_display)
-                                                                .font(FontKind::Mono)
-                                                                .text_size(12.5);
-                                                        });
-                                                    ui.row()
-                                                        .gap(6)
-                                                        .items_center()
-                                                        .children(|ui| {
-                                                            if let Some(jt) = &entry.jump_target {
-                                                                let jump_btn_label = format!(
-                                                                    "{} ↗",
-                                                                    entry.source_label
-                                                                );
-                                                                if ui
-                                                                    .button(&jump_btn_label)
-                                                                    .outline()
-                                                                    .small()
-                                                                    .aria_label(format_args!(
-                                                                        "跳转到第 {entry_id} 条来源"
-                                                                    ))
-                                                                    .tooltip("点击跳转到对应的 Repeater / Fuzzer / Proxy / AI 标签页")
-                                                                    .clicked()
-                                                                {
-                                                                    action = Some(
-                                                                        ConsoleAction::JumpTo(
-                                                                            jt.clone(),
-                                                                        ),
-                                                                    );
-                                                                }
-                                                            } else if entry.source
-                                                                != BrowserConsoleSource::Manual
-                                                            {
-                                                                ui.badge(&entry.source_label)
-                                                                    .tone(source_tone(entry.source));
-                                                            }
-                                                            if entry.elapsed_ms > 0 {
-                                                                ui.text(format!(
-                                                                    "{}ms",
-                                                                    entry.elapsed_ms
-                                                                ))
-                                                                .text_size(10.5)
-                                                                .muted()
-                                                                .tabular_nums(true);
-                                                            }
-                                                            if let Some(rjs) = &entry.replay_js {
-                                                                let btn_text = if entry.source
-                                                                    == BrowserConsoleSource::Manual
-                                                                {
-                                                                    "载入"
-                                                                } else {
-                                                                    "控制台复现"
-                                                                };
-                                                                if ui
-                                                                    .button(btn_text)
-                                                                    .ghost()
-                                                                    .small()
-                                                                    .aria_label(format_args!(
-                                                                        "在控制台复现第 {entry_id} 条"
-                                                                    ))
-                                                                    .tooltip("载入到控制台输入框，可修改后直接执行")
-                                                                    .clicked()
-                                                                {
-                                                                    action = Some(
-                                                                        ConsoleAction::LoadIntoEditor(
-                                                                            rjs.clone(),
-                                                                        ),
-                                                                    );
-                                                                }
-                                                            }
-                                                            if entry.source
-                                                                == BrowserConsoleSource::Manual
-                                                                && ui
-                                                                    .button("重跑")
-                                                                    .ghost()
-                                                                    .small()
-                                                                    .disabled(!connected || eval_busy)
-                                                                    .aria_label(format_args!(
-                                                                        "重新执行第 {entry_id} 条命令"
-                                                                    ))
-                                                                    .clicked()
-                                                            {
-                                                                action =
-                                                                    Some(ConsoleAction::RunScriptJs(
-                                                                        entry.code_or_summary.clone(),
-                                                                    ));
-                                                            }
-                                                        });
-                                                });
-                                            ui.row().w_fill().h(1).bg(row_hairline).children(|_| {});
-
-                                            // ── Output line: `‹ value` ──
-                                            ui.column()
-                                                .w_fill()
-                                                .min_w(0)
-                                                .bg(res_bg)
-                                                .children(|ui| {
-                                                    ui.row()
-                                                        .w_fill()
-                                                        .min_w(0)
-                                                        .px(12)
-                                                        .py(5)
-                                                        .gap(8)
-                                                        .items_start()
-                                                        .children(|ui| {
-                                                            ui.text(if entry_ok { "‹" } else { "✕" })
-                                                                .font(FontKind::Mono)
-                                                                .text_size(12.5)
-                                                                .text_color(if entry_ok {
-                                                                    t.muted_foreground
-                                                                } else {
-                                                                    t.danger
-                                                                });
-                                                            let json_pal = devtools_json_palette(&t);
-                                                            let stream_json = if entry_ok {
-                                                                app.browser_console
-                                                                    .stream_json_cache
-                                                                    .entry(entry_id)
-                                                                    .or_insert_with(|| {
-                                                                        parse_inspectable_json(
-                                                                            &entry.result_text,
-                                                                        )
-                                                                    })
-                                                                    .clone()
-                                                            } else {
-                                                                None
-                                                            };
-                                                            ui.column()
-                                                                .w(Sizing::Grow(1.0))
-                                                                .min_w(0)
-                                                                .gap(4)
-                                                                .children(|ui| {
-                                                                    if let Some(ref json_val) =
-                                                                        stream_json
-                                                                    {
-                                                                        let mut rendered = 0usize;
-                                                                        render_devtools_json_node(
-                                                                            ui,
-                                                                            entry_id,
-                                                                            None,
-                                                                            json_val,
-                                                                            "$",
-                                                                            0,
-                                                                            false,
-                                                                            &app.browser_console
-                                                                                .expanded_json_paths,
-                                                                            json_pal,
-                                                                            &mut rendered,
-                                                                            &mut action,
-                                                                        );
-                                                                    } else if entry_is_fn
-                                                                        && entry_ok
-                                                                    {
-                                                                        ui.rich_text::<()>(|rt| {
-                                                                            rt.text(display_text)
-                                                                                .italic()
-                                                                                .text_color(val_color);
-                                                                        });
-                                                                    } else {
-                                                                        ui.text(display_text)
-                                                                            .font(FontKind::Mono)
-                                                                            .text_size(12.5)
-                                                                            .text_color(val_color);
-                                                                    }
-                                                                    if (stream_json.is_none()
-                                                                        && is_large)
-                                                                        || entry.detail_text.is_some()
-                                                                    {
-                                                                        let toggle_label = if expanded {
-                                                                            if entry.detail_text.is_some() {
-                                                                                "▾ 收起详情".to_owned()
-                                                                            } else {
-                                                                                "▾ 收起输出".to_owned()
-                                                                            }
-                                                                        } else if entry.detail_text.is_some() {
-                                                                            "▸ 展开详情（请求 / 响应）".to_owned()
-                                                                        } else {
-                                                                            format!(
-                                                                                "▸ 展开全部 ({})",
-                                                                                format_byte_size(
-                                                                                    entry
-                                                                                        .result_text
-                                                                                        .len()
-                                                                                )
-                                                                            )
-                                                                        };
-                                                                        if ui
-                                                                            .button(&toggle_label)
-                                                                            .ghost()
-                                                                            .small()
-                                                                            .aria_label(format_args!(
-                                                                                "切换第 {entry_id} 条输出展开"
-                                                                            ))
-                                                                            .clicked()
-                                                                        {
-                                                                            action = Some(
-                                                                                ConsoleAction::ToggleExpandEntry(
-                                                                                    entry_id,
-                                                                                ),
-                                                                            );
-                                                                        }
-                                                                    }
-                                                                });
-                                                            if ui
-                                                                .button("复制")
-                                                                .ghost()
-                                                                .small()
-                                                                .aria_label(format_args!(
-                                                                    "复制第 {entry_id} 条结果"
-                                                                ))
-                                                                .clicked()
-                                                            {
-                                                                let copy_payload = if expanded
-                                                                    && let Some(d) = &entry.detail_text
-                                                                {
-                                                                    d.clone()
-                                                                } else {
-                                                                    entry.result_text.clone()
-                                                                };
-                                                                action = Some(ConsoleAction::CopyText(
-                                                                    copy_payload,
-                                                                ));
-                                                            }
-                                                        });
-
-                                                    // Expanded structured detail panel (HTTP headers/body, Fuzzer stats, etc.)
-                                                    if expanded
-                                                        && entry.detail_text.is_some()
-                                                        && let Some(wrapped_detail) = app
-                                                            .browser_console
-                                                            .stream_wrap_cache
-                                                            .get(&(entry_id | (1u64 << 63), wrap_cols))
-                                                    {
-                                                        ui.column()
-                                                            .w_fill()
-                                                            .min_w(0)
-                                                            .pl(32)
-                                                            .pr(14)
-                                                            .pb(8)
-                                                            .children(|ui| {
-                                                                ui.column()
-                                                                    .w_fill()
-                                                                    .min_w(0)
-                                                                    .p(10)
-                                                                    .rounded(6)
-                                                                    .border(1, divider_color)
-                                                                    .bg(t.background)
-                                                                    .children(|ui| {
-                                                                        ui.text(wrapped_detail)
-                                                                            .font(FontKind::Mono)
-                                                                            .text_size(11.5)
-                                                                            .muted();
-                                                                    });
-                                                            });
-                                                    }
-
-                                                    // Optional captured console.* logs & alert/confirm dialogs
-                                                    for log in &entry.console_logs {
-                                                        ui.row()
-                                                            .w_fill()
-                                                            .min_w(0)
-                                                            .pl(32)
-                                                            .pr(12)
-                                                            .pb(4)
-                                                            .children(|ui| {
-                                                                ui.text(log)
-                                                                    .font(FontKind::Mono)
-                                                                    .text_size(11.5)
-                                                                    .muted();
-                                                            });
-                                                    }
-                                                    for dlg in &entry.dialogs {
-                                                        ui.row()
-                                                            .w_fill()
-                                                            .min_w(0)
-                                                            .pl(32)
-                                                            .pr(12)
-                                                            .pb(4)
-                                                            .children(|ui| {
-                                                                ui.text(format!("[Dialog] {dlg}"))
-                                                                    .font(FontKind::Mono)
-                                                                    .text_size(11.5)
-                                                                    .text_color(t.warning);
-                                                            });
-                                                    }
-                                                });
-                                            ui.row().w_fill().h(1).bg(res_border).children(|_| {});
-                                        });
+                                                .insert(detail_key, wrapped_detail);
+                                        }
                                     }
+                                }
+                                let stream_json = if app.browser_console.entries[idx].ok {
+                                    if let Some(cached) =
+                                        app.browser_console.stream_json_cache.get(&entry_id)
+                                    {
+                                        cached.clone()
+                                    } else {
+                                        if app.browser_console.stream_json_cache.len()
+                                            >= STREAM_JSON_CACHE_CAP
+                                        {
+                                            app.browser_console.stream_json_cache.clear();
+                                        }
+                                        let parsed = parse_inspectable_json(
+                                            &app.browser_console.entries[idx].result_text,
+                                        );
+                                        app.browser_console
+                                            .stream_json_cache
+                                            .insert(entry_id, parsed.clone());
+                                        parsed
+                                    }
+                                } else {
+                                    None
+                                };
 
-                                    // Busy indicator row
-                                    if eval_busy {
+                                let entry = &app.browser_console.entries[idx];
+                                let entry_ok = entry.ok;
+                                let entry_vtype = entry.value_type.as_str();
+                                let entry_is_fn = entry_vtype == "function"
+                                    || entry.result_text.starts_with("ƒ ")
+                                    || entry.result_text.starts_with("function ");
+                                let entry_is_empty_str = entry_ok
+                                    && entry_vtype == "string"
+                                    && entry.result_text.is_empty();
+                                let val_color = if entry_is_empty_str {
+                                    t.muted_foreground
+                                } else {
+                                    result_value_color(
+                                        &t,
+                                        if entry_is_fn { "function" } else { entry_vtype },
+                                        entry_ok,
+                                    )
+                                };
+                                let entry_cache =
+                                    app.browser_console.stream_entry_cache.get(&cache_key);
+                                let code_display: &str = entry_cache
+                                    .map(|c| c.code_display.as_str())
+                                    .unwrap_or(entry.code_or_summary.as_str());
+                                let res_bg = if entry_ok { t.background } else { err_bg };
+                                let res_border = if entry_ok {
+                                    row_hairline
+                                } else {
+                                    err_border
+                                };
+                                let display_text: &str = if entry_is_empty_str {
+                                    "\"\""
+                                } else if is_large && !expanded {
+                                    entry_cache
+                                        .and_then(|c| c.compact_preview.as_deref())
+                                        .unwrap_or(entry.result_text.as_str())
+                                } else {
+                                    app.browser_console
+                                        .stream_wrap_cache
+                                        .get(&cache_key)
+                                        .map(String::as_str)
+                                        .unwrap_or(entry.result_text.as_str())
+                                };
+                                let json_pal = devtools_json_palette(&t);
+
+                                ui.column()
+                                    .w_fill()
+                                    .min_w(0)
+                                    .bg(t.background)
+                                    .children(|ui| {
+                                        // ── Input line: `› code` ──
                                         ui.row()
                                             .w_fill()
                                             .min_w(0)
                                             .px(12)
-                                            .py(6)
+                                            .py(5)
                                             .gap(8)
-                                            .items_center()
+                                            .items_start()
+                                            .bg(t.background)
                                             .children(|ui| {
-                                                ui.spinner();
-                                                ui.text("正在页面上下文中执行…")
-                                                    .text_size(12.0)
-                                                    .muted();
-                                            });
-                                        ui.row().w_fill().h(1).bg(row_hairline).children(|_| {});
-                                    }
-
-                                    // ── Inline Chrome DevTools `›` Prompt right below the last line ──
-                                    let prompt_lines = app
-                                        .browser_console
-                                        .js_input
-                                        .bytes()
-                                        .filter(|&b| b == b'\n')
-                                        .count()
-                                        + 1;
-                                    let prompt_h =
-                                        ((prompt_lines.clamp(1, 6) as f32) * 20.0 + 10.0).max(30.0);
-                                    ui.row()
-                                        .w_fill()
-                                        .min_w(0)
-                                        .px(12)
-                                        .py(4)
-                                        .gap(8)
-                                        .items_start()
-                                        .bg(t.background)
-                                        .children(|ui| {
-                                            ui.column().pt(5).children(|ui| {
                                                 ui.text("›")
                                                     .font(FontKind::Mono)
-                                                    .text_size(13.5)
-                                                    .text_color(t.accent);
-                                            });
-                                            ui.column()
-                                                .w(Sizing::Grow(1.0))
-                                                .min_w(0)
-                                                .children(|ui| {
-                                                    let prompt_placeholder = if connected {
-                                                        if stream_avail_w < 520.0 {
-                                                            "输入 JS（Enter 执行 · Tab 补全）"
-                                                        } else {
-                                                            "输入 JavaScript（Enter 执行 · Shift+Enter 换行 · ↑↓ 历史 · Tab 补全）"
-                                                        }
-                                                    } else if stream_avail_w < 520.0 {
-                                                        "先启动浏览器或连接 CDP 以执行 JS…"
-                                                    } else {
-                                                        "请先在顶部启动浏览器或连接 CDP，即可像 Chrome DevTools 一样执行 JS…"
-                                                    };
-                                                    let resp = ui.key(
-                                                        "browser_console_inline_input",
-                                                        |ui| {
-                                                            ui.textarea(
-                                                                &mut app.browser_console.js_input,
-                                                            )
-                                                            .unframed()
-                                                            .mono()
-                                                            .placeholder(prompt_placeholder)
-                                                            .w_fill()
-                                                            .h(prompt_h)
-                                                            .aria_label("Browser Console JS 输入框")
-                                                            .response()
-                                                        },
-                                                    );
-                                                    editor_focused = resp.focused();
-                                                    if app.browser_console.move_caret_to_end {
-                                                        let end =
-                                                            app.browser_console.js_input.len();
-                                                        ui.select_text(&resp, end..end);
-                                                        app.browser_console.move_caret_to_end =
-                                                            false;
-                                                    }
-                                                    if app.browser_console.focus_js_input {
-                                                        ui.focus(&resp);
-                                                        app.browser_console.focus_js_input = false;
-                                                        editor_focused = true;
-                                                    }
-                                                });
-                                        });
-
-                                    // ── Floating DevTools V8 Autocomplete Card right under `›` ──
-                                    if popup_open
-                                        && let Some(rs) = completion_replace_start
-                                    {
-                                        // 8-row sliding window (no nested scroll container -> zero lag!)
-                                        let window_cap = 8usize;
-                                        let win_start = if completion_count <= window_cap {
-                                            0
-                                        } else if selected_completion_idx + 1 >= window_cap {
-                                            (selected_completion_idx + 1 - window_cap)
-                                                .min(completion_count - window_cap)
-                                        } else {
-                                            0
-                                        };
-                                        let win_end =
-                                            (win_start + window_cap).min(completion_count);
-                                        let popup_w = (stream_avail_w - 44.0).clamp(200.0, 460.0);
-
-                                        ui.row()
-                                            .w_fill()
-                                            .min_w(0)
-                                            .pl(28)
-                                            .pr(14)
-                                            .pb(8)
-                                            .children(|ui| {
+                                                    .text_size(12.5)
+                                                    .muted();
                                                 ui.column()
-                                                    .w(popup_w)
+                                                    .w(Sizing::Grow(1.0))
                                                     .min_w(0)
-                                                    .bg(t.surface)
-                                                    .border(1, divider_color)
-                                                    .rounded(8)
-                                                    .shadow_md()
-                                                    .p(6)
-                                                    .gap(2)
                                                     .children(|ui| {
-                                                        ui.row()
-                                                            .w_fill()
-                                                            .min_w(0)
-                                                            .h(20)
-                                                            .overflow_hidden()
-                                                            .px(6)
-                                                            .pb(3)
-                                                            .gap(6)
-                                                            .items_center()
-                                                            .justify_between()
-                                                            .children(|ui| {
-                                                                let badge = if completions_live {
-                                                                    "V8 实时补全"
-                                                                } else if completion_fetching {
-                                                                    "正在读取 V8 属性…"
-                                                                } else {
-                                                                    "DevTools 补全"
-                                                                };
-                                                                ui.text(badge)
-                                                                    .text_size(10.5)
-                                                                    .text_color(
-                                                                        if completions_live {
-                                                                            t.success
-                                                                        } else {
-                                                                            t.muted_foreground
-                                                                        },
-                                                                    )
-                                                                    .truncate();
-                                                                let hint = if popup_w < 340.0 {
-                                                                    format!(
-                                                                        "{}/{} · Tab · Esc",
-                                                                        selected_completion_idx + 1,
-                                                                        completion_count
-                                                                    )
-                                                                } else {
-                                                                    format!(
-                                                                        "{}/{} · ↑↓ 选择 · Tab 补全 · Esc",
-                                                                        selected_completion_idx + 1,
-                                                                        completion_count
-                                                                    )
-                                                                };
-                                                                ui.text(hint)
-                                                                    .text_size(10.0)
-                                                                    .muted();
-                                                            });
-
-                                                        for idx in win_start..win_end {
-                                                            let item = &app
-                                                                .browser_console
-                                                                .completion_memo_items[idx];
-                                                            render_completion_row(
-                                                                ui,
-                                                                item,
-                                                                &completion_prefix,
-                                                                idx == selected_completion_idx,
-                                                                rs,
-                                                                completion_replace_end,
-                                                                &t,
-                                                                sel_bg,
-                                                                hover_bg,
-                                                                fn_color,
-                                                                obj_color,
-                                                                &mut action,
+                                                        ui.text(code_display)
+                                                            .font(FontKind::Mono)
+                                                            .text_size(12.5);
+                                                    });
+                                                ui.row()
+                                                    .gap(6)
+                                                    .items_center()
+                                                    .children(|ui| {
+                                                        if let Some(jt) = &entry.jump_target {
+                                                            let jump_btn_label = format!(
+                                                                "{} ↗",
+                                                                entry.source_label
                                                             );
+                                                            if ui
+                                                                .button(&jump_btn_label)
+                                                                .outline()
+                                                                .small()
+                                                                .aria_label(format_args!(
+                                                                    "跳转到第 {entry_id} 条来源"
+                                                                ))
+                                                                .tooltip("点击跳转到对应的 Repeater / Fuzzer / Proxy / AI 标签页")
+                                                                .clicked()
+                                                            {
+                                                                action = Some(
+                                                                    ConsoleAction::JumpTo(
+                                                                        jt.clone(),
+                                                                    ),
+                                                                );
+                                                            }
+                                                        } else if entry.source
+                                                            != BrowserConsoleSource::Manual
+                                                        {
+                                                            ui.badge(&entry.source_label)
+                                                                .tone(source_tone(entry.source));
+                                                        }
+                                                        if entry.elapsed_ms > 0 {
+                                                            ui.text(format!(
+                                                                "{}ms",
+                                                                entry.elapsed_ms
+                                                            ))
+                                                            .text_size(10.5)
+                                                            .muted()
+                                                            .tabular_nums(true);
+                                                        }
+                                                        if let Some(rjs) = &entry.replay_js {
+                                                            let btn_text = if entry.source
+                                                                == BrowserConsoleSource::Manual
+                                                            {
+                                                                "载入"
+                                                            } else {
+                                                                "控制台复现"
+                                                            };
+                                                            if ui
+                                                                .button(btn_text)
+                                                                .ghost()
+                                                                .small()
+                                                                .aria_label(format_args!(
+                                                                    "在控制台复现第 {entry_id} 条"
+                                                                ))
+                                                                .tooltip("载入到控制台输入框，可修改后直接执行")
+                                                                .clicked()
+                                                            {
+                                                                action = Some(
+                                                                    ConsoleAction::LoadIntoEditor(
+                                                                        rjs.clone(),
+                                                                    ),
+                                                                );
+                                                            }
+                                                        }
+                                                        if entry.source
+                                                            == BrowserConsoleSource::Manual
+                                                            && ui
+                                                                .button("重跑")
+                                                                .ghost()
+                                                                .small()
+                                                                .disabled(!connected || eval_busy)
+                                                                .aria_label(format_args!(
+                                                                    "重新执行第 {entry_id} 条命令"
+                                                                ))
+                                                                .clicked()
+                                                        {
+                                                            action =
+                                                                Some(ConsoleAction::RunScriptJs(
+                                                                    entry.code_or_summary.clone(),
+                                                                ));
                                                         }
                                                     });
                                             });
-                                    } else {
-                                        // Clicking blank whitespace below the prompt focuses `›` (just like Chrome DevTools!)
-                                        let blank_hit = ui
-                                            .canvas(Sizing::FILL, Sizing::Fixed(160.0))
-                                            .paint(|_| {});
-                                        if blank_hit.clicked() {
-                                            action = Some(ConsoleAction::FocusPrompt);
+                                        ui.row().w_fill().h(1).bg(row_hairline).children(|_| {});
+
+                                        // ── Output line: `‹ value` ──
+                                        ui.column()
+                                            .w_fill()
+                                            .min_w(0)
+                                            .bg(res_bg)
+                                            .children(|ui| {
+                                                ui.row()
+                                                    .w_fill()
+                                                    .min_w(0)
+                                                    .px(12)
+                                                    .py(5)
+                                                    .gap(8)
+                                                    .items_start()
+                                                    .children(|ui| {
+                                                        ui.text(if entry_ok { "‹" } else { "✕" })
+                                                            .font(FontKind::Mono)
+                                                            .text_size(12.5)
+                                                            .text_color(if entry_ok {
+                                                                t.muted_foreground
+                                                            } else {
+                                                                t.danger
+                                                            });
+                                                        ui.column()
+                                                            .w(Sizing::Grow(1.0))
+                                                            .min_w(0)
+                                                            .gap(4)
+                                                            .children(|ui| {
+                                                                if let Some(ref json_val) =
+                                                                    stream_json
+                                                                {
+                                                                    let mut rendered = 0usize;
+                                                                    render_devtools_json_node(
+                                                                        ui,
+                                                                        entry_id,
+                                                                        None,
+                                                                        json_val,
+                                                                        "$",
+                                                                        0,
+                                                                        false,
+                                                                        &app.browser_console
+                                                                            .expanded_json_paths,
+                                                                        json_pal,
+                                                                        &mut rendered,
+                                                                        &mut action,
+                                                                    );
+                                                                } else if entry_is_fn && entry_ok {
+                                                                    ui.rich_text::<()>(|rt| {
+                                                                        rt.text(display_text)
+                                                                            .italic()
+                                                                            .text_color(val_color);
+                                                                    });
+                                                                } else {
+                                                                    ui.text(display_text)
+                                                                        .font(FontKind::Mono)
+                                                                        .text_size(12.5)
+                                                                        .text_color(val_color);
+                                                                }
+                                                                if (stream_json.is_none()
+                                                                    && is_large)
+                                                                    || entry.detail_text.is_some()
+                                                                {
+                                                                    let toggle_label = if expanded {
+                                                                        if entry
+                                                                            .detail_text
+                                                                            .is_some()
+                                                                        {
+                                                                            "▾ 收起详情".to_owned()
+                                                                        } else {
+                                                                            "▾ 收起输出".to_owned()
+                                                                        }
+                                                                    } else if entry
+                                                                        .detail_text
+                                                                        .is_some()
+                                                                    {
+                                                                        "▸ 展开详情（请求 / 响应）"
+                                                                            .to_owned()
+                                                                    } else {
+                                                                        format!(
+                                                                            "▸ 展开全部 ({})",
+                                                                            format_byte_size(
+                                                                                entry
+                                                                                    .result_text
+                                                                                    .len()
+                                                                            )
+                                                                        )
+                                                                    };
+                                                                    if ui
+                                                                        .button(&toggle_label)
+                                                                        .ghost()
+                                                                        .small()
+                                                                        .aria_label(format_args!(
+                                                                            "切换第 {entry_id} 条输出展开"
+                                                                        ))
+                                                                        .clicked()
+                                                                    {
+                                                                        action = Some(
+                                                                            ConsoleAction::ToggleExpandEntry(
+                                                                                entry_id,
+                                                                            ),
+                                                                        );
+                                                                    }
+                                                                }
+                                                            });
+                                                        if ui
+                                                            .button("复制")
+                                                            .ghost()
+                                                            .small()
+                                                            .aria_label(format_args!(
+                                                                "复制第 {entry_id} 条结果"
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            let copy_payload = if expanded
+                                                                && let Some(d) = &entry.detail_text
+                                                            {
+                                                                d.clone()
+                                                            } else {
+                                                                entry.result_text.clone()
+                                                            };
+                                                            action = Some(ConsoleAction::CopyText(
+                                                                copy_payload,
+                                                            ));
+                                                        }
+                                                    });
+
+                                                // Expanded structured detail panel (HTTP headers/body, Fuzzer stats, etc.)
+                                                if expanded
+                                                    && entry.detail_text.is_some()
+                                                    && let Some(wrapped_detail) = app
+                                                        .browser_console
+                                                        .stream_wrap_cache
+                                                        .get(&(entry_id | (1u64 << 63), wrap_cols))
+                                                {
+                                                    ui.column()
+                                                        .w_fill()
+                                                        .min_w(0)
+                                                        .pl(32)
+                                                        .pr(14)
+                                                        .pb(8)
+                                                        .children(|ui| {
+                                                            ui.column()
+                                                                .w_fill()
+                                                                .min_w(0)
+                                                                .p(10)
+                                                                .rounded(6)
+                                                                .border(1, divider_color)
+                                                                .bg(t.background)
+                                                                .children(|ui| {
+                                                                    ui.text(wrapped_detail)
+                                                                        .font(FontKind::Mono)
+                                                                        .text_size(11.5)
+                                                                        .muted();
+                                                                });
+                                                        });
+                                                }
+
+                                                // Optional captured console.* logs & alert/confirm dialogs
+                                                for log in &entry.console_logs {
+                                                    ui.row()
+                                                        .w_fill()
+                                                        .min_w(0)
+                                                        .pl(32)
+                                                        .pr(12)
+                                                        .pb(4)
+                                                        .children(|ui| {
+                                                            ui.text(log)
+                                                                .font(FontKind::Mono)
+                                                                .text_size(11.5)
+                                                                .muted();
+                                                        });
+                                                }
+                                                for dlg in &entry.dialogs {
+                                                    ui.row()
+                                                        .w_fill()
+                                                        .min_w(0)
+                                                        .pl(32)
+                                                        .pr(12)
+                                                        .pb(4)
+                                                        .children(|ui| {
+                                                            ui.text(format!("[Dialog] {dlg}"))
+                                                                .font(FontKind::Mono)
+                                                                .text_size(11.5)
+                                                                .text_color(t.warning);
+                                                        });
+                                                }
+                                            });
+                                        ui.row().w_fill().h(1).bg(res_border).children(|_| {});
+                                    });
+                                })
+                            });
+
+                        if app.browser_console.auto_scroll_bottom {
+                            ui.scroll_to_row(&list_resp, filtered_len - 1);
+                            ui.scroll_to_end(&list_resp);
+                            app.browser_console.auto_scroll_bottom = false;
+                        }
+                    } else {
+                        app.browser_console.auto_scroll_bottom = false;
+                        // Subtle Chrome DevTools "已清除控制台" banner when empty
+                        if console_cleared_notice {
+                            ui.row()
+                                .w_fill()
+                                .min_w(0)
+                                .px(14)
+                                .py(5)
+                                .items_center()
+                                .justify_between()
+                                .bg(t.background)
+                                .children(|ui| {
+                                    ui.rich_text::<()>(|rt| {
+                                        rt.text("已清除控制台")
+                                            .italic()
+                                            .text_color(t.muted_foreground);
+                                    });
+                                    ui.text("Console")
+                                        .font(FontKind::Mono)
+                                        .text_size(11.0)
+                                        .muted();
+                                });
+                            ui.row().w_fill().h(1).bg(row_hairline).children(|_| {});
+                        }
+                    }
+
+                    // Busy indicator row
+                    if eval_busy {
+                        ui.row()
+                            .w_fill()
+                            .min_w(0)
+                            .px(12)
+                            .py(6)
+                            .gap(8)
+                            .items_center()
+                            .bg(t.background)
+                            .children(|ui| {
+                                ui.spinner();
+                                ui.text("正在页面上下文中执行…")
+                                    .text_size(12.0)
+                                    .muted();
+                            });
+                        ui.row().w_fill().h(1).bg(row_hairline).children(|_| {});
+                    }
+
+                    // ── Inline Chrome DevTools `›` Prompt docked below the virtualized stream ──
+                    if filtered_len > 0 {
+                        ui.row().w_fill().h(1).bg(row_hairline).children(|_| {});
+                    }
+                    let prompt_lines = app
+                        .browser_console
+                        .js_input
+                        .bytes()
+                        .filter(|&b| b == b'\n')
+                        .count()
+                        + 1;
+                    let prompt_h =
+                        ((prompt_lines.clamp(1, 6) as f32) * 20.0 + 10.0).max(30.0);
+                    ui.row()
+                        .w_fill()
+                        .min_w(0)
+                        .px(12)
+                        .py(4)
+                        .gap(8)
+                        .items_start()
+                        .bg(t.background)
+                        .children(|ui| {
+                            ui.column().pt(5).children(|ui| {
+                                ui.text("›")
+                                    .font(FontKind::Mono)
+                                    .text_size(13.5)
+                                    .text_color(t.accent);
+                            });
+                            ui.column()
+                                .w(Sizing::Grow(1.0))
+                                .min_w(0)
+                                .children(|ui| {
+                                    let prompt_placeholder = if connected {
+                                        if stream_avail_w < 520.0 {
+                                            "输入 JS（Enter 执行 · Tab 补全）"
+                                        } else {
+                                            "输入 JavaScript（Enter 执行 · Shift+Enter 换行 · ↑↓ 历史 · Tab 补全）"
                                         }
+                                    } else if stream_avail_w < 520.0 {
+                                        "先启动浏览器或连接 CDP 以执行 JS…"
+                                    } else {
+                                        "请先在顶部启动浏览器或连接 CDP，即可像 Chrome DevTools 一样执行 JS…"
+                                    };
+                                    let resp = ui.key(
+                                        "browser_console_inline_input",
+                                        |ui| {
+                                            ui.textarea(&mut app.browser_console.js_input)
+                                                .unframed()
+                                                .mono()
+                                                .placeholder(prompt_placeholder)
+                                                .w_fill()
+                                                .h(prompt_h)
+                                                .aria_label("Browser Console JS 输入框")
+                                                .response()
+                                        },
+                                    );
+                                    editor_focused = resp.focused();
+                                    if app.browser_console.move_caret_to_end {
+                                        let end = app.browser_console.js_input.len();
+                                        ui.select_text(&resp, end..end);
+                                        app.browser_console.move_caret_to_end = false;
+                                    }
+                                    if app.browser_console.focus_js_input {
+                                        ui.focus(&resp);
+                                        app.browser_console.focus_js_input = false;
+                                        editor_focused = true;
                                     }
                                 });
                         });
 
-                    if app.browser_console.auto_scroll_bottom {
-                        ui.scroll_to_end(&stream_scroll);
-                        app.browser_console.auto_scroll_bottom = false;
+                    // ── Floating DevTools V8 Autocomplete Card right under `›` ──
+                    if popup_open && let Some(rs) = completion_replace_start {
+                        // 8-row sliding window (no nested scroll container -> zero lag!)
+                        let window_cap = 8usize;
+                        let win_start = if completion_count <= window_cap {
+                            0
+                        } else if selected_completion_idx + 1 >= window_cap {
+                            (selected_completion_idx + 1 - window_cap)
+                                .min(completion_count - window_cap)
+                        } else {
+                            0
+                        };
+                        let win_end = (win_start + window_cap).min(completion_count);
+                        let popup_w = (stream_avail_w - 44.0).clamp(200.0, 460.0);
+
+                        ui.row()
+                            .w_fill()
+                            .min_w(0)
+                            .pl(28)
+                            .pr(14)
+                            .pb(8)
+                            .bg(t.background)
+                            .children(|ui| {
+                                ui.column()
+                                    .w(popup_w)
+                                    .min_w(0)
+                                    .bg(t.background)
+                                    .border(1.0, crate::views::card_border(is_dark))
+                                    .rounded(8)
+                                    .shadow(18.0, 4.0, crate::views::card_shadow(is_dark))
+                                    .p(6)
+                                    .gap(2)
+                                    .children(|ui| {
+                                        ui.row()
+                                            .w_fill()
+                                            .min_w(0)
+                                            .h(20)
+                                            .overflow_hidden()
+                                            .px(6)
+                                            .pb(3)
+                                            .gap(6)
+                                            .items_center()
+                                            .justify_between()
+                                            .children(|ui| {
+                                                let badge = if completions_live {
+                                                    "V8 实时补全"
+                                                } else if completion_fetching {
+                                                    "正在读取 V8 属性…"
+                                                } else {
+                                                    "DevTools 补全"
+                                                };
+                                                ui.text(badge)
+                                                    .text_size(10.5)
+                                                    .text_color(if completions_live {
+                                                        t.success
+                                                    } else {
+                                                        t.muted_foreground
+                                                    })
+                                                    .truncate();
+                                                let hint = if popup_w < 340.0 {
+                                                    format!(
+                                                        "{}/{} · Tab · Esc",
+                                                        selected_completion_idx + 1,
+                                                        completion_count
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "{}/{} · ↑↓ 选择 · Tab 补全 · Esc",
+                                                        selected_completion_idx + 1,
+                                                        completion_count
+                                                    )
+                                                };
+                                                ui.text(hint).text_size(10.0).muted();
+                                            });
+
+                                        for idx in win_start..win_end {
+                                            let item =
+                                                &app.browser_console.completion_memo_items[idx];
+                                            render_completion_row(
+                                                ui,
+                                                item,
+                                                &completion_prefix,
+                                                idx == selected_completion_idx,
+                                                rs,
+                                                completion_replace_end,
+                                                &t,
+                                                sel_bg,
+                                                hover_bg,
+                                                fn_color,
+                                                obj_color,
+                                                &mut action,
+                                            );
+                                        }
+                                    });
+                            });
+                    }
+
+                    // When stream is empty, fill remaining vertical space with a click-to-focus
+                    // blank canvas (just like Chrome DevTools!).
+                    if filtered_len == 0 {
+                        let blank_hit = ui
+                            .canvas(Sizing::FILL, Sizing::Grow(1.0))
+                            .paint(|_| {});
+                        if blank_hit.clicked() {
+                            action = Some(ConsoleAction::FocusPrompt);
+                        }
                     }
 
                     // Thin bottom quick-probe strip (zero gray bar)
@@ -3201,9 +3320,7 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                         },
                                                     );
                                                     editor_focused = ed_out.focused;
-                                                    if ed_out.caret_screen_rect.is_some() {
-                                                        split_caret_rect = ed_out.caret_screen_rect;
-                                                    }
+                                                    split_caret_rect = ed_out.caret_screen_rect;
                                                     split_canvas_rect = ed_out.canvas_rect;
                                                     if let Some(ai_act) = ed_out.ai_action {
                                                         action = Some(
@@ -3296,7 +3413,7 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                         .min_h(0)
                                                         .h(Sizing::Grow(1.0))
                                                         .children(|ui| {
-                                                            ui.key(
+                                                            let pre_out = ui.key(
                                                                 "browser_console_pre_code_editor",
                                                                 |ui| {
                                                                     show_js_pane_canvas_with_menu(
@@ -3313,9 +3430,20 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                                         &app.clipboard,
                                                                         ui,
                                                                         |_| {},
-                                                                    );
+                                                                    )
                                                                 },
                                                             );
+                                                            if pre_out.edited {
+                                                                sync_browser_cfg = true;
+                                                            }
+                                                            if let Some(ai_act) = pre_out.ai_action
+                                                            {
+                                                                action = Some(
+                                                                    ConsoleAction::EditorAiAction(
+                                                                        ai_act,
+                                                                    ),
+                                                                );
+                                                            }
                                                         });
                                                 });
                                         }
@@ -3674,7 +3802,8 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                             None => entry_ref.result_text.clone(),
                                                         };
                                                         let capped =
-                                                            if combined.chars().count() > 65_536 {
+                                                            if combined.chars().nth(65_536).is_some()
+                                                            {
                                                                 let prefix: String = combined
                                                                     .chars()
                                                                     .take(65_536)
@@ -3865,17 +3994,38 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                     .children(|_| {});
                                             }
 
-                                            let filtered_indices: Vec<usize> = app
-                                                .browser_console
-                                                .entries
-                                                .iter()
-                                                .enumerate()
-                                                .rev()
-                                                .filter(|(_, e)| {
-                                                    source_filter.is_none_or(|f| e.source == f)
-                                                })
-                                                .map(|(i, _)| i)
-                                                .collect();
+                                            let filtered_indices: Arc<Vec<usize>> = ui.local_mut(
+                                                "bc_split_hist_indices",
+                                                || {
+                                                    (
+                                                        u64::MAX,
+                                                        Option::<BrowserConsoleSource>::None,
+                                                        Arc::new(Vec::new()),
+                                                    )
+                                                },
+                                                |cache| {
+                                                    if cache.0 != app.browser_console.entries_rev
+                                                        || cache.1 != source_filter
+                                                    {
+                                                        let indices: Vec<usize> = app
+                                                            .browser_console
+                                                            .entries
+                                                            .iter()
+                                                            .enumerate()
+                                                            .rev()
+                                                            .filter(|(_, e)| {
+                                                                source_filter
+                                                                    .is_none_or(|f| e.source == f)
+                                                            })
+                                                            .map(|(i, _)| i)
+                                                            .collect();
+                                                        cache.0 = app.browser_console.entries_rev;
+                                                        cache.1 = source_filter;
+                                                        cache.2 = Arc::new(indices);
+                                                    }
+                                                    Arc::clone(&cache.2)
+                                                },
+                                            );
 
                                             if filtered_indices.is_empty() {
                                                 ui.column().fill().center().children(|ui| {
@@ -4021,9 +4171,19 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         });
 
     // VS Code / Winc floating caret-anchored V8 autocomplete overlay for Split mode!
+    // Gated on editor focus while preserving in-flight pointer interactions inside the overlay
+    // so clicking a candidate row commits cleanly before focus returns to the editor.
+    let pointer_in_overlay = ui.pointer().is_some_and(|(px, py)| {
+        prev_overlay_rect
+            .is_some_and(|r| px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h)
+    });
+    let show_split_overlay = editor_focused
+        || overlay_interacting
+        || (editor_was_focused && pointer_in_overlay);
     if layout_mode == BrowserConsoleLayoutMode::Split
         && editor_tab == BrowserConsoleEditorTab::Script
         && popup_open
+        && show_split_overlay
         && let Some(rs) = completion_replace_start
         && let Some(caret_rect) = split_caret_rect
     {
@@ -4049,6 +4209,17 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         } else {
             (caret_rect.y - popup_h - 4.0).max(8.0)
         };
+        let overlay_rect = cpui::Rect::new(popup_x, popup_y, popup_w, popup_h);
+        next_overlay_rect = Some(overlay_rect);
+        let pointer_now_in_overlay = ui.pointer().is_some_and(|(px, py)| {
+            px >= overlay_rect.x
+                && px <= overlay_rect.x + overlay_rect.w
+                && py >= overlay_rect.y
+                && py <= overlay_rect.y + overlay_rect.h
+        });
+        if ui.input().down && (pointer_now_in_overlay || overlay_interacting) {
+            next_overlay_interacting = true;
+        }
 
         ui.overlay(cpui::Place::At(popup_x, popup_y))
             .w(popup_w)
@@ -4120,13 +4291,22 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             });
     }
 
-    // Write back editor focus & caret screen rect at the EXACT same top scope as the reads above.
+    // Write back editor focus & overlay interaction state at the EXACT same top scope as reads.
     ui.local_mut("bc_editor_focused", || false, |slot| *slot = editor_focused);
     ui.local_mut(
-        "bc_split_caret_rect",
-        || Option::<cpui::Rect>::None,
-        |slot| *slot = split_caret_rect,
+        "bc_split_overlay_interacting",
+        || false,
+        |slot| *slot = next_overlay_interacting,
     );
+    ui.local_mut(
+        "bc_split_overlay_rect",
+        || Option::<cpui::Rect>::None,
+        |slot| *slot = next_overlay_rect,
+    );
+
+    if sync_browser_cfg {
+        app.sync_plugin_browser_config();
+    }
 
     if let Some(receiver) = dispatch_completion_receiver {
         app.browser_console_request_completions(receiver);
@@ -4169,10 +4349,15 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 app.browser_console_navigate(url);
             }
             ConsoleAction::RunConsoleJs(code) => {
-                app.browser_console.js_input.clear();
-                app.browser_console.js_history_idx = None;
-                app.browser_console.completion_dismissed_for = None;
-                app.browser_console.completion_navigated = false;
+                let trimmed = code.trim();
+                let can_execute = matches!(trimmed, "clear()" | "clear();")
+                    || app.browser_console_active_ws_and_title().is_some();
+                if can_execute {
+                    app.browser_console.js_input.clear();
+                    app.browser_console.js_history_idx = None;
+                    app.browser_console.completion_dismissed_for = None;
+                    app.browser_console.completion_navigated = false;
+                }
                 app.browser_console.focus_js_input = true;
                 app.browser_console.auto_scroll_bottom = true;
                 app.browser_console_eval(code, BrowserConsoleSource::Manual, "手动".to_owned());
@@ -4237,8 +4422,14 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 label,
             } => {
                 let len = app.browser_console.js_input.len();
-                let start = replace_start.min(len);
-                let end = replace_end.clamp(start, len);
+                let mut start = replace_start.min(len);
+                while start > 0 && !app.browser_console.js_input.is_char_boundary(start) {
+                    start -= 1;
+                }
+                let mut end = replace_end.clamp(start, len);
+                while end < len && !app.browser_console.js_input.is_char_boundary(end) {
+                    end += 1;
+                }
                 app.browser_console
                     .js_input
                     .replace_range(start..end, &label);
@@ -4398,9 +4589,17 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         "请基于这段 Browser Console JavaScript 代码生成可直接复现的脚本。".to_owned(),
                     ),
                 };
+                let fallback_src = if app.browser_console.layout_mode
+                    == BrowserConsoleLayoutMode::Split
+                    && app.browser_console.editor_tab == BrowserConsoleEditorTab::PreRequest
+                {
+                    &app.browser_console.pre_request_js
+                } else {
+                    &app.browser_console.js_input
+                };
                 let snippet = sel
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| app.browser_console.js_input.clone());
+                    .unwrap_or_else(|| fallback_src.clone());
                 if !snippet.trim().is_empty() {
                     app.ai_panel_visible = true;
                     app.ai.focus_input_requested = true;

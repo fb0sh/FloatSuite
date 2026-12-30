@@ -785,3 +785,273 @@ fn enriched_status_bar_browser_codec_repeater_plugins_and_rules_fit_and_work() {
     h.frame();
     assert!(h.app.quick_codec.input.is_empty());
 }
+
+#[test]
+fn status_bar_responsive_breakpoints_fit_at_800_960_1120_1150_1220_and_dots_are_clickable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src_dir = dir.path().join("src");
+    fs::create_dir_all(&src_dir).expect("create src dir");
+    let ts_path = src_dir.join("service.ts");
+    fs::write(&ts_path, "export const value: number = 42;\n").expect("write service.ts");
+
+    let base_aria = [
+        "打开 Proxy 状态",
+        "切换拦截状态",
+        "Browser Console 状态",
+        "快捷编解码工具",
+        "快捷新建 Repeater",
+        "插件状态",
+        "导出 CA 证书",
+        "历史流量统计",
+        "切换主题",
+        "切换底部终端",
+        "切换 AI 面板",
+        "设置",
+        "通知中心",
+    ];
+
+    for (w, h_px, expect_rules_badge, expect_secondary_metrics) in [
+        (800u32, 600u32, false, false),
+        (960u32, 700u32, false, false),
+        (1120u32, 720u32, true, false),
+        (1150u32, 720u32, true, false),
+        (1220u32, 760u32, true, true),
+    ] {
+        let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+        app.proxy.running = true;
+        app.proxy.bound_addr = Some("127.0.0.1:8080".to_owned());
+        app.proxy.intercept_enabled = true;
+        app.proxy.rules.upstream_proxies.push(
+            floatsuite_core::proxy_rules::UpstreamProxyRule {
+                enabled: true,
+                destination_host: "*".to_owned(),
+                kind: floatsuite_core::proxy_rules::UpstreamProxyKind::Http,
+                proxy_host: "127.0.0.1".to_owned(),
+                proxy_port: 7890,
+                username: String::new(),
+                password: String::new(),
+            },
+        );
+        app.browser_console.connected = true;
+        app.browser_console.tunnel_running = true;
+        app.browser_console.tunnel_bound_addr = Some("127.0.0.1:8081".to_owned());
+        app.history.total_count = 128;
+        app.status_message = None;
+        app.open_path(ts_path.clone());
+        app.push_notice_item(
+            None,
+            None,
+            None,
+            "审计".to_owned(),
+            "测试通知".to_owned(),
+            "窄屏状态栏检查".to_owned(),
+            NoticeTone::Warning,
+            None,
+            None,
+            Vec::new(),
+            None,
+            false,
+            None,
+            true,
+        );
+
+        let mut harness = Harness::with(
+            Setup::new()
+                .size(w, h_px)
+                .theme(build_theme(ThemeMode::Light)),
+            app,
+        );
+        harness.frame();
+
+        assert_eq!(
+            harness.find(Role::Button, "活跃代理规则状态").is_some(),
+            expect_rules_badge,
+            "rules badge visibility mismatch at {w}x{h_px}"
+        );
+        assert_eq!(
+            harness.find(Role::Label, "UTF-8").is_some(),
+            expect_secondary_metrics,
+            "secondary editor metrics visibility mismatch at {w}x{h_px}"
+        );
+
+        let footer_top = (h_px as f32) - 26.0;
+        let max_x = w as f32;
+        for aria in base_aria {
+            let rect = harness.get(Role::Button, aria).rect();
+            assert!(
+                rect.h <= 22.5,
+                "at {w}x{h_px}, button {aria:?} height {} exceeds 22px pill budget",
+                rect.h
+            );
+            assert!(
+                rect.x >= 0.0
+                    && rect.x + rect.w <= max_x
+                    && rect.y >= footer_top
+                    && rect.y + rect.h <= h_px as f32,
+                "at {w}x{h_px}, button {aria:?} rect {rect:?} clips outside footer"
+            );
+        }
+        if expect_rules_badge {
+            let rect = harness.get(Role::Button, "活跃代理规则状态").rect();
+            assert!(
+                rect.x >= 0.0 && rect.x + rect.w <= max_x,
+                "at {w}x{h_px}, rules badge {rect:?} clips outside footer"
+            );
+        }
+    }
+
+    // Verify clicking directly on the status dots (left of inner button text) triggers each pill.
+    let mut h = Harness::with(
+        Setup::new()
+            .size(1280, 800)
+            .theme(build_theme(ThemeMode::Light)),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.frame();
+
+    // 1) Click Intercept dot -> toggles intercept_enabled ON.
+    assert!(!h.app.proxy.intercept_enabled);
+    let intercept_rect = h.get(Role::Button, "切换拦截状态").rect();
+    h.click_at((intercept_rect.x - 4.0, intercept_rect.y + intercept_rect.h * 0.5));
+    h.frame();
+    assert!(
+        h.app.proxy.intercept_enabled,
+        "clicking the status dot on Intercept pill must toggle intercept"
+    );
+
+    // 2) Click Browser dot -> opens BrowserConsole tab.
+    let browser_rect = h.get(Role::Button, "Browser Console 状态").rect();
+    h.click_at((browser_rect.x - 4.0, browser_rect.y + browser_rect.h * 0.5));
+    h.frame();
+    assert!(
+        h.app
+            .active_tab_id
+            .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+            .is_some_and(|t| t.kind == TabKind::BrowserConsole),
+        "clicking the status dot on Browser pill must open console.browser"
+    );
+
+    // 3) Click Proxy dot -> opens Proxy tab; right-clicking Proxy dot also opens context menu.
+    let proxy_rect = h.get(Role::Button, "打开 Proxy 状态").rect();
+    h.click_at((proxy_rect.x - 4.0, proxy_rect.y + proxy_rect.h * 0.5));
+    h.frame();
+    assert!(
+        h.app
+            .active_tab_id
+            .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+            .is_some_and(|t| t.kind == TabKind::Proxy),
+        "clicking the status dot on Proxy pill must open stream.proxy"
+    );
+    h.secondary_click_at((proxy_rect.x - 4.0, proxy_rect.y + proxy_rect.h * 0.5));
+    h.frame();
+    assert!(
+        h.find(Role::MenuItem, "启动代理").is_some(),
+        "right-clicking the status dot on Proxy pill must open Proxy context menu"
+    );
+}
+
+#[test]
+fn browser_console_narrow_topbar_disconnected_enter_and_split_overlay_focus_gating() {
+    use floatsuite_app::state::BrowserConsoleLayoutMode;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+    app.proxy.listen_addr_input = "127.0.0.1:9090".to_owned();
+    app.browser_console.tunnel_addr_input = "127.0.0.1:9191".to_owned();
+    app.open_browser_console_tab();
+
+    let mut h = Harness::with(
+        Setup::new()
+            .size(900, 680)
+            .theme(build_theme(ThemeMode::Light)),
+        app,
+    );
+    h.app.sidebar_visible = true;
+    h.app.ai_panel_visible = true;
+    h.advance(Duration::from_millis(260));
+
+    // 1) In narrow center pane (~340px), Tunnel button and layout segmented wrap instead of clipping.
+    let ai_splitter = h.get(Role::Splitter, "AI 面板宽度分隔条").rect();
+    let tunnel_btn = h
+        .get(Role::Button, "配置与启停 Browser Tunnel 浏览器隧道")
+        .rect();
+    assert!(
+        tunnel_btn.x + tunnel_btn.w <= ai_splitter.x + 1.0,
+        "Browser Tunnel button {tunnel_btn:?} clipped past narrow center pane (ai_splitter.x={})",
+        ai_splitter.x
+    );
+
+    // 2) Tunnel popover interpolates custom main proxy port (:9090) rather than hardcoded :8080.
+    h.click(Role::Button, "配置与启停 Browser Tunnel 浏览器隧道");
+    h.frame();
+    assert!(
+        h.find(Role::CheckBox, "同时允许主代理 :9090 按头触发（可选）")
+            .is_some(),
+        "Tunnel popover should interpolate custom main proxy port :9090"
+    );
+    h.key(Key::Escape);
+    h.frame();
+
+    // 3) Disconnected Console mode Enter preserves user code instead of wiping it.
+    h.app.ai_panel_visible = false;
+    h.advance(Duration::from_millis(260));
+    h.app.browser_console.js_input = "window.__importantSign()".to_owned();
+    h.click(Role::MultilineTextInput, "Browser Console JS 输入框");
+    h.frame();
+    h.key(Key::Enter);
+    h.frame();
+    assert_eq!(
+        h.app.browser_console.js_input, "window.__importantSign()",
+        "disconnected Enter must NOT wipe user input"
+    );
+    assert!(h.app.browser_console.last_error.is_some());
+
+    // `clear()` still clears input cleanly even while disconnected.
+    h.app.browser_console.js_input = "clear()".to_owned();
+    h.frame();
+    h.key(Key::Enter);
+    h.frame();
+    assert!(h.app.browser_console.js_input.is_empty());
+
+    // 4) Split mode completion overlay: hidden when unfocused, visible when focused,
+    //    commits on candidate click, and dismisses when focus leaves the editor.
+    h.app.browser_console.layout_mode = BrowserConsoleLayoutMode::Split;
+    h.app.browser_console.js_input = "doc".to_owned();
+    h.app.browser_console.script_editor.cursor = 3;
+    h.app.browser_console.script_editor.anchor = 3;
+    h.app.browser_console.focus_js_input = false;
+    h.click(Role::TextInput, "CDP 调试端点 URL");
+    h.frame();
+    assert!(
+        h.find(Role::Button, "补全项 document").is_none(),
+        "Split completion overlay must NOT show when editor is unfocused"
+    );
+
+    // Focus the Split JS editor -> overlay appears; click candidate -> commits `document`!
+    h.app.browser_console.focus_js_input = true;
+    h.frame();
+    assert!(
+        h.find(Role::Button, "补全项 document").is_some(),
+        "Split completion overlay should appear when editor is focused"
+    );
+    h.click(Role::Button, "补全项 document");
+    h.frame();
+    assert_eq!(
+        h.app.browser_console.js_input, "document",
+        "clicking candidate in Split completion overlay must commit cleanly"
+    );
+
+    // Trigger overlay again, then click outside (CDP URL input) -> overlay immediately hides.
+    h.app.browser_console.js_input = "doc".to_owned();
+    h.app.browser_console.script_editor.cursor = 3;
+    h.app.browser_console.script_editor.anchor = 3;
+    h.app.browser_console.focus_js_input = true;
+    h.frame();
+    assert!(h.find(Role::Button, "补全项 document").is_some());
+    h.click(Role::TextInput, "CDP 调试端点 URL");
+    h.frame();
+    assert!(
+        h.find(Role::Button, "补全项 document").is_none(),
+        "Split completion overlay must hide when focus moves to URL input"
+    );
+}

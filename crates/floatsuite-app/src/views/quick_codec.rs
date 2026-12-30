@@ -361,31 +361,72 @@ fn unicode_unescape(input: &str) -> Result<String, String> {
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     while i < chars.len() {
-        if chars[i] == '\\' && i + 5 < chars.len() && (chars[i + 1] == 'u' || chars[i + 1] == 'U') {
-            let hex: String = chars[i + 2..i + 6].iter().collect();
-            let u1 = u16::from_str_radix(&hex, 16)
-                .map_err(|_| format!("无效 Unicode 转义: \\u{hex}"))?;
-            if (0xD800..=0xDBFF).contains(&u1)
-                && i + 11 < chars.len()
-                && chars[i + 6] == '\\'
-                && (chars[i + 7] == 'u' || chars[i + 7] == 'U')
-            {
-                let hex2: String = chars[i + 8..i + 12].iter().collect();
-                if let Ok(u2) = u16::from_str_radix(&hex2, 16)
-                    && (0xDC00..=0xDFFF).contains(&u2)
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            match chars[i + 1] {
+                // 8-digit Python/C `\Uxxxxxxxx` escape — only treat as escape when all 8
+                // following chars are ASCII hex digits so Windows paths like `C:\Users\alice`
+                // pass through intact.
+                'U' if i + 9 < chars.len()
+                    && chars[i + 2..i + 10].iter().all(char::is_ascii_hexdigit) =>
                 {
-                    let cp = 0x10000 + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
-                    if let Some(ch) = char::from_u32(cp) {
+                    let hex: String = chars[i + 2..i + 10].iter().collect();
+                    let cp = u32::from_str_radix(&hex, 16)
+                        .map_err(|_| format!("无效 Unicode 转义: \\U{hex}"))?;
+                    let ch = char::from_u32(cp)
+                        .ok_or_else(|| format!("无效 Unicode 码点: \\U{hex}"))?;
+                    out.push(ch);
+                    i += 10;
+                    continue;
+                }
+                // Braced ES6/Rust `\u{...}` escape (1..=8 hex digits).
+                'u' if i + 2 < chars.len() && chars[i + 2] == '{' => {
+                    if let Some(rel_end) = chars[i + 3..].iter().take(9).position(|&c| c == '}') {
+                        let end = i + 3 + rel_end;
+                        let hex: String = chars[i + 3..end].iter().collect();
+                        if !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                            let cp = u32::from_str_radix(&hex, 16)
+                                .map_err(|_| format!("无效 Unicode 转义: \\u{{{hex}}}"))?;
+                            let ch = char::from_u32(cp)
+                                .ok_or_else(|| format!("无效 Unicode 码点: \\u{{{hex}}}"))?;
+                            out.push(ch);
+                            i = end + 1;
+                            continue;
+                        }
+                        return Err(format!("无效 Unicode 转义: \\u{{{hex}}}"));
+                    }
+                    return Err("无效 Unicode 转义: 缺少闭合 '}'".to_owned());
+                }
+                // 4-digit `\uxxxx` escape (with UTF-16 surrogate pair support).
+                'u' if i + 5 < chars.len() => {
+                    let hex: String = chars[i + 2..i + 6].iter().collect();
+                    let u1 = u16::from_str_radix(&hex, 16)
+                        .map_err(|_| format!("无效 Unicode 转义: \\u{hex}"))?;
+                    if (0xD800..=0xDBFF).contains(&u1)
+                        && i + 11 < chars.len()
+                        && chars[i + 6] == '\\'
+                        && chars[i + 7] == 'u'
+                    {
+                        let hex2: String = chars[i + 8..i + 12].iter().collect();
+                        if let Ok(u2) = u16::from_str_radix(&hex2, 16)
+                            && (0xDC00..=0xDFFF).contains(&u2)
+                        {
+                            let cp =
+                                0x10000 + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
+                            if let Some(ch) = char::from_u32(cp) {
+                                out.push(ch);
+                                i += 12;
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some(ch) = char::from_u32(u1 as u32) {
                         out.push(ch);
-                        i += 12;
+                        i += 6;
                         continue;
                     }
+                    return Err(format!("无效 Unicode 码点: \\u{hex}"));
                 }
-            }
-            if let Some(ch) = char::from_u32(u1 as u32) {
-                out.push(ch);
-                i += 6;
-                continue;
+                _ => {}
             }
         }
         out.push(chars[i]);
@@ -479,5 +520,60 @@ mod tests {
         assert!(decoded.contains("\"alg\": \"HS256\""));
         assert!(decoded.contains("\"sub\": \"user_1\""));
         assert!(decoded.contains("sig123"));
+    }
+
+    #[test]
+    fn quick_codec_unicode_unescape_handles_8digit_braced_surrogates_and_windows_paths() {
+        // 8-digit Python/C `\Uxxxxxxxx`
+        assert_eq!(
+            transform_codec(
+                "\\U0001F600-\\U00004E2D",
+                QuickCodecMode::Unicode,
+                QuickCodecDir::Decode
+            )
+            .unwrap(),
+            "😀-中"
+        );
+        // Braced ES6/Rust `\u{...}`
+        assert_eq!(
+            transform_codec(
+                "\\u{1F600}\\u{4e2d}\\u{41}",
+                QuickCodecMode::Unicode,
+                QuickCodecDir::Decode
+            )
+            .unwrap(),
+            "😀中A"
+        );
+        // UTF-16 surrogate pair
+        assert_eq!(
+            transform_codec("\\uD83D\\uDE00", QuickCodecMode::Unicode, QuickCodecDir::Decode)
+                .unwrap(),
+            "😀"
+        );
+        // Windows paths containing `\U` must pass through intact without error
+        assert_eq!(
+            transform_codec(
+                "C:\\Users\\alice\\Documents\\file.txt",
+                QuickCodecMode::Unicode,
+                QuickCodecDir::Decode
+            )
+            .unwrap(),
+            "C:\\Users\\alice\\Documents\\file.txt"
+        );
+        // Mixed Windows path + valid escape
+        assert_eq!(
+            transform_codec(
+                "C:\\Users\\alice\\u4e2d",
+                QuickCodecMode::Unicode,
+                QuickCodecDir::Decode
+            )
+            .unwrap(),
+            "C:\\Users\\alice中"
+        );
+        // Out-of-range 8-digit code point errors cleanly
+        assert!(
+            transform_codec("\\U99999999", QuickCodecMode::Unicode, QuickCodecDir::Decode)
+                .is_err()
+        );
     }
 }

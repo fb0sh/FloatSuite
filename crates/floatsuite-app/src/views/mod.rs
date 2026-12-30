@@ -3403,17 +3403,42 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let total_plugins_count = app.plugins.list.len();
 
     let (win_w, _) = ui.window_size();
-    let compact_footer = win_w < 860.0;
-    let show_secondary_editor_metrics = win_w >= 980.0;
-    let show_rich_left_badges = win_w >= 960.0;
+    let compact_pills = win_w < 1140.0;
+    let tight_gap = win_w < 1160.0;
+    let show_rich_left_badges = win_w >= 1120.0;
+    let show_secondary_editor_metrics = win_w >= 1220.0;
+    let show_editor_lang = win_w >= 900.0;
+
+    // Unified hover themes for status-dot pills: the outer pill row owns the single rounded
+    // background & hover fill while the inner ghost button stays transparent on hover so the
+    // dot + label behave as one seamless pill.
+    let mut pill_btn_theme = footer_theme;
+    pill_btn_theme.muted = t.background.alpha(0.0);
+    let mut active_pill_btn_theme = active_footer_theme;
+    active_pill_btn_theme.muted = t.background.alpha(0.0);
+    let pill_hover_bg = t.muted;
 
     // Seamless Winc footer sitting directly on the outer shell tray (no harsh divider line)
     ui.row()
         .w_fill()
         .min_w(0)
         .h(26)
-        .px(if compact_footer { 8 } else { 12 })
-        .gap(if compact_footer { 4 } else { 8 })
+        .px(if win_w < 920.0 {
+            6
+        } else if tight_gap {
+            8
+        } else {
+            12
+        })
+        .gap(if win_w < 920.0 {
+            3
+        } else if tight_gap {
+            5
+        } else if win_w < 1260.0 {
+            6
+        } else {
+            8
+        })
         .items_center()
         .overflow_hidden()
         .bg(outer_bg)
@@ -3431,20 +3456,31 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             };
 
             ui.with_theme(footer_theme, |ui| {
-                let proxy_btn = ui.row().h(22).gap(5).items_center().children(|ui| {
-                    ui.canvas(6, 6).pointer_events_none().paint(|p| {
-                        p.rounded(cpui::Rect::new(0.0, 0.0, 6.0, 6.0), 3.0, dot_color);
+                let (proxy_btn, proxy_row_resp) = ui
+                    .row()
+                    .h(22)
+                    .pl(6)
+                    .pr(2)
+                    .gap(2)
+                    .items_center()
+                    .rounded(5)
+                    .hover(|s| s.bg(pill_hover_bg))
+                    .children_with_response(|ui| {
+                        ui.canvas(6, 6).pointer_events_none().paint(|p| {
+                            p.rounded(cpui::Rect::new(0.0, 0.0, 6.0, 6.0), 3.0, dot_color);
+                        });
+                        ui.with_theme(pill_btn_theme, |ui| {
+                            ui.button(format_args!("Proxy {addr_label}"))
+                                .ghost()
+                                .small()
+                                .aria_label("打开 Proxy 状态")
+                                .response()
+                        })
                     });
-                    ui.button(format_args!("Proxy {addr_label}"))
-                        .ghost()
-                        .small()
-                        .aria_label("打开 Proxy 状态")
-                        .response()
-                });
-                if proxy_btn.clicked() {
+                if proxy_btn.clicked() || proxy_row_resp.clicked() {
                     action = Some(StatusBarAction::OpenProxyTab);
                 }
-                ui.context_menu(&proxy_btn).children(|ui| {
+                let mut show_proxy_menu = |ui: &mut Ui<'_>| {
                     status_menu_open = true;
                     ui.with_theme(t, |ui| {
                         let (toggle_label, toggle_icon) = if proxy_running {
@@ -3486,7 +3522,10 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             action = Some(StatusBarAction::OpenSettings(SettingsSection::Proxy));
                         }
                     });
-                });
+                };
+                ui.context_menu(&proxy_btn).children(&mut show_proxy_menu);
+                ui.context_menu(&proxy_row_resp)
+                    .children(&mut show_proxy_menu);
 
                 let intercept_text = if intercept_on && queue_len > 0 {
                     format!("Intercept ON ({queue_len})")
@@ -3503,22 +3542,28 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     t.muted_foreground.alpha(0.45)
                 };
                 let intercept_theme = if intercept_on {
-                    active_footer_theme
+                    active_pill_btn_theme
                 } else {
-                    footer_theme
+                    pill_btn_theme
                 };
-                let intercept_btn = ui
+                let intercept_hover_bg = if intercept_on {
+                    t.accent.alpha(if is_dark { 0.30 } else { 0.18 })
+                } else {
+                    pill_hover_bg
+                };
+                let (intercept_btn, intercept_row_resp) = ui
                     .row()
                     .h(22)
                     .pl(6)
                     .pr(2)
-                    .gap(4)
+                    .gap(2)
                     .items_center()
                     .rounded(5)
                     .when(intercept_on, |r| {
                         r.bg(t.accent.alpha(if is_dark { 0.22 } else { 0.12 }))
                     })
-                    .children(|ui| {
+                    .hover(|s| s.bg(intercept_hover_bg))
+                    .children_with_response(|ui| {
                         ui.canvas(6, 6).pointer_events_none().paint(|p| {
                             p.rounded(cpui::Rect::new(0.0, 0.0, 6.0, 6.0), 3.0, intercept_dot);
                         });
@@ -3530,10 +3575,10 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                 .response()
                         })
                     });
-                if intercept_btn.clicked() {
+                if intercept_btn.clicked() || intercept_row_resp.clicked() {
                     action = Some(StatusBarAction::ToggleIntercept);
                 }
-                ui.context_menu(&intercept_btn).children(|ui| {
+                let mut show_intercept_menu = |ui: &mut Ui<'_>| {
                     status_menu_open = true;
                     ui.with_theme(t, |ui| {
                         let toggle_label = if intercept_on {
@@ -3569,7 +3614,11 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             action = Some(StatusBarAction::OpenProxyTab);
                         }
                     });
-                });
+                };
+                ui.context_menu(&intercept_btn)
+                    .children(&mut show_intercept_menu);
+                ui.context_menu(&intercept_row_resp)
+                    .children(&mut show_intercept_menu);
 
                 // Live Browser Console & Browser Tunnel status pill
                 let browser_dot = if browser_connected {
@@ -3631,30 +3680,37 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         "Browser Console 未连接 · 点击打开，右键可一键启动浏览器或隧道".to_owned()
                     }
                 };
-                let browser_theme = if browser_connected || tunnel_running {
-                    active_footer_theme
+                let browser_active = browser_connected || tunnel_running;
+                let browser_theme = if browser_active {
+                    active_pill_btn_theme
                 } else {
-                    footer_theme
+                    pill_btn_theme
                 };
-                let browser_btn = ui
+                let browser_hover_bg = if browser_active {
+                    t.success.alpha(if is_dark { 0.26 } else { 0.16 })
+                } else {
+                    pill_hover_bg
+                };
+                let (browser_btn, browser_row_resp) = ui
                     .row()
                     .h(22)
-                    .pl(6)
+                    .pl(if compact_pills { 5 } else { 6 })
                     .pr(2)
-                    .gap(4)
+                    .gap(if compact_pills { 1 } else { 2 })
                     .items_center()
                     .rounded(5)
-                    .when(browser_connected || tunnel_running, |r| {
+                    .when(browser_active, |r| {
                         r.bg(t.success.alpha(if is_dark { 0.18 } else { 0.10 }))
                     })
-                    .children(|ui| {
+                    .hover(|s| s.bg(browser_hover_bg))
+                    .children_with_response(|ui| {
                         ui.canvas(6, 6).pointer_events_none().paint(|p| {
                             p.rounded(cpui::Rect::new(0.0, 0.0, 6.0, 6.0), 3.0, browser_dot);
                         });
                         ui.with_theme(browser_theme, |ui| {
                             ui.button(browser_label.as_str())
                                 .icon(IconName::Globe)
-                                .when(compact_footer, |b| b.icon_only())
+                                .when(compact_pills, |b| b.icon_only())
                                 .ghost()
                                 .small()
                                 .aria_label("Browser Console 状态")
@@ -3662,10 +3718,10 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                 .response()
                         })
                     });
-                if browser_btn.clicked() {
+                if browser_btn.clicked() || browser_row_resp.clicked() {
                     action = Some(StatusBarAction::OpenBrowserConsoleTab);
                 }
-                ui.context_menu(&browser_btn).children(|ui| {
+                let mut show_browser_menu = |ui: &mut Ui<'_>| {
                     status_menu_open = true;
                     ui.with_theme(t, |ui| {
                         if ui
@@ -3766,7 +3822,11 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             action = Some(StatusBarAction::OpenSettings(SettingsSection::Browser));
                         }
                     });
-                });
+                };
+                ui.context_menu(&browser_btn)
+                    .children(&mut show_browser_menu);
+                ui.context_menu(&browser_row_resp)
+                    .children(&mut show_browser_menu);
 
                 // Smart proxy-rules badge (only shown when upstream proxy or Match & Replace is active)
                 if show_rich_left_badges && (enabled_upstream_count > 0 || enabled_mr_count > 0) {
@@ -3825,7 +3885,7 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             ui.text("UTF-8").text_size(11.5).muted();
                             ui.text("空格: 2").text_size(11.5).muted();
                         }
-                        if win_w >= 860.0 {
+                        if show_editor_lang {
                             ui.text(*lang).text_size(11.5).muted();
                         }
                     });
@@ -3849,7 +3909,7 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         ui.with_theme(codec_theme, |ui| {
                             ui.button("编解码")
                                 .icon(IconName::Code)
-                                .when(compact_footer, |b| b.icon_only())
+                                .when(compact_pills, |b| b.icon_only())
                                 .ghost()
                                 .small()
                                 .aria_label("快捷编解码工具")
@@ -4073,7 +4133,7 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     .children(|ui| {
                         ui.button(plugin_btn_label.as_str())
                             .icon(IconName::Plug)
-                            .when(compact_footer, |b| b.icon_only())
+                            .when(compact_pills, |b| b.icon_only())
                             .ghost()
                             .small()
                             .aria_label("插件状态")
@@ -4115,7 +4175,7 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 let ca_btn = ui
                     .button("CA 证书")
                     .icon(IconName::Shield)
-                    .when(compact_footer, |b| b.icon_only().tooltip("导出 CA 证书"))
+                    .when(compact_pills, |b| b.icon_only().tooltip("导出 CA 证书"))
                     .ghost()
                     .small()
                     .aria_label("导出 CA 证书")
