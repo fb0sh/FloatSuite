@@ -13018,6 +13018,63 @@ fn console_browser_file_opens_interactive_tab_and_repeater_fuzzer_expose_browser
         h.app.repeaters[&rep_id].fuzz.send_mode,
         floatsuite_app::FuzzerSendMode::BrowserDomXss
     );
+
+    // 6) Ultra-long unbroken output (e.g. 1200-char `document.cookie`) in `console.browser` with
+    //    overflowing tabs MUST NOT blow out the right floating card or break tab bar scrolling!
+    for i in 1..=8 {
+        let p = dir.path().join(format!("tab-{i}.md"));
+        fs::write(&p, format!("# Tab {i}")).expect("write tab");
+        h.app.open_file_tab(p);
+    }
+    h.app.browser_console.connected = true;
+    h.app.browser_console.engine_label = "Chromium".to_owned();
+    h.app.browser_console.cdp_http_url = "http://127.0.0.1:60608".to_owned();
+    h.app
+        .browser_console_push_entry(floatsuite_app::BrowserConsoleEntry {
+            id: 0,
+            timestamp_ms: 1,
+            source: floatsuite_app::BrowserConsoleSource::Manual,
+            source_label: "手动".to_owned(),
+            target_title: "搜索 - Microsoft 必应".to_owned(),
+            code_or_summary: "document.cookie".to_owned(),
+            result_text: "MUID=".to_owned() + &"A1B2C3D4E5F6".repeat(120),
+            console_logs: Vec::new(),
+            dialogs: Vec::new(),
+            ok: true,
+            elapsed_ms: 12,
+        });
+    h.app.open_browser_console_tab();
+    h.frame();
+    h.frame();
+
+    let copy_rect = h.get(Role::Button, "复制").rect();
+    assert!(
+        copy_rect.x + copy_rect.w <= 1280.0,
+        "console.browser copy button must stay inside window viewport (not blown out by long cookie): {copy_rect:?}"
+    );
+    let new_tab_rect = h.get(Role::Button, "新建标签页").rect();
+    assert!(
+        new_tab_rect.x + new_tab_rect.w <= 1280.0,
+        "tab bar right-side controls must remain inside 1280px viewport so tab scrolling stays intact: {new_tab_rect:?}"
+    );
+    let overflow_rect = h.get(Role::Button, "全部标签页").rect();
+    assert!(
+        overflow_rect.x + overflow_rect.w <= 1280.0,
+        "tab bar overflow chevron must be revealed and inside viewport: {overflow_rect:?}"
+    );
+
+    // 7) Proxy toolbar displays the live connected Browser Console pill and jumps to console.browser.
+    h.app.open_proxy_tab();
+    h.frame();
+    assert!(h.find(Role::Button, "已连接 Browser Console").is_some());
+    h.click(Role::Button, "已连接 Browser Console");
+    h.frame();
+    assert!(
+        h.app
+            .active_tab_id
+            .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+            .is_some_and(|t| t.kind == floatsuite_app::TabKind::BrowserConsole)
+    );
 }
 
 #[test]

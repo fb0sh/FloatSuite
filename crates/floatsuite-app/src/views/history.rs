@@ -47,6 +47,7 @@ enum HistoryAction {
     ResetFilters,
     SelectRow(i64),
     SendToRepeater(i64),
+    SendToBrowserConsole(i64),
     ForwardToDownstream(i64, Option<String>),
     CaptureToSite(Vec<i64>),
     CopyCurl(i64),
@@ -398,6 +399,7 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             HistoryAction::ResetFilters => app.reset_history_filters(),
             HistoryAction::SelectRow(id) => app.select_history_row(id),
             HistoryAction::SendToRepeater(id) => app.send_history_to_repeater(id),
+            HistoryAction::SendToBrowserConsole(id) => app.send_history_to_browser_console(id),
             HistoryAction::ForwardToDownstream(id, ds) => {
                 app.forward_history_item_to_downstream(id, ds.as_deref());
             }
@@ -472,6 +474,13 @@ fn render_history_packet_actions(
         .clicked()
     {
         *action = Some(HistoryAction::SendToRepeater(row_id));
+    }
+    if ui
+        .menu_item("发送到 console.browser")
+        .icon(IconName::FileCode)
+        .clicked()
+    {
+        *action = Some(HistoryAction::SendToBrowserConsole(row_id));
     }
     if let Some(ds) = show_downstream_forward_menu(ui, downstreams) {
         *action = Some(HistoryAction::ForwardToDownstream(row_id, ds));

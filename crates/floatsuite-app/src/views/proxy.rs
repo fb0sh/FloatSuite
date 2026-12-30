@@ -100,6 +100,7 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let mut drop_selected = false;
     let mut open_proxy_settings = false;
     let mut open_browser_settings = false;
+    let mut open_browser_console = false;
     let mut launch_browser_id: Option<Option<String>> = None;
     let mut rescan_browsers = false;
     let mut export_ca = false;
@@ -486,7 +487,7 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     .small()
                     .outline()
                     .aria_label("打开代理浏览器菜单")
-                    .tooltip("复用本机已安装的浏览器（独立临时配置，自动挂载 FloatSuite 代理）")
+                    .tooltip("复用本机已安装的浏览器（独立临时配置，自动挂载 FloatSuite 代理并连接 console.browser）")
                     .response();
                 ui.dropdown_menu(&browser_btn).children(|ui| {
                     app.preview_webview_obscured = true;
@@ -520,6 +521,18 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         }
                     }
                     ui.menu_separator();
+                    let console_item_label = if app.browser_console.connected {
+                        "打开 console.browser（已连接 CDP）"
+                    } else {
+                        "打开 console.browser 控制台…"
+                    };
+                    if ui
+                        .menu_item(console_item_label)
+                        .icon(IconName::FileCode)
+                        .clicked()
+                    {
+                        open_browser_console = true;
+                    }
                     let moli_item_label = match moli_ver.as_deref() {
                         Some(v) => format!("Moli 无头引擎：{v}"),
                         None => "下载 Moli 无头引擎（按需）...".to_owned(),
@@ -539,6 +552,55 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         open_browser_settings = true;
                     }
                 });
+
+                // Live Browser Console status pill when a browser CDP session is connected
+                if app.browser_console.connected {
+                    let eng = if !app.browser_console.engine_label.trim().is_empty() {
+                        app.browser_console.engine_label.trim()
+                    } else {
+                        "CDP"
+                    };
+                    let tab_short: String = app
+                        .browser_console
+                        .selected_target()
+                        .map(|tg| {
+                            let s = if !tg.title.trim().is_empty() {
+                                tg.title.trim()
+                            } else {
+                                tg.url.trim()
+                            };
+                            let mut out = String::new();
+                            for (i, ch) in s.chars().enumerate() {
+                                if i >= 12 {
+                                    out.push('…');
+                                    break;
+                                }
+                                out.push(ch);
+                            }
+                            out
+                        })
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_default();
+                    let pill_label = if tab_short.is_empty() {
+                        format!("● {eng}")
+                    } else {
+                        format!("● {eng} · {tab_short}")
+                    };
+                    let tip = format!(
+                        "Browser Console 已连接（{}）· 点击打开 console.browser",
+                        app.browser_console.cdp_http_url
+                    );
+                    if ui
+                        .button(pill_label)
+                        .small()
+                        .outline()
+                        .aria_label("已连接 Browser Console")
+                        .tooltip(tip)
+                        .clicked()
+                    {
+                        open_browser_console = true;
+                    }
+                }
 
                 with_chrome_icons(ui, |ui| {
                     let settings_btn_label = if active_rules_count > 0 {
@@ -1014,6 +1076,9 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     }
     if open_browser_settings {
         app.open_settings_tab(SettingsSection::Workbench);
+    }
+    if open_browser_console {
+        app.open_browser_console_tab();
     }
     if rescan_browsers {
         app.refresh_detected_browsers();

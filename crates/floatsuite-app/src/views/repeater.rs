@@ -145,6 +145,7 @@ enum RepeaterAction {
     Cancel,
     SetSendMode(RepeaterSendMode),
     OpenBrowserConsole,
+    OpenBrowserConsolePreScript,
     SendToNewRepeater,
     OpenAsSource(PathBuf),
     StepPrev,
@@ -178,6 +179,19 @@ pub fn show_repeater_view(
     let repeater_resp_plugin_actions =
         app.plugin_actions_for_target(ActionTarget::RepeaterResponse);
     let browser_console_connected = app.browser_console.connected;
+    let browser_console_pre_enabled = app.browser_console.pre_request_enabled;
+    let browser_console_target_label = app
+        .browser_console
+        .selected_target()
+        .map(|tg| {
+            let s = if !tg.title.trim().is_empty() {
+                tg.title.trim()
+            } else {
+                tg.url.trim()
+            };
+            s.chars().take(24).collect::<String>()
+        })
+        .unwrap_or_default();
     let downstream_menu = DownstreamMenuSnapshot::from_rules(&app.proxy.rules);
     let native_webview_available = app.preview_webview.is_available(ui);
     let allow_external = app.preview_allow_external;
@@ -283,11 +297,34 @@ pub fn show_repeater_view(
                     action = Some(RepeaterAction::Send);
                 }
 
-                // Compact transport switcher: Native Rust HTTP vs Browser Console (CDP in-page fetch)
+                // Self-explanatory transport switcher: Direct HTTP vs Browser Console (CDP in-page fetch)
                 let send_mode_label = match rep.send_mode {
-                    RepeaterSendMode::Native => "原生 ▾",
+                    RepeaterSendMode::Native => "直连 ▾",
                     RepeaterSendMode::BrowserConsole if browser_console_connected => "浏览器 ● ▾",
                     RepeaterSendMode::BrowserConsole => "浏览器 ○ ▾",
+                };
+                let send_mode_tip = match rep.send_mode {
+                    RepeaterSendMode::Native => {
+                        "当前为直连发包（Rust HTTP）。点击可切换「经 Browser Console」复用真实浏览器 Cookie 与前端签名脚本"
+                            .to_owned()
+                    }
+                    RepeaterSendMode::BrowserConsole if browser_console_connected => format!(
+                        "当前经 Browser Console 发包（标签页: {} · 前置签名: {}）",
+                        if browser_console_target_label.is_empty() {
+                            "默认标签页"
+                        } else {
+                            browser_console_target_label.as_str()
+                        },
+                        if browser_console_pre_enabled {
+                            "已开启"
+                        } else {
+                            "未开启"
+                        }
+                    ),
+                    RepeaterSendMode::BrowserConsole => {
+                        "已选 Browser Console 发包，但尚未连接浏览器。点击下拉打开 console.browser 启动浏览器"
+                            .to_owned()
+                    }
                 };
                 let mode_btn = ui
                     .button(send_mode_label)
@@ -295,14 +332,14 @@ pub fn show_repeater_view(
                     .outline()
                     .disabled(sending)
                     .aria_label("切换 Repeater 发包通道")
-                    .tooltip("切换发包通道：原生 HTTP 或经 Browser Console 页面 fetch()")
+                    .tooltip(send_mode_tip)
                     .response();
                 ui.dropdown_menu(&mode_btn).children(|ui| {
                     dropdown_open = true;
                     let native_label = if rep.send_mode == RepeaterSendMode::Native {
-                        "✓ 原生发包（Rust HTTP）"
+                        "✓ 直连发包（Rust HTTP）"
                     } else {
-                        "原生发包（Rust HTTP）"
+                        "直连发包（Rust HTTP）"
                     };
                     if ui.menu_item(native_label).icon(IconName::Send).clicked() {
                         action = Some(RepeaterAction::SetSendMode(RepeaterSendMode::Native));
@@ -318,11 +355,24 @@ pub fn show_repeater_view(
                         ));
                     }
                     ui.menu_separator();
-                    if ui
-                        .menu_item("打开 console.browser…")
-                        .icon(IconName::Globe)
-                        .clicked()
-                    {
+                    let pre_item = if browser_console_pre_enabled {
+                        "配置前置签名脚本（已开启 ●）…"
+                    } else {
+                        "配置前置签名脚本（未开启）…"
+                    };
+                    if ui.menu_item(pre_item).icon(IconName::FileCode).clicked() {
+                        action = Some(RepeaterAction::OpenBrowserConsolePreScript);
+                    }
+                    let console_item = if browser_console_connected {
+                        if browser_console_target_label.is_empty() {
+                            "打开 console.browser（已连接）".to_owned()
+                        } else {
+                            format!("打开 console.browser（● {browser_console_target_label}）")
+                        }
+                    } else {
+                        "打开 console.browser（未连接）…".to_owned()
+                    };
+                    if ui.menu_item(console_item).icon(IconName::Globe).clicked() {
                         action = Some(RepeaterAction::OpenBrowserConsole);
                     }
                 });
@@ -838,6 +888,7 @@ pub fn show_repeater_view(
             RepeaterAction::Send
             | RepeaterAction::Cancel
             | RepeaterAction::OpenBrowserConsole
+            | RepeaterAction::OpenBrowserConsolePreScript
             | RepeaterAction::SendToNewRepeater
             | RepeaterAction::OpenAsSource(_)
             | RepeaterAction::OpenInBrowser
@@ -864,6 +915,7 @@ pub fn show_repeater_view(
             RepeaterAction::Send => app.send_repeater_tab(rep_id),
             RepeaterAction::Cancel => app.cancel_repeater_tab(rep_id),
             RepeaterAction::OpenBrowserConsole => app.open_browser_console_tab(),
+            RepeaterAction::OpenBrowserConsolePreScript => app.open_browser_console_pre_script(),
             RepeaterAction::SetSendMode(_) => {}
             RepeaterAction::SendToNewRepeater => app.duplicate_repeater_tab(rep_id),
             RepeaterAction::OpenAsSource(path) => {

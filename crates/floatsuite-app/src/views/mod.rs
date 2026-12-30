@@ -951,7 +951,14 @@ fn show_right_pane(
                     ui.separator();
                 }
                 show_restricted_workspace_banner(app, ui);
-                show_active_tab(app, ui);
+                ui.column()
+                    .fill()
+                    .min_w(0)
+                    .min_h(0)
+                    .overflow_hidden()
+                    .children(|ui| {
+                        show_active_tab(app, ui);
+                    });
             });
 
         let mut pane_drop = ui.drop_target::<sidebar::DraggedTreePaths>(&pane_resp);
@@ -1358,6 +1365,7 @@ fn show_tab_bar(
 
     ui.row()
         .w_fill()
+        .min_w(0)
         .h(chrome.height)
         .pl(tab_left_pad)
         .pr(8)

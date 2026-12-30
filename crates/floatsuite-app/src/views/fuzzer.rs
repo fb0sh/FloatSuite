@@ -54,6 +54,7 @@ enum FuzzViewAction {
     Resume,
     Stop,
     OpenBrowserConsole,
+    OpenBrowserConsolePreScript,
     ClearResults,
     CopyCsv,
     AskAiGeneratePayloads,
@@ -186,6 +187,19 @@ pub fn show_repeater_fuzzer_view(
     let resp_plugin_actions = app.plugin_actions_for_target(ActionTarget::RepeaterResponse);
     let downstream_menu = DownstreamMenuSnapshot::from_rules(&app.proxy.rules);
     let browser_console_connected = app.browser_console.connected;
+    let browser_console_pre_enabled = app.browser_console.pre_request_enabled;
+    let browser_console_target_label = app
+        .browser_console
+        .selected_target()
+        .map(|tg| {
+            let s = if !tg.title.trim().is_empty() {
+                tg.title.trim()
+            } else {
+                tg.url.trim()
+            };
+            s.chars().take(24).collect::<String>()
+        })
+        .unwrap_or_default();
     let mut webview_slot = None;
     let mut dropdown_open = false;
     let clipboard = &app.clipboard;
@@ -343,9 +357,9 @@ pub fn show_repeater_fuzzer_view(
                     }
                 }
 
-                // Compact Fuzzer execution transport switcher
+                // Self-explanatory Fuzzer execution transport switcher
                 let fuzz_mode_label = match rep.fuzz.send_mode {
-                    crate::backend::FuzzerSendMode::Native => "原生 ▾",
+                    crate::backend::FuzzerSendMode::Native => "直连并发 ▾",
                     crate::backend::FuzzerSendMode::BrowserFetch if browser_console_connected => {
                         "Browser Fetch ● ▾"
                     }
@@ -355,21 +369,49 @@ pub fn show_repeater_fuzzer_view(
                     }
                     crate::backend::FuzzerSendMode::BrowserDomXss => "Browser DOM-XSS ○ ▾",
                 };
+                let fuzz_mode_tip = match rep.fuzz.send_mode {
+                    crate::backend::FuzzerSendMode::Native => {
+                        "当前为直连并发发包（最高性能）。点击可切换 Browser Fetch（带登录态/签名）或 Browser DOM-XSS"
+                            .to_owned()
+                    }
+                    crate::backend::FuzzerSendMode::BrowserFetch => format!(
+                        "当前经 Browser Fetch 并发发包（{} · 前置签名: {}）",
+                        if browser_console_connected {
+                            if browser_console_target_label.is_empty() {
+                                "已连接浏览器"
+                            } else {
+                                browser_console_target_label.as_str()
+                            }
+                        } else {
+                            "未连接浏览器"
+                        },
+                        if browser_console_pre_enabled {
+                            "已开启"
+                        } else {
+                            "未开启"
+                        }
+                    ),
+                    crate::backend::FuzzerSendMode::BrowserDomXss => {
+                        "当前为 Browser DOM-XSS 模式：每个 Payload 在临时标签页真实渲染并捕获 alert/confirm/prompt 与 JS 异常"
+                            .to_owned()
+                    }
+                };
                 let fuzz_mode_btn = ui
                     .button(fuzz_mode_label)
                     .small()
                     .outline()
                     .disabled(is_active)
                     .aria_label("切换 Fuzzer 发包模式")
+                    .tooltip(fuzz_mode_tip)
                     .response();
                 ui.dropdown_menu(&fuzz_mode_btn).children(|ui| {
                     dropdown_open = true;
                     let is_native = rep.fuzz.send_mode == crate::backend::FuzzerSendMode::Native;
                     if ui
                         .menu_item(if is_native {
-                            "✓ 原生并发发包（最高性能）"
+                            "✓ 直连并发发包（最高性能）"
                         } else {
-                            "原生并发发包（最高性能）"
+                            "直连并发发包（最高性能）"
                         })
                         .icon(IconName::Zap)
                         .clicked()
@@ -402,11 +444,24 @@ pub fn show_repeater_fuzzer_view(
                         rep.fuzz.send_mode = crate::backend::FuzzerSendMode::BrowserDomXss;
                     }
                     ui.menu_separator();
-                    if ui
-                        .menu_item("打开 console.browser…")
-                        .icon(IconName::Terminal)
-                        .clicked()
-                    {
+                    let pre_item = if browser_console_pre_enabled {
+                        "配置前置签名脚本（已开启 ●）…"
+                    } else {
+                        "配置前置签名脚本（未开启）…"
+                    };
+                    if ui.menu_item(pre_item).icon(IconName::FileCode).clicked() {
+                        action = Some(FuzzViewAction::OpenBrowserConsolePreScript);
+                    }
+                    let console_item = if browser_console_connected {
+                        if browser_console_target_label.is_empty() {
+                            "打开 console.browser（已连接）".to_owned()
+                        } else {
+                            format!("打开 console.browser（● {browser_console_target_label}）")
+                        }
+                    } else {
+                        "打开 console.browser（未连接）…".to_owned()
+                    };
+                    if ui.menu_item(console_item).icon(IconName::Terminal).clicked() {
                         action = Some(FuzzViewAction::OpenBrowserConsole);
                     }
                 });
@@ -2260,6 +2315,7 @@ pub fn show_repeater_fuzzer_view(
             FuzzViewAction::Resume => app.resume_repeater_fuzz(rep_id),
             FuzzViewAction::Stop => app.stop_repeater_fuzz(rep_id),
             FuzzViewAction::OpenBrowserConsole => app.open_browser_console_tab(),
+            FuzzViewAction::OpenBrowserConsolePreScript => app.open_browser_console_pre_script(),
             FuzzViewAction::ClearResults => app.clear_repeater_fuzz_results(rep_id),
             FuzzViewAction::CopyCsv => {
                 if let Some(csv) = csv_to_copy {

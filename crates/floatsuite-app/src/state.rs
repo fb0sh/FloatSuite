@@ -2741,6 +2741,7 @@ pub struct HistoryState {
     /// User-dragged column widths for the History table (negative = declared default).
     pub table_column_widths: Vec<f32>,
     pub pending_send_repeater_id: Option<i64>,
+    pub pending_send_browser_console_id: Option<i64>,
     pub pending_forward_downstream: Option<(i64, Option<String>)>,
     pub pending_copy_curl_id: Option<i64>,
     pub pending_curl_clipboard: Option<String>,
@@ -2834,6 +2835,7 @@ impl Default for HistoryState {
             pending_note_save: None,
             table_column_widths: Vec::new(),
             pending_send_repeater_id: None,
+            pending_send_browser_console_id: None,
             pending_forward_downstream: None,
             pending_copy_curl_id: None,
             pending_curl_clipboard: None,
@@ -6611,6 +6613,12 @@ impl FloatSuiteApp {
             false,
         ));
         self.active_tab_id = Some(id);
+    }
+
+    /// Opens `console.browser` with the `pre_request_js` signing script editor expanded.
+    pub fn open_browser_console_pre_script(&mut self) {
+        self.open_browser_console_tab();
+        self.browser_console.pre_request_expanded = true;
     }
 
     /// Reloads `.floatsuite/console.browser` snippets & `pre_request_js` into `self.browser_console`.
@@ -17048,6 +17056,82 @@ impl FloatSuiteApp {
         self.backend.load_history_detail(id);
     }
 
+    /// Sends a History row to `console.browser` as an editable `await fetch(...)` JS snippet.
+    pub fn send_history_to_browser_console(&mut self, id: i64) {
+        if let Some(detail) = self
+            .history
+            .selected_detail
+            .as_ref()
+            .filter(|d| d.summary.id == id)
+            .cloned()
+        {
+            self.send_history_detail_to_browser_console(&detail);
+            return;
+        }
+        self.history.pending_send_browser_console_id = Some(id);
+        self.backend.load_history_detail(id);
+    }
+
+    /// Converts a loaded [`HistoryDetail`] into a ready-to-run `await fetch(...)` snippet inside
+    /// `console.browser` and focuses that tab.
+    pub fn send_history_detail_to_browser_console(&mut self, detail: &HistoryDetail) {
+        let target = TargetEndpoint {
+            scheme: detail.summary.scheme.clone(),
+            host: detail.summary.host.clone(),
+            port: detail.summary.port,
+        };
+        let req = match crate::backend::build_cdp_fetch_request_from_wire(
+            &target,
+            &detail.request_raw,
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                self.set_status_message(err);
+                return;
+            }
+        };
+        let mut hdr_map = serde_json::Map::new();
+        for (k, v) in &req.headers {
+            let low = k.to_ascii_lowercase();
+            if matches!(
+                low.as_str(),
+                "host"
+                    | "content-length"
+                    | "connection"
+                    | "cookie"
+                    | "origin"
+                    | "referer"
+                    | "accept-encoding"
+                    | "user-agent"
+            ) || low.starts_with("sec-")
+                || low.starts_with("proxy-")
+            {
+                continue;
+            }
+            hdr_map.insert(k.clone(), serde_json::Value::String(v.clone()));
+        }
+        let url_json = serde_json::to_string(&req.url).unwrap_or_else(|_| "\"/\"".to_owned());
+        let method_json =
+            serde_json::to_string(&req.method).unwrap_or_else(|_| "\"GET\"".to_owned());
+        let headers_json = serde_json::to_string_pretty(&serde_json::Value::Object(hdr_map))
+            .unwrap_or_else(|_| "{}".to_owned());
+        let body_part = match &req.body {
+            Some(b) => format!(
+                ",\n  body: {}",
+                serde_json::to_string(b).unwrap_or_else(|_| "\"\"".to_owned())
+            ),
+            None => String::new(),
+        };
+        self.browser_console.js_input = format!(
+            "await (async () => {{\n  const res = await fetch({url_json}, {{\n    method: {method_json},\n    credentials: \"include\",\n    headers: {headers_json}{body_part}\n  }});\n  return {{ status: res.status, text: await res.text() }};\n}})()"
+        );
+        self.open_browser_console_tab();
+        self.set_status_message(format!(
+            "已将 History #{} 转为 fetch 片段写入 console.browser",
+            detail.summary.id
+        ));
+    }
+
     /// Copies a History row as a `curl` command, automatically loading its detail if unselected.
     pub fn copy_history_curl(&mut self, id: i64, ui: &mut Ui<'_>) {
         if let Some(detail) = self
@@ -19304,6 +19388,12 @@ impl FloatSuiteApp {
                         self.history.pending_send_repeater_id = None;
                         if let Some(loaded) = detail.as_ref() {
                             self.create_repeater_from_history_detail(loaded);
+                        }
+                    }
+                    if self.history.pending_send_browser_console_id == Some(id) {
+                        self.history.pending_send_browser_console_id = None;
+                        if let Some(loaded) = detail.as_ref() {
+                            self.send_history_detail_to_browser_console(loaded);
                         }
                     }
                     if self
