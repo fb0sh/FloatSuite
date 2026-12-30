@@ -422,23 +422,95 @@ fn browser_console_stream_cache_does_not_thrash_above_96_entries_and_renders_emp
     h.advance(std::time::Duration::from_millis(16));
     let wrap_len_1 = h.app.browser_console.stream_wrap_cache.len();
     let entry_len_1 = h.app.browser_console.stream_entry_cache.len();
-    assert!(
-        wrap_len_1 >= 149,
-        "stream_wrap_cache must hold all 150 entries without clearing at 96 (got {wrap_len_1})"
-    );
-    assert_eq!(entry_len_1, 150);
     assert_eq!(h.app.browser_console.cached_filtered_indices.len(), 150);
+    assert!(
+        wrap_len_1 > 0 && wrap_len_1 < 150,
+        "virtualized stream must lazily cache only visible rows on frame 1 (got {wrap_len_1})"
+    );
+    assert!(
+        entry_len_1 > 0 && entry_len_1 < 150,
+        "stream_entry_cache must lazily cache only visible rows on frame 1 (got {entry_len_1})"
+    );
 
-    // Steady frames must keep cache intact with zero thrashing.
+    // Let auto_scroll_bottom settle at the tail of the virtualized list.
     h.advance(std::time::Duration::from_millis(16));
     h.advance(std::time::Duration::from_millis(16));
-    assert_eq!(h.app.browser_console.stream_wrap_cache.len(), wrap_len_1);
-    assert_eq!(h.app.browser_console.stream_entry_cache.len(), entry_len_1);
 
-    // Empty string result renders muted `""` just like Chrome DevTools.
+    // Empty string result on entry 149 renders muted `""` just like Chrome DevTools.
     assert!(
         h.find(Role::Label, "\"\"").is_some(),
-        "empty string console output must display muted \"\""
+        "empty string console output at tail must display muted \"\""
+    );
+
+    // Steady frames after settling must keep cache intact with zero thrashing.
+    let settled_wrap_len = h.app.browser_console.stream_wrap_cache.len();
+    let settled_entry_len = h.app.browser_console.stream_entry_cache.len();
+    h.advance(std::time::Duration::from_millis(16));
+    h.advance(std::time::Duration::from_millis(16));
+    assert_eq!(
+        h.app.browser_console.stream_wrap_cache.len(),
+        settled_wrap_len,
+        "steady frames must not mutate or thrash stream_wrap_cache"
+    );
+    assert_eq!(
+        h.app.browser_console.stream_entry_cache.len(),
+        settled_entry_len,
+        "steady frames must not mutate or thrash stream_entry_cache"
+    );
+
+    // Populating >96 cached entries at the active wrap width must not clear at the old 96 threshold
+    // when a new visible row is inserted.
+    let wrap_cols = h.app.browser_console.cached_wrap_cols;
+    for entry in &h.app.browser_console.entries[..120] {
+        h.app
+            .browser_console
+            .stream_wrap_cache
+            .entry((entry.id, wrap_cols))
+            .or_insert_with(|| entry.result_text.clone());
+        h.app
+            .browser_console
+            .stream_entry_cache
+            .entry((entry.id, wrap_cols))
+            .or_insert_with(|| floatsuite_app::state::BrowserConsoleStreamEntryCache {
+                is_large: false,
+                code_display: entry.code_or_summary.clone(),
+                compact_preview: None,
+            });
+    }
+    let seeded_wrap_len = h.app.browser_console.stream_wrap_cache.len();
+    let seeded_entry_len = h.app.browser_console.stream_entry_cache.len();
+    assert!(
+        seeded_wrap_len >= 120 && seeded_entry_len >= 120,
+        "precondition: >96 entries seeded"
+    );
+    h.app.browser_console_push_entry(BrowserConsoleEntry {
+        id: 0,
+        timestamp_ms: 1_700_000_000_200,
+        source: BrowserConsoleSource::Manual,
+        source_label: "手动".to_owned(),
+        target_title: "Example".to_owned(),
+        code_or_summary: "expr_150".to_owned(),
+        result_text: "val_150".to_owned(),
+        value_type: "string".to_owned(),
+        console_logs: Vec::new(),
+        dialogs: Vec::new(),
+        ok: true,
+        elapsed_ms: 1,
+        detail_text: None,
+        replay_js: None,
+        jump_target: None,
+    });
+    h.advance(std::time::Duration::from_millis(16));
+    h.advance(std::time::Duration::from_millis(16));
+    assert!(
+        h.app.browser_console.stream_wrap_cache.len() > seeded_wrap_len,
+        "inserting above 96 entries must not clear stream_wrap_cache (before={seeded_wrap_len}, after={})",
+        h.app.browser_console.stream_wrap_cache.len()
+    );
+    assert!(
+        h.app.browser_console.stream_entry_cache.len() > seeded_entry_len,
+        "inserting above 96 entries must not clear stream_entry_cache (before={seeded_entry_len}, after={})",
+        h.app.browser_console.stream_entry_cache.len()
     );
 }
 
