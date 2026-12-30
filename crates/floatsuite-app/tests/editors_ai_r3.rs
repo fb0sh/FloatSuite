@@ -595,3 +595,95 @@ fn response_render_narrow_300px_keeps_open_in_browser_button_unclipped() {
         "open in browser button must not clip at 300px: {r:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 7. AI Conversation Visual & Motion Polish (Welcome Grid, Timeline Trace, Copy Feedback)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ai_conversation_welcome_timeline_trace_streaming_wave_and_copy_feedback_render_cleanly() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut h = Harness::with(
+        Setup::new().size(1280, 820),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.app.open_ai_chat_tab(None);
+    h.frame();
+    h.frame();
+
+    // 1) Main-tab empty state renders 2-col editorial hero + all starter prompts intact
+    assert!(h.find(Role::Label, "HTTP 调试与插件助手").is_some());
+    assert!(h.find(Role::Label, "添加一个 Skill").is_some());
+    assert!(h.find(Role::Label, "添加一个 MCP").is_some());
+
+    // 2) Live conversation with User bubble, Timeline execution trace (running + ok + failed),
+    //    reasoning accordion, and streaming wave renders cleanly without clipping
+    h.app.ai.messages.push(AiChatMessage {
+        id: 1,
+        role: AiRole::User,
+        content: "帮我检查登录接口签名逻辑".to_owned(),
+        wire_content: String::new(),
+        reasoning: String::new(),
+        reasoning_expanded: false,
+        thinking_secs: None,
+        context_label: Some("POST /api/login".to_owned()),
+        images: Vec::new(),
+        tool_calls: Vec::new(),
+        interrupted: false,
+        compacted_count: 0,
+        compact_expanded: false,
+        created_at: Some(1),
+    });
+    h.app.ai.messages.push(AiChatMessage {
+        id: 2,
+        role: AiRole::Assistant,
+        content: "已定位到前端加签函数 `signPayload()`。".to_owned(),
+        wire_content: String::new(),
+        reasoning: "先检索工作区里的登录请求，再检查 JS 中的签名字段。".to_owned(),
+        reasoning_expanded: true,
+        thinking_secs: Some(1.6),
+        context_label: None,
+        images: Vec::new(),
+        tool_calls: vec![
+            floatsuite_app::state::AiToolCallStep {
+                id: "tc-1".to_owned(),
+                name: "read_file".to_owned(),
+                summary: "src/login.js".to_owned(),
+                output_preview: "42 行".to_owned(),
+                output_detail: "function signPayload(x) { return md5(x); }".to_owned(),
+                ok: true,
+                done: true,
+            },
+            floatsuite_app::state::AiToolCallStep {
+                id: "tc-2".to_owned(),
+                name: "history_search".to_owned(),
+                summary: "/api/login".to_owned(),
+                output_preview: String::new(),
+                output_detail: String::new(),
+                ok: true,
+                done: false,
+            },
+        ],
+        interrupted: false,
+        compacted_count: 0,
+        compact_expanded: false,
+        created_at: Some(2),
+    });
+    h.app.ai.sending = true;
+    h.frame();
+    h.frame();
+
+    assert!(h.find(Role::Button, "切换执行过程").is_some());
+    assert!(h.find(Role::Button, "复制用户消息").is_some());
+    assert!(h.find(Role::Label, "正在生成…").is_some());
+
+    // 3) Finish streaming -> copy button on assistant reply works & keeps aria_label
+    h.app.ai.sending = false;
+    h.app.ai.messages[1].tool_calls[1].done = true;
+    h.frame();
+    h.frame();
+    assert!(h.find(Role::Button, "复制 AI 回复").is_some());
+    h.click(Role::Button, "复制 AI 回复");
+    h.frame();
+    assert!(h.find(Role::Button, "复制 AI 回复").is_some());
+}

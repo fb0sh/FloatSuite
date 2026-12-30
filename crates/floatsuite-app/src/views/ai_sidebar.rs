@@ -7,8 +7,9 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 use std::hash::{Hash as _, Hasher as _};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
-use cpui::{Align, Color, IconName, LineCap, Path, Side, StrokeStyle, Ui};
+use cpui::{Align, Color, IconName, LineCap, Motion, Path, Rect, Side, StrokeStyle, Ui};
 use floatsuite_core::search::fuzzy_match_path;
 use floatsuite_core::workspace::FileTreeNode;
 
@@ -179,6 +180,83 @@ fn estimate_reasoning_box_height(text: &str, streaming: bool) -> f32 {
     } else {
         raw.clamp(48.0, 220.0)
     }
+}
+
+/// Tracks the highest message ID already present when a session mounted so historical messages
+/// never bounce on load, while newly appended live messages glide in smoothly.
+#[derive(Clone, Default)]
+struct AiSeenMessagesState {
+    session_id: Option<i64>,
+    initialized: bool,
+    initial_max_id: u64,
+}
+
+/// Computes `(opacity, translate_y_px)` for a message entrance. Historical messages snap to
+/// `(1.0, 0.0)` with zero repaints; newly appended live messages glide smoothly over 220ms.
+fn message_entrance_motion(
+    ui: &mut Ui<'_>,
+    is_main_tab: bool,
+    msg_id: u64,
+    animate_new: bool,
+) -> (f32, f32) {
+    if !animate_new || ui.theme().motion <= 0.0 {
+        return (1.0, 0.0);
+    }
+    let now = ui.elapsed();
+    let born_key = ("ai_msg_born_at", is_main_tab, msg_id);
+    let born_at = ui.local(born_key, || now);
+    let elapsed = now.saturating_sub(born_at).as_secs_f32();
+    let dur = 0.22_f32;
+    if elapsed >= dur {
+        return (1.0, 0.0);
+    }
+    let raw = (elapsed / dur).clamp(0.0, 1.0);
+    let ease = 1.0 - (1.0 - raw).powi(3);
+    ui.request_repaint_after(Duration::from_millis(16));
+    // Start at 0.35 opacity so frame-0 text/controls stay immediately readable & clickable.
+    (0.35 + 0.65 * ease, (1.0 - ease) * 8.0)
+}
+
+/// Renders a refined 3-dot staggered breathing wave indicator for active AI streaming.
+/// Requests repaints ONLY while rendered (i.e. strictly while `sending == true`).
+fn show_live_streaming_wave(ui: &mut Ui<'_>, label: &str, is_dark: bool) {
+    let t = ui.theme();
+    let phase = ui.elapsed().as_secs_f32() * 5.2;
+    let reduce_motion = t.motion <= 0.0;
+    if !reduce_motion {
+        ui.request_repaint_after(Duration::from_millis(33));
+    }
+    let dot_base = t.accent;
+    let halo_alpha = if is_dark { 0.22 } else { 0.14 };
+    ui.row().w_fill().gap(7).items_center().children(|ui| {
+        ui.canvas(26, 14).pointer_events_none().paint(move |p| {
+            for i in 0..3 {
+                let s = if reduce_motion {
+                    0.5
+                } else {
+                    ((phase - (i as f32) * 0.85).sin() + 1.0) * 0.5
+                };
+                let cx = 5.0 + (i as f32) * 8.0;
+                let cy = 8.2 - s * 3.0;
+                let r = 2.0 + s * 0.65;
+                let a = 0.34 + s * 0.66;
+                if s > 0.55 {
+                    let hr = r + 1.8;
+                    p.rounded(
+                        Rect::new(cx - hr, cy - hr, hr * 2.0, hr * 2.0),
+                        hr,
+                        dot_base.alpha(halo_alpha * s),
+                    );
+                }
+                p.rounded(
+                    Rect::new(cx - r, cy - r, r * 2.0, r * 2.0),
+                    r,
+                    dot_base.alpha(a),
+                );
+            }
+        });
+        ui.text(label).text_size(11.5).muted();
+    });
 }
 
 enum AiChatSurface<'a> {
@@ -660,113 +738,287 @@ fn show_ai_surface(
                         );
                     });
                 } else if messages.is_empty() {
+                    let skill_count = loaded_skills.len();
+                    let mcp_count = mcp_servers.len();
                     ui.column()
                         .w_fill()
-                        .pt(if is_main_tab { 48 } else { 28 })
+                        .pt(if is_main_tab { 44 } else { 24 })
                         .pb(16)
-                        .gap(if is_main_tab { 20 } else { 16 })
+                        .gap(if is_main_tab { 22 } else { 16 })
                         .items_center()
                         .children(|ui| {
-                            ui.column().items_center().gap(6).children(|ui| {
+                            // Quiet editorial hero with subtle accented emblem + live capability strip
+                            ui.column().items_center().gap(7).children(|ui| {
+                                let emblem_sz = if is_main_tab { 44 } else { 38 };
                                 ui.row()
-                                    .size(if is_main_tab { 42 } else { 36 }, if is_main_tab { 42 } else { 36 })
-                                    .rounded(12)
-                                    .bg(t.accent.alpha(if is_dark { 0.18 } else { 0.10 }))
+                                    .size(emblem_sz, emblem_sz)
+                                    .rounded(if is_main_tab { 14 } else { 12 })
+                                    .bg(t.accent.alpha(if is_dark { 0.16 } else { 0.09 }))
+                                    .border(1, t.accent.alpha(if is_dark { 0.32 } else { 0.20 }))
                                     .center()
                                     .children(|ui| {
-                                        ui.icon(IconName::MessageSquare)
-                                            .size(if is_main_tab { 20 } else { 18 })
+                                        ui.icon(IconName::Sparkle)
+                                            .size(if is_main_tab { 20 } else { 17 })
                                             .text_color(t.accent);
                                     });
                                 ui.text("HTTP 调试与插件助手")
-                                    .text_size(if is_main_tab { 16.0 } else { 14.0 });
+                                    .text_size(if is_main_tab { 16.5 } else { 14.0 });
                                 ui.text("分析抓包流量、编写热重载 QuickJS 插件，或管理 Skill 与 MCP")
                                     .text_size(if is_main_tab { 12.5 } else { 11.5 })
                                     .muted();
+                                ui.flow()
+                                    .gap_x(6)
+                                    .gap_y(4)
+                                    .items_center()
+                                    .children(|ui| {
+                                        if skill_count > 0 {
+                                            ui.row()
+                                                .px(7)
+                                                .py(2)
+                                                .gap(4)
+                                                .rounded(999)
+                                                .border(1, t.border)
+                                                .items_center()
+                                                .children(|ui| {
+                                                    ui.icon(IconName::Sparkle)
+                                                        .size(10.5)
+                                                        .text_color(t.accent);
+                                                    ui.text(format!("{skill_count} 技能"))
+                                                        .text_size(10.5)
+                                                        .muted();
+                                                });
+                                        }
+                                        if mcp_count > 0 {
+                                            ui.row()
+                                                .px(7)
+                                                .py(2)
+                                                .gap(4)
+                                                .rounded(999)
+                                                .border(1, t.border)
+                                                .items_center()
+                                                .children(|ui| {
+                                                    ui.icon(IconName::Plug)
+                                                        .size(10.5)
+                                                        .text_color(t.accent);
+                                                    ui.text(format!("{mcp_count} MCP"))
+                                                        .text_size(10.5)
+                                                        .muted();
+                                                });
+                                        }
+                                        if has_active_ctx {
+                                            ui.row()
+                                                .px(7)
+                                                .py(2)
+                                                .gap(4)
+                                                .rounded(999)
+                                                .bg(t.accent.alpha(if is_dark { 0.16 } else { 0.08 }))
+                                                .border(
+                                                    1,
+                                                    t.accent.alpha(if is_dark { 0.30 } else { 0.20 }),
+                                                )
+                                                .items_center()
+                                                .children(|ui| {
+                                                    ui.icon(IconName::Zap)
+                                                        .size(10.5)
+                                                        .text_color(t.accent);
+                                                    ui.text("已检测到选中流量")
+                                                        .text_size(10.5)
+                                                        .text_color(t.accent);
+                                                });
+                                        }
+                                    });
                             });
 
-                            let starters: [(&str, &str, bool); 5] = [
+                            let starters: [(IconName, &str, &str, bool); 5] = [
                                 if has_active_ctx {
                                     (
+                                        IconName::Zap,
                                         "分析当前选中的请求与响应",
                                         "请分析我附带的 HTTP 请求与响应，指出潜在问题、鉴权方式与可调试点。",
                                         true,
                                     )
                                 } else {
                                     (
+                                        IconName::Shield,
                                         "帮我排查一个 HTTP 401 / 403 请求",
                                         "我抓到一个返回 401/403 的 API 请求，应该按什么顺序排查请求头、Cookie 与签名？",
                                         false,
                                     )
                                 },
                                 (
+                                    IconName::Plug,
                                     "写一个自动注入认证 Header 的插件",
                                     "请帮我写一个 FloatSuite 插件，对 api.example.com 的请求自动注入 X-Auth-Token 请求头。",
                                     false,
                                 ),
                                 (
+                                    IconName::Globe,
                                     "写一个标记慢响应并打标签的插件",
                                     "请帮我写一个 FloatSuite 插件，在 onResponse 中检查响应状态码和体大小，为异常响应打标签并写备注。",
                                     false,
                                 ),
                                 (
+                                    IconName::Sparkle,
                                     "添加一个 Skill",
                                     "请帮我在 ~/.floatsuite/agents/skills/ 中添加一个新 Skill（创建目录与 SKILL.md），请先询问我这个 Skill 的名称、触发条件与具体工作流。",
                                     false,
                                 ),
                                 (
+                                    IconName::Terminal,
                                     "添加一个 MCP",
                                     "请帮我在 ~/.floatsuite/agents/mcp.json 中添加一个新的 MCP Server 配置（支持 stdio 命令或 HTTP URL），请先询问我服务名称、连接方式与所需参数/环境变量。",
                                     false,
                                 ),
                             ];
 
-                            ui.column()
-                                .w_fill()
-                                .when(is_main_tab, |c| c.max_w(540.0))
-                                .gap(if is_main_tab { 8 } else { 6 })
-                                .children(|ui| {
-                                for (s_idx, (label, prompt, attach)) in starters.iter().enumerate() {
+                            let starter_hover_border =
+                                t.accent.alpha(if is_dark { 0.42 } else { 0.34 });
+                            let render_starter_card =
+                                |ui: &mut Ui<'_>,
+                                 s_idx: usize,
+                                 icon: IconName,
+                                 label: &str,
+                                 prompt: &str,
+                                 attach: bool,
+                                 action: &mut Option<AiSidebarAction>| {
                                     ui.key(("ai_starter", s_idx), |ui| {
                                         let row_resp = ui
                                             .row()
                                             .w_fill()
-                                            .px(if is_main_tab { 14 } else { 11 })
+                                            .min_w(0)
+                                            .px(if is_main_tab { 13 } else { 11 })
                                             .py(if is_main_tab { 10 } else { 8 })
-                                            .gap(8)
+                                            .gap(9)
                                             .items_center()
-                                            .rounded(if is_main_tab { 10 } else { 8 })
+                                            .rounded(if is_main_tab { 11 } else { 9 })
                                             .bg(starter_bg)
-                                            .border(1, t.border)
-                                            .hover(|s| s.bg(starter_hover))
+                                            .border(
+                                                1,
+                                                if attach {
+                                                    t.accent.alpha(if is_dark { 0.34 } else { 0.24 })
+                                                } else {
+                                                    t.border
+                                                },
+                                            )
+                                            .hover(|s| {
+                                                s.bg(starter_hover)
+                                                    .border(1, starter_hover_border)
+                                            })
                                             .children_with_response(|ui| {
-                                                if *attach {
-                                                    ui.icon(IconName::Zap)
-                                                        .size(13)
-                                                        .text_color(t.accent);
-                                                }
-                                                ui.text(*label)
-                                                    .text_size(if is_main_tab { 12.5 } else { 12.0 })
+                                                ui.row()
+                                                    .size(24, 24)
+                                                    .rounded(7)
+                                                    .bg(if attach {
+                                                        t.accent.alpha(if is_dark {
+                                                            0.20
+                                                        } else {
+                                                            0.11
+                                                        })
+                                                    } else {
+                                                        t.muted.alpha(if is_dark {
+                                                            0.55
+                                                        } else {
+                                                            0.75
+                                                        })
+                                                    })
+                                                    .center()
+                                                    .children(|ui| {
+                                                        ui.icon(icon).size(12.5).text_color(
+                                                            if attach {
+                                                                t.accent
+                                                            } else {
+                                                                t.muted_foreground
+                                                            },
+                                                        );
+                                                    });
+                                                ui.row()
                                                     .w_fill()
-                                                    .truncate();
+                                                    .min_w(0)
+                                                    .overflow_hidden()
+                                                    .children(|ui| {
+                                                        ui.text(label)
+                                                            .text_size(if is_main_tab {
+                                                                12.5
+                                                            } else {
+                                                                12.0
+                                                            })
+                                                            .truncate();
+                                                    });
                                                 ui.icon(IconName::ChevronRight)
                                                     .size(12)
-                                                    .text_color(t.muted_foreground);
+                                                    .text_color(t.muted_foreground.alpha(0.75));
                                             })
                                             .1;
                                         if row_resp.clicked() {
-                                            action = Some(AiSidebarAction::SendStarter {
-                                                prompt: (*prompt).to_owned(),
-                                                attach_context: *attach,
+                                            *action = Some(AiSidebarAction::SendStarter {
+                                                prompt: prompt.to_owned(),
+                                                attach_context: attach,
                                             });
                                         }
                                     });
-                                }
-                            });
+                                };
+
+                            let use_two_col = is_main_tab && col_w >= 540.0;
+                            ui.column()
+                                .w_fill()
+                                .when(is_main_tab, |c| c.max_w(580.0))
+                                .gap(if is_main_tab { 8 } else { 6 })
+                                .children(|ui| {
+                                    if use_two_col {
+                                        let (i0, l0, p0, a0) = starters[0];
+                                        render_starter_card(ui, 0, i0, l0, p0, a0, &mut action);
+                                        for pair in [(1usize, 2usize), (3usize, 4usize)] {
+                                            ui.row()
+                                                .w_fill()
+                                                .min_w(0)
+                                                .gap(8)
+                                                .children(|ui| {
+                                                    for idx in [pair.0, pair.1] {
+                                                        let (ic, lb, pr, at) = starters[idx];
+                                                        ui.column()
+                                                            .w(cpui::Sizing::Grow(1.0))
+                                                            .min_w(0)
+                                                            .children(|ui| {
+                                                                render_starter_card(
+                                                                    ui,
+                                                                    idx,
+                                                                    ic,
+                                                                    lb,
+                                                                    pr,
+                                                                    at,
+                                                                    &mut action,
+                                                                );
+                                                            });
+                                                    }
+                                                });
+                                        }
+                                    } else {
+                                        for (s_idx, (ic, lb, pr, at)) in
+                                            starters.iter().enumerate()
+                                        {
+                                            render_starter_card(
+                                                ui, s_idx, *ic, lb, pr, *at, &mut action,
+                                            );
+                                        }
+                                    }
+                                });
                         });
                 } else {
                     let msg_count = messages.len();
-                    let bubble_pad_x = if is_main_tab { 14.0 } else { 11.0 };
+                    let cur_max_msg_id = messages.last().map_or(0, |m| m.id);
+                    let initial_max_id = ui.local_mut(
+                        ("ai_seen_msgs", is_main_tab),
+                        AiSeenMessagesState::default,
+                        |st| {
+                            if !st.initialized || st.session_id != active_session_id {
+                                st.session_id = active_session_id;
+                                st.initialized = true;
+                                st.initial_max_id = cur_max_msg_id;
+                            }
+                            st.initial_max_id
+                        },
+                    );
+                    let bubble_pad_x = if is_main_tab { 14.0 } else { 12.0 };
                     let bubble_max_w = if is_main_tab {
                         (col_w * 0.76)
                             .min(600.0)
@@ -781,10 +1033,11 @@ fn show_ai_surface(
                     let bubble_inner_max_w = (bubble_max_w - bubble_pad_x * 2.0).max(72.0);
                     let user_text_size = if is_main_tab { 13.5 } else { 12.5 };
                     let user_line_h = if is_main_tab { 21.0 } else { 19.0 };
+                    let now_elapsed = ui.elapsed();
                     ui.column()
                         .w_fill()
                         .min_w(0)
-                        .gap(if is_main_tab { 20 } else { 16 })
+                        .gap(if is_main_tab { 22 } else { 17 })
                         .children(|ui| {
                         for (idx, msg) in messages.iter().enumerate() {
                             if latest_compact_idx.is_some_and(|cidx| idx < cidx)
@@ -902,18 +1155,46 @@ fn show_ai_surface(
                                         });
                                 }
                                 AiRole::User => {
+                                    let (enter_op, enter_y) = message_entrance_motion(
+                                        ui,
+                                        is_main_tab,
+                                        msg.id,
+                                        msg.id > initial_max_id,
+                                    );
                                     let bubble_bg =
-                                        t.accent.alpha(if is_dark { 0.22 } else { 0.10 });
-                                    ui.column().w_fill().min_w(0).gap(3).children(|ui| {
+                                        t.accent.alpha(if is_dark { 0.18 } else { 0.085 });
+                                    let bubble_border =
+                                        t.accent.alpha(if is_dark { 0.28 } else { 0.16 });
+                                    let copied_key = ("ai_copied_until", is_main_tab, msg.id);
+                                    let copied_until =
+                                        ui.local(copied_key, || Option::<Duration>::None);
+                                    let is_copied = copied_until
+                                        .is_some_and(|until| now_elapsed < until);
+                                    if let Some(until) = copied_until
+                                        && now_elapsed < until
+                                    {
+                                        ui.request_repaint_after(
+                                            until.saturating_sub(now_elapsed),
+                                        );
+                                    }
+                                    let mut user_just_copied = false;
+                                    ui.column()
+                                        .w_fill()
+                                        .min_w(0)
+                                        .gap(4)
+                                        .opacity(enter_op)
+                                        .translate(0.0, enter_y)
+                                        .children(|ui| {
                                         ui.row().w_fill().min_w(0).justify_end().children(|ui| {
                                             ui.column()
                                                 .max_w(bubble_max_w)
                                                 .min_w(0)
                                                 .px(bubble_pad_x)
-                                                .py(if is_main_tab { 9 } else { 8 })
+                                                .py(if is_main_tab { 10 } else { 8 })
                                                 .gap(5)
-                                                .rounded(if is_main_tab { 13 } else { 10 })
+                                                .rounded(if is_main_tab { 15 } else { 12 })
                                                 .bg(bubble_bg)
+                                                .border(1, bubble_border)
                                                 .children(|ui| {
                                                     if let Some(ctx_label) =
                                                         msg.context_label.as_deref()
@@ -985,32 +1266,84 @@ fn show_ai_surface(
                                                 .items_center()
                                                 .gap(4)
                                                 .children(|ui| {
-                                                    with_chrome_icons(ui, |ui| {
+                                                    let copy_btn = |ui: &mut Ui<'_>| {
                                                         if ui
                                                             .button("复制")
-                                                            .icon(IconName::Copy)
+                                                            .icon(if is_copied {
+                                                                IconName::Check
+                                                            } else {
+                                                                IconName::Copy
+                                                            })
                                                             .icon_only()
                                                             .small()
                                                             .ghost()
                                                             .aria_label("复制用户消息")
-                                                            .tooltip("复制消息")
+                                                            .tooltip(if is_copied {
+                                                                "已复制"
+                                                            } else {
+                                                                "复制消息"
+                                                            })
                                                             .clicked()
                                                         {
+                                                            user_just_copied = true;
                                                             action = Some(
                                                                 AiSidebarAction::CopyText(
                                                                     msg.content.clone(),
                                                                 ),
                                                             );
                                                         }
-                                                    });
+                                                    };
+                                                    if is_copied {
+                                                        let mut ok_t = ui.theme();
+                                                        ok_t.foreground = t.success;
+                                                        ui.with_theme(ok_t, copy_btn);
+                                                    } else {
+                                                        with_chrome_icons(ui, copy_btn);
+                                                    }
                                                 });
                                         }
                                     });
+                                    if user_just_copied {
+                                        ui.local_mut(
+                                            copied_key,
+                                            || Option::<Duration>::None,
+                                            |v| {
+                                                *v = Some(
+                                                    now_elapsed + Duration::from_millis(1400),
+                                                );
+                                            },
+                                        );
+                                    }
                                 }
                                 AiRole::Assistant => {
                                     let is_streaming_here = sending && is_last;
+                                    let (enter_op, enter_y) = message_entrance_motion(
+                                        ui,
+                                        is_main_tab,
+                                        msg.id,
+                                        msg.id > initial_max_id,
+                                    );
+                                    let copied_key = ("ai_copied_until", is_main_tab, msg.id);
+                                    let copied_until =
+                                        ui.local(copied_key, || Option::<Duration>::None);
+                                    let is_copied = copied_until
+                                        .is_some_and(|until| now_elapsed < until);
+                                    if let Some(until) = copied_until
+                                        && now_elapsed < until
+                                    {
+                                        ui.request_repaint_after(
+                                            until.saturating_sub(now_elapsed),
+                                        );
+                                    }
+                                    let mut asst_just_copied = false;
                                     let mut trace_has_live_spinner = false;
-                                    ui.column().w_fill().min_w(0).gap(8).children(|ui| {
+                                    ui.column()
+                                        .w_fill()
+                                        .min_w(0)
+                                        .gap(9)
+                                        .opacity(enter_op)
+                                        .translate(0.0, enter_y)
+                                        .children(|ui| {
                                         // Quiet editorial execution trace (thinking + tool calls)
                                         if !msg.tool_calls.is_empty() {
                                             trace_has_live_spinner = show_agent_execution_trace(
@@ -1071,20 +1404,16 @@ fn show_ai_surface(
                                             }
                                         }
 
-                                        // Live streaming status indicator (skip duplicate spinner
-                                        // when an active tool call is already spinning in trace)
+                                        // Bespoke 3-dot wave streaming indicator (zero idle repaints!)
                                         if is_streaming_here
                                             && (!msg.content.is_empty() || !trace_has_live_spinner)
                                         {
-                                            ui.row().w_fill().gap(6).items_center().children(|ui| {
-                                                ui.spinner();
-                                                let hint = if msg.content.is_empty() {
-                                                    "正在思考…"
-                                                } else {
-                                                    "生成中…"
-                                                };
-                                                ui.text(hint).text_size(11.5).muted();
-                                            });
+                                            let hint = if msg.content.is_empty() {
+                                                "正在思考…"
+                                            } else {
+                                                "正在生成…"
+                                            };
+                                            show_live_streaming_wave(ui, hint, is_dark);
                                         } else if !is_streaming_here
                                             && (!msg.content.is_empty() || msg.interrupted)
                                         {
@@ -1106,22 +1435,43 @@ fn show_ai_surface(
                                                                 .text_color(t.warning);
                                                         });
                                                 }
-                                                with_chrome_icons(ui, |ui| {
-                                                    if !msg.content.is_empty()
-                                                        && ui
+                                                if !msg.content.is_empty() {
+                                                    let copy_btn = |ui: &mut Ui<'_>| {
+                                                        if ui
                                                             .button("复制")
-                                                            .icon(IconName::Copy)
+                                                            .icon(if is_copied {
+                                                                IconName::Check
+                                                            } else {
+                                                                IconName::Copy
+                                                            })
                                                             .icon_only()
                                                             .small()
                                                             .ghost()
                                                             .aria_label("复制 AI 回复")
-                                                            .tooltip("复制回复全文")
+                                                            .tooltip(if is_copied {
+                                                                "已复制全文"
+                                                            } else {
+                                                                "复制回复全文"
+                                                            })
                                                             .clicked()
-                                                    {
-                                                        action = Some(AiSidebarAction::CopyText(
-                                                            msg.content.clone(),
-                                                        ));
+                                                        {
+                                                            asst_just_copied = true;
+                                                            action = Some(
+                                                                AiSidebarAction::CopyText(
+                                                                    msg.content.clone(),
+                                                                ),
+                                                            );
+                                                        }
+                                                    };
+                                                    if is_copied {
+                                                        let mut ok_t = ui.theme();
+                                                        ok_t.foreground = t.success;
+                                                        ui.with_theme(ok_t, copy_btn);
+                                                    } else {
+                                                        with_chrome_icons(ui, copy_btn);
                                                     }
+                                                }
+                                                with_chrome_icons(ui, |ui| {
                                                     if is_last
                                                         && !sending
                                                         && ui
@@ -1158,6 +1508,17 @@ fn show_ai_surface(
                                             });
                                         }
                                     });
+                                    if asst_just_copied {
+                                        ui.local_mut(
+                                            copied_key,
+                                            || Option::<Duration>::None,
+                                            |v| {
+                                                *v = Some(
+                                                    now_elapsed + Duration::from_millis(1400),
+                                                );
+                                            },
+                                        );
+                                    }
                                 }
                             });
                         }
@@ -1169,6 +1530,53 @@ fn show_ai_surface(
             if *ai_scroll_to_bottom {
                 ui.scroll_to_end(&chat_scroll);
                 *ai_scroll_to_bottom = false;
+            }
+
+            // Smooth animated floating "回到底部" pill when scrolled up >120px in a conversation
+            let scrolled_up = !messages.is_empty()
+                && ui
+                    .scroll_metrics(&chat_scroll)
+                    .is_some_and(|m| m.max_offset() - m.offset > 120.0);
+            let jump_t = ui.animate_with(
+                ("ai_jump_bottom_t", is_main_tab),
+                if scrolled_up { 1.0 } else { 0.0 },
+                Motion::new(0.18).cubic_bezier(0.2, 0.0, 0.0, 1.0),
+            );
+            if jump_t > 0.02 {
+                ui.row()
+                    .w_fill()
+                    .justify_center()
+                    .pb(4)
+                    .opacity(jump_t)
+                    .translate(0.0, (1.0 - jump_t) * 8.0)
+                    .children(|ui| {
+                        let pill_bg = if is_dark {
+                            Color::hex(0x232936)
+                        } else {
+                            Color::hex(0xffffff)
+                        };
+                        let pill_resp = ui
+                            .row()
+                            .px(10)
+                            .py(4)
+                            .gap(5)
+                            .rounded(999)
+                            .bg(pill_bg)
+                            .border(1, t.border_strong)
+                            .shadow_sm()
+                            .hover(|s| s.bg(t.muted).border(1, t.accent.alpha(0.45)))
+                            .items_center()
+                            .children_with_response(|ui| {
+                                ui.icon(IconName::ArrowDown)
+                                    .size(11.5)
+                                    .text_color(t.accent);
+                                ui.text("回到底部").text_size(11.0);
+                            })
+                            .1;
+                        if pill_resp.clicked() {
+                            ui.scroll_to_end(&chat_scroll);
+                        }
+                    });
             }
 
             // 4) Inline error strip (if last request failed)
@@ -1358,11 +1766,15 @@ fn show_ai_surface(
             } else {
                 prev_surface_focused || *ai_input_focused
             };
-            let composer_border = if was_focused {
-                t.accent.alpha(if is_dark { 0.70 } else { 0.55 })
-            } else {
-                t.border_strong
-            };
+            let focus_t = ui.animate_with(
+                ("ai_composer_focus_t", is_main_tab),
+                if was_focused { 1.0 } else { 0.0 },
+                Motion::new(0.16).ease_out(),
+            );
+            let composer_border = t.border_strong.mix(
+                t.accent,
+                focus_t * if is_dark { 0.72 } else { 0.60 },
+            );
             let mod_key = if cfg!(target_os = "macos") {
                 "⌘"
             } else {
@@ -2729,6 +3141,11 @@ fn show_ai_surface(
                                     let denom = ctx_usage.limit_tokens.unwrap_or(128_000).max(1);
                                     let ratio = (ctx_usage.total_tokens as f32 / denom as f32)
                                         .clamp(0.0, 1.0);
+                                    let animated_ratio = ui.animate_with(
+                                        ("ai_ctx_ring_ratio", is_main_tab),
+                                        ratio,
+                                        Motion::new(0.28).ease_out(),
+                                    );
                                     let ring_color =
                                         if ctx_usage.limit_tokens.is_some() && ratio >= 0.90 {
                                             t.danger
@@ -2769,8 +3186,8 @@ fn show_ai_surface(
                                                 .aria_label(ctx_tip.as_str())
                                                 .paint(|p| {
                                                     p.circle((7.0, 7.0), 5.0, 1.6, track_color);
-                                                    if ratio > 0.002 {
-                                                        let sweep = (ratio * TAU).max(0.22);
+                                                    if animated_ratio > 0.002 {
+                                                        let sweep = (animated_ratio * TAU).max(0.22);
                                                         let mut arc = Path::new();
                                                         arc.arc(
                                                             (7.0, 7.0),
@@ -3832,7 +4249,37 @@ fn summarize_agent_trace_header(
     }
 }
 
-/// Renders a quiet, borderless reasoning disclosure directly on the canvas (no grey card box).
+/// Computes a smooth 0..1 open reveal factor whenever a disclosure transitions from closed to
+/// open (zero idle repaints once settled, respects `t.motion <= 0.0`, and never leaves ghost
+/// nodes in the tree when collapsed).
+fn disclosure_open_progress(
+    ui: &mut Ui<'_>,
+    key: impl std::hash::Hash + Copy,
+    expanded: bool,
+    dur_secs: f32,
+) -> f32 {
+    let now = ui.elapsed();
+    let (was_open, opened_at) = ui.local_mut(key, || (expanded, Duration::ZERO), |st| {
+        if expanded && !st.0 {
+            st.1 = now;
+        }
+        st.0 = expanded;
+        *st
+    });
+    if !was_open || ui.theme().motion <= 0.0 || opened_at.is_zero() {
+        return 1.0;
+    }
+    let elapsed = now.saturating_sub(opened_at).as_secs_f32();
+    if elapsed >= dur_secs {
+        return 1.0;
+    }
+    let raw = (elapsed / dur_secs).clamp(0.0, 1.0);
+    ui.request_repaint_after(Duration::from_millis(16));
+    1.0 - (1.0 - raw).powi(3)
+}
+
+/// Renders a quiet, borderless reasoning disclosure directly on the canvas with smooth height/fade
+/// reveal motion and a gentle breathing accent rail while live-thinking (zero idle repaints).
 fn show_quiet_reasoning_block(
     ui: &mut Ui<'_>,
     msg_id: u64,
@@ -3869,37 +4316,57 @@ fn show_quiet_reasoning_block(
             *action = Some(AiSidebarAction::ToggleReasoning(msg_id));
         }
     });
+    let open_t = disclosure_open_progress(ui, ("ai_reason_reveal", msg_id), expanded, 0.18);
     if expanded {
         let box_h = estimate_reasoning_box_height(reasoning, is_thinking_live);
-        ui.row().w_fill().min_w(0).pl(6).gap(10).children(|ui| {
-            ui.row().w(2).h(box_h).rounded(1).bg(t.border);
-            let mut r_scroll = ui
-                .scroll()
-                .w_fill()
-                .min_w(0)
-                .h(box_h)
-                .pr(6)
-                .scrollbar_gutter();
-            if is_thinking_live {
-                r_scroll = r_scroll.stick_to_end();
-            }
-            r_scroll.children(|ui| {
-                ui.rich_text::<()>(|rt| {
-                    rt.text(reasoning);
-                })
-                .w_fill()
-                .text_size(11.5)
-                .line_height(18.0)
-                .muted()
-                .selectable();
+        let cur_h = (box_h * (0.38 + 0.62 * open_t)).max(24.0);
+        let rail_color = if is_thinking_live && t.motion > 0.0 {
+            ui.request_repaint_after(Duration::from_millis(33));
+            let pulse = ((ui.elapsed().as_secs_f32() * 3.8).sin() + 1.0) * 0.5;
+            t.accent.alpha(0.32 + 0.52 * pulse)
+        } else if is_thinking_live {
+            t.accent.alpha(0.65)
+        } else {
+            t.border_strong
+        };
+        ui.row()
+            .w_fill()
+            .min_w(0)
+            .h(cur_h)
+            .overflow_hidden()
+            .pl(6)
+            .gap(10)
+            .opacity(0.35 + 0.65 * open_t)
+            .translate(0.0, -(1.0 - open_t) * 4.0)
+            .children(|ui| {
+                ui.row().w(2).h(cur_h).rounded(1).bg(rail_color);
+                let mut r_scroll = ui
+                    .scroll()
+                    .w_fill()
+                    .min_w(0)
+                    .h(cur_h)
+                    .pr(6)
+                    .scrollbar_gutter();
+                if is_thinking_live {
+                    r_scroll = r_scroll.stick_to_end();
+                }
+                r_scroll.children(|ui| {
+                    ui.rich_text::<()>(|rt| {
+                        rt.text(reasoning);
+                    })
+                    .w_fill()
+                    .text_size(11.5)
+                    .line_height(18.0)
+                    .muted()
+                    .selectable();
+                });
             });
-        });
     }
 }
 
 /// Renders the unified Winc-style quiet collapsible execution trace combining reasoning and
-/// tool calls into clean borderless lines directly on `t.background` (with a thin scrollbar
-/// when expanded past 7 items). Returns `true` if a live tool spinner is currently visible.
+/// tool calls along a sleek vertical timeline rail directly on `t.background` (with smooth
+/// reveal motion and pulsing active step nodes). Returns `true` if a live tool step is running.
 #[allow(clippy::too_many_arguments)]
 fn show_agent_execution_trace(
     ui: &mut Ui<'_>,
@@ -3919,6 +4386,8 @@ fn show_agent_execution_trace(
     let user_override = ui.local(toggle_key, || Option::<bool>::None);
     let default_expanded = is_streaming || !has_content;
     let expanded = user_override.unwrap_or(default_expanded);
+    let has_live_tool = tool_calls.iter().any(|tc| !tc.done);
+    let any_failed = tool_calls.iter().any(|tc| tc.done && !tc.ok);
 
     let header_text =
         summarize_agent_trace_header(has_reasoning, thinking_secs, tool_calls, is_streaming);
@@ -3928,103 +4397,199 @@ fn show_agent_execution_trace(
         IconName::ChevronRight
     };
 
-    let mut header_theme = t;
-    header_theme.foreground = t.muted_foreground;
-    ui.with_theme(header_theme, |ui| {
-        if ui
-            .button(format_args!("{header_text}"))
-            .icon(chev)
-            .small()
-            .ghost()
-            .aria_label("切换执行过程")
-            .clicked()
-        {
-            ui.local_mut(toggle_key, || Option::<bool>::None, |v| {
-                *v = Some(!expanded);
-            });
-        }
-    });
+    let mut trace_toggled = false;
+    ui.row().w_fill().min_w(0).gap(4).items_center().children(|ui| {
+        // Subtle status dot beside trace toggle header
+        let pulse_phase = if is_streaming && t.motion > 0.0 {
+            ui.request_repaint_after(Duration::from_millis(33));
+            ((ui.elapsed().as_secs_f32() * 4.2).sin() + 1.0) * 0.5
+        } else {
+            0.5
+        };
+        let status_dot_col = if is_streaming {
+            t.accent
+        } else if any_failed {
+            t.danger
+        } else {
+            t.success
+        };
+        ui.canvas(10, 14).pointer_events_none().paint(move |p| {
+            let cx = 5.0;
+            let cy = 7.0;
+            if is_streaming {
+                let hr = 3.2 + pulse_phase * 1.6;
+                p.rounded(
+                    Rect::new(cx - hr, cy - hr, hr * 2.0, hr * 2.0),
+                    hr,
+                    status_dot_col.alpha(0.24 * (1.0 - pulse_phase * 0.4)),
+                );
+            }
+            let r = 2.6;
+            p.rounded(
+                Rect::new(cx - r, cy - r, r * 2.0, r * 2.0),
+                r,
+                status_dot_col.alpha(if is_streaming {
+                    0.72 + 0.28 * pulse_phase
+                } else {
+                    0.85
+                }),
+            );
+        });
 
+        let mut header_theme = t;
+        header_theme.foreground = t.muted_foreground;
+        ui.with_theme(header_theme, |ui| {
+            if ui
+                .button(format_args!("{header_text}"))
+                .icon(chev)
+                .small()
+                .ghost()
+                .aria_label("切换执行过程")
+                .clicked()
+            {
+                trace_toggled = true;
+            }
+        });
+    });
+    if trace_toggled {
+        ui.local_mut(toggle_key, || Option::<bool>::None, |v| {
+            *v = Some(!expanded);
+        });
+    }
+
+    let trace_open_t = disclosure_open_progress(ui, ("ai_trace_reveal", msg_id), expanded, 0.18);
     if !expanded {
         return false;
     }
 
-    let has_live_tool = tool_calls.iter().any(|tc| !tc.done);
     let total_rows = tool_calls.len() + usize::from(has_reasoning);
     let needs_scroll = total_rows > 8 || reasoning_expanded;
 
     let render_rows = |ui: &mut Ui<'_>, action: &mut Option<AiSidebarAction>| {
-        ui.column().w_fill().min_w(0).pl(4).gap(4).children(|ui| {
-            if has_reasoning {
-                let preview = single_line_preview(reasoning, 96);
-                let think_label = match thinking_secs {
-                    Some(secs) => format!("思考 ({secs:.1}s)"),
-                    None => "思考".to_owned(),
-                };
-                let hover_bg = t.muted.alpha(if is_dark { 0.45 } else { 0.55 });
-                let (_, row_resp) = ui
-                    .row()
-                    .w_fill()
-                    .min_w(0)
-                    .px(4)
-                    .py(2)
-                    .gap(6)
-                    .rounded(5)
-                    .hover(|s| s.bg(hover_bg))
-                    .items_center()
-                    .children_with_response(|ui| {
-                        ui.icon(IconName::Info)
-                            .size(12)
-                            .text_color(t.muted_foreground);
-                        ui.text(think_label.as_str()).text_size(12.0).muted();
-                        ui.text("·")
-                            .text_size(12.0)
-                            .text_color(t.muted_foreground.alpha(0.65));
-                        ui.row().w_fill().min_w(0).overflow_hidden().children(|ui| {
-                            ui.text(preview.as_str())
-                                .text_size(12.0)
-                                .muted()
-                                .truncate();
-                        });
-                    });
-                if row_resp.clicked() {
-                    *action = Some(AiSidebarAction::ToggleReasoning(msg_id));
-                }
-                if reasoning_expanded {
+        ui.column()
+            .w_fill()
+            .min_w(0)
+            .pl(2)
+            .gap(2)
+            .opacity(0.35 + 0.65 * trace_open_t)
+            .translate(0.0, -(1.0 - trace_open_t) * 5.0)
+            .children(|ui| {
+                let mut row_cursor = 0usize;
+                if has_reasoning {
+                    let is_first = row_cursor == 0;
+                    let is_last = row_cursor + 1 == total_rows;
+                    row_cursor += 1;
                     let is_thinking_live = is_streaming && !has_content && !has_live_tool;
-                    let box_h = estimate_reasoning_box_height(reasoning, is_thinking_live);
-                    ui.row().w_fill().min_w(0).pl(10).gap(8).children(|ui| {
-                        ui.row().w(2).h(box_h).rounded(1).bg(t.border);
-                        let mut r_scroll = ui
-                            .scroll()
+                    let preview = single_line_preview(reasoning, 96);
+                    let think_label = match thinking_secs {
+                        Some(secs) => format!("思考 ({secs:.1}s)"),
+                        None => "思考".to_owned(),
+                    };
+                    let hover_bg = t.muted.alpha(if is_dark { 0.45 } else { 0.55 });
+                    let line_col = t.border_strong.alpha(0.65);
+                    let dot_col = if is_thinking_live {
+                        t.accent
+                    } else {
+                        t.muted_foreground.alpha(0.75)
+                    };
+                    let (_, row_resp) = ui
+                        .row()
+                        .w_fill()
+                        .min_w(0)
+                        .px(4)
+                        .py(2)
+                        .gap(6)
+                        .rounded(6)
+                        .hover(|s| s.bg(hover_bg))
+                        .items_center()
+                        .children_with_response(|ui| {
+                            ui.canvas(12, 20).pointer_events_none().paint(move |p| {
+                                if !is_first {
+                                    p.line((6.0, 0.0), (6.0, 7.0), 1.3, line_col);
+                                }
+                                if !is_last {
+                                    p.line((6.0, 13.0), (6.0, 20.0), 1.3, line_col);
+                                }
+                                let r = 2.6;
+                                p.rounded(
+                                    Rect::new(6.0 - r, 10.0 - r, r * 2.0, r * 2.0),
+                                    r,
+                                    dot_col,
+                                );
+                            });
+                            ui.icon(IconName::Sparkle)
+                                .size(11.5)
+                                .text_color(if is_thinking_live {
+                                    t.accent
+                                } else {
+                                    t.muted_foreground
+                                });
+                            ui.text(think_label.as_str()).text_size(12.0).muted();
+                            ui.text("·")
+                                .text_size(12.0)
+                                .text_color(t.muted_foreground.alpha(0.65));
+                            ui.row().w_fill().min_w(0).overflow_hidden().children(|ui| {
+                                ui.text(preview.as_str())
+                                    .text_size(12.0)
+                                    .muted()
+                                    .truncate();
+                            });
+                        });
+                    if row_resp.clicked() {
+                        *action = Some(AiSidebarAction::ToggleReasoning(msg_id));
+                    }
+                    let reason_t = disclosure_open_progress(
+                        ui,
+                        ("ai_trace_reason_reveal", msg_id),
+                        reasoning_expanded,
+                        0.16,
+                    );
+                    if reasoning_expanded {
+                        let box_h = estimate_reasoning_box_height(reasoning, is_thinking_live);
+                        let cur_h = (box_h * (0.4 + 0.6 * reason_t)).max(24.0);
+                        ui.row()
                             .w_fill()
                             .min_w(0)
-                            .h(box_h)
-                            .pr(6)
-                            .scrollbar_gutter();
-                        if is_thinking_live {
-                            r_scroll = r_scroll.stick_to_end();
-                        }
-                        r_scroll.children(|ui| {
-                            ui.rich_text::<()>(|rt| {
-                                rt.text(reasoning);
-                            })
-                            .w_fill()
-                            .text_size(11.5)
-                            .line_height(17.5)
-                            .muted()
-                            .selectable();
-                        });
+                            .h(cur_h)
+                            .overflow_hidden()
+                            .pl(18)
+                            .gap(8)
+                            .opacity(0.35 + 0.65 * reason_t)
+                            .children(|ui| {
+                                ui.row().w(2).h(cur_h).rounded(1).bg(t.border_strong);
+                                let mut r_scroll = ui
+                                    .scroll()
+                                    .w_fill()
+                                    .min_w(0)
+                                    .h(cur_h)
+                                    .pr(6)
+                                    .scrollbar_gutter();
+                                if is_thinking_live {
+                                    r_scroll = r_scroll.stick_to_end();
+                                }
+                                r_scroll.children(|ui| {
+                                    ui.rich_text::<()>(|rt| {
+                                        rt.text(reasoning);
+                                    })
+                                    .w_fill()
+                                    .text_size(11.5)
+                                    .line_height(17.5)
+                                    .muted()
+                                    .selectable();
+                                });
+                            });
+                    }
+                }
+
+                for tc in tool_calls {
+                    let is_first = row_cursor == 0;
+                    let is_last = row_cursor + 1 == total_rows;
+                    row_cursor += 1;
+                    ui.key(("ai_tc", msg_id, tc.id.as_str()), |ui| {
+                        show_trace_tool_row(ui, msg_id, tc, is_first, is_last, is_dark);
                     });
                 }
-            }
-
-            for tc in tool_calls {
-                ui.key(("ai_tc", msg_id, tc.id.as_str()), |ui| {
-                    show_trace_tool_row(ui, msg_id, tc, is_dark);
-                });
-            }
-        });
+            });
     };
 
     if needs_scroll {
@@ -4032,7 +4597,7 @@ fn show_agent_execution_trace(
             .scroll()
             .w_fill()
             .min_w(0)
-            .max_h(260)
+            .max_h(260.0)
             .pr(4)
             .scrollbar_gutter();
         if is_streaming {
@@ -4048,10 +4613,18 @@ fn show_agent_execution_trace(
     is_streaming && has_live_tool
 }
 
-fn show_trace_tool_row(ui: &mut Ui<'_>, msg_id: u64, tc: &AiToolCallStep, is_dark: bool) {
+fn show_trace_tool_row(
+    ui: &mut Ui<'_>,
+    msg_id: u64,
+    tc: &AiToolCallStep,
+    is_first: bool,
+    is_last: bool,
+    is_dark: bool,
+) {
     let t = ui.theme();
     let (icon, verb, target) = tool_call_visual_parts(tc);
     let failed = tc.done && !tc.ok;
+    let running = !tc.done;
     let detail_text = if !tc.output_detail.trim().is_empty() {
         tc.output_detail.as_str()
     } else if failed && !tc.output_preview.trim().is_empty() {
@@ -4063,6 +4636,21 @@ fn show_trace_tool_row(ui: &mut Ui<'_>, msg_id: u64, tc: &AiToolCallStep, is_dar
     let detail_key = ("ai_tc_detail", msg_id, tc.id.clone());
     let detail_open = ui.local(detail_key.clone(), || false);
     let hover_bg = t.muted.alpha(if is_dark { 0.45 } else { 0.55 });
+    let chip_bg = t.muted.alpha(if is_dark { 0.55 } else { 0.65 });
+    let line_col = t.border_strong.alpha(0.65);
+    let pulse = if running && t.motion > 0.0 {
+        ui.request_repaint_after(Duration::from_millis(33));
+        ((ui.elapsed().as_secs_f32() * 4.5).sin() + 1.0) * 0.5
+    } else {
+        0.5
+    };
+    let node_col = if running {
+        t.accent
+    } else if failed {
+        t.danger
+    } else {
+        t.success
+    };
 
     let (_, row_resp) = ui
         .row()
@@ -4071,25 +4659,49 @@ fn show_trace_tool_row(ui: &mut Ui<'_>, msg_id: u64, tc: &AiToolCallStep, is_dar
         .px(4)
         .py(2)
         .gap(6)
-        .rounded(5)
+        .rounded(6)
         .when(has_detail, |r| r.hover(|s| s.bg(hover_bg)))
         .items_center()
         .children_with_response(|ui| {
-            if !tc.done {
-                ui.spinner();
+            // Vertical timeline node & connector rail
+            ui.canvas(12, 20).pointer_events_none().paint(move |p| {
+                if !is_first {
+                    p.line((6.0, 0.0), (6.0, 7.0), 1.3, line_col);
+                }
+                if !is_last {
+                    p.line((6.0, 13.0), (6.0, 20.0), 1.3, line_col);
+                }
+                if running {
+                    let hr = 3.2 + pulse * 1.8;
+                    p.rounded(
+                        Rect::new(6.0 - hr, 10.0 - hr, hr * 2.0, hr * 2.0),
+                        hr,
+                        node_col.alpha(0.26 * (1.0 - pulse * 0.35)),
+                    );
+                }
+                let r = if running { 2.7 } else { 2.5 };
+                p.rounded(
+                    Rect::new(6.0 - r, 10.0 - r, r * 2.0, r * 2.0),
+                    r,
+                    node_col.alpha(if running {
+                        0.72 + 0.28 * pulse
+                    } else {
+                        0.88
+                    }),
+                );
+            });
+
+            ui.icon(icon).size(11.5).text_color(if failed {
+                t.danger
+            } else if running {
+                t.accent
             } else {
-                ui.icon(icon).size(12).text_color(if failed {
-                    t.danger
-                } else {
-                    t.muted_foreground
-                });
-            }
-            ui.text(verb).text_size(12.0).muted();
-            if !target.is_empty() || failed {
-                ui.text("·")
-                    .text_size(12.0)
-                    .text_color(t.muted_foreground.alpha(0.65));
-            }
+                t.muted_foreground
+            });
+            ui.text(verb)
+                .text_size(12.0)
+                .when(!running, |tx| tx.muted());
+
             ui.row().w_fill().min_w(0).overflow_hidden().children(|ui| {
                 if failed && !tc.output_preview.trim().is_empty() {
                     let err_line = if target.is_empty() {
@@ -4098,11 +4710,25 @@ fn show_trace_tool_row(ui: &mut Ui<'_>, msg_id: u64, tc: &AiToolCallStep, is_dar
                         format!("{target} — {}", tc.output_preview)
                     };
                     ui.text(err_line.as_str())
-                        .text_size(12.0)
+                        .text_size(11.5)
                         .text_color(t.danger)
                         .truncate();
-                } else {
-                    ui.text(target).text_size(12.0).muted().truncate();
+                } else if !target.is_empty() {
+                    ui.row()
+                        .max_w(360)
+                        .min_w(0)
+                        .overflow_hidden()
+                        .px(5)
+                        .py(1)
+                        .rounded(4)
+                        .bg(chip_bg)
+                        .children(|ui| {
+                            ui.text(target)
+                                .font(cpui::FontKind::Mono)
+                                .text_size(11.0)
+                                .muted()
+                                .truncate();
+                        });
                 }
             });
             if tc.done && tc.ok && !tc.output_preview.trim().is_empty() {
@@ -4117,7 +4743,7 @@ fn show_trace_tool_row(ui: &mut Ui<'_>, msg_id: u64, tc: &AiToolCallStep, is_dar
                     IconName::ChevronRight
                 })
                 .size(11)
-                .text_color(t.muted_foreground.alpha(0.6));
+                .text_color(t.muted_foreground.alpha(0.65));
             }
         });
 
@@ -4127,28 +4753,43 @@ fn show_trace_tool_row(ui: &mut Ui<'_>, msg_id: u64, tc: &AiToolCallStep, is_dar
         });
     }
 
+    let detail_t = disclosure_open_progress(
+        ui,
+        ("ai_tc_detail_reveal", msg_id, tc.id.as_str()),
+        detail_open && has_detail,
+        0.16,
+    );
     if detail_open && has_detail {
-        ui.row().w_fill().min_w(0).pl(20).pr(4).py(3).children(|ui| {
-            ui.scroll()
-                .w_fill()
-                .max_h(220)
-                .px(8)
-                .py(6)
-                .rounded(6)
-                .bg(t.surface)
-                .border(1.0, t.border)
-                .children(|ui| {
-                    ui.rich_text::<()>(|rt| {
-                        rt.text(detail_text);
-                    })
+        ui.row()
+            .w_fill()
+            .min_w(0)
+            .pl(22)
+            .pr(4)
+            .py(3)
+            .opacity(0.35 + 0.65 * detail_t)
+            .translate(0.0, -(1.0 - detail_t) * 4.0)
+            .children(|ui| {
+                ui.scroll()
                     .w_fill()
-                    .text_size(11.0)
-                    .line_height(16.0)
-                    .when(failed, |tx| tx.text_color(t.danger))
-                    .when(!failed, |tx| tx.muted())
-                    .selectable();
-                });
-        });
+                    .max_h(220.0)
+                    .px(9)
+                    .py(7)
+                    .rounded(7)
+                    .bg(t.surface)
+                    .border(1.0, t.border)
+                    .scrollbar_gutter()
+                    .children(|ui| {
+                        ui.rich_text::<()>(|rt| {
+                            rt.text(detail_text);
+                        })
+                        .w_fill()
+                        .text_size(11.0)
+                        .line_height(16.0)
+                        .when(failed, |tx| tx.text_color(t.danger))
+                        .when(!failed, |tx| tx.muted())
+                        .selectable();
+                    });
+            });
     }
 }
 
