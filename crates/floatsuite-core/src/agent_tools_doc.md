@@ -2,7 +2,7 @@
 
 # FloatSuite AI 助手工具与插件开发闭环指南
 
-## 1. 工作区内置工具（21 个）
+## 1. 工作区内置工具（22 个）
 
 所有工具均受工作区沙箱保护，严禁逃逸工作区或覆写 `history.flow` / `stream.proxy` / `console.browser` / `chat/` / `config/`：
 
@@ -27,6 +27,7 @@
 19. **`history_get(id, max_body_chars?, open_in_repeater?)`**：读取某条抓包记录的完整请求与响应报文；传 `open_in_repeater: true` 可一键在工作台打开为新的 Repeater 标签页。
 20. **`proxy_intercept_control(action, intercept_enabled?, modified_raw?)`**：查看 `stream.proxy` 拦截队列状态与队首报文、开关 Intercept、带可选改包放行（`forward`）或丢弃（`drop`）。
 21. **`fuzzer_prepare(tab_title?, template?, attack_mode?, payloads?, send_mode?, grep_pattern?, switch_to_fuzz_mode?)`**：为 Repeater 标签页配置含 `§...§` 注入点的 Fuzzer 模板、攻击模式、Payload 字典列表、发包通道（`native` / `browser_fetch` / `browser_xhr` / `browser_dom_xss`）与 Grep 规则并切到 Fuzz 配置页。
+22. **`run_shell(command, cwd?, shell?, timeout_ms?)`**：跨平台执行本地非交互 Shell 命令（macOS/Linux 默认 `bash`/`sh`，可选 `zsh`；Windows 默认 UTF-8 `PowerShell`，自动避免弹出黑框，也支持 `shell: "cmd"` 或 `shell: "bash"` 自动定位 Git Bash）。受权限档位控制：`仅可查看` 模式禁止执行；`工作区内修改` 模式需经用户确认（支持单次或本会话授权）；`完全权限` 模式直接执行。超时或中止对话时自动清理整个子进程树。
 
 ---
 

@@ -3599,6 +3599,7 @@ pub struct ParkedAiSession {
     pub plugin_draft: Option<AiPluginDraft>,
     pub global_write_approved_for_session: bool,
     pub external_read_approved_for_session: bool,
+    pub shell_exec_approved_for_session: bool,
     pub compact_earlier_expanded: bool,
     pub compact_notice: Option<String>,
     pub hit_tool_round_limit: bool,
@@ -3829,6 +3830,8 @@ pub struct AiState {
     pub global_write_approved_for_session: bool,
     /// Whether the user approved external read-only path access for the rest of the current session.
     pub external_read_approved_for_session: bool,
+    /// Whether the user approved `run_shell` execution for the rest of the current chat session.
+    pub shell_exec_approved_for_session: bool,
     /// Whether an async context compaction call (`/compact`, button, or auto-compact) is running.
     pub compacting: bool,
     /// Correlation ID for the active async context compaction request.
@@ -7157,6 +7160,7 @@ impl FloatSuiteApp {
                 }
                 self.ai.global_write_approved_for_session = false;
                 self.ai.external_read_approved_for_session = false;
+                self.ai.shell_exec_approved_for_session = false;
                 self.ai.active_chat_path = None;
                 self.ai.active_session_id = None;
                 self.bump_ai_session_gen();
@@ -8467,6 +8471,7 @@ impl FloatSuiteApp {
             plugin_draft: self.ai.plugin_draft.take(),
             global_write_approved_for_session: self.ai.global_write_approved_for_session,
             external_read_approved_for_session: self.ai.external_read_approved_for_session,
+            shell_exec_approved_for_session: self.ai.shell_exec_approved_for_session,
             compact_earlier_expanded: self.ai.compact_earlier_expanded,
             compact_notice: self.ai.compact_notice.take(),
             hit_tool_round_limit: self.ai.hit_tool_round_limit,
@@ -8484,6 +8489,7 @@ impl FloatSuiteApp {
         self.ai.save_pending = false;
         self.ai.global_write_approved_for_session = false;
         self.ai.external_read_approved_for_session = false;
+        self.ai.shell_exec_approved_for_session = false;
         self.ai.last_usage_msg_count = 0;
         self.ai.hit_tool_round_limit = false;
         self.ai.last_rounds_used = 0;
@@ -8520,6 +8526,7 @@ impl FloatSuiteApp {
         self.ai.plugin_draft = parked.plugin_draft;
         self.ai.global_write_approved_for_session = parked.global_write_approved_for_session;
         self.ai.external_read_approved_for_session = parked.external_read_approved_for_session;
+        self.ai.shell_exec_approved_for_session = parked.shell_exec_approved_for_session;
         self.ai.compact_earlier_expanded = parked.compact_earlier_expanded;
         self.ai.compact_notice = parked.compact_notice;
         self.ai.hit_tool_round_limit = parked.hit_tool_round_limit;
@@ -8742,6 +8749,7 @@ impl FloatSuiteApp {
         self.park_active_ai_session_if_busy();
         self.ai.global_write_approved_for_session = false;
         self.ai.external_read_approved_for_session = false;
+        self.ai.shell_exec_approved_for_session = false;
         self.ai.active_session_id = Some(sid);
         self.ai.active_chat_path = Some(path.clone());
         self.ai.session_paths.insert(sid, path.clone());
@@ -11808,6 +11816,7 @@ impl FloatSuiteApp {
             allow_workspace_writes: self.workspace_trusted,
             permission_mode: self.ai.permission_mode,
             live_permission_mode: Some(Arc::clone(&self.ai.live_permission_mode)),
+            cancel_flag: None,
         })
     }
 
@@ -11886,6 +11895,7 @@ impl FloatSuiteApp {
         self.park_active_ai_session_if_busy();
         self.ai.global_write_approved_for_session = false;
         self.ai.external_read_approved_for_session = false;
+        self.ai.shell_exec_approved_for_session = false;
         self.ai.active_session_id = None;
         self.ai.active_chat_path = None;
         self.bump_ai_session_gen();
@@ -12869,13 +12879,19 @@ impl FloatSuiteApp {
         self.ai.write_approval_dialog_open_pending = false;
         if let Some(pending) = self.ai.pending_write_approval.take() {
             if decision == crate::ai_tools::AiWriteApprovalDecision::AllowSession {
-                let is_ext_read =
-                    pending.request.kind == crate::ai_tools::AiApprovalKind::ExternalRead;
+                use crate::ai_tools::AiApprovalKind;
+                let kind = pending.request.kind;
                 if pending.request_id == self.ai.request_id {
-                    if is_ext_read {
-                        self.ai.external_read_approved_for_session = true;
-                    } else {
-                        self.ai.global_write_approved_for_session = true;
+                    match kind {
+                        AiApprovalKind::ExternalRead => {
+                            self.ai.external_read_approved_for_session = true;
+                        }
+                        AiApprovalKind::ShellCommand => {
+                            self.ai.shell_exec_approved_for_session = true;
+                        }
+                        AiApprovalKind::GlobalPluginWrite => {
+                            self.ai.global_write_approved_for_session = true;
+                        }
                     }
                 } else if let Some(bg) = self
                     .ai
@@ -12883,10 +12899,16 @@ impl FloatSuiteApp {
                     .iter_mut()
                     .find(|b| b.request_id == pending.request_id)
                 {
-                    if is_ext_read {
-                        bg.external_read_approved_for_session = true;
-                    } else {
-                        bg.global_write_approved_for_session = true;
+                    match kind {
+                        AiApprovalKind::ExternalRead => {
+                            bg.external_read_approved_for_session = true;
+                        }
+                        AiApprovalKind::ShellCommand => {
+                            bg.shell_exec_approved_for_session = true;
+                        }
+                        AiApprovalKind::GlobalPluginWrite => {
+                            bg.global_write_approved_for_session = true;
+                        }
                     }
                 }
             }
@@ -22051,23 +22073,25 @@ impl FloatSuiteApp {
                     request,
                     reply_tx,
                 } => {
-                    let is_ext_read =
-                        request.kind == crate::ai_tools::AiApprovalKind::ExternalRead;
+                    use crate::ai_tools::AiApprovalKind;
+                    let kind = request.kind;
                     let active_matches = request_id == self.ai.request_id && self.ai.sending;
-                    let active_approved = if is_ext_read {
-                        self.ai.external_read_approved_for_session
-                    } else {
-                        self.ai.global_write_approved_for_session
+                    let active_approved = match kind {
+                        AiApprovalKind::ExternalRead => self.ai.external_read_approved_for_session,
+                        AiApprovalKind::ShellCommand => self.ai.shell_exec_approved_for_session,
+                        AiApprovalKind::GlobalPluginWrite => {
+                            self.ai.global_write_approved_for_session
+                        }
                     };
                     let bg_approved = self
                         .ai
                         .background_sessions
                         .iter()
                         .find(|b| b.request_id == request_id && b.sending)
-                        .map(|b| {
-                            if is_ext_read {
-                                b.external_read_approved_for_session
-                            } else {
+                        .map(|b| match kind {
+                            AiApprovalKind::ExternalRead => b.external_read_approved_for_session,
+                            AiApprovalKind::ShellCommand => b.shell_exec_approved_for_session,
+                            AiApprovalKind::GlobalPluginWrite => {
                                 b.global_write_approved_for_session
                             }
                         });

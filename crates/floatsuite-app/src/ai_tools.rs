@@ -39,6 +39,8 @@ pub enum AiApprovalKind {
     GlobalPluginWrite,
     /// Reading, listing, or searching files/directories outside the active workspace.
     ExternalRead,
+    /// Executing a local shell command via `run_shell`.
+    ShellCommand,
 }
 
 /// Request metadata shown in the user confirmation modal before writing to `~/.floatsuite/plugins/`
@@ -218,6 +220,9 @@ pub struct AiWorkspaceContext {
     /// Optional live atomic permission mode shared with the UI thread so switching to
     /// `FullAccess` (or `ReadOnly`) mid-turn takes effect immediately on the next tool call.
     pub live_permission_mode: Option<Arc<std::sync::atomic::AtomicU8>>,
+    /// Optional cancellation flag flipped when the user aborts the active AI turn (used by
+    /// long-running tools such as `run_shell` to terminate child process trees immediately).
+    pub cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl AiWorkspaceContext {
@@ -1086,6 +1091,41 @@ pub fn tool_definitions_json() -> serde_json::Value {
                     "additionalProperties": false
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "run_shell",
+                "description": format!(
+                    "在本地跨平台 Shell 中执行非交互命令（当前系统: {}，默认 Shell: {}）。适合运行 curl（可配合 Browser Tunnel 127.0.0.1:8081）、python3、jq、git、构建/测试或本地 CLI 工具。Windows 默认使用 UTF-8 PowerShell（不弹黑框，也支持 shell=\"cmd\" 或 \"bash\" 自动定位 Git Bash）；macOS/Linux 默认使用 bash/sh（也支持 \"zsh\"）。在「仅可查看」模式下禁止执行，「工作区内修改」模式下首次执行需经用户确认，「完全权限」模式下直接执行。严禁运行需要交互输入的命令，超时或中止会自动终止整个进程树。",
+                    std::env::consts::OS,
+                    default_host_shell_label()
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": {
+                            "type": "string",
+                            "description": "要执行的命令行字符串（请使用与当前操作系统匹配的语法）"
+                        },
+                        "cwd": {
+                            "type": "string",
+                            "description": "可选，工作目录（默认当前工作区根目录；支持相对路径）"
+                        },
+                        "shell": {
+                            "type": "string",
+                            "enum": ["auto", "bash", "sh", "zsh", "powershell", "cmd"],
+                            "description": "可选，指定 Shell（默认 auto：Windows 用 PowerShell UTF-8，macOS/Linux 用 bash/sh）"
+                        },
+                        "timeout_ms": {
+                            "type": "integer",
+                            "description": "可选，超时毫秒数（默认 30000，范围 500..=300000）"
+                        }
+                    },
+                    "required": ["command"],
+                    "additionalProperties": false
+                }
+            }
         }
     ]);
     if let (Some(arr), Some(extra)) = (base.as_array_mut(), browser_console_tools.as_array()) {
@@ -1242,6 +1282,25 @@ pub fn summarize_tool_call(name: &str, args_json: &str) -> String {
             format!("Proxy 拦截控制 ({act})")
         }
         "fuzzer_prepare" => "配置 Fuzzer 模板与字典".to_owned(),
+        "run_shell" => {
+            let cmd = args
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let first_line = cmd.lines().next().unwrap_or("").trim();
+            let preview: String = first_line.chars().take(60).collect();
+            let ellipsis = if first_line.chars().count() > 60 || cmd.contains('\n') {
+                "…"
+            } else {
+                ""
+            };
+            if preview.is_empty() {
+                "执行 Shell 命令".to_owned()
+            } else {
+                format!("执行命令 {preview}{ellipsis}")
+            }
+        }
         other => {
             if let Some(rest) = other.strip_prefix("mcp__")
                 && let Some((server, tool)) = rest.split_once("__")
@@ -1381,6 +1440,7 @@ pub fn execute_tool(
         "history_get" => tool_history_get(ctx, &args, summary),
         "proxy_intercept_control" => tool_proxy_intercept_control(ctx, &args, summary),
         "fuzzer_prepare" => tool_fuzzer_prepare(ctx, &args, summary),
+        "run_shell" => tool_run_shell(ctx, &args, summary),
         other => AiToolOutcome {
             ok: false,
             summary,
@@ -1390,6 +1450,559 @@ pub fn execute_tool(
         },
     };
     cap_tool_result(outcome)
+}
+
+const SHELL_DEFAULT_TIMEOUT_MS: u64 = 30_000;
+const SHELL_MIN_TIMEOUT_MS: u64 = 500;
+const SHELL_MAX_TIMEOUT_MS: u64 = 300_000;
+const SHELL_MAX_STREAM_BYTES: usize = 48 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ShellInvocation {
+    program: String,
+    args: Vec<String>,
+    display_shell: String,
+}
+
+fn find_program_on_path(program: &str) -> Option<PathBuf> {
+    let p = Path::new(program);
+    if p.is_absolute() || p.components().count() > 1 {
+        return p.is_file().then(|| p.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    #[cfg(windows)]
+    let exts: Vec<String> = std::env::var("PATHEXT")
+        .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".to_owned())
+        .split(';')
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_owned())
+        .collect();
+
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(program);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        if candidate.extension().is_none() {
+            for ext in &exts {
+                let with_ext = dir.join(format!("{program}{ext}"));
+                if with_ext.is_file() {
+                    return Some(with_ext);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn find_windows_git_bash() -> Option<PathBuf> {
+    for fixed in [
+        r"C:\Program Files\Git\bin\bash.exe",
+        r"C:\Program Files\Git\usr\bin\bash.exe",
+        r"C:\Program Files (x86)\Git\bin\bash.exe",
+    ] {
+        let p = PathBuf::from(fixed);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        let p = PathBuf::from(local_app).join(r"Programs\Git\bin\bash.exe");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    find_program_on_path("bash.exe")
+}
+
+fn default_host_shell_label() -> &'static str {
+    if cfg!(windows) {
+        "PowerShell (UTF-8)"
+    } else if cfg!(target_os = "macos") {
+        "bash / zsh / sh"
+    } else {
+        "bash / sh"
+    }
+}
+
+fn build_powershell_invocation(prog: &str, command: &str) -> ShellInvocation {
+    let wrapped = format!(
+        "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; \
+         [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+         $OutputEncoding = [System.Text.Encoding]::UTF8; \
+         {command}"
+    );
+    ShellInvocation {
+        program: prog.to_owned(),
+        args: vec![
+            "-NoLogo".to_owned(),
+            "-NoProfile".to_owned(),
+            "-NonInteractive".to_owned(),
+            "-ExecutionPolicy".to_owned(),
+            "Bypass".to_owned(),
+            "-Command".to_owned(),
+            wrapped,
+        ],
+        display_shell: prog.to_owned(),
+    }
+}
+
+fn build_cmd_invocation(command: &str) -> ShellInvocation {
+    let prog = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_owned());
+    let wrapped = format!("chcp 65001 >nul & {command}");
+    ShellInvocation {
+        program: prog,
+        args: vec!["/D".to_owned(), "/S".to_owned(), "/C".to_owned(), wrapped],
+        display_shell: "cmd.exe".to_owned(),
+    }
+}
+
+fn resolve_shell_invocation(
+    command: &str,
+    requested_shell: Option<&str>,
+    is_windows: bool,
+) -> Result<ShellInvocation, String> {
+    let req = requested_shell
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto")
+        .to_ascii_lowercase();
+
+    if is_windows {
+        match req.as_str() {
+            "auto" | "powershell" | "pwsh" => {
+                let prog = if find_program_on_path("pwsh.exe").is_some() {
+                    "pwsh.exe"
+                } else if find_program_on_path("powershell.exe").is_some() || req != "auto" {
+                    "powershell.exe"
+                } else {
+                    return Ok(build_cmd_invocation(command));
+                };
+                Ok(build_powershell_invocation(prog, command))
+            }
+            "cmd" => Ok(build_cmd_invocation(command)),
+            "bash" | "sh" => {
+                #[cfg(windows)]
+                if let Some(p) = find_windows_git_bash() {
+                    return Ok(ShellInvocation {
+                        program: p.to_string_lossy().into_owned(),
+                        args: vec!["-c".to_owned(), command.to_owned()],
+                        display_shell: "git-bash".to_owned(),
+                    });
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = command;
+                }
+                Err("Windows 上未找到 Git Bash（bash.exe），请改用默认 shell=\"auto\"（PowerShell）或 shell=\"cmd\"".to_owned())
+            }
+            "zsh" => Err("Windows 不支持 zsh，请改用 shell=\"auto\"（PowerShell）或 shell=\"cmd\"".to_owned()),
+            other => Err(format!("不支持的 shell 类型: '{other}'")),
+        }
+    } else {
+        match req.as_str() {
+            "auto" => {
+                let (prog, label) = if Path::new("/bin/bash").is_file() {
+                    ("/bin/bash", "bash")
+                } else if find_program_on_path("bash").is_some() {
+                    ("bash", "bash")
+                } else {
+                    ("/bin/sh", "sh")
+                };
+                Ok(ShellInvocation {
+                    program: prog.to_owned(),
+                    args: vec!["-c".to_owned(), command.to_owned()],
+                    display_shell: label.to_owned(),
+                })
+            }
+            "bash" => Ok(ShellInvocation {
+                program: if Path::new("/bin/bash").is_file() {
+                    "/bin/bash".to_owned()
+                } else {
+                    "bash".to_owned()
+                },
+                args: vec!["-c".to_owned(), command.to_owned()],
+                display_shell: "bash".to_owned(),
+            }),
+            "sh" => Ok(ShellInvocation {
+                program: if Path::new("/bin/sh").is_file() {
+                    "/bin/sh".to_owned()
+                } else {
+                    "sh".to_owned()
+                },
+                args: vec!["-c".to_owned(), command.to_owned()],
+                display_shell: "sh".to_owned(),
+            }),
+            "zsh" => Ok(ShellInvocation {
+                program: if Path::new("/bin/zsh").is_file() {
+                    "/bin/zsh".to_owned()
+                } else {
+                    "zsh".to_owned()
+                },
+                args: vec!["-c".to_owned(), command.to_owned()],
+                display_shell: "zsh".to_owned(),
+            }),
+            "powershell" | "pwsh" => {
+                if find_program_on_path("pwsh").is_some() {
+                    Ok(build_powershell_invocation("pwsh", command))
+                } else {
+                    Err("当前 Unix 系统未安装 pwsh，请使用默认 shell=\"auto\"（bash/sh）".to_owned())
+                }
+            }
+            "cmd" => Err("当前非 Windows 系统不支持 cmd.exe，请使用默认 shell=\"auto\"（bash/sh）".to_owned()),
+            other => Err(format!("不支持的 shell 类型: '{other}'")),
+        }
+    }
+}
+
+fn read_capped_stream<R: std::io::Read>(mut reader: R, cap: usize) -> (Vec<u8>, bool) {
+    let mut out = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let remaining = cap.saturating_sub(out.len());
+                if remaining > 0 {
+                    let take = n.min(remaining);
+                    out.extend_from_slice(&buf[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+    }
+    (out, truncated)
+}
+
+fn kill_shell_process_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pgid = format!("-{}", child.id());
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pgid])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let pid = child.id().to_string();
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid, "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn tool_run_shell(
+    ctx: &AiWorkspaceContext,
+    args: &serde_json::Value,
+    summary: String,
+) -> AiToolOutcome {
+    let command = args
+        .get("command")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if command.is_empty() {
+        return AiToolOutcome {
+            ok: false,
+            summary,
+            output_preview: "缺少 command 参数".to_owned(),
+            tool_result: "Error: 'command' must be a non-empty string.".to_owned(),
+            mutated_path: None,
+        };
+    }
+
+    let perm = ctx.effective_permission_mode();
+    if perm == AiPermissionMode::ReadOnly {
+        return AiToolOutcome {
+            ok: false,
+            summary,
+            output_preview: "仅可查看模式下禁止执行命令".to_owned(),
+            tool_result: "Error: 当前为「仅可查看」（只读）模式，禁止执行本地 Shell 命令。请让用户切换为「工作区内修改」或「完全权限」后再试。".to_owned(),
+            mutated_path: None,
+        };
+    }
+    if perm != AiPermissionMode::FullAccess && !ctx.allow_workspace_writes {
+        return AiToolOutcome {
+            ok: false,
+            summary,
+            output_preview: "未信任工作区禁止执行命令".to_owned(),
+            tool_result: "Error: 当前工作区尚未受信任，禁止执行本地 Shell 命令。请提示用户先点击「信任此工作区」。".to_owned(),
+            mutated_path: None,
+        };
+    }
+
+    let requested_shell = args.get("shell").and_then(|v| v.as_str());
+    let invocation = match resolve_shell_invocation(command, requested_shell, cfg!(windows)) {
+        Ok(inv) => inv,
+        Err(err) => {
+            return AiToolOutcome {
+                ok: false,
+                summary,
+                output_preview: "Shell 解析失败".to_owned(),
+                tool_result: format!("Error: {err}"),
+                mutated_path: None,
+            };
+        }
+    };
+
+    let cwd_raw = args
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cwd = match cwd_raw {
+        None => ctx.workspace_root.clone(),
+        Some(raw) => {
+            let p = PathBuf::from(raw);
+            if p.is_absolute() {
+                p
+            } else {
+                ctx.workspace_root.join(p)
+            }
+        }
+    };
+    let canonical_cwd = match fs::canonicalize(&cwd) {
+        Ok(p) if p.is_dir() => p,
+        Ok(_) => {
+            return AiToolOutcome {
+                ok: false,
+                summary,
+                output_preview: "工作目录不是文件夹".to_owned(),
+                tool_result: format!("Error: cwd '{}' is not a directory.", cwd.display()),
+                mutated_path: None,
+            };
+        }
+        Err(err) => {
+            return AiToolOutcome {
+                ok: false,
+                summary,
+                output_preview: "工作目录不存在".to_owned(),
+                tool_result: format!("Error: invalid cwd '{}': {err}", cwd.display()),
+                mutated_path: None,
+            };
+        }
+    };
+
+    if perm != AiPermissionMode::FullAccess {
+        if let Ok(ws_canon) = fs::canonicalize(&ctx.workspace_root)
+            && !canonical_cwd.starts_with(&ws_canon)
+        {
+            return AiToolOutcome {
+                ok: false,
+                summary,
+                output_preview: "工作目录超出工作区".to_owned(),
+                tool_result: format!(
+                    "Error: 「工作区内修改」模式下 cwd 必须位于当前工作区内（请求目录: {}）。如需在工作区外执行，请切换到「完全权限」。",
+                    canonical_cwd.display()
+                ),
+                mutated_path: None,
+            };
+        }
+
+        let Some(approver) = ctx.global_write_approver.as_ref() else {
+            return AiToolOutcome {
+                ok: false,
+                summary,
+                output_preview: "缺少命令执行授权器".to_owned(),
+                tool_result: "Error: 本地 Shell 命令执行需要用户确认，但当前会话未挂载授权确认器。"
+                    .to_owned(),
+                mutated_path: None,
+            };
+        };
+        let preview_cmd: String = command.chars().take(600).collect();
+        let decision = approver(AiWriteApprovalRequest {
+            kind: AiApprovalKind::ShellCommand,
+            tool_name: "run_shell".to_owned(),
+            display_path: format!(
+                "{}  ({})",
+                canonical_cwd.display(),
+                invocation.display_shell
+            ),
+            via_workspace_symlink: false,
+            action_summary: format!("在 {} 执行命令", invocation.display_shell),
+            preview: preview_cmd,
+        });
+        if decision == AiWriteApprovalDecision::Deny {
+            return AiToolOutcome {
+                ok: false,
+                summary,
+                output_preview: "用户拒绝执行命令".to_owned(),
+                tool_result: "Error: 用户拒绝了本次 Shell 命令执行请求。请尊重用户决定，不要擅自重试同一命令。".to_owned(),
+                mutated_path: None,
+            };
+        }
+    }
+
+    let timeout_ms = args
+        .get("timeout_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(SHELL_DEFAULT_TIMEOUT_MS)
+        .clamp(SHELL_MIN_TIMEOUT_MS, SHELL_MAX_TIMEOUT_MS);
+
+    let started = std::time::Instant::now();
+    let deadline = started + std::time::Duration::from_millis(timeout_ms);
+
+    let mut cmd = std::process::Command::new(&invocation.program);
+    cmd.args(&invocation.args)
+        .current_dir(&canonical_cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .env("FLOATSUITE_WORKSPACE", &ctx.workspace_root)
+        .env("FLOATSUITE_OS", std::env::consts::OS);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            return AiToolOutcome {
+                ok: false,
+                summary,
+                output_preview: format!("启动 {} 失败", invocation.display_shell),
+                tool_result: format!(
+                    "Error: failed to spawn '{}' ({}): {err}",
+                    invocation.program, invocation.display_shell
+                ),
+                mutated_path: None,
+            };
+        }
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let (out_tx, out_rx) = crossbeam_channel::bounded::<(Vec<u8>, bool)>(1);
+    let (err_tx, err_rx) = crossbeam_channel::bounded::<(Vec<u8>, bool)>(1);
+    std::thread::spawn(move || {
+        let res = stdout_pipe
+            .map(|r| read_capped_stream(r, SHELL_MAX_STREAM_BYTES))
+            .unwrap_or_default();
+        let _ = out_tx.send(res);
+    });
+    std::thread::spawn(move || {
+        let res = stderr_pipe
+            .map(|r| read_capped_stream(r, SHELL_MAX_STREAM_BYTES))
+            .unwrap_or_default();
+        let _ = err_tx.send(res);
+    });
+
+    let mut timed_out = false;
+    let mut cancelled = false;
+    let exit_code = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code().unwrap_or(-1),
+            Ok(None) => {
+                if ctx
+                    .cancel_flag
+                    .as_ref()
+                    .is_some_and(|f| f.load(Ordering::Acquire))
+                {
+                    cancelled = true;
+                    kill_shell_process_tree(&mut child);
+                    break -1;
+                }
+                if std::time::Instant::now() >= deadline {
+                    timed_out = true;
+                    kill_shell_process_tree(&mut child);
+                    break -1;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            Err(_) => {
+                kill_shell_process_tree(&mut child);
+                break -1;
+            }
+        }
+    };
+
+    let pipe_wait = if timed_out || cancelled {
+        std::time::Duration::from_millis(250)
+    } else {
+        std::time::Duration::from_secs(2)
+    };
+    let (stdout_bytes, stdout_trunc) = out_rx.recv_timeout(pipe_wait).unwrap_or_default();
+    let (stderr_bytes, stderr_trunc) = err_rx.recv_timeout(pipe_wait).unwrap_or_default();
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    let mut stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    if stdout_trunc {
+        stdout.push_str("\n... (stdout truncated at 48 KiB)");
+    }
+    let mut stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+    if stderr_trunc {
+        stderr.push_str("\n... (stderr truncated at 48 KiB)");
+    }
+
+    let ok = !timed_out && !cancelled && exit_code == 0;
+    let output_preview = if cancelled {
+        format!("已中止 ({duration_ms} ms)")
+    } else if timed_out {
+        format!("超时终止 ({timeout_ms} ms)")
+    } else if ok {
+        let first_out = stdout
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .map(str::trim)
+            .unwrap_or("");
+        if first_out.is_empty() {
+            format!("exit 0 · {duration_ms} ms")
+        } else {
+            let short: String = first_out.chars().take(48).collect();
+            format!("exit 0 · {short}")
+        }
+    } else {
+        format!("exit {exit_code} · {duration_ms} ms")
+    };
+
+    let payload = serde_json::json!({
+        "ok": ok,
+        "exit_code": exit_code,
+        "shell": invocation.display_shell,
+        "os": std::env::consts::OS,
+        "cwd": canonical_cwd.display().to_string(),
+        "duration_ms": duration_ms,
+        "timed_out": timed_out,
+        "cancelled": cancelled,
+        "stdout": stdout,
+        "stderr": stderr,
+    });
+    let tool_result =
+        serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+
+    AiToolOutcome {
+        ok,
+        summary,
+        output_preview,
+        tool_result,
+        mutated_path: None,
+    }
 }
 
 fn tool_notify_user(
@@ -5599,6 +6212,7 @@ mod tests {
             allow_workspace_writes: true,
             permission_mode: AiPermissionMode::WorkspaceWrite,
             live_permission_mode: None,
+            cancel_flag: None,
             notice_sink: None,
             workbench_dispatcher: None,
         };
@@ -5715,6 +6329,7 @@ export function render() {
             allow_workspace_writes: true,
             permission_mode: AiPermissionMode::WorkspaceWrite,
             live_permission_mode: None,
+            cancel_flag: None,
             notice_sink: None,
             workbench_dispatcher: None,
         };
@@ -5781,6 +6396,7 @@ export function render() {
             allow_workspace_writes: true,
             permission_mode: AiPermissionMode::WorkspaceWrite,
             live_permission_mode: None,
+            cancel_flag: None,
             notice_sink: None,
             workbench_dispatcher: None,
         };
@@ -5830,6 +6446,7 @@ export function render() {
             allow_workspace_writes: true,
             permission_mode: AiPermissionMode::WorkspaceWrite,
             live_permission_mode: None,
+            cancel_flag: None,
             notice_sink: None,
             workbench_dispatcher: None,
         };
@@ -6055,6 +6672,7 @@ export function render() {
             allow_workspace_writes: true,
             permission_mode: AiPermissionMode::WorkspaceWrite,
             live_permission_mode: None,
+            cancel_flag: None,
             notice_sink: None,
             workbench_dispatcher: None,
         };
@@ -6094,6 +6712,7 @@ export function render() {
             allow_workspace_writes: true,
             permission_mode: AiPermissionMode::WorkspaceWrite,
             live_permission_mode: None,
+            cancel_flag: None,
             notice_sink: None,
             workbench_dispatcher: None,
         };
@@ -6158,6 +6777,7 @@ export function render() {
             allow_workspace_writes: true,
             permission_mode: AiPermissionMode::WorkspaceWrite,
             live_permission_mode: None,
+            cancel_flag: None,
             notice_sink: None,
             workbench_dispatcher: None,
         };
@@ -6188,6 +6808,7 @@ export function render() {
             allow_workspace_writes: false,
             permission_mode: AiPermissionMode::WorkspaceWrite,
             live_permission_mode: None,
+            cancel_flag: None,
             notice_sink: None,
             workbench_dispatcher: None,
         };
@@ -6243,6 +6864,7 @@ export function render(ctx) {
             allow_workspace_writes: true,
             permission_mode: AiPermissionMode::WorkspaceWrite,
             live_permission_mode: None,
+            cancel_flag: None,
             notice_sink: None,
             workbench_dispatcher: None,
         };
@@ -6313,6 +6935,7 @@ export function render(ctx) {
             allow_workspace_writes: true,
             permission_mode: AiPermissionMode::WorkspaceWrite,
             live_permission_mode: None,
+            cancel_flag: None,
             notice_sink: None,
             workbench_dispatcher: None,
         };
@@ -6518,6 +7141,7 @@ export function render(ctx) {
             allow_workspace_writes: true,
             permission_mode: AiPermissionMode::WorkspaceWrite,
             live_permission_mode: None,
+            cancel_flag: None,
             notice_sink: None,
             workbench_dispatcher: None,
         };
@@ -6804,5 +7428,133 @@ export function render(ctx) {
         let denied_fuzz = execute_tool(&ro_ctx, "fuzzer_prepare", r#"{"payloads": ["1","2"]}"#);
         assert!(!denied_fuzz.ok);
         assert!(denied_fuzz.tool_result.contains("只读模式"));
+    }
+
+    #[test]
+    fn run_shell_resolves_cross_platform_shells_enforces_permissions_and_kills_on_timeout_or_cancel() {
+        // 1) Advertised in tool definitions with host OS info.
+        let defs = tool_definitions_json();
+        let shell_def = defs
+            .as_array()
+            .expect("defs array")
+            .iter()
+            .find(|d| d["function"]["name"] == "run_shell")
+            .expect("run_shell tool definition");
+        assert!(
+            shell_def["function"]["description"]
+                .as_str()
+                .unwrap_or("")
+                .contains(std::env::consts::OS)
+        );
+
+        // 2) Cross-platform shell resolution logic (Windows PowerShell UTF-8 / cmd, Unix bash / sh / zsh).
+        let win_ps = resolve_shell_invocation("echo hi", Some("powershell"), true).expect("win ps");
+        assert!(
+            win_ps.program.eq_ignore_ascii_case("powershell.exe")
+                || win_ps.program.eq_ignore_ascii_case("pwsh.exe")
+        );
+        assert!(win_ps.args.iter().any(|a| a.contains("OutputEncoding")));
+        assert!(win_ps.args.iter().any(|a| a.contains("echo hi")));
+
+        let win_cmd = resolve_shell_invocation("dir", Some("cmd"), true).expect("win cmd");
+        assert_eq!(win_cmd.display_shell, "cmd.exe");
+        assert!(win_cmd.args.iter().any(|a| a.contains("chcp 65001")));
+
+        let unix_auto = resolve_shell_invocation("echo ok", Some("auto"), false).expect("unix auto");
+        assert!(unix_auto.display_shell == "bash" || unix_auto.display_shell == "sh");
+        assert_eq!(unix_auto.args, vec!["-c", "echo ok"]);
+        assert!(resolve_shell_invocation("echo ok", Some("cmd"), false).is_err());
+
+        // 3) Permission enforcement: ReadOnly blocked; WorkspaceWrite requires ShellCommand approval.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ro_ctx = AiWorkspaceContext {
+            workspace_root: dir.path().to_path_buf(),
+            permission_mode: AiPermissionMode::ReadOnly,
+            allow_workspace_writes: true,
+            ..Default::default()
+        };
+        let ro_res = execute_tool(&ro_ctx, "run_shell", r#"{"command": "echo nope"}"#);
+        assert!(!ro_res.ok);
+        assert!(ro_res.tool_result.contains("仅可查看"));
+
+        let seen_reqs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen_reqs);
+        let deny_ctx = AiWorkspaceContext {
+            workspace_root: dir.path().to_path_buf(),
+            permission_mode: AiPermissionMode::WorkspaceWrite,
+            allow_workspace_writes: true,
+            global_write_approver: Some(Arc::new(move |req| {
+                seen_clone.lock().unwrap().push(req);
+                AiWriteApprovalDecision::Deny
+            })),
+            ..Default::default()
+        };
+        let deny_res = execute_tool(&deny_ctx, "run_shell", r#"{"command": "echo denied"}"#);
+        assert!(!deny_res.ok);
+        assert!(deny_res.tool_result.contains("用户拒绝"));
+        let recorded = seen_reqs.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].kind, AiApprovalKind::ShellCommand);
+        assert_eq!(recorded[0].preview, "echo denied");
+        drop(recorded);
+
+        // 4) Live execution under FullAccess (stdout + stderr + non-zero exit code + cwd).
+        let full_ctx = AiWorkspaceContext {
+            workspace_root: dir.path().to_path_buf(),
+            permission_mode: AiPermissionMode::FullAccess,
+            allow_workspace_writes: true,
+            ..Default::default()
+        };
+        let ok_res = execute_tool(&full_ctx, "run_shell", r#"{"command": "echo hello-floatsuite"}"#);
+        assert!(ok_res.ok, "expected ok shell output: {ok_res:?}");
+        let ok_json: serde_json::Value =
+            serde_json::from_str(&ok_res.tool_result).expect("json result");
+        assert_eq!(ok_json["exit_code"], 0);
+        assert!(
+            ok_json["stdout"]
+                .as_str()
+                .unwrap_or("")
+                .contains("hello-floatsuite")
+        );
+
+        let fail_res = execute_tool(&full_ctx, "run_shell", r#"{"command": "echo err-msg >&2; exit 7"}"#);
+        assert!(!fail_res.ok);
+        let fail_json: serde_json::Value =
+            serde_json::from_str(&fail_res.tool_result).expect("fail json");
+        assert_eq!(fail_json["exit_code"], 7);
+        assert!(fail_json["stderr"].as_str().unwrap_or("").contains("err-msg"));
+
+        // 5) Timeout kills process tree promptly.
+        #[cfg(unix)]
+        {
+            let timeout_res = execute_tool(
+                &full_ctx,
+                "run_shell",
+                r#"{"command": "sleep 10", "timeout_ms": 500}"#,
+            );
+            assert!(!timeout_res.ok);
+            let tj: serde_json::Value =
+                serde_json::from_str(&timeout_res.tool_result).expect("timeout json");
+            assert_eq!(tj["timed_out"], true);
+
+            // 6) Cancel flag kills running command promptly.
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cancel_trigger = Arc::clone(&cancel);
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                cancel_trigger.store(true, Ordering::Release);
+            });
+            let mut cancel_ctx = full_ctx.clone();
+            cancel_ctx.cancel_flag = Some(cancel);
+            let cancel_res = execute_tool(
+                &cancel_ctx,
+                "run_shell",
+                r#"{"command": "sleep 10", "timeout_ms": 10000}"#,
+            );
+            assert!(!cancel_res.ok);
+            let cj: serde_json::Value =
+                serde_json::from_str(&cancel_res.tool_result).expect("cancel json");
+            assert_eq!(cj["cancelled"], true);
+        }
     }
 }

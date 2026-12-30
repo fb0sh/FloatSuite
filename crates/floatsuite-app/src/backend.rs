@@ -2923,7 +2923,9 @@ where
                             }
                         }
                     } else if let Some(ws_ctx) = workspace_ctx.as_ref() {
-                        let ctx_clone = ws_ctx.clone();
+                        let cancel_flag = Arc::new(AtomicBool::new(false));
+                        let mut ctx_clone = ws_ctx.clone();
+                        ctx_clone.cancel_flag = Some(Arc::clone(&cancel_flag));
                         let name_clone = call.name.clone();
                         let args_clone = call.arguments.clone();
                         let mut tool_handle = tokio::task::spawn_blocking(move || {
@@ -2941,6 +2943,7 @@ where
                             } => None,
                         };
                         let Some(join_res) = tool_join else {
+                            cancel_flag.store(true, Ordering::Release);
                             tool_handle.abort();
                             return Err((true, String::new()));
                         };
@@ -9386,6 +9389,7 @@ mod tests {
             allow_workspace_writes: true,
             permission_mode: crate::ai_tools::AiPermissionMode::WorkspaceWrite,
             live_permission_mode: None,
+            cancel_flag: None,
             notice_sink: None,
             workbench_dispatcher: None,
         };
@@ -9586,6 +9590,7 @@ mod tests {
             allow_workspace_writes: true,
             permission_mode: crate::ai_tools::AiPermissionMode::WorkspaceWrite,
             live_permission_mode: None,
+            cancel_flag: None,
             notice_sink: None,
             workbench_dispatcher: None,
         };

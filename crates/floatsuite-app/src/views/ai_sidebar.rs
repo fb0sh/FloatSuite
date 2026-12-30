@@ -4447,6 +4447,11 @@ fn tool_call_visual_parts(tc: &AiToolCallStep) -> (IconName, &'static str, &str)
                 .unwrap_or(summary),
         ),
         "get_active_context" => (IconName::Zap, "上下文", summary),
+        "run_shell" => (
+            IconName::Terminal,
+            "命令",
+            summary.strip_prefix("执行命令 ").unwrap_or(summary),
+        ),
         _ => (
             IconName::Terminal,
             "工具调用",
@@ -4464,6 +4469,7 @@ fn tool_call_past_phrase(name: &str) -> &'static str {
         "check_plugin" => "已校验插件",
         "get_plugin_diagnostics" => "已查看诊断",
         "get_active_context" => "已读取上下文",
+        "run_shell" => "已执行命令",
         _ => "已调用工具",
     }
 }
@@ -4477,6 +4483,7 @@ fn tool_call_live_phrase(name: &str) -> &'static str {
         "check_plugin" => "正在校验插件…",
         "get_plugin_diagnostics" => "正在查看插件诊断…",
         "get_active_context" => "正在读取上下文…",
+        "run_shell" => "正在执行命令…",
         _ => "正在调用工具…",
     }
 }

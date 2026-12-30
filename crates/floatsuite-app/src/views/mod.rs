@@ -1271,29 +1271,31 @@ fn show_ai_write_approval_modal(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         .expect("checked pending_write_approval")
         .request
         .clone();
-    let is_ext_read = req.kind == AiApprovalKind::ExternalRead;
-    let dialog_title = if is_ext_read {
-        "确认读取工作区外路径？"
-    } else {
-        "确认修改全局插件？"
-    };
-    let description = if is_ext_read {
-        "默认仅当前工作区、全局插件与只读文档允许 AI 直接读取。授权后仅开放只读访问，不会修改工作区外文件。"
-    } else {
-        "默认仅当前工作区允许 AI 直接读写，全局插件库默认只读。修改全局插件会影响所有启用它的工作区。"
-    };
-    let (deny_aria, once_aria, session_aria) = if is_ext_read {
-        (
+    let (dialog_title, description, icon, deny_aria, once_aria, session_aria) = match req.kind {
+        AiApprovalKind::ExternalRead => (
+            "确认读取工作区外路径？",
+            "默认仅当前工作区、全局插件与只读文档允许 AI 直接读取。授权后仅开放只读访问，不会修改工作区外文件。",
+            IconName::FolderOpen,
             "拒绝读取工作区外路径",
             "仅允许本次读取工作区外路径",
             "本会话允许读取工作区外路径",
-        )
-    } else {
-        (
+        ),
+        AiApprovalKind::ShellCommand => (
+            "确认执行本地 Shell 命令？",
+            "AI 请求在本机终端环境中执行以下命令。请核对命令内容与工作目录；授权「本会话允许」后，当前会话后续命令将直接执行。",
+            IconName::Terminal,
+            "拒绝执行 Shell 命令",
+            "仅允许本次执行 Shell 命令",
+            "本会话允许执行 Shell 命令",
+        ),
+        AiApprovalKind::GlobalPluginWrite => (
+            "确认修改全局插件？",
+            "默认仅当前工作区允许 AI 直接读写，全局插件库默认只读。修改全局插件会影响所有启用它的工作区。",
+            IconName::Shield,
             "拒绝写入全局插件",
             "仅允许本次写入全局插件",
             "本会话允许写入全局插件",
-        )
+        ),
     };
     let t = ui.theme();
     let mut chosen: Option<AiWriteApprovalDecision> = None;
@@ -1311,13 +1313,9 @@ fn show_ai_write_approval_modal(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     .border(1.0, t.border)
                     .items_center()
                     .children(|ui| {
-                        ui.icon(if is_ext_read {
-                            IconName::FolderOpen
-                        } else {
-                            IconName::Shield
-                        })
-                        .size(18)
-                        .text_color(t.warning);
+                        ui.icon(icon)
+                            .size(18)
+                            .text_color(t.warning);
                         ui.column().w_fill().min_w(0).gap(2).children(|ui| {
                             ui.text(format_args!(
                                 "AI 请求执行 {} · {}",
