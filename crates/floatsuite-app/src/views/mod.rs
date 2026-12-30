@@ -14,6 +14,7 @@ pub mod plugin_menu;
 pub mod plugin_page;
 pub mod plugins;
 pub mod proxy;
+pub mod quick_codec;
 pub mod quick_open;
 pub mod repeater;
 pub mod response_render;
@@ -33,7 +34,8 @@ use std::sync::Arc;
 
 use cpui::accesskit::Role;
 use cpui::{
-    Color, CursorIcon, FileDialog, IconName, Key, Motion, Place, Rect, Scrollbar, Sizing, Tone, Ui,
+    Align, Color, CursorIcon, FileDialog, IconName, Key, Motion, Place, Rect, Scrollbar, Side,
+    Sizing, Tone, Ui,
 };
 
 use crate::actions::{Cmd, cmd_shortcut_label};
@@ -3234,8 +3236,24 @@ enum StatusBarAction {
     ToggleProxy,
     ToggleIntercept,
     ForwardAllIntercept,
+    DropAllIntercept,
     CopyProxyAddr(String),
     CopyProxyCmd,
+    OpenBrowserConsoleTab,
+    LaunchDefaultBrowser,
+    StartMoliConsole,
+    DisconnectBrowserConsole,
+    ToggleBrowserTunnel,
+    SetBrowserTunnelTransport(floatsuite_core::browser_cdp::CdpHttpTransport),
+    CopyBrowserTunnelAddr(String),
+    CopyBrowserTunnelCurl(String),
+    NewRepeaterTab,
+    OpenPluginsTab,
+    ReloadPlugins,
+    QuickCodecPaste,
+    QuickCodecSwap,
+    QuickCodecClear,
+    QuickCodecCopy(String),
     OpenSettings(SettingsSection),
     ExportCa(CaExportFormat),
     OpenHistoryTab,
@@ -3261,6 +3279,7 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let bottom_term_key = cmd_shortcut_label(ui, Cmd::ToggleBottomTerminal);
     let toggle_ai_key = cmd_shortcut_label(ui, Cmd::ToggleAiPanel);
     let open_settings_key = cmd_shortcut_label(ui, Cmd::OpenSettings);
+    let new_repeater_key = cmd_shortcut_label(ui, Cmd::NewRepeater);
 
     let active_file_meta = app.active_tab_id.and_then(|tid| {
         let tab = app.tabs.iter().find(|tb| tb.id == tid)?;
@@ -3316,7 +3335,8 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let active_pill_bg = t.accent.alpha(if is_dark { 0.24 } else { 0.14 });
     let proxy_running = app.proxy.running;
     let intercept_on = app.proxy.intercept_enabled;
-    let queue_empty = app.proxy.queue.is_empty();
+    let queue_len = app.proxy.queue.len();
+    let queue_empty = queue_len == 0;
     let has_workspace = app.workspace.is_some();
     let bottom_open = app.bottom_terminal_open;
     let ai_visible = app.ai_panel_visible;
@@ -3325,9 +3345,67 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let notice_unread = app.notices.unread_count();
     let notice_total = app.notices.items.len();
 
+    let browser_connected = app.browser_console.connected;
+    let browser_connecting = app.browser_console.connecting;
+    let tunnel_running = app.browser_console.tunnel_running;
+    let tunnel_starting = app.browser_console.tunnel_starting;
+    let tunnel_transport = app.browser_console.tunnel_transport;
+    let tunnel_addr_display = app
+        .browser_console
+        .tunnel_bound_addr
+        .clone()
+        .unwrap_or_else(|| {
+            let s = app.browser_console.tunnel_addr_input.trim();
+            if s.is_empty() {
+                "127.0.0.1:8081".to_owned()
+            } else {
+                s.to_owned()
+            }
+        });
+    let browser_engine_label = app.browser_console.engine_label.clone();
+    let browser_target_title = app
+        .browser_console
+        .selected_target()
+        .map(|tg| {
+            if !tg.title.trim().is_empty() {
+                tg.title.clone()
+            } else {
+                tg.url.clone()
+            }
+        })
+        .unwrap_or_default();
+    let has_moli = app
+        .browser
+        .detected
+        .iter()
+        .any(|b| b.kind == floatsuite_core::browser::BrowserKind::Moli);
+    let enabled_upstream_count = app
+        .proxy
+        .rules
+        .upstream_proxies
+        .iter()
+        .filter(|r| r.enabled)
+        .count();
+    let enabled_mr_count = app
+        .proxy
+        .rules
+        .match_replace
+        .iter()
+        .filter(|r| r.enabled)
+        .count();
+    let enabled_plugins_count = app.plugins.list.iter().filter(|p| p.enabled).count();
+    let error_plugins_count = app
+        .plugins
+        .list
+        .iter()
+        .filter(|p| matches!(p.status, floatsuite_plugin::PluginStatus::Error(_)))
+        .count();
+    let total_plugins_count = app.plugins.list.len();
+
     let (win_w, _) = ui.window_size();
     let compact_footer = win_w < 860.0;
     let show_secondary_editor_metrics = win_w >= 980.0;
+    let show_rich_left_badges = win_w >= 960.0;
 
     // Seamless Winc footer sitting directly on the outer shell tray (no harsh divider line)
     ui.row()
@@ -3410,12 +3488,16 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     });
                 });
 
-                let intercept_text = if intercept_on {
-                    "Intercept ON"
+                let intercept_text = if intercept_on && queue_len > 0 {
+                    format!("Intercept ON ({queue_len})")
+                } else if intercept_on {
+                    "Intercept ON".to_owned()
                 } else {
-                    "Intercept OFF"
+                    "Intercept OFF".to_owned()
                 };
-                let intercept_dot = if intercept_on {
+                let intercept_dot = if intercept_on && queue_len > 0 {
+                    t.warning
+                } else if intercept_on {
                     t.accent
                 } else {
                     t.muted_foreground.alpha(0.45)
@@ -3441,7 +3523,7 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             p.rounded(cpui::Rect::new(0.0, 0.0, 6.0, 6.0), 3.0, intercept_dot);
                         });
                         ui.with_theme(intercept_theme, |ui| {
-                            ui.button(intercept_text)
+                            ui.button(intercept_text.as_str())
                                 .ghost()
                                 .small()
                                 .aria_label("切换拦截状态")
@@ -3470,6 +3552,14 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         {
                             action = Some(StatusBarAction::ForwardAllIntercept);
                         }
+                        if ui
+                            .menu_item("全部丢弃")
+                            .icon(IconName::Trash)
+                            .disabled(queue_empty)
+                            .clicked()
+                        {
+                            action = Some(StatusBarAction::DropAllIntercept);
+                        }
                         ui.menu_separator();
                         if ui
                             .menu_item("打开 stream.proxy")
@@ -3480,6 +3570,231 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         }
                     });
                 });
+
+                // Live Browser Console & Browser Tunnel status pill
+                let browser_dot = if browser_connected {
+                    t.success
+                } else if tunnel_running || browser_connecting || tunnel_starting {
+                    t.warning
+                } else {
+                    t.muted_foreground.alpha(0.45)
+                };
+                let tunnel_port_tag = tunnel_addr_display
+                    .rsplit_once(':')
+                    .map(|(_, p)| format!(":{p}"))
+                    .unwrap_or_else(|| tunnel_addr_display.clone());
+                let browser_label = if tunnel_running && browser_connected {
+                    format!("Browser · {tunnel_port_tag}")
+                } else if tunnel_running {
+                    format!("Tunnel {tunnel_port_tag}")
+                } else if browser_connecting {
+                    "Browser...".to_owned()
+                } else {
+                    "Browser".to_owned()
+                };
+                let browser_tip = match (browser_connected, tunnel_running) {
+                    (true, true) => format!(
+                        "Browser Console 已连接（{} · {}）· Browser Tunnel 运行于 {}（{}）· 右键快捷操作",
+                        if browser_engine_label.is_empty() {
+                            "CDP"
+                        } else {
+                            browser_engine_label.as_str()
+                        },
+                        if browser_target_title.is_empty() {
+                            "空白页"
+                        } else {
+                            browser_target_title.as_str()
+                        },
+                        tunnel_addr_display,
+                        match tunnel_transport {
+                            floatsuite_core::browser_cdp::CdpHttpTransport::Fetch => "Fetch",
+                            floatsuite_core::browser_cdp::CdpHttpTransport::Xhr => "XHR",
+                        }
+                    ),
+                    (true, false) => format!(
+                        "Browser Console 已连接（{} · {}）· 点击打开，右键可启停隧道",
+                        if browser_engine_label.is_empty() {
+                            "CDP"
+                        } else {
+                            browser_engine_label.as_str()
+                        },
+                        if browser_target_title.is_empty() {
+                            "空白页"
+                        } else {
+                            browser_target_title.as_str()
+                        }
+                    ),
+                    (false, true) => format!(
+                        "Browser Tunnel 已监听 {tunnel_addr_display}，但尚未连接浏览器 · 点击打开 console.browser"
+                    ),
+                    (false, false) => {
+                        "Browser Console 未连接 · 点击打开，右键可一键启动浏览器或隧道".to_owned()
+                    }
+                };
+                let browser_theme = if browser_connected || tunnel_running {
+                    active_footer_theme
+                } else {
+                    footer_theme
+                };
+                let browser_btn = ui
+                    .row()
+                    .h(22)
+                    .pl(6)
+                    .pr(2)
+                    .gap(4)
+                    .items_center()
+                    .rounded(5)
+                    .when(browser_connected || tunnel_running, |r| {
+                        r.bg(t.success.alpha(if is_dark { 0.18 } else { 0.10 }))
+                    })
+                    .children(|ui| {
+                        ui.canvas(6, 6).pointer_events_none().paint(|p| {
+                            p.rounded(cpui::Rect::new(0.0, 0.0, 6.0, 6.0), 3.0, browser_dot);
+                        });
+                        ui.with_theme(browser_theme, |ui| {
+                            ui.button(browser_label.as_str())
+                                .icon(IconName::Globe)
+                                .when(compact_footer, |b| b.icon_only())
+                                .ghost()
+                                .small()
+                                .aria_label("Browser Console 状态")
+                                .tooltip(browser_tip.as_str())
+                                .response()
+                        })
+                    });
+                if browser_btn.clicked() {
+                    action = Some(StatusBarAction::OpenBrowserConsoleTab);
+                }
+                ui.context_menu(&browser_btn).children(|ui| {
+                    status_menu_open = true;
+                    ui.with_theme(t, |ui| {
+                        if ui
+                            .menu_item("打开 console.browser")
+                            .icon(IconName::Globe)
+                            .clicked()
+                        {
+                            action = Some(StatusBarAction::OpenBrowserConsoleTab);
+                        }
+                        if browser_connected {
+                            if ui
+                                .menu_item("断开浏览器连接")
+                                .icon(IconName::Pause)
+                                .clicked()
+                            {
+                                action = Some(StatusBarAction::DisconnectBrowserConsole);
+                            }
+                        } else {
+                            if ui
+                                .menu_item("一键启动默认浏览器")
+                                .icon(IconName::Play)
+                                .clicked()
+                            {
+                                action = Some(StatusBarAction::LaunchDefaultBrowser);
+                            }
+                            if has_moli
+                                && ui
+                                    .menu_item("启动 Moli 无头引擎")
+                                    .icon(IconName::Terminal)
+                                    .clicked()
+                            {
+                                action = Some(StatusBarAction::StartMoliConsole);
+                            }
+                        }
+                        ui.menu_separator();
+                        let (tunnel_toggle_label, tunnel_toggle_icon) =
+                            if tunnel_running || tunnel_starting {
+                                (
+                                    format!("停止隧道 ({tunnel_port_tag})"),
+                                    IconName::Pause,
+                                )
+                            } else {
+                                (
+                                    format!("启动 Browser Tunnel ({tunnel_port_tag})"),
+                                    IconName::Link,
+                                )
+                            };
+                        if ui
+                            .menu_item(tunnel_toggle_label)
+                            .icon(tunnel_toggle_icon)
+                            .clicked()
+                        {
+                            action = Some(StatusBarAction::ToggleBrowserTunnel);
+                        }
+                        let next_tr = match tunnel_transport {
+                            floatsuite_core::browser_cdp::CdpHttpTransport::Fetch => {
+                                floatsuite_core::browser_cdp::CdpHttpTransport::Xhr
+                            }
+                            floatsuite_core::browser_cdp::CdpHttpTransport::Xhr => {
+                                floatsuite_core::browser_cdp::CdpHttpTransport::Fetch
+                            }
+                        };
+                        let switch_tr_label = match next_tr {
+                            floatsuite_core::browser_cdp::CdpHttpTransport::Xhr => {
+                                "隧道引擎切换为 XHR"
+                            }
+                            floatsuite_core::browser_cdp::CdpHttpTransport::Fetch => {
+                                "隧道引擎切换为 Fetch"
+                            }
+                        };
+                        if ui
+                            .menu_item(switch_tr_label)
+                            .icon(IconName::Refresh)
+                            .clicked()
+                        {
+                            action = Some(StatusBarAction::SetBrowserTunnelTransport(next_tr));
+                        }
+                        if ui
+                            .menu_item(format!("复制隧道代理 http://{tunnel_addr_display}"))
+                            .icon(IconName::Copy)
+                            .clicked()
+                        {
+                            action = Some(StatusBarAction::CopyBrowserTunnelAddr(format!(
+                                "http://{tunnel_addr_display}"
+                            )));
+                        }
+                        if ui
+                            .menu_item("复制隧道 curl 示例")
+                            .icon(IconName::Terminal)
+                            .clicked()
+                        {
+                            action = Some(StatusBarAction::CopyBrowserTunnelCurl(format!(
+                                "curl -k -x http://{tunnel_addr_display} https://target.example.com/api"
+                            )));
+                        }
+                        ui.menu_separator();
+                        if ui.menu_item("浏览器设置").icon(IconName::Settings).clicked() {
+                            action = Some(StatusBarAction::OpenSettings(SettingsSection::Browser));
+                        }
+                    });
+                });
+
+                // Smart proxy-rules badge (only shown when upstream proxy or Match & Replace is active)
+                if show_rich_left_badges && (enabled_upstream_count > 0 || enabled_mr_count > 0) {
+                    let rule_label = match (enabled_upstream_count, enabled_mr_count) {
+                        (u, 0) => format!("上游代理 ({u})"),
+                        (0, m) => format!("替换规则 ({m})"),
+                        (u, m) => format!("上游 {u} · 替换 {m}"),
+                    };
+                    let rule_btn = ui
+                        .row()
+                        .h(22)
+                        .px(4)
+                        .items_center()
+                        .rounded(5)
+                        .bg(t.warning.alpha(if is_dark { 0.18 } else { 0.12 }))
+                        .children(|ui| {
+                            ui.button(rule_label.as_str())
+                                .icon(IconName::ExternalLink)
+                                .ghost()
+                                .small()
+                                .aria_label("活跃代理规则状态")
+                                .tooltip("当前已启用上游代理或 Match & Replace 规则，点击进入代理设置")
+                                .response()
+                        });
+                    if rule_btn.clicked() {
+                        action = Some(StatusBarAction::OpenSettings(SettingsSection::Proxy));
+                    }
+                }
             });
 
             ui.row().w_fill().min_w(0).overflow_hidden().children(|ui| {
@@ -3517,6 +3832,286 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             }
 
             ui.with_theme(footer_theme, |ui| {
+                // Quick Codec (Base64 / URL / Hex / JWT / HTML / Unicode) popover tool
+                let codec_has_text = !app.quick_codec.input.is_empty();
+                let codec_theme = if codec_has_text {
+                    active_footer_theme
+                } else {
+                    footer_theme
+                };
+                let codec_btn = ui
+                    .row()
+                    .h(22)
+                    .items_center()
+                    .rounded(5)
+                    .when(codec_has_text, |r| r.bg(active_pill_bg))
+                    .children(|ui| {
+                        ui.with_theme(codec_theme, |ui| {
+                            ui.button("编解码")
+                                .icon(IconName::Code)
+                                .when(compact_footer, |b| b.icon_only())
+                                .ghost()
+                                .small()
+                                .aria_label("快捷编解码工具")
+                                .tooltip("快捷编解码 / JWT 解析（Base64 · URL · Hex · JWT · HTML · Unicode）")
+                                .response()
+                        })
+                    });
+                ui.popover(&codec_btn)
+                    .side(Side::Top)
+                    .align(Align::End)
+                    .children(|ui| {
+                        status_menu_open = true;
+                        ui.with_theme(t, |ui| {
+                            use crate::views::quick_codec::{QuickCodecDir, QuickCodecMode};
+                            ui.column().w(388).gap(9).children(|ui| {
+                                ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                    ui.text("快捷编解码")
+                                        .text_size(13)
+                                        .font_semibold()
+                                        .text_color(t.foreground);
+                                    ui.spacer();
+                                    if app.quick_codec.mode != QuickCodecMode::Jwt {
+                                        let mut cur_dir = app.quick_codec.dir;
+                                        if ui
+                                            .segmented(&mut cur_dir)
+                                            .small()
+                                            .aria_label("切换编解码方向")
+                                            .children(|g| {
+                                                g.item(QuickCodecDir::Decode, "解码");
+                                                g.item(QuickCodecDir::Encode, "编码");
+                                            })
+                                        {
+                                            app.quick_codec.dir = cur_dir;
+                                        }
+                                    } else {
+                                        ui.badge("JWT 拆解").tone(Tone::Accent);
+                                    }
+                                });
+
+                                let mut cur_mode = app.quick_codec.mode;
+                                if ui
+                                    .segmented(&mut cur_mode)
+                                    .small()
+                                    .aria_label("选择编解码格式")
+                                    .children(|g| {
+                                        g.item(QuickCodecMode::Base64, "Base64");
+                                        g.item(QuickCodecMode::Url, "URL");
+                                        g.item(QuickCodecMode::Hex, "Hex");
+                                        g.item(QuickCodecMode::Jwt, "JWT");
+                                        g.item(QuickCodecMode::Html, "HTML");
+                                        g.item(QuickCodecMode::Unicode, "Unicode");
+                                    })
+                                {
+                                    app.quick_codec.mode = cur_mode;
+                                }
+
+                                ui.textarea(&mut app.quick_codec.input)
+                                    .w_fill()
+                                    .h(74)
+                                    .placeholder(match app.quick_codec.mode {
+                                        QuickCodecMode::Jwt => {
+                                            "粘贴 JWT Token（支持带 Bearer 前缀）…"
+                                        }
+                                        _ => "输入或粘贴待转换文本…",
+                                    })
+                                    .aria_label("快捷编解码输入框");
+
+                                let (out_ok, out_text) = match app.quick_codec.output() {
+                                    Ok(s) => (true, s.to_owned()),
+                                    Err(e) => (false, e.to_owned()),
+                                };
+
+                                ui.column()
+                                    .w_fill()
+                                    .rounded(6)
+                                    .border(1, t.border)
+                                    .p(8)
+                                    .children(|ui| {
+                                        ui.scroll()
+                                            .w_fill()
+                                            .max_h(150)
+                                            .scrollbar(Scrollbar::Auto)
+                                            .children(|ui| {
+                                                if out_text.is_empty() {
+                                                    ui.text("转换结果将实时显示在这里")
+                                                        .text_size(11.5)
+                                                        .text_color(t.muted_foreground);
+                                                } else if out_ok {
+                                                    ui.text(out_text.as_str())
+                                                        .text_size(12)
+                                                        .font(cpui::FontKind::Mono)
+                                                        .text_color(t.foreground);
+                                                } else {
+                                                    ui.text(out_text.as_str())
+                                                        .text_size(11.5)
+                                                        .text_color(t.danger);
+                                                }
+                                            });
+                                    });
+
+                                ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                    if ui
+                                        .button("粘贴")
+                                        .icon(IconName::Clipboard)
+                                        .ghost()
+                                        .small()
+                                        .aria_label("从剪贴板粘贴到编解码器")
+                                        .clicked()
+                                    {
+                                        action = Some(StatusBarAction::QuickCodecPaste);
+                                    }
+                                    if app.quick_codec.mode != QuickCodecMode::Jwt
+                                        && ui
+                                            .button("互换")
+                                            .icon(IconName::Refresh)
+                                            .ghost()
+                                            .small()
+                                            .disabled(!out_ok || out_text.is_empty())
+                                            .aria_label("互换输入输出")
+                                            .clicked()
+                                    {
+                                        action = Some(StatusBarAction::QuickCodecSwap);
+                                    }
+                                    if ui
+                                        .button("清空")
+                                        .ghost()
+                                        .small()
+                                        .disabled(app.quick_codec.input.is_empty())
+                                        .aria_label("清空编解码输入")
+                                        .clicked()
+                                    {
+                                        action = Some(StatusBarAction::QuickCodecClear);
+                                    }
+                                    ui.spacer();
+                                    if out_ok && !out_text.is_empty() {
+                                        ui.text(format!("{} B", out_text.len()))
+                                            .text_size(11)
+                                            .tabular_nums(true)
+                                            .text_color(t.muted_foreground);
+                                    }
+                                    if ui
+                                        .button("复制结果")
+                                        .icon(IconName::Copy)
+                                        .primary()
+                                        .small()
+                                        .disabled(!out_ok || out_text.is_empty())
+                                        .aria_label("复制编解码结果")
+                                        .clicked()
+                                    {
+                                        action = Some(StatusBarAction::QuickCodecCopy(out_text));
+                                    }
+                                });
+                            });
+                        });
+                    });
+
+                // Quick New Repeater button (+ right-click quick-create menu)
+                let new_rep_btn = ui
+                    .button("新建请求")
+                    .icon(IconName::Plus)
+                    .icon_only()
+                    .ghost()
+                    .small()
+                    .aria_label("快捷新建 Repeater")
+                    .tooltip(format_args!("新建 Repeater 请求 ({new_repeater_key}) · 右键更多"))
+                    .response();
+                if new_rep_btn.clicked() {
+                    action = Some(StatusBarAction::NewRepeaterTab);
+                }
+                ui.context_menu(&new_rep_btn).children(|ui| {
+                    status_menu_open = true;
+                    ui.with_theme(t, |ui| {
+                        if ui
+                            .menu_item("新建 Repeater (.http)")
+                            .icon(IconName::Send)
+                            .clicked()
+                        {
+                            action = Some(StatusBarAction::NewRepeaterTab);
+                        }
+                        if ui
+                            .menu_item("打开 console.browser")
+                            .icon(IconName::Globe)
+                            .clicked()
+                        {
+                            action = Some(StatusBarAction::OpenBrowserConsoleTab);
+                        }
+                        if ui
+                            .menu_item("新建主区终端")
+                            .icon(IconName::Terminal)
+                            .clicked()
+                        {
+                            action = Some(StatusBarAction::NewMainTerminalTab);
+                        }
+                    });
+                });
+
+                // Plugins status pill (count + error highlight + right-click hot reload)
+                let plugin_btn_label = if error_plugins_count > 0 {
+                    format!("{enabled_plugins_count} !")
+                } else {
+                    format!("{enabled_plugins_count}")
+                };
+                let plugin_tip = if error_plugins_count > 0 {
+                    format!(
+                        "插件：{enabled_plugins_count}/{total_plugins_count} 已启用 · {error_plugins_count} 个加载失败（点击查看，右键热重载）"
+                    )
+                } else {
+                    format!(
+                        "插件：{enabled_plugins_count}/{total_plugins_count} 已启用（点击管理，右键热重载）"
+                    )
+                };
+                let plugin_btn = ui
+                    .row()
+                    .h(22)
+                    .items_center()
+                    .rounded(5)
+                    .when(error_plugins_count > 0, |r| {
+                        r.bg(t.danger.alpha(if is_dark { 0.20 } else { 0.12 }))
+                    })
+                    .tabular_nums(true)
+                    .children(|ui| {
+                        ui.button(plugin_btn_label.as_str())
+                            .icon(IconName::Plug)
+                            .when(compact_footer, |b| b.icon_only())
+                            .ghost()
+                            .small()
+                            .aria_label("插件状态")
+                            .tooltip(plugin_tip.as_str())
+                            .response()
+                    });
+                if plugin_btn.clicked() {
+                    action = Some(StatusBarAction::OpenPluginsTab);
+                }
+                ui.context_menu(&plugin_btn).children(|ui| {
+                    status_menu_open = true;
+                    ui.with_theme(t, |ui| {
+                        if ui
+                            .menu_item("打开插件管理")
+                            .icon(IconName::Plug)
+                            .clicked()
+                        {
+                            action = Some(StatusBarAction::OpenPluginsTab);
+                        }
+                        if ui
+                            .menu_item("热重载工作区插件")
+                            .icon(IconName::Refresh)
+                            .disabled(!has_workspace)
+                            .clicked()
+                        {
+                            action = Some(StatusBarAction::ReloadPlugins);
+                        }
+                        ui.menu_separator();
+                        if ui
+                            .menu_item("插件运行时设置")
+                            .icon(IconName::Settings)
+                            .clicked()
+                        {
+                            action = Some(StatusBarAction::OpenSettings(SettingsSection::Plugins));
+                        }
+                    });
+                });
+
                 let ca_btn = ui
                     .button("CA 证书")
                     .icon(IconName::Shield)
@@ -3668,10 +4263,17 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 let ai_btn = ui
                     .row()
                     .h(22)
+                    .px(if ai_busy && !ai_visible { 4 } else { 0 })
+                    .gap(3)
                     .items_center()
                     .rounded(5)
-                    .when(ai_visible, |r| r.bg(active_pill_bg))
+                    .when(ai_visible || ai_busy, |r| r.bg(active_pill_bg))
                     .children(|ui| {
+                        if ai_busy && !ai_visible {
+                            ui.canvas(5, 5).pointer_events_none().paint(|p| {
+                                p.rounded(cpui::Rect::new(0.0, 0.0, 5.0, 5.0), 2.5, t.accent);
+                            });
+                        }
                         ui.with_theme(ai_theme, |ui| {
                             ui.button("切换 AI 面板")
                                 .icon(IconName::MessageSquare)
@@ -3924,6 +4526,7 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             StatusBarAction::ToggleProxy => app.toggle_proxy(),
             StatusBarAction::ToggleIntercept => app.toggle_intercept(),
             StatusBarAction::ForwardAllIntercept => app.forward_all_intercept(),
+            StatusBarAction::DropAllIntercept => app.drop_all_intercept(),
             StatusBarAction::CopyProxyAddr(addr) => {
                 app.clipboard.write_text(ui, &addr);
                 app.status_message = Some(format!("已复制代理地址: {addr}"));
@@ -3932,6 +4535,55 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 let cmd = app.proxy.proxy_cmd_display.clone();
                 app.clipboard.write_text(ui, &cmd);
                 app.status_message = Some("已复制代理环境变量命令到剪贴板".to_owned());
+            }
+            StatusBarAction::OpenBrowserConsoleTab => app.open_browser_console_tab(),
+            StatusBarAction::LaunchDefaultBrowser => {
+                app.open_browser_console_tab();
+                if let Err(err) = app.launch_gui_browser_with_proxy(None, None, true) {
+                    app.browser_console.last_error = Some(err.clone());
+                    app.status_message = Some(err);
+                }
+            }
+            StatusBarAction::StartMoliConsole => {
+                app.open_browser_console_tab();
+                app.browser_console_start_moli();
+            }
+            StatusBarAction::DisconnectBrowserConsole => app.browser_console_disconnect(),
+            StatusBarAction::ToggleBrowserTunnel => app.browser_console_toggle_tunnel(),
+            StatusBarAction::SetBrowserTunnelTransport(tr) => {
+                app.browser_console_set_tunnel_transport(tr);
+                app.status_message = Some(format!(
+                    "Browser Tunnel 默认引擎已切换为 {}",
+                    match tr {
+                        floatsuite_core::browser_cdp::CdpHttpTransport::Fetch => "Fetch",
+                        floatsuite_core::browser_cdp::CdpHttpTransport::Xhr => "XHR",
+                    }
+                ));
+            }
+            StatusBarAction::CopyBrowserTunnelAddr(addr) => {
+                app.clipboard.write_text(ui, &addr);
+                app.status_message = Some(format!("已复制隧道代理地址: {addr}"));
+            }
+            StatusBarAction::CopyBrowserTunnelCurl(cmd) => {
+                app.clipboard.write_text(ui, &cmd);
+                app.status_message = Some("已复制 Browser Tunnel curl 示例命令".to_owned());
+            }
+            StatusBarAction::NewRepeaterTab => app.new_repeater_tab(),
+            StatusBarAction::OpenPluginsTab => app.open_plugins_tab(),
+            StatusBarAction::ReloadPlugins => {
+                app.reload_plugins();
+                app.status_message = Some("已触发工作区插件热重载".to_owned());
+            }
+            StatusBarAction::QuickCodecPaste => {
+                if let Some(txt) = app.clipboard.read_text(ui) {
+                    app.quick_codec.input = txt;
+                }
+            }
+            StatusBarAction::QuickCodecSwap => app.quick_codec.swap_with_output(),
+            StatusBarAction::QuickCodecClear => app.quick_codec.clear(),
+            StatusBarAction::QuickCodecCopy(text) => {
+                app.clipboard.write_text(ui, &text);
+                app.status_message = Some("已复制编解码结果到剪贴板".to_owned());
             }
             StatusBarAction::OpenSettings(section) => app.open_settings_tab(section),
             StatusBarAction::ExportCa(format) => {

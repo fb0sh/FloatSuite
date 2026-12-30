@@ -668,3 +668,120 @@ fn rename_tab_esc_clears_state_long_tab_truncates_and_proxy_action_works_without
     h.frame();
     assert!(h.app.proxy.queue.is_empty());
 }
+
+#[test]
+fn enriched_status_bar_browser_codec_repeater_plugins_and_rules_fit_and_work() {
+    use floatsuite_app::views::quick_codec::{QuickCodecDir, QuickCodecMode};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut h = Harness::with(
+        Setup::new()
+            .size(1280, 800)
+            .theme(build_theme(ThemeMode::Light)),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.frame();
+
+    // Activate an upstream proxy rule so the smart rules badge appears on the left.
+    h.app
+        .proxy
+        .rules
+        .upstream_proxies
+        .push(floatsuite_core::proxy_rules::UpstreamProxyRule {
+            enabled: true,
+            destination_host: "*".to_owned(),
+            kind: floatsuite_core::proxy_rules::UpstreamProxyKind::Http,
+            proxy_host: "127.0.0.1".to_owned(),
+            proxy_port: 7890,
+            username: String::new(),
+            password: String::new(),
+        });
+    h.frame();
+
+    // Every new and existing status bar pill fits cleanly inside the 26px footer.
+    for aria in [
+        "打开 Proxy 状态",
+        "切换拦截状态",
+        "Browser Console 状态",
+        "活跃代理规则状态",
+        "快捷编解码工具",
+        "快捷新建 Repeater",
+        "插件状态",
+        "导出 CA 证书",
+        "历史流量统计",
+        "切换主题",
+        "切换底部终端",
+        "切换 AI 面板",
+        "设置",
+        "通知中心",
+    ] {
+        let rect = h.get(Role::Button, aria).rect();
+        assert!(
+            rect.h <= 22.5,
+            "status bar button {aria:?} height {} exceeds 22px pill budget",
+            rect.h
+        );
+        assert!(
+            rect.y >= 774.0 && rect.y + rect.h <= 800.0 && rect.x >= 0.0 && rect.x + rect.w <= 1280.0,
+            "status bar button {aria:?} rect {rect:?} clips outside 1280x800 footer"
+        );
+    }
+
+    // 1) Click Browser Console status pill -> opens console.browser tab.
+    h.click(Role::Button, "Browser Console 状态");
+    h.frame();
+    assert!(
+        h.app
+            .active_tab_id
+            .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+            .is_some_and(|t| t.kind == TabKind::BrowserConsole)
+    );
+
+    // Right-click Browser Console pill -> switch tunnel transport live.
+    assert_eq!(
+        h.app.browser_console.tunnel_transport,
+        floatsuite_core::browser_cdp::CdpHttpTransport::Fetch
+    );
+    h.secondary_click(Role::Button, "Browser Console 状态");
+    h.frame();
+    assert!(h.find(Role::MenuItem, "隧道引擎切换为 XHR").is_some());
+    h.click(Role::MenuItem, "隧道引擎切换为 XHR");
+    h.frame();
+    assert_eq!(
+        h.app.browser_console.tunnel_transport,
+        floatsuite_core::browser_cdp::CdpHttpTransport::Xhr
+    );
+
+    // 2) Click Quick New Repeater -> opens a new Repeater tab.
+    let rep_before = h.app.repeaters.len();
+    h.click(Role::Button, "快捷新建 Repeater");
+    h.frame();
+    assert_eq!(h.app.repeaters.len(), rep_before + 1);
+
+    // 3) Click Plugins status pill -> opens Plugins tab.
+    h.click(Role::Button, "插件状态");
+    h.frame();
+    assert!(
+        h.app
+            .active_tab_id
+            .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+            .is_some_and(|t| t.kind == TabKind::Plugins)
+    );
+
+    // 4) Click Quick Codec popover -> Base64 encode/decode & copy button work live.
+    h.app.quick_codec.mode = QuickCodecMode::Base64;
+    h.app.quick_codec.dir = QuickCodecDir::Decode;
+    h.app.quick_codec.input = "RmxvYXRTdWl0ZQ==".to_owned();
+    h.click(Role::Button, "快捷编解码工具");
+    h.frame();
+    assert!(h.find(Role::Button, "复制编解码结果").is_some());
+    assert!(
+        h.all(Role::Label)
+            .into_iter()
+            .any(|el| el.name() == Some("FloatSuite")),
+        "Quick Codec popover should live-decode Base64 into FloatSuite"
+    );
+    h.click(Role::Button, "清空编解码输入");
+    h.frame();
+    assert!(h.app.quick_codec.input.is_empty());
+}
