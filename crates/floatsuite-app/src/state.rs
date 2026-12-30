@@ -3556,6 +3556,73 @@ impl ParkedAiSession {
 }
 
 /// State for the AI assistant (persisted per workspace as JSONL files in `.floatsuite/chat/*.chat`).
+/// Tracks live streaming output throughput (`tok/s`) across incremental SSE chunks,
+/// automatically resetting across tool-execution pauses so tool latency never distorts token speed.
+#[derive(Debug, Clone, Default)]
+pub struct AiStreamSpeed {
+    pub burst_started_at: Option<std::time::Instant>,
+    pub last_chunk_at: Option<std::time::Instant>,
+    pub burst_tokens: f64,
+    pub smoothed_tps: Option<f32>,
+}
+
+impl AiStreamSpeed {
+    pub fn reset(&mut self) {
+        self.burst_started_at = None;
+        self.last_chunk_at = None;
+        self.burst_tokens = 0.0;
+        self.smoothed_tps = None;
+    }
+
+    pub fn record_chunk(&mut self, text: &str, now: std::time::Instant) {
+        if text.is_empty() {
+            return;
+        }
+        let mut ascii = 0u64;
+        let mut non_ascii = 0u64;
+        for ch in text.chars() {
+            if ch.is_ascii() {
+                ascii += 1;
+            } else {
+                non_ascii += 1;
+            }
+        }
+        let delta_tokens = (ascii as f64) * 0.25 + (non_ascii as f64) * 0.67;
+        if delta_tokens <= 0.0 {
+            return;
+        }
+
+        // Start a fresh burst if idle for >2.5s (e.g. after a tool call finishes).
+        let should_reset_burst = self
+            .last_chunk_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) > Duration::from_millis(2500));
+        if should_reset_burst || self.burst_started_at.is_none() {
+            self.burst_started_at = Some(now);
+            self.burst_tokens = delta_tokens;
+        } else {
+            self.burst_tokens += delta_tokens;
+        }
+        self.last_chunk_at = Some(now);
+
+        if let Some(started) = self.burst_started_at {
+            let elapsed = now.saturating_duration_since(started).as_secs_f64();
+            if elapsed >= 0.22 && self.burst_tokens >= 2.0 {
+                let instant = (self.burst_tokens / elapsed).clamp(1.0, 9999.0) as f32;
+                self.smoothed_tps = Some(match self.smoothed_tps {
+                    Some(prev) => prev * 0.65 + instant * 0.35,
+                    None => instant,
+                });
+            }
+        }
+    }
+
+    pub fn display_tps(&self) -> Option<u32> {
+        self.smoothed_tps
+            .filter(|v| v.is_finite() && *v >= 1.0)
+            .map(|v| v.round() as u32)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AiState {
     pub input: String,
@@ -3580,6 +3647,7 @@ pub struct AiState {
     pub next_msg_id: u64,
     pub sending: bool,
     pub thinking_started_at: Option<std::time::Instant>,
+    pub stream_speed: AiStreamSpeed,
     pub attached_context: Option<AiAttachedContext>,
     pub attached_mentions: Vec<String>,
     pub pending_images: Vec<AiImageAttachment>,
@@ -12386,6 +12454,7 @@ impl FloatSuiteApp {
         self.ai.last_error = None;
         self.ai.plugin_draft = None;
         self.ai.sending = true;
+        self.ai.stream_speed.reset();
         self.ai.scroll_to_bottom_requested = true;
         self.ai.thinking_started_at = Some(std::time::Instant::now());
         let request_id = self.next_ai_request_id();
@@ -12444,6 +12513,7 @@ impl FloatSuiteApp {
         }
         self.backend.cancel_ai_chat_request(active_req_id);
         self.ai.sending = false;
+        self.ai.stream_speed.reset();
         let thinking_elapsed = self
             .ai
             .thinking_started_at
@@ -21371,17 +21441,20 @@ impl FloatSuiteApp {
                 } => {
                     if request_id == self.ai.request_id {
                         let mut changed = false;
+                        let now = std::time::Instant::now();
                         if let Some(msg) = self.ai.messages.last_mut()
                             && msg.role == AiRole::Assistant
                         {
                             if !reasoning.is_empty() {
+                                self.ai.stream_speed.record_chunk(&reasoning, now);
                                 msg.reasoning.push_str(&reasoning);
                                 changed = true;
                                 if self.ai.thinking_started_at.is_none() {
-                                    self.ai.thinking_started_at = Some(std::time::Instant::now());
+                                    self.ai.thinking_started_at = Some(now);
                                 }
                             }
                             if !content.is_empty() {
+                                self.ai.stream_speed.record_chunk(&content, now);
                                 if msg.content.is_empty()
                                     && !msg.reasoning.is_empty()
                                     && let Some(started) = self.ai.thinking_started_at.take()

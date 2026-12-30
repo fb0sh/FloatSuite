@@ -279,6 +279,7 @@ fn extract_live_thinking_ticker(reasoning: &str) -> Option<String> {
 fn show_live_streaming_wave(
     ui: &mut Ui<'_>,
     msg_id: u64,
+    tokens_per_sec: Option<u32>,
     thinking_line: Option<&str>,
     is_dark: bool,
 ) -> bool {
@@ -320,7 +321,7 @@ fn show_live_streaming_wave(
     ui.row()
         .w_fill()
         .min_w(0)
-        .gap(8)
+        .gap(7)
         .items_center()
         .children(|ui| {
             ui.canvas(26, 14)
@@ -354,7 +355,17 @@ fn show_live_streaming_wave(
                     }
                 });
 
+            if let Some(tps) = tokens_per_sec {
+                ui.text(format_args!("{tps} tok/s"))
+                    .text_size(11.5)
+                    .tabular_nums(true)
+                    .muted();
+            }
+
             if let Some(think_text) = thinking_line {
+                ui.text("·")
+                    .text_size(11.5)
+                    .text_color(t.muted_foreground.alpha(0.50));
                 let think_owned = think_text.to_owned();
                 let resp = ui
                     .canvas(Sizing::Grow(1.0), Sizing::Fixed(18.0))
@@ -502,6 +513,7 @@ fn show_ai_surface(
     let reasoning_effort = cfg.ai_reasoning_effort.as_str();
     let clipboard = &app.clipboard;
     let ai = &mut app.ai;
+    let live_tps = ai.stream_speed.display_tps();
 
     // Clear stale `ai.model_filter` whenever the configured provider endpoint changes.
     let provider_changed = ui.local_mut(
@@ -1580,7 +1592,7 @@ fn show_ai_surface(
                                             }
                                         }
 
-                                        // Bespoke 3-dot wave streaming indicator + live 1-line scrolling gray thinking ticker
+                                        // Bespoke 3-dot wave streaming indicator + live tok/s + scrolling gray thinking ticker
                                         if is_streaming_here
                                             && (!msg.content.is_empty() || !trace_has_live_spinner)
                                         {
@@ -1589,6 +1601,7 @@ fn show_ai_surface(
                                             if show_live_streaming_wave(
                                                 ui,
                                                 msg.id,
+                                                live_tps,
                                                 live_think.as_deref(),
                                                 is_dark,
                                             ) && !msg.reasoning.trim().is_empty()

@@ -1622,11 +1622,20 @@ fn ai_streaming_wave_displays_scrolling_gray_think_ticker_and_toggles_reasoning(
     asst.reasoning_expanded = false;
     h.app.ai.messages = vec![make_user_msg(1, "优化指纹识别插件"), asst];
     h.app.ai.sending = true;
+    h.app.ai.stream_speed.smoothed_tps = Some(112.4);
     h.frame();
     h.advance(Duration::from_millis(66));
     h.frame();
 
     let expected_aria = "实时思考链：正在比对 目标站点的 Set-Cookie 与 Shiro rememberMe 响应特征，准备写入检测逻辑并验证边界情况";
+    assert!(
+        h.find(Role::Label, "112 tok/s").is_some(),
+        "streaming wave row must display live token speed (112 tok/s)"
+    );
+    assert!(
+        h.find(Role::Label, "·").is_some(),
+        "streaming wave row must keep the middot separator between tok/s and thinking ticker"
+    );
     assert!(
         h.find(Role::Label, "正在生成…").is_none() && h.find(Role::Label, "正在思考…").is_none(),
         "streaming wave row must stay clean without verbose 正在生成/正在思考 labels"
