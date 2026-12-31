@@ -676,6 +676,8 @@ const SIDEBAR_PINS_FILENAME: &str = "sidebar-pins.json";
 const MAX_RECENT_WORKSPACES: usize = 20;
 const MAX_SLUG_LEN: usize = 64;
 const SKIPPED_DIRS: &[&str] = &[".git", ".floatsuite", "target", "node_modules"];
+/// Maximum directory recursion depth when scanning a user workspace tree.
+pub const MAX_WORKSPACE_SCAN_DEPTH: usize = 16;
 
 fn default_listen_addr() -> String {
     "127.0.0.1:8080".to_string()
@@ -1819,18 +1821,7 @@ impl GlobalConfigDir {
     /// Recursively scans `<global_root>` as a single virtual mount node (`~/.floatsuite`) for
     /// the top sidebar section, hiding transient SQLite WAL/SHM/journal and temp files.
     pub fn scan_tree(&self) -> Result<Vec<FileTreeNode>, WorkspaceError> {
-        if !self.root.is_dir() {
-            return Ok(Vec::new());
-        }
-        let children = scan_floatsuite_dir_recursive(&self.root, 0)?;
-        Ok(vec![FileTreeNode {
-            name: "~/.floatsuite".to_owned(),
-            path: self.root.clone(),
-            is_dir: true,
-            is_http_file: false,
-            is_symlink: false,
-            children,
-        }])
+        scan_global_tree_at(&self.root)
     }
 
     fn ensure_within_global(&self, path: &Path) -> Result<(), WorkspaceError> {
@@ -2553,24 +2544,12 @@ impl Workspace {
     /// Recursively scans `<root>/.floatsuite` as a single root node for the top sidebar section,
     /// hiding transient SQLite WAL/SHM/journal and atomic-write temp files.
     pub fn scan_floatsuite_tree(&self) -> Result<Vec<FileTreeNode>, WorkspaceError> {
-        let meta_dir = self.floatsuite_dir();
-        if !meta_dir.is_dir() {
-            return Ok(Vec::new());
-        }
-        let children = scan_floatsuite_dir_recursive(&meta_dir, 0)?;
-        Ok(vec![FileTreeNode {
-            name: WORKSPACE_META_DIR.to_string(),
-            path: meta_dir,
-            is_dir: true,
-            is_http_file: false,
-            is_symlink: false,
-            children,
-        }])
+        scan_floatsuite_tree_at(&self.root)
     }
 
     /// Recursively scans the workspace directory tree, excluding build/VCS/internal folders.
     pub fn scan_tree(&self) -> Result<Vec<FileTreeNode>, WorkspaceError> {
-        scan_dir_recursive(&self.root)
+        scan_workspace_tree_at(&self.root)
     }
 
     /// Writes `doc` to a unique sequential `.http` file under `<root>/.floatsuite/repeater/`.
@@ -3009,211 +2988,216 @@ where
 {
     if path.is_file() {
         let content = fs::read_to_string(path)?;
-        let mut parsed: T = toml::from_str(&content)?;
-        // Backfill built-in `[meta]` + `[layout]` (and cleanly upgrade legacy `[_meta]` files)
-        // without altering any existing user keys or values.
-        if let Ok(mut raw_tbl) = toml::from_str::<toml::Table>(&content) {
-            let has_legacy = raw_tbl.remove("_meta").is_some();
-            let has_meta = matches!(raw_tbl.get("meta"), Some(toml::Value::Table(_)));
-            let has_layout = matches!(raw_tbl.get("layout"), Some(toml::Value::Table(_)));
-            // Also upgrade earlier pre-groups built-in config files once (detected by the exact
-            // old built-in titles without `layout.groups`).
-            let is_pre_groups_builtin = !raw_tbl
+        // Parse TOML into a `toml::Table` once (avoiding double-parsing every config file on startup),
+        // then deserialize `T` directly from the parsed table.
+        let mut raw_tbl: toml::Table = toml::from_str(&content)?;
+        let has_legacy = raw_tbl.contains_key("_meta");
+        let has_meta = matches!(raw_tbl.get("meta"), Some(toml::Value::Table(_)));
+        let has_layout = matches!(raw_tbl.get("layout"), Some(toml::Value::Table(_)));
+        // Also upgrade earlier pre-groups built-in config files once (detected by the exact
+        // old built-in titles without `layout.groups`).
+        let is_pre_groups_builtin = !raw_tbl
+            .get("layout")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|l| l.contains_key("groups"))
+            && raw_tbl
+                .get("meta")
+                .and_then(toml::Value::as_table)
+                .and_then(|m| m.get("title"))
+                .and_then(toml::Value::as_str)
+                .is_some_and(|t| {
+                    matches!(
+                        t,
+                        "代理与 TLS 配置" | "AI 助手配置" | "插件启用控制" | "工作台与快捷键"
+                    )
+                });
+        // Also upgrade earlier built-in proxy.toml files that only had `proxy` + `ca` groups
+        // so the new Burp-style proxy rule groups appear automatically without losing values.
+        let is_pre_burp_proxy_builtin = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == PROXY_CONFIG_FILENAME)
+            && raw_tbl
+                .get("meta")
+                .and_then(toml::Value::as_table)
+                .and_then(|m| m.get("title"))
+                .and_then(toml::Value::as_str)
+                == Some("代理与 TLS")
+            && !raw_tbl
                 .get("layout")
                 .and_then(toml::Value::as_table)
-                .is_some_and(|l| l.contains_key("groups"))
-                && raw_tbl
-                    .get("meta")
-                    .and_then(toml::Value::as_table)
-                    .and_then(|m| m.get("title"))
-                    .and_then(toml::Value::as_str)
-                    .is_some_and(|t| {
-                        matches!(
-                            t,
-                            "代理与 TLS 配置" | "AI 助手配置" | "插件启用控制" | "工作台与快捷键"
-                        )
-                    });
-            // Also upgrade earlier built-in proxy.toml files that only had `proxy` + `ca` groups
-            // so the new Burp-style proxy rule groups appear automatically without losing values.
-            let is_pre_burp_proxy_builtin = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n == PROXY_CONFIG_FILENAME)
-                && raw_tbl
-                    .get("meta")
-                    .and_then(toml::Value::as_table)
-                    .and_then(|m| m.get("title"))
-                    .and_then(toml::Value::as_str)
-                    == Some("代理与 TLS")
-                && !raw_tbl
-                    .get("layout")
-                    .and_then(toml::Value::as_table)
-                    .and_then(|l| l.get("groups"))
-                    .and_then(toml::Value::as_table)
-                    .is_some_and(|g| g.contains_key("upstream") && g.contains_key("downstream"));
-            // Also upgrade earlier built-in plugins.toml files that lacked `[runtime]` pool/timeout
-            // groups so users immediately get editable worker-pool & timeout controls without losing
-            // their existing `disabled` list.
-            let is_plugins_file = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n == PLUGINS_CONFIG_FILENAME);
-            let is_pre_runtime_plugins_builtin = is_plugins_file
-                && raw_tbl
-                    .get("meta")
-                    .and_then(toml::Value::as_table)
-                    .and_then(|m| m.get("title"))
-                    .and_then(toml::Value::as_str)
-                    .is_some_and(|t| matches!(t, "插件控制" | "插件启用控制"))
-                && !raw_tbl
-                    .get("layout")
-                    .and_then(toml::Value::as_table)
-                    .and_then(|l| l.get("groups"))
-                    .and_then(toml::Value::as_table)
-                    .is_some_and(|g| g.contains_key("runtime_pools"));
-            let is_missing_runtime_plugins =
-                is_plugins_file && !raw_tbl.get("runtime").is_some_and(toml::Value::is_table);
-            // Also upgrade earlier built-in ai.toml files that lacked the `agent_context` group
-            // or `max_tool_rounds` / `auto_compact_percent` keys without touching user credentials.
-            let is_ai_file = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n == AI_CONFIG_FILENAME);
-            let is_pre_agent_ai_builtin = is_ai_file
-                && raw_tbl
-                    .get("meta")
-                    .and_then(toml::Value::as_table)
-                    .and_then(|m| m.get("title"))
-                    .and_then(toml::Value::as_str)
-                    .is_some_and(|t| matches!(t, "AI 助手" | "AI 助手配置"))
-                && !raw_tbl
-                    .get("layout")
-                    .and_then(toml::Value::as_table)
-                    .and_then(|l| l.get("groups"))
-                    .and_then(toml::Value::as_table)
-                    .is_some_and(|g| g.contains_key("agent_context"));
-            let is_pre_model_profiles_ai_builtin = is_ai_file
-                && raw_tbl
-                    .get("meta")
-                    .and_then(toml::Value::as_table)
-                    .and_then(|m| m.get("title"))
-                    .and_then(toml::Value::as_str)
-                    .is_some_and(|t| matches!(t, "AI 助手" | "AI 助手配置"))
-                && !raw_tbl
-                    .get("layout")
-                    .and_then(toml::Value::as_table)
-                    .and_then(|l| l.get("groups"))
-                    .and_then(toml::Value::as_table)
-                    .is_some_and(|g| g.contains_key("model_profiles"));
-            let is_legacy_capped_ai_rounds = is_ai_file
-                && raw_tbl
-                    .get("layout")
-                    .and_then(toml::Value::as_table)
-                    .and_then(|l| l.get("fields"))
-                    .and_then(toml::Value::as_table)
-                    .and_then(|f| f.get("max_tool_rounds"))
-                    .and_then(toml::Value::as_table)
-                    .and_then(|fld| fld.get("min"))
-                    .and_then(toml::Value::as_integer)
-                    == Some(1);
-            let is_missing_ai_agent_keys = is_ai_file
-                && (!raw_tbl.contains_key("max_tool_rounds")
-                    || !raw_tbl.contains_key("auto_compact_percent")
-                    || !raw_tbl.contains_key("context_window")
-                    || !raw_tbl.contains_key("temperature"));
-            let is_legacy_workbench_with_browser_slot = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n == WORKBENCH_CONFIG_FILENAME)
-                && raw_tbl
-                    .get("meta")
-                    .and_then(toml::Value::as_table)
-                    .and_then(|m| m.get("title"))
-                    .and_then(toml::Value::as_str)
-                    == Some("工作台与快捷键")
-                && raw_tbl
-                    .get("layout")
-                    .and_then(toml::Value::as_table)
-                    .and_then(|l| l.get("groups"))
-                    .and_then(toml::Value::as_table)
-                    .is_some_and(|g| g.contains_key("browser"));
-            let needs_builtin_upgrade = is_pre_groups_builtin
-                || is_pre_burp_proxy_builtin
-                || is_pre_runtime_plugins_builtin
-                || is_pre_agent_ai_builtin
-                || is_pre_model_profiles_ai_builtin
-                || is_legacy_capped_ai_rounds
-                || is_legacy_workbench_with_browser_slot;
-            if (has_legacy
-                || !has_meta
-                || !has_layout
-                || needs_builtin_upgrade
-                || is_missing_runtime_plugins
-                || is_missing_ai_agent_keys)
-                && let Ok(mut default_doc) = toml::from_str::<toml::Table>(default_meta_toml)
+                .and_then(|l| l.get("groups"))
+                .and_then(toml::Value::as_table)
+                .is_some_and(|g| g.contains_key("upstream") && g.contains_key("downstream"));
+        // Also upgrade earlier built-in plugins.toml files that lacked `[runtime]` pool/timeout
+        // groups so users immediately get editable worker-pool & timeout controls without losing
+        // their existing `disabled` list.
+        let is_plugins_file = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == PLUGINS_CONFIG_FILENAME);
+        let is_pre_runtime_plugins_builtin = is_plugins_file
+            && raw_tbl
+                .get("meta")
+                .and_then(toml::Value::as_table)
+                .and_then(|m| m.get("title"))
+                .and_then(toml::Value::as_str)
+                .is_some_and(|t| matches!(t, "插件控制" | "插件启用控制"))
+            && !raw_tbl
+                .get("layout")
+                .and_then(toml::Value::as_table)
+                .and_then(|l| l.get("groups"))
+                .and_then(toml::Value::as_table)
+                .is_some_and(|g| g.contains_key("runtime_pools"));
+        let is_missing_runtime_plugins =
+            is_plugins_file && !raw_tbl.get("runtime").is_some_and(toml::Value::is_table);
+        // Also upgrade earlier built-in ai.toml files that lacked the `agent_context` group
+        // or `max_tool_rounds` / `auto_compact_percent` keys without touching user credentials.
+        let is_ai_file = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == AI_CONFIG_FILENAME);
+        let is_pre_agent_ai_builtin = is_ai_file
+            && raw_tbl
+                .get("meta")
+                .and_then(toml::Value::as_table)
+                .and_then(|m| m.get("title"))
+                .and_then(toml::Value::as_str)
+                .is_some_and(|t| matches!(t, "AI 助手" | "AI 助手配置"))
+            && !raw_tbl
+                .get("layout")
+                .and_then(toml::Value::as_table)
+                .and_then(|l| l.get("groups"))
+                .and_then(toml::Value::as_table)
+                .is_some_and(|g| g.contains_key("agent_context"));
+        let is_pre_model_profiles_ai_builtin = is_ai_file
+            && raw_tbl
+                .get("meta")
+                .and_then(toml::Value::as_table)
+                .and_then(|m| m.get("title"))
+                .and_then(toml::Value::as_str)
+                .is_some_and(|t| matches!(t, "AI 助手" | "AI 助手配置"))
+            && !raw_tbl
+                .get("layout")
+                .and_then(toml::Value::as_table)
+                .and_then(|l| l.get("groups"))
+                .and_then(toml::Value::as_table)
+                .is_some_and(|g| g.contains_key("model_profiles"));
+        let is_legacy_capped_ai_rounds = is_ai_file
+            && raw_tbl
+                .get("layout")
+                .and_then(toml::Value::as_table)
+                .and_then(|l| l.get("fields"))
+                .and_then(toml::Value::as_table)
+                .and_then(|f| f.get("max_tool_rounds"))
+                .and_then(toml::Value::as_table)
+                .and_then(|fld| fld.get("min"))
+                .and_then(toml::Value::as_integer)
+                == Some(1);
+        let is_missing_ai_agent_keys = is_ai_file
+            && (!raw_tbl.contains_key("max_tool_rounds")
+                || !raw_tbl.contains_key("auto_compact_percent")
+                || !raw_tbl.contains_key("context_window")
+                || !raw_tbl.contains_key("temperature"));
+        let is_legacy_workbench_with_browser_slot = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == WORKBENCH_CONFIG_FILENAME)
+            && raw_tbl
+                .get("meta")
+                .and_then(toml::Value::as_table)
+                .and_then(|m| m.get("title"))
+                .and_then(toml::Value::as_str)
+                == Some("工作台与快捷键")
+            && raw_tbl
+                .get("layout")
+                .and_then(toml::Value::as_table)
+                .and_then(|l| l.get("groups"))
+                .and_then(toml::Value::as_table)
+                .is_some_and(|g| g.contains_key("browser"));
+        let needs_builtin_upgrade = is_pre_groups_builtin
+            || is_pre_burp_proxy_builtin
+            || is_pre_runtime_plugins_builtin
+            || is_pre_agent_ai_builtin
+            || is_pre_model_profiles_ai_builtin
+            || is_legacy_capped_ai_rounds
+            || is_legacy_workbench_with_browser_slot;
+        let needs_rewrite = has_legacy
+            || !has_meta
+            || !has_layout
+            || needs_builtin_upgrade
+            || is_missing_runtime_plugins
+            || is_missing_ai_agent_keys;
+
+        if !needs_rewrite {
+            return Ok(toml::Value::Table(raw_tbl).try_into()?);
+        }
+
+        // Validate schema against the existing file before mutating or rewriting on disk.
+        let mut parsed: T = toml::Value::Table(raw_tbl.clone()).try_into()?;
+        raw_tbl.remove("_meta");
+        if let Ok(mut default_doc) = toml::from_str::<toml::Table>(default_meta_toml) {
+            if (!has_meta || needs_builtin_upgrade)
+                && let Some(v) = default_doc.remove("meta")
             {
-                if (!has_meta || needs_builtin_upgrade)
-                    && let Some(v) = default_doc.remove("meta")
-                {
-                    raw_tbl.insert("meta".to_owned(), v);
-                }
-                if (!has_layout || needs_builtin_upgrade)
-                    && let Some(v) = default_doc.remove("layout")
-                {
-                    raw_tbl.insert("layout".to_owned(), v);
-                }
-                if is_plugins_file
-                    && let Ok(toml::Value::Table(default_val_tbl)) =
-                        toml::Value::try_from(T::default())
-                    && let Some(runtime_val) = default_val_tbl.get("runtime")
-                {
-                    match raw_tbl.get_mut("runtime") {
-                        Some(toml::Value::Table(existing_rt)) => {
-                            if let toml::Value::Table(def_rt) = runtime_val {
-                                for (k, v) in def_rt {
-                                    existing_rt.entry(k.clone()).or_insert_with(|| v.clone());
-                                }
+                raw_tbl.insert("meta".to_owned(), v);
+            }
+            if (!has_layout || needs_builtin_upgrade)
+                && let Some(v) = default_doc.remove("layout")
+            {
+                raw_tbl.insert("layout".to_owned(), v);
+            }
+            if is_plugins_file
+                && let Ok(toml::Value::Table(default_val_tbl)) =
+                    toml::Value::try_from(T::default())
+                && let Some(runtime_val) = default_val_tbl.get("runtime")
+            {
+                match raw_tbl.get_mut("runtime") {
+                    Some(toml::Value::Table(existing_rt)) => {
+                        if let toml::Value::Table(def_rt) = runtime_val {
+                            for (k, v) in def_rt {
+                                existing_rt.entry(k.clone()).or_insert_with(|| v.clone());
                             }
                         }
-                        _ => {
-                            raw_tbl.insert("runtime".to_owned(), runtime_val.clone());
-                        }
+                    }
+                    _ => {
+                        raw_tbl.insert("runtime".to_owned(), runtime_val.clone());
                     }
                 }
-                if is_ai_file
-                    && let Ok(toml::Value::Table(default_val_tbl)) =
-                        toml::Value::try_from(T::default())
+            }
+            if is_ai_file
+                && let Ok(toml::Value::Table(default_val_tbl)) =
+                    toml::Value::try_from(T::default())
+            {
+                // Migrate untouched historical factory defaults (40 / 100) from the old
+                // min=1 schema to 0 (unlimited, matching Pi) while preserving any custom cap.
+                if is_legacy_capped_ai_rounds
+                    && raw_tbl
+                        .get("max_tool_rounds")
+                        .and_then(toml::Value::as_integer)
+                        .is_some_and(|v| matches!(v, 40 | 100))
                 {
-                    // Migrate untouched historical factory defaults (40 / 100) from the old
-                    // min=1 schema to 0 (unlimited, matching Pi) while preserving any custom cap.
-                    if is_legacy_capped_ai_rounds
-                        && raw_tbl
-                            .get("max_tool_rounds")
-                            .and_then(toml::Value::as_integer)
-                            .is_some_and(|v| matches!(v, 40 | 100))
-                    {
-                        raw_tbl.insert("max_tool_rounds".to_owned(), toml::Value::Integer(0));
-                    }
-                    for key in [
-                        "context_window",
-                        "temperature",
-                        "max_tool_rounds",
-                        "auto_compact_percent",
-                    ] {
-                        if let Some(val) = default_val_tbl.get(key) {
-                            raw_tbl
-                                .entry(key.to_owned())
-                                .or_insert_with(|| val.clone());
-                        }
+                    raw_tbl.insert("max_tool_rounds".to_owned(), toml::Value::Integer(0));
+                }
+                for key in [
+                    "context_window",
+                    "temperature",
+                    "max_tool_rounds",
+                    "auto_compact_percent",
+                ] {
+                    if let Some(val) = default_val_tbl.get(key) {
+                        raw_tbl
+                            .entry(key.to_owned())
+                            .or_insert_with(|| val.clone());
                     }
                 }
-                if let Ok(updated) = toml::to_string_pretty(&raw_tbl) {
-                    let _ = atomic_write(path, updated.as_bytes());
-                    if is_legacy_capped_ai_rounds
-                        && let Ok(reparsed) = toml::from_str::<T>(&updated)
-                    {
-                        parsed = reparsed;
-                    }
+            }
+            if let Ok(updated) = toml::to_string_pretty(&raw_tbl) {
+                let _ = atomic_write(path, updated.as_bytes());
+                if is_legacy_capped_ai_rounds
+                    && let Ok(reparsed) = toml::Value::Table(raw_tbl).try_into()
+                {
+                    parsed = reparsed;
                 }
             }
         }
@@ -3621,7 +3605,51 @@ fn scan_floatsuite_dir_recursive(
     Ok(nodes)
 }
 
-fn scan_dir_recursive(dir: &Path) -> Result<Vec<FileTreeNode>, WorkspaceError> {
+/// Standalone read-only scanner for a workspace root directory (bounded to
+/// [`MAX_WORKSPACE_SCAN_DEPTH`]) without any [`Workspace::open`] disk-write side effects.
+pub fn scan_workspace_tree_at(root: &Path) -> Result<Vec<FileTreeNode>, WorkspaceError> {
+    scan_dir_recursive(root, 0)
+}
+
+/// Standalone read-only scanner for `<root>/.floatsuite` without any [`Workspace::open`]
+/// directory-creation or config-read side effects.
+pub fn scan_floatsuite_tree_at(root: &Path) -> Result<Vec<FileTreeNode>, WorkspaceError> {
+    let meta_dir = root.join(WORKSPACE_META_DIR);
+    if !meta_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let children = scan_floatsuite_dir_recursive(&meta_dir, 0)?;
+    Ok(vec![FileTreeNode {
+        name: WORKSPACE_META_DIR.to_string(),
+        path: meta_dir,
+        is_dir: true,
+        is_http_file: false,
+        is_symlink: false,
+        children,
+    }])
+}
+
+/// Standalone read-only scanner for `<global_root>` (`~/.floatsuite`) without calling
+/// [`GlobalConfigDir::open`].
+pub fn scan_global_tree_at(global_root: &Path) -> Result<Vec<FileTreeNode>, WorkspaceError> {
+    if !global_root.is_dir() {
+        return Ok(Vec::new());
+    }
+    let children = scan_floatsuite_dir_recursive(global_root, 0)?;
+    Ok(vec![FileTreeNode {
+        name: "~/.floatsuite".to_owned(),
+        path: global_root.to_path_buf(),
+        is_dir: true,
+        is_http_file: false,
+        is_symlink: false,
+        children,
+    }])
+}
+
+fn scan_dir_recursive(dir: &Path, depth: usize) -> Result<Vec<FileTreeNode>, WorkspaceError> {
+    if depth > MAX_WORKSPACE_SCAN_DEPTH {
+        return Ok(Vec::new());
+    }
     let mut nodes = Vec::new();
 
     for entry in fs::read_dir(dir)? {
@@ -3645,7 +3673,7 @@ fn scan_dir_recursive(dir: &Path) -> Result<Vec<FileTreeNode>, WorkspaceError> {
                 .and_then(|ext| ext.to_str())
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("http"));
         let children = if is_dir {
-            scan_dir_recursive(&path).unwrap_or_default()
+            scan_dir_recursive(&path, depth + 1).unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -5523,5 +5551,37 @@ columns = 1
             fs::read_to_string(&dev_skill).expect("read synced dev skill"),
             BUILTIN_SKILL_PLUGIN_DEV_MD
         );
+    }
+
+    #[test]
+    fn standalone_tree_scanners_have_no_write_side_effects_and_enforce_depth_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+
+        // Build a directory chain deeper than MAX_WORKSPACE_SCAN_DEPTH without `.floatsuite/`.
+        let mut cur = root.to_path_buf();
+        for i in 0..=(MAX_WORKSPACE_SCAN_DEPTH + 4) {
+            cur = cur.join(format!("d{i}"));
+            fs::create_dir(&cur).expect("mkdir deep");
+        }
+        fs::write(cur.join("too_deep.txt"), b"deep").expect("write deep file");
+        fs::write(root.join("top.http"), b"GET / HTTP/1.1\n\n").expect("write top");
+
+        // Standalone scans must NOT create `.floatsuite/` or write anything to disk.
+        let ws_tree = scan_workspace_tree_at(root).expect("scan workspace tree");
+        let fs_tree = scan_floatsuite_tree_at(root).expect("scan floatsuite tree");
+        assert!(!root.join(".floatsuite").exists(), "standalone scan must not create .floatsuite");
+        assert!(fs_tree.is_empty());
+        assert!(ws_tree.iter().any(|n| n.name == "top.http" && n.is_http_file));
+
+        // Walk down the tree to confirm recursion stopped at MAX_WORKSPACE_SCAN_DEPTH.
+        fn max_depth(nodes: &[FileTreeNode]) -> usize {
+            nodes
+                .iter()
+                .map(|n| 1 + max_depth(&n.children))
+                .max()
+                .unwrap_or(0)
+        }
+        assert_eq!(max_depth(&ws_tree), MAX_WORKSPACE_SCAN_DEPTH + 1);
     }
 }

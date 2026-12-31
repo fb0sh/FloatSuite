@@ -39,10 +39,14 @@ const INSERT_PAYLOAD_SQL: &str = "INSERT INTO history_payloads (
     request_search_text, response_search_text
 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
 
-const INSERT_FTS_SQL: &str = "INSERT INTO history_fts (
+const INSERT_META_FTS_SQL: &str = "INSERT INTO history_meta_fts (
+    rowid, host, path, query, method, tags, note, status_text
+) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
+
+const INSERT_PAYLOAD_FTS_SQL: &str = "INSERT INTO history_fts (
     rowid, host, path, query, method, tags, note, status_text,
     request_search_text, response_search_text
-) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)";
+) VALUES (?1, '', '', '', '', '', '', '', ?2, ?3)";
 
 const DETAIL_SQL: &str = "SELECT h.id, h.timestamp_ms, h.scheme, h.host, h.port, h.method, h.path, \
      h.query, h.status_code, h.response_len, h.mime_type, h.duration_ms, h.tls, h.edited, \
@@ -103,6 +107,19 @@ CREATE TABLE IF NOT EXISTS history_payloads (
     response_search_text TEXT NOT NULL
 );
 
+CREATE VIRTUAL TABLE IF NOT EXISTS history_meta_fts USING fts5(
+    host,
+    path,
+    query,
+    method,
+    tags,
+    note,
+    status_text,
+    content='',
+    contentless_delete=1,
+    tokenize='trigram'
+);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(
     host,
     path,
@@ -129,6 +146,7 @@ CREATE INDEX IF NOT EXISTS idx_history_method_nocase ON history (method COLLATE 
 CREATE INDEX IF NOT EXISTS idx_history_status_code_id ON history (status_code, id DESC);
 CREATE INDEX IF NOT EXISTS idx_history_method_status_id ON history (method COLLATE NOCASE, status_code, id DESC);
 CREATE INDEX IF NOT EXISTS idx_history_host_nocase ON history (host COLLATE NOCASE, id DESC);
+CREATE INDEX IF NOT EXISTS idx_history_port_id ON history (port, id DESC);
 CREATE INDEX IF NOT EXISTS idx_history_static_id ON history (is_static, id DESC);
 CREATE INDEX IF NOT EXISTS idx_history_static_method_id ON history (is_static, method COLLATE NOCASE, id DESC);
 CREATE INDEX IF NOT EXISTS idx_history_static_status_id ON history (is_static, status_code, id DESC);
@@ -313,12 +331,14 @@ impl HistoryStore {
         let id = {
             let mut meta_stmt = tx.prepare_cached(INSERT_META_SQL)?;
             let mut payload_stmt = tx.prepare_cached(INSERT_PAYLOAD_SQL)?;
-            let mut fts_stmt = tx.prepare_cached(INSERT_FTS_SQL)?;
+            let mut meta_fts_stmt = tx.prepare_cached(INSERT_META_FTS_SQL)?;
+            let mut payload_fts_stmt = tx.prepare_cached(INSERT_PAYLOAD_FTS_SQL)?;
             execute_prepared_insert(
                 &tx,
                 &mut meta_stmt,
                 &mut payload_stmt,
-                &mut fts_stmt,
+                &mut meta_fts_stmt,
+                &mut payload_fts_stmt,
                 &prepared,
             )?
         };
@@ -347,13 +367,15 @@ impl HistoryStore {
         {
             let mut meta_stmt = tx.prepare_cached(INSERT_META_SQL)?;
             let mut payload_stmt = tx.prepare_cached(INSERT_PAYLOAD_SQL)?;
-            let mut fts_stmt = tx.prepare_cached(INSERT_FTS_SQL)?;
+            let mut meta_fts_stmt = tx.prepare_cached(INSERT_META_FTS_SQL)?;
+            let mut payload_fts_stmt = tx.prepare_cached(INSERT_PAYLOAD_FTS_SQL)?;
             for item in prepared {
                 let id = execute_prepared_insert(
                     &tx,
                     &mut meta_stmt,
                     &mut payload_stmt,
-                    &mut fts_stmt,
+                    &mut meta_fts_stmt,
+                    &mut payload_fts_stmt,
                     &item,
                 )?;
                 summaries.push(item.into_summary(id));
@@ -456,6 +478,125 @@ impl HistoryStore {
         Ok(usize::try_from(n).unwrap_or(0))
     }
 
+    /// Queries lightweight summary rows for an exact host (case-insensitive) and optional port,
+    /// directly using `idx_history_host_nocase` without a `TEMP B-TREE` sort or full-table scan.
+    pub fn query_summaries_for_exact_host(
+        &self,
+        host: &str,
+        port: Option<u16>,
+        limit: Option<usize>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<HistorySummary>, StorageError> {
+        check_cancelled(cancel)?;
+        let trimmed = host.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut values = vec![Value::Text(trimmed.to_owned())];
+        let mut sql = format!("SELECT {SUMMARY_COLUMNS} FROM history WHERE host = ?1 COLLATE NOCASE");
+        if let Some(p) = port {
+            values.push(Value::Integer(i64::from(p)));
+            sql.push_str(&format!(" AND port = ?{}", values.len()));
+        }
+        sql.push_str(" ORDER BY id DESC");
+        if let Some(lim) = limit {
+            values.push(Value::Integer(lim.min(i64::MAX as usize) as i64));
+            sql.push_str(&format!(" LIMIT ?{}", values.len()));
+        }
+
+        let conn = self
+            .read_conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?;
+        check_cancelled(cancel)?;
+        let _progress_guard = QueryProgressGuard::install(&conn, cancel);
+
+        let mut stmt = conn.prepare_cached(&sql).map_err(map_query_sqlite_err)?;
+        let mut rows = stmt
+            .query(params_from_iter(values))
+            .map_err(map_query_sqlite_err)?;
+        let mut summaries = Vec::new();
+        while let Some(row) = rows.next().map_err(map_query_sqlite_err)? {
+            check_cancelled(cancel)?;
+            summaries.push(row_to_summary(row)?);
+        }
+        check_cancelled(cancel)?;
+        Ok(summaries)
+    }
+
+    /// Lazily fetches lightweight summary rows for a batch of `ids` without reading raw payload
+    /// blobs (ideal for pre-filtering against scope rules before loading details).
+    pub fn get_summaries_by_ids(&self, ids: &[i64]) -> Result<Vec<HistorySummary>, StorageError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self
+            .read_conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?;
+        let mut out = Vec::with_capacity(ids.len());
+        // Chunk to stay comfortably below SQLite's bind parameter limit (999/32766).
+        for chunk in ids.chunks(256) {
+            let placeholders = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT {SUMMARY_COLUMNS} FROM history WHERE id IN ({placeholders}) ORDER BY id ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(chunk.iter().copied()))?;
+            while let Some(row) = rows.next()? {
+                out.push(row_to_summary(row)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Lazily fetches full raw request and response payloads for a batch of `ids` in a single
+    /// chunked SQL query per 128 IDs instead of N+1 `get_detail` calls.
+    pub fn get_details_by_ids(&self, ids: &[i64]) -> Result<Vec<HistoryDetail>, StorageError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self
+            .read_conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?;
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(128) {
+            let placeholders = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT h.id, h.timestamp_ms, h.scheme, h.host, h.port, h.method, h.path, \
+                        h.query, h.status_code, h.response_len, h.mime_type, h.duration_ms, h.tls, h.edited, \
+                        h.truncated, h.tags, h.note, p.request_raw, p.response_raw, p.response_content_encoding \
+                 FROM history h \
+                 JOIN history_payloads p ON p.history_id = h.id \
+                 WHERE h.id IN ({placeholders}) \
+                 ORDER BY h.id ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(chunk.iter().copied()))?;
+            while let Some(row) = rows.next()? {
+                let summary = row_to_summary(row)?;
+                let request_raw: Vec<u8> = row.get(17)?;
+                let response_raw: Vec<u8> = row.get(18)?;
+                let response_content_encoding: Option<String> = row.get(19)?;
+                out.push(HistoryDetail {
+                    summary,
+                    request_raw,
+                    response_raw,
+                    response_content_encoding,
+                });
+            }
+        }
+        Ok(out)
+    }
+
     /// Lazily fetches the full raw request and response payloads for `id`.
     pub fn get_detail(&self, id: i64) -> Result<Option<HistoryDetail>, StorageError> {
         let conn = self
@@ -509,66 +650,39 @@ impl HistoryStore {
             && !query.pattern.contains('\0');
 
         let mut hits = Vec::with_capacity(limit.min(64));
-        let build_hit = |id: i64,
-                         method: String,
-                         host: String,
-                         path: String,
-                         qstr: String,
-                         status_code: u16,
-                         tags: String,
-                         note: String,
-                         req_text: String,
-                         resp_text: String|
-         -> Option<HistorySearchHit> {
-            let meta_line = if qstr.is_empty() {
-                format!("{method} {host}{path} {status_code} {tags} {note}")
-            } else {
-                format!("{method} {host}{path}?{qstr} {status_code} {tags} {note}")
-            };
-            let matched = crate::search::extract_first_snippet(&meta_line, matcher)
-                .map(|(_, p, hl)| (HistorySearchSection::Meta, p, hl))
-                .or_else(|| {
-                    crate::search::extract_first_snippet(&req_text, matcher)
-                        .map(|(_, p, hl)| (HistorySearchSection::Request, p, hl))
-                })
-                .or_else(|| {
-                    crate::search::extract_first_snippet(&resp_text, matcher)
-                        .map(|(_, p, hl)| (HistorySearchSection::Response, p, hl))
-                });
-            matched.map(|(section, preview, highlight)| HistorySearchHit {
-                id,
-                method,
-                host,
-                path,
-                query: qstr,
-                status_code,
-                section,
-                preview,
-                highlight,
-            })
-        };
 
         if use_fts {
             let can_match_status = query.pattern.bytes().all(|b| b.is_ascii_digit());
-            let fts_query = build_fts5_trigram_query(&query.pattern, true, can_match_status);
+            let meta_fts_query = build_meta_fts5_trigram_query(&query.pattern, can_match_status);
+            let payload_fts_query = build_payload_fts5_trigram_query(&query.pattern);
             let cand_limit = (limit.saturating_mul(4)).clamp(limit, 2000) as i64;
-            let mut stmt = conn
+            // Fetch metadata columns first; only look up multi-MB `history_payloads` by PK when
+            // `meta_line` does not already produce a match.
+            let mut meta_stmt = conn
                 .prepare_cached(
-                    "SELECT h.id, h.method, h.host, h.path, h.query, h.status_code, \
-                            h.tags, h.note, \
-                            COALESCE(p.request_search_text, ''), \
-                            COALESCE(p.response_search_text, '') \
-                     FROM history h \
-                     LEFT JOIN history_payloads p ON p.history_id = h.id \
-                     WHERE h.id IN ( \
-                         SELECT rowid FROM history_fts WHERE history_fts MATCH ?1 \
-                         ORDER BY rowid DESC LIMIT ?2 \
+                    "SELECT id, method, host, path, query, status_code, tags, note \
+                     FROM history \
+                     WHERE id IN ( \
+                         SELECT id FROM ( \
+                             SELECT rowid AS id FROM history_meta_fts WHERE history_meta_fts MATCH ?1 \
+                             UNION \
+                             SELECT rowid AS id FROM history_fts WHERE history_fts MATCH ?2 \
+                         ) \
+                         ORDER BY id DESC LIMIT ?3 \
                      ) \
-                     ORDER BY h.id DESC",
+                     ORDER BY id DESC",
                 )
                 .map_err(map_query_sqlite_err)?;
-            let mut rows = stmt
-                .query(params![fts_query, cand_limit])
+            let mut payload_stmt = conn
+                .prepare_cached(
+                    "SELECT COALESCE(request_search_text, ''), \
+                            COALESCE(response_search_text, '') \
+                     FROM history_payloads \
+                     WHERE history_id = ?1",
+                )
+                .map_err(map_query_sqlite_err)?;
+            let mut rows = meta_stmt
+                .query(params![meta_fts_query, payload_fts_query, cand_limit])
                 .map_err(map_query_sqlite_err)?;
             while let Some(row) = rows.next().map_err(map_query_sqlite_err)? {
                 check_cancelled(Some(cancel))?;
@@ -580,21 +694,57 @@ impl HistoryStore {
                 let status_code = u16::try_from(row.get::<_, i64>(5)?).unwrap_or(0);
                 let tags: String = row.get(6)?;
                 let note: String = row.get(7)?;
-                let req_text: String = row.get(8)?;
-                let resp_text: String = row.get(9)?;
-                if let Some(hit) = build_hit(
-                    id,
-                    method,
-                    host,
-                    path,
-                    qstr,
-                    status_code,
-                    tags,
-                    note,
-                    req_text,
-                    resp_text,
-                ) {
-                    hits.push(hit);
+
+                let meta_line = if qstr.is_empty() {
+                    format!("{method} {host}{path} {status_code} {tags} {note}")
+                } else {
+                    format!("{method} {host}{path}?{qstr} {status_code} {tags} {note}")
+                };
+                if let Some((_, preview, highlight)) =
+                    crate::search::extract_first_snippet(&meta_line, matcher)
+                {
+                    hits.push(HistorySearchHit {
+                        id,
+                        method,
+                        host,
+                        path,
+                        query: qstr,
+                        status_code,
+                        section: HistorySearchSection::Meta,
+                        preview,
+                        highlight,
+                    });
+                    if hits.len() >= limit {
+                        break;
+                    }
+                    continue;
+                }
+
+                let payload_opt: Option<(String, String)> = payload_stmt
+                    .query_row(params![id], |p_row| Ok((p_row.get(0)?, p_row.get(1)?)))
+                    .optional()
+                    .map_err(map_query_sqlite_err)?;
+                let Some((req_text, resp_text)) = payload_opt else {
+                    continue;
+                };
+                let matched = crate::search::extract_first_snippet(&req_text, matcher)
+                    .map(|(_, p, hl)| (HistorySearchSection::Request, p, hl))
+                    .or_else(|| {
+                        crate::search::extract_first_snippet(&resp_text, matcher)
+                            .map(|(_, p, hl)| (HistorySearchSection::Response, p, hl))
+                    });
+                if let Some((section, preview, highlight)) = matched {
+                    hits.push(HistorySearchHit {
+                        id,
+                        method,
+                        host,
+                        path,
+                        query: qstr,
+                        status_code,
+                        section,
+                        preview,
+                        highlight,
+                    });
                     if hits.len() >= limit {
                         break;
                     }
@@ -711,6 +861,8 @@ impl HistoryStore {
             del_h.execute(params![id])?;
             let mut del_p = tx.prepare_cached("DELETE FROM history_payloads WHERE history_id = ?1")?;
             del_p.execute(params![id])?;
+            let mut del_mf = tx.prepare_cached("DELETE FROM history_meta_fts WHERE rowid = ?1")?;
+            del_mf.execute(params![id])?;
             let mut del_f = tx.prepare_cached("DELETE FROM history_fts WHERE rowid = ?1")?;
             del_f.execute(params![id])?;
         }
@@ -727,6 +879,10 @@ impl HistoryStore {
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM history", [])?;
         tx.execute("DELETE FROM history_payloads", [])?;
+        tx.execute(
+            "INSERT INTO history_meta_fts(history_meta_fts) VALUES('delete-all')",
+            [],
+        )?;
         tx.execute("INSERT INTO history_fts(history_fts) VALUES('delete-all')", [])?;
         tx.commit()?;
         Ok(())
@@ -757,7 +913,7 @@ impl HistoryStore {
             stmt.execute(params![encoded, id])?
         };
         if changed > 0 {
-            refresh_fts_row(&tx, id)?;
+            refresh_meta_fts_row(&tx, id)?;
         }
         tx.commit()?;
         Ok(changed > 0)
@@ -782,6 +938,9 @@ impl HistoryStore {
             return Ok(true);
         }
         let mut tags = decode_tags(&raw);
+        if tags.iter().any(|existing_tag| existing_tag == trimmed) {
+            return Ok(true);
+        }
         tags.push(trimmed.to_owned());
         let normalized = normalize_tags(tags);
         let encoded = encode_tags(&normalized);
@@ -789,7 +948,7 @@ impl HistoryStore {
             let mut upd = tx.prepare_cached("UPDATE history SET tags = ?1 WHERE id = ?2")?;
             upd.execute(params![encoded, id])?;
         }
-        refresh_fts_row(&tx, id)?;
+        refresh_meta_fts_row(&tx, id)?;
         tx.commit()?;
         Ok(true)
     }
@@ -806,7 +965,7 @@ impl HistoryStore {
             stmt.execute(params![note, id])?
         };
         if changed > 0 {
-            refresh_fts_row(&tx, id)?;
+            refresh_meta_fts_row(&tx, id)?;
         }
         tx.commit()?;
         Ok(changed > 0)
@@ -842,7 +1001,7 @@ impl HistoryStore {
             let mut stmt = tx.prepare_cached("UPDATE history SET note = ?1 WHERE id = ?2")?;
             stmt.execute(params![next, id])?;
         }
-        refresh_fts_row(&tx, id)?;
+        refresh_meta_fts_row(&tx, id)?;
         tx.commit()?;
         Ok(true)
     }
@@ -860,6 +1019,42 @@ fn map_query_sqlite_err(err: rusqlite::Error) -> StorageError {
     }
 }
 
+const DISTINCT_PORTS_LOOSE_SCAN_CTE: &str = "WITH RECURSIVE distinct_ports(p) AS (\
+    SELECT MIN(port) FROM history \
+    UNION ALL \
+    SELECT (SELECT MIN(port) FROM history WHERE port > p) FROM distinct_ports WHERE p IS NOT NULL\
+) SELECT p FROM distinct_ports WHERE p IS NOT NULL AND CAST(p AS TEXT) LIKE";
+
+fn is_valid_host_fragment(s: &str) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':' | b'[' | b']'))
+}
+
+fn is_valid_port_prefix_or_empty(s: &str) -> bool {
+    if s.is_empty() || s == "0" {
+        return true;
+    }
+    if !(1..=5).contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_digit()) || s.starts_with('0') {
+        return false;
+    }
+    s.len() < 5 || s.parse::<u16>().is_ok()
+}
+
+fn escape_like_prefix(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 1);
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push('%');
+    out
+}
+
 fn build_history_where(filter: &HistoryFilter) -> (String, Vec<Value>) {
     let mut clauses: Vec<String> = Vec::new();
     let mut values: Vec<Value> = Vec::new();
@@ -872,22 +1067,70 @@ fn build_history_where(filter: &HistoryFilter) -> (String, Vec<Value>) {
     if !search.is_empty() {
         let can_match_status = search.bytes().all(|b| b.is_ascii_digit());
         if search.chars().count() >= 3 && !search.contains('\0') {
-            // Fast FTS5 trigram index lookup (O(matches) instead of full-table payload scan).
-            let fts_query =
-                build_fts5_trigram_query(search, filter.search_payload, can_match_status);
-            let idx = push_param(Value::Text(fts_query));
-            if can_match_status || search.contains(':') {
-                let port_pattern = escape_like_pattern(&search.to_lowercase());
-                let port_idx = push_param(Value::Text(port_pattern));
-                clauses.push(format!(
-                    "(id IN (SELECT rowid FROM history_fts WHERE history_fts MATCH ?{idx}) \
-                      OR (host || ':' || port) LIKE ?{port_idx} ESCAPE '\\')"
-                ));
-            } else {
-                clauses.push(format!(
-                    "id IN (SELECT rowid FROM history_fts WHERE history_fts MATCH ?{idx})"
+            // Fast FTS5 trigram index lookup (O(matches) instead of full-table scan).
+            let meta_fts_query = build_meta_fts5_trigram_query(search, can_match_status);
+            let meta_idx = push_param(Value::Text(meta_fts_query));
+            let mut union_branches = vec![format!(
+                "SELECT rowid FROM history_meta_fts WHERE history_meta_fts MATCH ?{meta_idx}"
+            )];
+
+            if filter.search_payload {
+                let payload_fts_query = build_payload_fts5_trigram_query(search);
+                let payload_idx = push_param(Value::Text(payload_fts_query));
+                union_branches.push(format!(
+                    "SELECT rowid FROM history_fts WHERE history_fts MATCH ?{payload_idx}"
                 ));
             }
+
+            // Only attach a `host:port` branch when `search` can actually match `host:port`
+            // outside of `host` alone (URLs, HTTP headers, JSON pairs, and >5-digit numbers
+            // skip this branch completely and stay on O(matches) FTS5!).
+            if can_match_status {
+                if search.len() == 5 {
+                    if !search.starts_with('0')
+                        && let Ok(exact_port) = search.parse::<u16>()
+                    {
+                        let p_idx = push_param(Value::Integer(i64::from(exact_port)));
+                        union_branches
+                            .push(format!("SELECT id FROM history WHERE port = ?{p_idx}"));
+                    }
+                } else if search.len() <= 4 {
+                    let port_pat = escape_like_pattern(search);
+                    let p_idx = push_param(Value::Text(port_pat));
+                    union_branches.push(format!(
+                        "SELECT id FROM history WHERE port IN ({DISTINCT_PORTS_LOOSE_SCAN_CTE} ?{p_idx} ESCAPE '\\')"
+                    ));
+                }
+            } else if let Some((host_part, port_part)) = search.rsplit_once(':')
+                && is_valid_host_fragment(host_part)
+                && is_valid_port_prefix_or_empty(port_part)
+            {
+                let hp_pattern = escape_like_pattern(&search.to_lowercase());
+                let hp_idx = push_param(Value::Text(hp_pattern));
+                if host_part.chars().count() >= 3 {
+                    let host_fts = build_host_fts5_trigram_query(host_part);
+                    let hf_idx = push_param(Value::Text(host_fts));
+                    union_branches.push(format!(
+                        "SELECT id FROM history \
+                         WHERE id IN (SELECT rowid FROM history_meta_fts WHERE history_meta_fts MATCH ?{hf_idx}) \
+                           AND (host || ':' || port) LIKE ?{hp_idx} ESCAPE '\\'"
+                    ));
+                } else if !port_part.is_empty() {
+                    let port_prefix = escape_like_prefix(port_part);
+                    let pp_idx = push_param(Value::Text(port_prefix));
+                    union_branches.push(format!(
+                        "SELECT id FROM history \
+                         WHERE port IN ({DISTINCT_PORTS_LOOSE_SCAN_CTE} ?{pp_idx} ESCAPE '\\') \
+                           AND (host || ':' || port) LIKE ?{hp_idx} ESCAPE '\\'"
+                    ));
+                } else {
+                    union_branches.push(format!(
+                        "SELECT id FROM history WHERE (host || ':' || port) LIKE ?{hp_idx} ESCAPE '\\'"
+                    ));
+                }
+            }
+
+            clauses.push(format!("id IN ({})", union_branches.join(" UNION ")));
         } else {
             // Sub-3-character search: fall back to LIKE (trigram requires >= 3 characters).
             let pattern = escape_like_pattern(&search.to_lowercase());
@@ -897,10 +1140,15 @@ fn build_history_where(filter: &HistoryFilter) -> (String, Vec<Value>) {
             } else {
                 String::new()
             };
+            let host_port_clause = if can_match_status || search.contains(':') {
+                format!(" OR (host || ':' || port) LIKE ?{idx} ESCAPE '\\'")
+            } else {
+                String::new()
+            };
             if filter.search_payload {
                 clauses.push(format!(
-                    "(host LIKE ?{idx} ESCAPE '\\' \
-                      OR (host || ':' || port) LIKE ?{idx} ESCAPE '\\' \
+                    "(host LIKE ?{idx} ESCAPE '\\'\
+                      {host_port_clause} \
                       OR path LIKE ?{idx} ESCAPE '\\' \
                       OR query LIKE ?{idx} ESCAPE '\\' \
                       OR method LIKE ?{idx} ESCAPE '\\' \
@@ -914,8 +1162,8 @@ fn build_history_where(filter: &HistoryFilter) -> (String, Vec<Value>) {
                 ));
             } else {
                 clauses.push(format!(
-                    "(host LIKE ?{idx} ESCAPE '\\' \
-                      OR (host || ':' || port) LIKE ?{idx} ESCAPE '\\' \
+                    "(host LIKE ?{idx} ESCAPE '\\'\
+                      {host_port_clause} \
                       OR path LIKE ?{idx} ESCAPE '\\' \
                       OR query LIKE ?{idx} ESCAPE '\\' \
                       OR method LIKE ?{idx} ESCAPE '\\' \
@@ -947,11 +1195,92 @@ fn build_history_where(filter: &HistoryFilter) -> (String, Vec<Value>) {
         .map(str::trim)
         .filter(|h| !h.is_empty())
     {
-        let pattern = escape_like_pattern(&host.to_lowercase());
-        let idx = push_param(Value::Text(pattern));
-        clauses.push(format!(
-            "(host LIKE ?{idx} ESCAPE '\\' OR (host || ':' || port) LIKE ?{idx} ESCAPE '\\')"
-        ));
+        if let Some((host_part, port_part)) = host.rsplit_once(':') {
+            let pattern = escape_like_pattern(&host.to_lowercase());
+            let like_idx = push_param(Value::Text(pattern));
+            if host_part.chars().count() >= 3 && !host_part.contains('\0') {
+                // Any row matching `host LIKE '%A:B%'` or `(host || ':' || port) LIKE '%A:B%'`
+                // must have `host` containing `A`; narrow via FTS5 first.
+                let hf_idx = push_param(Value::Text(build_host_fts5_trigram_query(host_part)));
+                clauses.push(format!(
+                    "id IN (SELECT rowid FROM history_meta_fts WHERE history_meta_fts MATCH ?{hf_idx}) \
+                     AND (host LIKE ?{like_idx} ESCAPE '\\' OR (host || ':' || port) LIKE ?{like_idx} ESCAPE '\\')"
+                ));
+            } else if host_part.is_empty()
+                && !port_part.is_empty()
+                && is_valid_port_prefix_or_empty(port_part)
+            {
+                let pp_idx = push_param(Value::Text(escape_like_prefix(port_part)));
+                clauses.push(format!(
+                    "id IN (\
+                        SELECT id FROM history \
+                        WHERE port IN ({DISTINCT_PORTS_LOOSE_SCAN_CTE} ?{pp_idx} ESCAPE '\\') \
+                          AND (host || ':' || port) LIKE ?{like_idx} ESCAPE '\\'\
+                    )"
+                ));
+            } else {
+                clauses.push(format!(
+                    "(host LIKE ?{like_idx} ESCAPE '\\' OR (host || ':' || port) LIKE ?{like_idx} ESCAPE '\\')"
+                ));
+            }
+        } else {
+            let all_digits = host.bytes().all(|b| b.is_ascii_digit());
+            if host.chars().count() >= 3 && !host.contains('\0') {
+                let hf_idx = push_param(Value::Text(build_host_fts5_trigram_query(host)));
+                if all_digits && host.len() <= 5 {
+                    if host.len() == 5 {
+                        if !host.starts_with('0')
+                            && let Ok(exact_port) = host.parse::<u16>()
+                        {
+                            let p_idx = push_param(Value::Integer(i64::from(exact_port)));
+                            clauses.push(format!(
+                                "id IN (\
+                                    SELECT rowid FROM history_meta_fts WHERE history_meta_fts MATCH ?{hf_idx} \
+                                    UNION \
+                                    SELECT id FROM history WHERE port = ?{p_idx}\
+                                )"
+                            ));
+                        } else {
+                            clauses.push(format!(
+                                "id IN (SELECT rowid FROM history_meta_fts WHERE history_meta_fts MATCH ?{hf_idx})"
+                            ));
+                        }
+                    } else {
+                        let p_idx = push_param(Value::Text(escape_like_pattern(host)));
+                        clauses.push(format!(
+                            "id IN (\
+                                SELECT rowid FROM history_meta_fts WHERE history_meta_fts MATCH ?{hf_idx} \
+                                UNION \
+                                SELECT id FROM history WHERE port IN ({DISTINCT_PORTS_LOOSE_SCAN_CTE} ?{p_idx} ESCAPE '\\')\
+                            )"
+                        ));
+                    }
+                } else {
+                    // Non-numeric host without `:` can only match `host` (never `port` or `:`).
+                    clauses.push(format!(
+                        "id IN (SELECT rowid FROM history_meta_fts WHERE history_meta_fts MATCH ?{hf_idx})"
+                    ));
+                }
+            } else {
+                // Sub-3-char host filter: use covering index `idx_history_host_nocase` via `id IN`
+                // and skip `(host || ':' || port)` when `host` is non-numeric.
+                let pattern = escape_like_pattern(&host.to_lowercase());
+                let idx = push_param(Value::Text(pattern));
+                if all_digits {
+                    clauses.push(format!(
+                        "id IN (\
+                            SELECT id FROM history WHERE host LIKE ?{idx} ESCAPE '\\' \
+                            UNION \
+                            SELECT id FROM history WHERE port IN ({DISTINCT_PORTS_LOOSE_SCAN_CTE} ?{idx} ESCAPE '\\')\
+                        )"
+                    ));
+                } else {
+                    clauses.push(format!(
+                        "id IN (SELECT id FROM history WHERE host LIKE ?{idx} ESCAPE '\\')"
+                    ));
+                }
+            }
+        }
     }
 
     if let Some(class) = filter.status_class {
@@ -970,21 +1299,30 @@ fn build_history_where(filter: &HistoryFilter) -> (String, Vec<Value>) {
     (where_sql, values)
 }
 
-fn build_fts5_trigram_query(search: &str, search_payload: bool, include_status: bool) -> String {
-    let escaped = search.to_lowercase().replace('"', "\"\"");
-    match (search_payload, include_status) {
-        (true, true) => format!("\"{escaped}\""),
-        (true, false) => format!(
-            "{{host path query method tags note request_search_text response_search_text}} : \"{escaped}\""
-        ),
-        (false, true) => {
-            format!("{{host path query method tags note status_text}} : \"{escaped}\"")
-        }
-        (false, false) => format!("{{host path query method tags note}} : \"{escaped}\""),
+fn escape_fts5_phrase(input: &str) -> String {
+    input.to_lowercase().replace('"', "\"\"")
+}
+
+fn build_meta_fts5_trigram_query(search: &str, include_status: bool) -> String {
+    let escaped = escape_fts5_phrase(search);
+    if include_status {
+        format!("\"{escaped}\"")
+    } else {
+        format!("{{host path query method tags note}} : \"{escaped}\"")
     }
 }
 
-struct FtsRowData {
+fn build_payload_fts5_trigram_query(search: &str) -> String {
+    let escaped = escape_fts5_phrase(search);
+    format!("{{request_search_text response_search_text}} : \"{escaped}\"")
+}
+
+fn build_host_fts5_trigram_query(host: &str) -> String {
+    let escaped = escape_fts5_phrase(host);
+    format!("{{host}} : \"{escaped}\"")
+}
+
+struct MetaFtsRowData {
     host: String,
     path: String,
     query: String,
@@ -992,21 +1330,19 @@ struct FtsRowData {
     tags: String,
     note: String,
     status_code: i64,
-    req_text: String,
-    resp_text: String,
 }
 
-fn refresh_fts_row(tx: &Connection, id: i64) -> Result<(), StorageError> {
-    let row_data: Option<FtsRowData> = {
+/// Refreshes only the lightweight `history_meta_fts` row (~100 bytes) on tag/note updates,
+/// avoiding reading or re-tokenizing up to 4 MiB of immutable payload trigrams in `history_fts`.
+fn refresh_meta_fts_row(tx: &Connection, id: i64) -> Result<(), StorageError> {
+    let row_data: Option<MetaFtsRowData> = {
         let mut sel = tx.prepare_cached(
-            "SELECT h.host, h.path, h.query, h.method, h.tags, h.note, h.status_code, \
-                    COALESCE(p.request_search_text, ''), COALESCE(p.response_search_text, '') \
-             FROM history h \
-             LEFT JOIN history_payloads p ON p.history_id = h.id \
-             WHERE h.id = ?1",
+            "SELECT host, path, query, method, tags, note, status_code \
+             FROM history \
+             WHERE id = ?1",
         )?;
         sel.query_row(params![id], |r| {
-            Ok(FtsRowData {
+            Ok(MetaFtsRowData {
                 host: r.get(0)?,
                 path: r.get(1)?,
                 query: r.get(2)?,
@@ -1014,19 +1350,17 @@ fn refresh_fts_row(tx: &Connection, id: i64) -> Result<(), StorageError> {
                 tags: r.get(4)?,
                 note: r.get(5)?,
                 status_code: r.get(6)?,
-                req_text: r.get(7)?,
-                resp_text: r.get(8)?,
             })
         })
         .optional()?
     };
     {
-        let mut del = tx.prepare_cached("DELETE FROM history_fts WHERE rowid = ?1")?;
+        let mut del = tx.prepare_cached("DELETE FROM history_meta_fts WHERE rowid = ?1")?;
         del.execute(params![id])?;
     }
     if let Some(d) = row_data {
         let status_text = d.status_code.to_string();
-        let mut ins = tx.prepare_cached(INSERT_FTS_SQL)?;
+        let mut ins = tx.prepare_cached(INSERT_META_FTS_SQL)?;
         ins.execute(params![
             id,
             d.host,
@@ -1036,8 +1370,6 @@ fn refresh_fts_row(tx: &Connection, id: i64) -> Result<(), StorageError> {
             d.tags,
             d.note,
             status_text,
-            d.req_text,
-            d.resp_text,
         ])?;
     }
     Ok(())
@@ -1141,7 +1473,8 @@ fn execute_prepared_insert(
     conn: &Connection,
     meta_stmt: &mut rusqlite::CachedStatement<'_>,
     payload_stmt: &mut rusqlite::CachedStatement<'_>,
-    fts_stmt: &mut rusqlite::CachedStatement<'_>,
+    meta_fts_stmt: &mut rusqlite::CachedStatement<'_>,
+    payload_fts_stmt: &mut rusqlite::CachedStatement<'_>,
     entry: &PreparedEntry,
 ) -> Result<i64, StorageError> {
     let response_len_i64 = i64::try_from(entry.response_len).unwrap_or(i64::MAX);
@@ -1178,7 +1511,7 @@ fn execute_prepared_insert(
         &entry.response_search_text,
     ])?;
 
-    fts_stmt.execute(params![
+    meta_fts_stmt.execute(params![
         id,
         &entry.host,
         &entry.path,
@@ -1187,9 +1520,15 @@ fn execute_prepared_insert(
         &entry.tags_serialized,
         &entry.note,
         &status_text,
-        &entry.request_search_text,
-        &entry.response_search_text,
     ])?;
+
+    if !entry.request_search_text.is_empty() || !entry.response_search_text.is_empty() {
+        payload_fts_stmt.execute(params![
+            id,
+            &entry.request_search_text,
+            &entry.response_search_text,
+        ])?;
+    }
 
     Ok(id)
 }
@@ -1277,7 +1616,8 @@ fn migrate_history_schema(conn: &mut Connection) -> Result<(), StorageError> {
                     request_search_text, response_search_text
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
-            let mut ins_fts = tx.prepare(INSERT_FTS_SQL)?;
+            let mut ins_meta_fts = tx.prepare(INSERT_META_FTS_SQL)?;
+            let mut ins_payload_fts = tx.prepare(INSERT_PAYLOAD_FTS_SQL)?;
 
             let mut rows = sel.query([])?;
             while let Some(r) = rows.next()? {
@@ -1334,7 +1674,7 @@ fn migrate_history_schema(conn: &mut Connection) -> Result<(), StorageError> {
                     req_search,
                     resp_search,
                 ])?;
-                ins_fts.execute(params![
+                ins_meta_fts.execute(params![
                     id,
                     host,
                     path,
@@ -1343,13 +1683,16 @@ fn migrate_history_schema(conn: &mut Connection) -> Result<(), StorageError> {
                     tags,
                     note,
                     status_text,
-                    req_search,
-                    resp_search,
                 ])?;
+                if !req_search.is_empty() || !resp_search.is_empty() {
+                    ins_payload_fts.execute(params![id, req_search, resp_search])?;
+                }
             }
         }
 
-        tx.execute_batch("DROP TABLE history; ALTER TABLE history_v2 RENAME TO history;")?;
+        tx.execute_batch(
+            "DROP TABLE history; ALTER TABLE history_v2 RENAME TO history; PRAGMA user_version = 2;",
+        )?;
         tx.commit()?;
         return Ok(());
     }
@@ -1379,6 +1722,49 @@ fn migrate_history_schema(conn: &mut Connection) -> Result<(), StorageError> {
                 }
             }
         }
+        tx.commit()?;
+    }
+
+    let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if user_version < 2 {
+        let has_rows = conn.query_row("SELECT EXISTS(SELECT 1 FROM history)", [], |r| {
+            r.get::<_, i64>(0)
+        })? != 0;
+        let tx = conn.transaction()?;
+        if has_rows {
+            tx.execute(
+                "INSERT INTO history_meta_fts(history_meta_fts) VALUES('delete-all')",
+                [],
+            )?;
+            let mut sel = tx.prepare(
+                "SELECT id, host, path, query, method, tags, note, status_code \
+                 FROM history ORDER BY id ASC",
+            )?;
+            let mut ins_meta_fts = tx.prepare(INSERT_META_FTS_SQL)?;
+            let mut rows = sel.query([])?;
+            while let Some(r) = rows.next()? {
+                let id: i64 = r.get(0)?;
+                let host: String = r.get(1)?;
+                let path: String = r.get(2)?;
+                let query: String = r.get(3)?;
+                let method: String = r.get(4)?;
+                let tags: String = r.get(5)?;
+                let note: String = r.get(6)?;
+                let status_code: i64 = r.get(7)?;
+                let status_text = status_code.to_string();
+                ins_meta_fts.execute(params![
+                    id,
+                    host,
+                    path,
+                    query,
+                    method,
+                    tags,
+                    note,
+                    status_text,
+                ])?;
+            }
+        }
+        tx.execute_batch("PRAGMA user_version = 2;")?;
         tx.commit()?;
     }
     Ok(())
@@ -2737,5 +3123,260 @@ mod tests {
         assert_eq!(page2.len(), 1);
         assert_eq!(page2[0].id, s1.id);
         assert_ne!(s2.id, page1[0].id);
+    }
+
+    #[test]
+    fn optimized_where_avoids_full_table_scans_preserves_host_port_and_updates_meta_fts_only() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("opt_history.flow");
+        let store = HistoryStore::open(&db_path).expect("open");
+
+        let mut e1 = sample_entry("GET", "/v1/app", 404);
+        e1.host = "api.example.com".to_owned();
+        e1.port = 8443;
+        e1.request_raw =
+            b"GET /v1/app HTTP/1.1\r\nHost: api.example.com:8443\r\nX-Unique-Header: alpha-99\r\n\r\n{\"key\":\"val\"}"
+                .to_vec();
+        e1.response_raw =
+            b"HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\n\r\n{\"payload_marker\":\"KEEP_IMMUTABLE_PAYLOAD\"}"
+                .to_vec();
+        let s1 = store.insert(e1).expect("insert e1");
+
+        let mut e2 = sample_entry("POST", "/v1/target", 200);
+        e2.host = "10.66.66.2".to_owned();
+        e2.port = 32772;
+        e2.tags = vec!["old-tag-xyz".to_owned()];
+        let s2 = store.insert(e2).expect("insert e2");
+
+        let mut e3 = sample_entry("GET", "/v1/sub", 200);
+        e3.host = "sub.api.example.com".to_owned();
+        e3.port = 404;
+        let s3 = store.insert(e3).expect("insert e3");
+
+        // Helper to inspect SQLite's query plan for `build_history_where`.
+        let explain_filter = |filter: &HistoryFilter| -> String {
+            let (where_sql, values) = build_history_where(filter);
+            let sql = format!("EXPLAIN QUERY PLAN SELECT {SUMMARY_COLUMNS} FROM history{where_sql} ORDER BY id DESC");
+            let conn = store.read_conn.lock().expect("lock read_conn");
+            let mut stmt = conn.prepare(&sql).expect("prepare explain");
+            let plan: Vec<String> = stmt
+                .query_map(params_from_iter(values), |row| row.get::<_, String>(3))
+                .expect("query explain")
+                .map(|r| r.expect("plan row"))
+                .collect();
+            plan.join(" | ")
+        };
+        let has_full_table_scan = |plan: &str| -> bool {
+            plan.split(" | ")
+                .any(|step| step == "SCAN history" || step.starts_with("SCAN history "))
+        };
+
+        // 1) Colon searches that cannot be `host:port` (headers, URLs, JSON) avoid full table scan.
+        let header_filter = HistoryFilter {
+            search: "X-Unique-Header: alpha-99".to_owned(),
+            search_payload: true,
+            ..Default::default()
+        };
+        let header_plan = explain_filter(&header_filter);
+        assert!(
+            !has_full_table_scan(&header_plan),
+            "header search with ':' must not full-scan history: {header_plan}"
+        );
+        let header_hits = store.query_summaries(&header_filter, None).expect("header hits");
+        assert_eq!(header_hits.len(), 1);
+        assert_eq!(header_hits[0].id, s1.id);
+
+        let url_plan = explain_filter(&HistoryFilter {
+            search: "https://api.example.com/v1".to_owned(),
+            ..Default::default()
+        });
+        assert!(
+            !has_full_table_scan(&url_plan),
+            "URL search with ':' must not full-scan history: {url_plan}"
+        );
+
+        // 2) Numeric search "404" matches BOTH status_code=404 (s1) AND port=404 (s3) without full scan.
+        let f404 = HistoryFilter {
+            search: "404".to_owned(),
+            ..Default::default()
+        };
+        let p404 = explain_filter(&f404);
+        assert!(
+            !has_full_table_scan(&p404),
+            "numeric search '404' must not full-scan history: {p404}"
+        );
+        let hits_404 = store.query_summaries(&f404, None).expect("hits 404");
+        let ids_404: Vec<i64> = hits_404.iter().map(|r| r.id).collect();
+        assert_eq!(ids_404, vec![s3.id, s1.id]);
+
+        // 3) 5-digit port search & `host:port` search match accurately without full scan.
+        let hits_32772 = store
+            .query_summaries(
+                &HistoryFilter {
+                    search: "32772".to_owned(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("hits 32772");
+        assert_eq!(hits_32772.len(), 1);
+        assert_eq!(hits_32772[0].id, s2.id);
+
+        let hp_filter = HistoryFilter {
+            search: "api.example.com:8443".to_owned(),
+            ..Default::default()
+        };
+        let hp_plan = explain_filter(&hp_filter);
+        assert!(
+            !has_full_table_scan(&hp_plan),
+            "host:port search must not full-scan history: {hp_plan}"
+        );
+        let hp_hits = store.query_summaries(&hp_filter, None).expect("hp hits");
+        assert_eq!(hp_hits.len(), 1);
+        assert_eq!(hp_hits[0].id, s1.id);
+
+        let colon_port_hits = store
+            .query_summaries(
+                &HistoryFilter {
+                    search: ":8443".to_owned(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("colon port hits");
+        assert_eq!(colon_port_hits.len(), 1);
+        assert_eq!(colon_port_hits[0].id, s1.id);
+
+        // 4) `filter.host` uses FTS index without full-table scan and preserves substring matching.
+        let host_f = HistoryFilter {
+            host: Some("api.example.com".to_owned()),
+            ..Default::default()
+        };
+        let host_plan = explain_filter(&host_f);
+        assert!(
+            !has_full_table_scan(&host_plan),
+            "filter.host must not full-scan history: {host_plan}"
+        );
+        let host_hits = store.query_summaries(&host_f, None).expect("host hits");
+        assert_eq!(host_hits.len(), 2);
+
+        // 5) `query_summaries_for_exact_host` hits `idx_history_host_nocase` with zero TEMP B-TREE.
+        {
+            let conn = store.read_conn.lock().expect("lock read_conn");
+            let mut stmt = conn
+                .prepare("EXPLAIN QUERY PLAN SELECT id FROM history WHERE host = 'api.example.com' COLLATE NOCASE ORDER BY id DESC")
+                .expect("prepare exact host explain");
+            let plan: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(3))
+                .expect("exact host explain")
+                .map(|r| r.expect("row"))
+                .collect();
+            let joined = plan.join(" | ");
+            assert!(joined.contains("idx_history_host_nocase"), "got: {joined}");
+            assert!(!joined.contains("TEMP B-TREE"), "got: {joined}");
+        }
+        let exact_hits = store
+            .query_summaries_for_exact_host("API.EXAMPLE.COM", Some(8443), Some(10), None)
+            .expect("exact host query");
+        assert_eq!(exact_hits.len(), 1);
+        assert_eq!(exact_hits[0].id, s1.id);
+
+        // 6) Batch summary/detail fetch returns exact rows in id order.
+        let batch_summaries = store
+            .get_summaries_by_ids(&[s3.id, s1.id])
+            .expect("get_summaries_by_ids");
+        assert_eq!(
+            batch_summaries.iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec![s1.id, s3.id]
+        );
+        let batch_details = store
+            .get_details_by_ids(&[s2.id, s1.id])
+            .expect("get_details_by_ids");
+        assert_eq!(batch_details.len(), 2);
+        assert_eq!(batch_details[0].summary.id, s1.id);
+        assert_eq!(batch_details[1].summary.id, s2.id);
+
+        // 7) Updating tags/note refreshes `history_meta_fts` while preserving immutable payload FTS.
+        assert!(store.update_tags(s2.id, &["new-tag-abc".to_owned()]).expect("update tags"));
+        assert!(store.update_note(s1.id, "reviewed_note_99").expect("update note"));
+        assert!(
+            store
+                .query_summaries(
+                    &HistoryFilter {
+                        search: "old-tag-xyz".to_owned(),
+                        search_payload: true,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .expect("old tag removed")
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .query_summaries(
+                    &HistoryFilter {
+                        search: "new-tag-abc".to_owned(),
+                        search_payload: false,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .expect("new tag indexed")
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .query_summaries(
+                    &HistoryFilter {
+                        search: "KEEP_IMMUTABLE_PAYLOAD".to_owned(),
+                        search_payload: true,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .expect("payload still indexed after update_note")
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .query_summaries(
+                    &HistoryFilter {
+                        search: "reviewed_note_99".to_owned(),
+                        search_payload: false,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .expect("note indexed")
+                .len(),
+            1
+        );
+
+        // 8) Opening a pre-v2 DB (user_version = 0, empty history_meta_fts) backfills cleanly.
+        drop(store);
+        {
+            let conn = Connection::open(&db_path).expect("raw open");
+            conn.execute_batch(
+                "INSERT INTO history_meta_fts(history_meta_fts) VALUES('delete-all');
+                 PRAGMA user_version = 0;",
+            )
+            .expect("simulate pre-v2 db");
+        }
+        let reopened = HistoryStore::open(&db_path).expect("reopen upgraded");
+        let after_upgrade = reopened
+            .query_summaries(
+                &HistoryFilter {
+                    search: "reviewed_note_99".to_owned(),
+                    search_payload: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("query after v2 backfill");
+        assert_eq!(after_upgrade.len(), 1);
+        assert_eq!(after_upgrade[0].id, s1.id);
     }
 }

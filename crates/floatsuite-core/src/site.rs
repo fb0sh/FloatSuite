@@ -14,6 +14,7 @@ use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 
@@ -172,6 +173,64 @@ impl Default for SiteScopeConfig {
     }
 }
 
+/// Lightweight `(len, mtime_ns)` metadata fingerprint for `.floatsuite/site/scope.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SiteScopeFingerprint {
+    pub len: u64,
+    pub modified_ns: Option<u128>,
+}
+
+/// Computes a single-`stat` metadata fingerprint for `<site_dir>/scope.toml` (`None` if missing).
+pub fn site_scope_fingerprint(site_dir: &Path) -> Option<SiteScopeFingerprint> {
+    let meta = fs::metadata(site_dir.join(SITE_SCOPE_FILENAME)).ok()?;
+    let modified_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
+    Some(SiteScopeFingerprint {
+        len: meta.len(),
+        modified_ns,
+    })
+}
+
+/// Reusable `scope.toml` cache keyed by `(site_dir, file_len, mtime)` so live proxy sync
+/// batches skip re-reading and re-parsing TOML whenever `scope.toml` is unchanged.
+#[derive(Debug, Clone, Default)]
+pub struct SiteScopeCache {
+    site_dir: PathBuf,
+    loaded: bool,
+    fingerprint: Option<SiteScopeFingerprint>,
+    config: SiteScopeConfig,
+}
+
+impl SiteScopeCache {
+    /// Creates an empty [`SiteScopeCache`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns a reference to the cached [`SiteScopeConfig`] for `site_dir`, reloading from disk
+    /// only when `site_dir` changes or `scope.toml`'s `(len, mtime)` fingerprint changes.
+    pub fn get_or_load(&mut self, site_dir: &Path) -> &SiteScopeConfig {
+        let fp = site_scope_fingerprint(site_dir);
+        if self.loaded && self.site_dir == site_dir && self.fingerprint == fp {
+            return &self.config;
+        }
+        self.site_dir = site_dir.to_path_buf();
+        self.fingerprint = fp;
+        self.config = SiteScopeConfig::load_from_site_dir(site_dir);
+        self.loaded = true;
+        &self.config
+    }
+
+    /// Clears the cached entry so the next [`Self::get_or_load`] reads fresh from disk.
+    pub fn invalidate(&mut self) {
+        self.loaded = false;
+        self.fingerprint = None;
+    }
+}
+
 impl SiteScopeConfig {
     /// Loads `scope.toml` from `site_dir`, falling back to defaults if missing or invalid.
     pub fn load_from_site_dir(site_dir: &Path) -> Self {
@@ -180,6 +239,78 @@ impl SiteScopeConfig {
             return Self::default();
         };
         toml::from_str::<Self>(&raw).unwrap_or_default()
+    }
+
+    /// Reloads `scope.toml` only when its `(len, mtime)` fingerprint differs from `prev_fp`.
+    /// Returns `(current_fp, Some(config))` on change, or `(current_fp, None)` when unchanged.
+    pub fn load_if_changed(
+        site_dir: &Path,
+        prev_fp: Option<SiteScopeFingerprint>,
+    ) -> (Option<SiteScopeFingerprint>, Option<Self>) {
+        let cur_fp = site_scope_fingerprint(site_dir);
+        if cur_fp == prev_fp {
+            return (cur_fp, None);
+        }
+        (cur_fp, Some(Self::load_from_site_dir(site_dir)))
+    }
+
+    /// Pre-checks a lightweight [`HistorySummary`] before callers fetch multi-MB `HistoryDetail`
+    /// blobs from `history.flow`: checks host presence, scope rules, and `overwrite_existing`.
+    pub fn should_materialize_summary(
+        &self,
+        site_dir: &Path,
+        summary: &HistorySummary,
+        force: bool,
+    ) -> bool {
+        if summary.host.trim().is_empty() {
+            return false;
+        }
+        if !force && !self.should_auto_capture(&summary.host, summary.port, &summary.path) {
+            return false;
+        }
+        if !force && !self.overwrite_existing {
+            let (endpoint_dir, _) = endpoint_dir_for_uri(
+                site_dir,
+                &summary.host,
+                summary.port,
+                &summary.path,
+                self.fold_dynamic_ids,
+            );
+            let method = sanitize_http_method_filename(&summary.method);
+            if endpoint_dir.join(format!("{method}.http")).exists() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Filters a slice of [`HistorySummary`] rows down to only those that need payload loading
+    /// and site materialization.
+    pub fn filter_summaries_for_capture<'a>(
+        &self,
+        site_dir: &Path,
+        summaries: &'a [HistorySummary],
+        force: bool,
+    ) -> Vec<&'a HistorySummary> {
+        summaries
+            .iter()
+            .filter(|s| self.should_materialize_summary(site_dir, s, force))
+            .collect()
+    }
+
+    /// Returns only the history IDs from `summaries` that qualify for materialization, ready to
+    /// pass to [`crate::storage::HistoryStore::get_details_by_ids`].
+    pub fn filter_ids_for_capture(
+        &self,
+        site_dir: &Path,
+        summaries: &[HistorySummary],
+        force: bool,
+    ) -> Vec<i64> {
+        summaries
+            .iter()
+            .filter(|s| self.should_materialize_summary(site_dir, s, force))
+            .map(|s| s.id)
+            .collect()
     }
 
     /// Returns whether a flow `(host, port, path)` qualifies for automatic site materialization.
@@ -628,10 +759,7 @@ fn sanitize_http_method_filename(method: &str) -> String {
     }
 }
 
-fn atomic_write_bytes(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+fn atomic_write_bytes_in_existing_dir(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let file_name = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -650,6 +778,13 @@ fn atomic_write_bytes(path: &Path, data: &[u8]) -> std::io::Result<()> {
         let _ = fs::remove_file(&tmp);
     }
     res
+}
+
+fn atomic_write_bytes(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    atomic_write_bytes_in_existing_dir(path, data)
 }
 
 /// Materializes one captured [`HistoryDetail`] into `.floatsuite/site/<host>/<port>/<path...>/`.
@@ -715,7 +850,7 @@ pub fn materialize_record_to_site(
         body,
     };
     let http_text = serialize_http_file(&http_doc);
-    atomic_write_bytes(&http_path, http_text.as_bytes())?;
+    atomic_write_bytes_in_existing_dir(&http_path, http_text.as_bytes())?;
 
     // 2. Write `{METHOD}.resp` response bytes (clamped to `max_response_bytes`)
     let cap = scope.max_response_bytes.max(4096);
@@ -727,7 +862,7 @@ pub fn materialize_record_to_site(
         } else {
             &detail.response_raw[..]
         };
-        atomic_write_bytes(&resp_path, slice)?;
+        atomic_write_bytes_in_existing_dir(&resp_path, slice)?;
     }
 
     // 3. Merge/update `meta.toml` (preserving existing tags, tech, and other HTTP methods)
@@ -760,7 +895,7 @@ pub fn materialize_record_to_site(
         },
     );
     if let Ok(serialized) = toml::to_string_pretty(&meta) {
-        atomic_write_bytes(&meta_path, serialized.as_bytes())?;
+        atomic_write_bytes_in_existing_dir(&meta_path, serialized.as_bytes())?;
     }
 
     Ok(Some(endpoint_dir))
@@ -1443,5 +1578,57 @@ mod tests {
             Some("example.com")
         );
         assert_eq!(root_snap.descendant_endpoints.len(), 2);
+    }
+
+    #[test]
+    fn scope_cache_tracks_changes_and_filters_summaries_before_loading_blobs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let site_dir = dir.path().join(".floatsuite/site");
+        fs::create_dir_all(&site_dir).expect("mkdir site");
+
+        let scope_path = site_dir.join(SITE_SCOPE_FILENAME);
+        fs::write(
+            &scope_path,
+            "mode = \"in_scope\"\ninclude = [\"*.example.com\"]\nexclude = [\"cdn.example.com\"]\nignore_static = true\noverwrite_existing = false\n",
+        )
+        .expect("write scope 1");
+
+        let mut cache = SiteScopeCache::new();
+        let cfg1 = cache.get_or_load(&site_dir).clone();
+        assert_eq!(cfg1.mode, SiteCaptureMode::InScope);
+        assert!(cfg1.ignore_static);
+        assert!(!cfg1.overwrite_existing);
+
+        // Second call with unchanged file returns cached config.
+        let fp1 = site_scope_fingerprint(&site_dir);
+        assert_eq!(SiteScopeConfig::load_if_changed(&site_dir, fp1).1, None);
+        assert_eq!(cache.get_or_load(&site_dir), &cfg1);
+
+        // Pre-materialize one endpoint so `overwrite_existing = false` skips it by summary alone.
+        let d_existing = sample_detail(10, "https", "api.example.com", 443, "GET", "/v1/old", 200);
+        materialize_record_to_site(&site_dir, &d_existing, &cfg1, false)
+            .expect("materialize existing");
+
+        let d_new = sample_detail(11, "https", "api.example.com", 443, "POST", "/v1/new", 201);
+        let d_static = sample_detail(12, "https", "api.example.com", 443, "GET", "/app.js", 200);
+        let d_excluded = sample_detail(13, "https", "cdn.example.com", 443, "GET", "/v1/x", 200);
+        let summaries = vec![
+            d_existing.summary.clone(),
+            d_new.summary.clone(),
+            d_static.summary.clone(),
+            d_excluded.summary.clone(),
+        ];
+
+        assert_eq!(cfg1.filter_ids_for_capture(&site_dir, &summaries, false), vec![11]);
+        assert_eq!(
+            cfg1.filter_ids_for_capture(&site_dir, &summaries, true),
+            vec![10, 11, 12, 13]
+        );
+
+        // Changing scope.toml (different len) invalidates cache and reloads cleanly.
+        fs::write(&scope_path, "mode = \"manual\"\n").expect("write scope 2");
+        let cfg2 = cache.get_or_load(&site_dir);
+        assert_eq!(cfg2.mode, SiteCaptureMode::Manual);
+        assert!(cfg2.filter_ids_for_capture(&site_dir, &summaries, false).is_empty());
     }
 }

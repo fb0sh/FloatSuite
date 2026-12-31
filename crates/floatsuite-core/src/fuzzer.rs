@@ -6,10 +6,11 @@
 //! [`crate::repeater::send_raw_request_with_overrides`] with pause, resume, cancellation, and
 //! response grep matching.
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -628,9 +629,11 @@ fn mark_delimited_pairs(input: &str, pair_sep: &str, kv_sep: char) -> String {
 
 fn mark_json_values(body: &str) -> String {
     // Marks scalar string and numeric values after `:` in JSON objects without reformatting.
-    let Ok(re) = Regex::new(r#"(:\s*)(?:"([^"\\]*(?:\\.[^"\\]*)*)"|(-?\d+(?:\.\d+)?))"#) else {
-        return body.to_owned();
-    };
+    static JSON_VAL_RE: OnceLock<Regex> = OnceLock::new();
+    let re = JSON_VAL_RE.get_or_init(|| {
+        Regex::new(r#"(:\s*)(?:"([^"\\]*(?:\\.[^"\\]*)*)"|(-?\d+(?:\.\d+)?))"#)
+            .expect("valid json scalar regex")
+    });
     re.replace_all(body, |caps: &regex::Captures<'_>| {
         let prefix = &caps[1];
         if let Some(str_val) = caps.get(2) {
@@ -666,6 +669,17 @@ pub struct FuzzPlan {
     pub mode: AttackMode,
     pub sets: Vec<Vec<String>>,
     pub total_requests: usize,
+}
+
+/// Compact wire request produced by [`FuzzPlan::build_wire_request`] for the concurrent
+/// execution hot path without retaining `rendered_text` across async `.await` points.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FuzzWireRequest {
+    pub index: usize,
+    pub position_index: Option<usize>,
+    pub payloads: Vec<String>,
+    pub method: String,
+    pub wire_bytes: Vec<u8>,
 }
 
 /// One concretized request produced by [`FuzzPlan::build_request`].
@@ -779,10 +793,12 @@ impl FuzzPlan {
         }
     }
 
-    /// Builds the `index`-th concrete HTTP request and wire bytes (`0 <= index < total_requests`).
-    pub fn build_request(&self, index: usize, auto_content_length: bool) -> FuzzConcreteRequest {
+    fn resolve_index<'a>(
+        &'a self,
+        index: usize,
+    ) -> (Option<usize>, Vec<&'a str>, Vec<String>) {
         let pos_count = self.template.positions.len();
-        let mut values: Vec<&str> = Vec::with_capacity(pos_count);
+        let mut values: Vec<&'a str> = Vec::with_capacity(pos_count);
         let mut payloads: Vec<String> = Vec::new();
         let mut position_index: Option<usize> = None;
 
@@ -810,6 +826,7 @@ impl FuzzPlan {
                 }
             }
             AttackMode::Pitchfork => {
+                payloads.reserve(self.sets.len());
                 for set in &self.sets {
                     let p = &set[index];
                     values.push(p.as_str());
@@ -825,6 +842,7 @@ impl FuzzPlan {
                     idxs[i] = rem % len;
                     rem /= len;
                 }
+                payloads.reserve(self.sets.len());
                 for (i, &p_idx) in idxs.iter().enumerate() {
                     let p = &self.sets[i][p_idx];
                     values.push(p.as_str());
@@ -832,7 +850,12 @@ impl FuzzPlan {
                 }
             }
         }
+        (position_index, values, payloads)
+    }
 
+    /// Builds the `index`-th concrete HTTP request and wire bytes (`0 <= index < total_requests`).
+    pub fn build_request(&self, index: usize, auto_content_length: bool) -> FuzzConcreteRequest {
+        let (position_index, values, payloads) = self.resolve_index(index);
         let rendered_text = self.template.render(&values);
         let (method, wire_bytes) = render_http_wire_bytes(&rendered_text, auto_content_length);
 
@@ -841,6 +864,24 @@ impl FuzzPlan {
             position_index,
             payloads,
             rendered_text,
+            method,
+            wire_bytes,
+        }
+    }
+
+    /// Builds only the wire bytes and payload metadata for the `index`-th request, dropping the
+    /// intermediate rendered text immediately instead of retaining it across async I/O.
+    pub fn build_wire_request(&self, index: usize, auto_content_length: bool) -> FuzzWireRequest {
+        let (position_index, values, payloads) = self.resolve_index(index);
+        let (method, wire_bytes) = {
+            let rendered_text = self.template.render(&values);
+            render_http_wire_bytes(&rendered_text, auto_content_length)
+        };
+
+        FuzzWireRequest {
+            index,
+            position_index,
+            payloads,
             method,
             wire_bytes,
         }
@@ -970,6 +1011,10 @@ impl CompiledGrep {
         }
     }
 
+    fn is_enabled(&self) -> bool {
+        !matches!(self, CompiledGrep::None)
+    }
+
     fn matches(&self, head_text: &str, body_text: &str) -> bool {
         match self {
             CompiledGrep::None => false,
@@ -1084,7 +1129,7 @@ where
             if *cancel_c.borrow() {
                 return;
             }
-            let req = plan_c.build_request(idx, auto_cl);
+            let req = plan_c.build_wire_request(idx, auto_cl);
             let outcome = send_raw_request_with_overrides(
                 &target_c,
                 &req.wire_bytes,
@@ -1104,20 +1149,24 @@ where
             let item = match outcome {
                 Ok(ok) => {
                     let resp = ok.response;
-                    let decoded_body = decompress_body(
-                        &resp.body,
-                        resp.content_encoding.as_deref(),
-                    )
-                    .unwrap_or_else(|| resp.body.clone());
+                    let decoded_body: Cow<'_, [u8]> =
+                        match decompress_body(&resp.body, resp.content_encoding.as_deref()) {
+                            Some(decompressed) => Cow::Owned(decompressed),
+                            None => Cow::Borrowed(&resp.body),
+                        };
                     let body_str = String::from_utf8_lossy(&decoded_body);
-                    let head_str = String::from_utf8_lossy(&resp.raw_head);
                     let word_count = body_str.split_whitespace().count();
                     let line_count = if body_str.is_empty() {
                         0
                     } else {
                         body_str.lines().count()
                     };
-                    let grep_matched = grep_c.matches(&head_str, &body_str);
+                    let grep_matched = if grep_c.is_enabled() {
+                        let head_str = String::from_utf8_lossy(&resp.raw_head);
+                        grep_c.matches(&head_str, &body_str)
+                    } else {
+                        false
+                    };
                     let response_len = resp.raw_head.len() + resp.body.len();
                     FuzzResultItem {
                         index: req.index,
@@ -1478,5 +1527,32 @@ mod tests {
         );
 
         accept_task.abort();
+    }
+
+    #[test]
+    fn build_wire_request_matches_build_request_across_attack_modes() {
+        let tpl = "POST /items/§1§?role=§user§ HTTP/1.1\nHost: api.test\n\n{\"k\":\"§1§\"}";
+        for mode in [
+            AttackMode::Sniper,
+            AttackMode::BatteringRam,
+            AttackMode::Pitchfork,
+            AttackMode::ClusterBomb,
+        ] {
+            let sets = vec![
+                vec!["a".to_owned(), "b".to_owned()],
+                vec!["x".to_owned(), "y".to_owned()],
+                vec!["1".to_owned(), "2".to_owned()],
+            ];
+            let plan = FuzzPlan::build(tpl, mode, sets).expect("plan");
+            for idx in 0..plan.total_requests {
+                let full = plan.build_request(idx, true);
+                let wire = plan.build_wire_request(idx, true);
+                assert_eq!(wire.index, full.index);
+                assert_eq!(wire.position_index, full.position_index);
+                assert_eq!(wire.payloads, full.payloads);
+                assert_eq!(wire.method, full.method);
+                assert_eq!(wire.wire_bytes, full.wire_bytes);
+            }
+        }
     }
 }

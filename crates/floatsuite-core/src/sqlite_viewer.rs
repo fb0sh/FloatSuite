@@ -1,11 +1,12 @@
 //! Safe read-only SQLite database inspector powering FloatSuite's built-in `.db`/`.sqlite`
 //! preview tab (including `<workspace>/.floatsuite/data.db`).
 
+use std::collections::HashMap;
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, params_from_iter};
@@ -26,6 +27,175 @@ const SCHEMA_BOUNDED_COUNT_CAP: usize = 10_000;
 
 const VIEWER_BUSY_TIMEOUT_SECS: u64 = 3;
 const VIEWER_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
+const VIEWER_STMT_CACHE_CAPACITY: usize = 32;
+
+/// Metadata fingerprint for a SQLite file and its optional `-wal` sidecar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SqliteFileFingerprint {
+    pub main_len: u64,
+    pub main_modified_ns: Option<u128>,
+    pub wal_len: Option<u64>,
+    pub wal_modified_ns: Option<u128>,
+}
+
+fn stat_len_mtime(path: &Path) -> Option<(u64, Option<u128>)> {
+    let meta = fs::metadata(path).ok()?;
+    let modified_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
+    Some((meta.len(), modified_ns))
+}
+
+/// Computes a lightweight metadata fingerprint covering both `path` and `<path>-wal`.
+pub fn sqlite_file_fingerprint(path: &Path) -> Option<SqliteFileFingerprint> {
+    let (main_len, main_modified_ns) = stat_len_mtime(path)?;
+    let mut wal_os = path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_stat = stat_len_mtime(Path::new(&wal_os));
+    Some(SqliteFileFingerprint {
+        main_len,
+        main_modified_ns,
+        wal_len: wal_stat.map(|(l, _)| l),
+        wal_modified_ns: wal_stat.and_then(|(_, m)| m),
+    })
+}
+
+struct ViewerDeadlineGuard<'a>(&'a Connection);
+
+impl<'a> ViewerDeadlineGuard<'a> {
+    fn install(conn: &'a Connection, timeout: Duration) -> Self {
+        let deadline = Instant::now() + timeout;
+        conn.progress_handler(1000, Some(move || Instant::now() >= deadline));
+        Self(conn)
+    }
+}
+
+impl Drop for ViewerDeadlineGuard<'_> {
+    fn drop(&mut self) {
+        self.0.progress_handler(0, None::<fn() -> bool>);
+    }
+}
+
+/// Reusable read-only SQLite viewer session caching the open connection, `PRAGMA query_only`,
+/// prepared statements, and validated table column metadata across paging/search requests.
+pub struct SqliteReadOnlySession {
+    path: PathBuf,
+    fingerprint: Option<SqliteFileFingerprint>,
+    conn: Connection,
+    table_columns: HashMap<String, Vec<String>>,
+}
+
+impl SqliteReadOnlySession {
+    /// Opens a read-only SQLite viewer session for `path`.
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let fingerprint = sqlite_file_fingerprint(path);
+        let conn = open_readonly_raw(path)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            fingerprint,
+            conn,
+            table_columns: HashMap::new(),
+        })
+    }
+
+    /// Returns the database path backing this session.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Returns `true` when the underlying file (and `-wal` sidecar) still match the open
+    /// session's fingerprint.
+    pub fn is_fresh(&self) -> bool {
+        self.fingerprint.is_some() && sqlite_file_fingerprint(&self.path) == self.fingerprint
+    }
+
+    /// Invalidates cached table column metadata (e.g. after external schema changes).
+    pub fn clear_schema_cache(&mut self) {
+        self.table_columns.clear();
+    }
+
+    fn resolve_table_columns(&mut self, table: &str) -> Result<Vec<String>, String> {
+        if let Some(cached) = self.table_columns.get(table) {
+            return Ok(cached.clone());
+        }
+        let cols = validate_and_load_table_column_names(&self.conn, table)?;
+        self.table_columns.insert(table.to_owned(), cols.clone());
+        Ok(cols)
+    }
+
+    /// Executes a fast paginated query (`LIMIT limit + 1`, no `COUNT(*)`) reusing the cached
+    /// connection, validated table columns, and prepared statement cache.
+    pub fn query_page_fast(
+        &mut self,
+        query: &SqlitePageQuery,
+    ) -> Result<SqlitePageFastResult, String> {
+        let col_names = self.resolve_table_columns(&query.table)?;
+        let _guard = ViewerDeadlineGuard::install(&self.conn, VIEWER_QUERY_TIMEOUT);
+        let (columns, rows, has_next, _where_sql, _bind_search, limit, offset) =
+            fetch_page_rows_plus_one_with_cols(&self.conn, query, &col_names)?;
+        let compact_rows: Vec<Vec<String>> = rows
+            .iter()
+            .map(|row| row.iter().map(SqliteCellValue::display_compact).collect())
+            .collect();
+        let total_rows = if !has_next && (offset == 0 || !rows.is_empty()) {
+            Some((offset.saturating_add(rows.len())) as u64)
+        } else {
+            None
+        };
+        Ok(SqlitePageFastResult {
+            table: query.table.clone(),
+            columns,
+            rows,
+            compact_rows,
+            has_next,
+            total_rows,
+            offset,
+            limit,
+        })
+    }
+
+    /// Executes a paginated query with `total_rows`, reusing the cached connection, validated
+    /// table columns, and prepared statement cache.
+    pub fn query_page(&mut self, query: &SqlitePageQuery) -> Result<SqlitePageResult, String> {
+        let col_names = self.resolve_table_columns(&query.table)?;
+        let _guard = ViewerDeadlineGuard::install(&self.conn, VIEWER_QUERY_TIMEOUT);
+        let (columns, rows, has_next, where_sql, bind_search, limit, offset) =
+            fetch_page_rows_plus_one_with_cols(&self.conn, query, &col_names)?;
+        let total_rows: u64 = if !has_next && (offset == 0 || !rows.is_empty()) {
+            (offset.saturating_add(rows.len())) as u64
+        } else {
+            let quoted_table = quote_ident(&query.table);
+            let count_sql = format!("SELECT COUNT(*) FROM {quoted_table}{where_sql}");
+            let mut count_stmt = self
+                .conn
+                .prepare_cached(&count_sql)
+                .map_err(|e| format!("统计行数失败: {e}"))?;
+            count_stmt
+                .query_row(params_from_iter(bind_search), |r| r.get::<_, i64>(0))
+                .map_err(|e| {
+                    if is_sqlite_interrupted(&e) {
+                        format!(
+                            "统计行数超时（超过 {} 秒），视图或表可能存在递归查询或数据量过大",
+                            VIEWER_QUERY_TIMEOUT.as_secs()
+                        )
+                    } else {
+                        format!("统计行数失败: {e}")
+                    }
+                })?
+                .max(0) as u64
+        };
+        Ok(SqlitePageResult {
+            table: query.table.clone(),
+            columns,
+            rows,
+            total_rows,
+            offset,
+            limit,
+        })
+    }
+}
 
 /// Whether a listed SQLite object is a table or a view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,7 +371,7 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> (&str, Option<usize>) {
     (&s[..end], Some(s.len()))
 }
 
-fn open_readonly(path: &Path) -> Result<Connection, String> {
+fn open_readonly_raw(path: &Path) -> Result<Connection, String> {
     if !path.is_file() {
         return Err(format!("数据库文件不存在: {}", path.display()));
     }
@@ -212,8 +382,14 @@ fn open_readonly(path: &Path) -> Result<Connection, String> {
     .map_err(|e| format!("无法以只读方式打开 SQLite 文件: {e}"))?;
     conn.busy_timeout(Duration::from_secs(VIEWER_BUSY_TIMEOUT_SECS))
         .map_err(|e| format!("设置 SQLite 超时失败: {e}"))?;
-    conn.execute_batch("PRAGMA query_only = ON;")
+    conn.set_prepared_statement_cache_capacity(VIEWER_STMT_CACHE_CAPACITY);
+    conn.execute_batch("PRAGMA query_only = ON; PRAGMA temp_store = MEMORY;")
         .map_err(|e| format!("启用只读模式失败（文件可能已损坏或非 SQLite 数据库）: {e}"))?;
+    Ok(conn)
+}
+
+fn open_readonly(path: &Path) -> Result<Connection, String> {
+    let conn = open_readonly_raw(path)?;
     let deadline = Instant::now() + VIEWER_QUERY_TIMEOUT;
     conn.progress_handler(1000, Some(move || Instant::now() >= deadline));
     Ok(conn)
@@ -357,6 +533,31 @@ pub fn query_sqlite_page_fast(
     })
 }
 
+fn validate_and_load_table_column_names(
+    conn: &Connection,
+    table: &str,
+) -> Result<Vec<String>, String> {
+    // Verify `table` exists in `sqlite_master` before interpolating the quoted identifier.
+    let exists: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(
+                SELECT 1 FROM sqlite_master
+                WHERE type IN ('table', 'view') AND name = ?1
+            )",
+        )
+        .map_err(|e| format!("校验表名失败: {e}"))?
+        .query_row([table], |r| r.get::<_, i64>(0))
+        .map_err(|e| format!("校验表名失败: {e}"))?
+        != 0;
+    if !exists {
+        return Err(format!("表或视图不存在: {table}"));
+    }
+    Ok(load_table_columns(conn, table)
+        .into_iter()
+        .map(|c| c.name)
+        .collect())
+}
+
 #[allow(clippy::type_complexity)]
 fn fetch_page_rows_plus_one(
     conn: &Connection,
@@ -373,25 +574,28 @@ fn fetch_page_rows_plus_one(
     ),
     String,
 > {
-    // Verify `query.table` exists in `sqlite_master` before interpolating the quoted identifier.
-    let exists: bool = conn
-        .query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM sqlite_master
-                WHERE type IN ('table', 'view') AND name = ?1
-            )",
-            [&query.table],
-            |r| r.get::<_, i64>(0),
-        )
-        .map_err(|e| format!("校验表名失败: {e}"))?
-        != 0;
-    if !exists {
-        return Err(format!("表或视图不存在: {}", query.table));
-    }
+    let col_names = validate_and_load_table_column_names(conn, &query.table)?;
+    fetch_page_rows_plus_one_with_cols(conn, query, &col_names)
+}
 
+#[allow(clippy::type_complexity)]
+fn fetch_page_rows_plus_one_with_cols(
+    conn: &Connection,
+    query: &SqlitePageQuery,
+    col_names: &[String],
+) -> Result<
+    (
+        Vec<String>,
+        Vec<Vec<SqliteCellValue>>,
+        bool,
+        String,
+        Vec<rusqlite::types::Value>,
+        usize,
+        usize,
+    ),
+    String,
+> {
     let quoted_table = quote_ident(&query.table);
-    let col_infos = load_table_columns(conn, &query.table);
-    let col_names: Vec<String> = col_infos.into_iter().map(|c| c.name).collect();
 
     let search = query.search.trim();
     let (where_sql, bind_search): (String, Vec<rusqlite::types::Value>) =
@@ -416,7 +620,7 @@ fn fetch_page_rows_plus_one(
 
     let select_sql = format!("SELECT * FROM {quoted_table}{where_sql} LIMIT ? OFFSET ?");
     let mut stmt = conn
-        .prepare(&select_sql)
+        .prepare_cached(&select_sql)
         .map_err(|e| format!("查询表数据失败: {e}"))?;
     let columns: Vec<String> = stmt
         .column_names()
@@ -923,5 +1127,31 @@ mod tests {
         );
         assert!(!res.timed_out);
         assert!(!res.cancelled);
+
+        // 4) Reusable SqliteReadOnlySession matches standalone paging and tracks freshness.
+        let mut session = SqliteReadOnlySession::open(&db_path).expect("open session");
+        assert!(session.is_fresh());
+        let sess_fast = session
+            .query_page_fast(&SqlitePageQuery {
+                table: "logs".to_owned(),
+                search: "exact match Token".to_owned(),
+                limit: 10,
+                offset: 0,
+            })
+            .expect("session fast page");
+        assert_eq!(sess_fast.rows.len(), 1);
+        assert!(!sess_fast.has_next);
+        assert_eq!(sess_fast.total_rows, Some(1));
+
+        let sess_full = session
+            .query_page(&SqlitePageQuery {
+                table: "logs".to_owned(),
+                search: String::new(),
+                limit: 10,
+                offset: 0,
+            })
+            .expect("session full page");
+        assert_eq!(sess_full.rows.len(), 10);
+        assert_eq!(sess_full.total_rows, 352);
     }
 }

@@ -437,51 +437,98 @@ pub fn read_chat_file_checked(path: &Path) -> Result<ChatFileReadResult, String>
     })
 }
 
-/// Fast summary reader for sidebar / history listing: parses only the metadata line and counts
-/// message lines without allocating full message payloads.
+#[derive(Deserialize)]
+struct MetaOnlyLine {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    created_at: i64,
+    #[serde(default)]
+    updated_at: i64,
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let first = needle[0];
+    let mut pos = 0usize;
+    let limit = haystack.len() - needle.len();
+    while pos <= limit {
+        let Some(rel) = haystack[pos..=limit].iter().position(|&b| b == first) else {
+            return false;
+        };
+        let start = pos + rel;
+        if &haystack[start..start + needle.len()] == needle {
+            return true;
+        }
+        pos = start + 1;
+    }
+    false
+}
+
+/// Fast summary reader for sidebar / history listing: streams lines into a single reusable
+/// `Vec<u8>` buffer (`read_until(b'\n', &mut buf)`), parses only the metadata line, and counts
+/// message lines without allocating per-line `String`s or full message payloads.
 pub fn read_chat_summary(path: &Path) -> Result<ChatFileSummary, String> {
     let file = fs::File::open(path).map_err(|e| format!("打开对话文件失败: {e}"))?;
-    let reader = BufReader::new(file);
+    let mtime = file
+        .metadata()
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_else(now_unix_secs);
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
     let fallback_title = title_from_chat_path(path);
-    let mtime = file_mtime_secs(path).unwrap_or_else(now_unix_secs);
 
     let mut id = String::new();
     let mut title = fallback_title.clone();
     let mut created_at = mtime;
     let mut updated_at = mtime;
     let mut message_count = 0usize;
+    let mut buf = Vec::with_capacity(4096);
 
-    for line_res in reader.lines() {
-        let Ok(line) = line_res else {
+    loop {
+        buf.clear();
+        let Ok(n) = reader.read_until(b'\n', &mut buf) else {
             break;
         };
-        let trimmed = line.trim();
+        if n == 0 {
+            break;
+        }
+        let trimmed = buf.trim_ascii();
         if trimmed.is_empty() {
             continue;
         }
         if id.is_empty()
-            && trimmed.contains("\"meta\"")
-            && let Ok(ChatJsonlLine::Meta {
-                id: mid,
-                title: mtitle,
-                created_at: c,
-                updated_at: u,
-                ..
-            }) = serde_json::from_str::<ChatJsonlLine>(trimmed)
+            && !trimmed.starts_with(b"{\"type\":\"message\"")
+            && contains_bytes(trimmed, b"\"meta\"")
+            && let Ok(meta) = serde_json::from_slice::<MetaOnlyLine>(trimmed)
+            && meta.kind == "meta"
         {
-            id = mid;
-            if !mtitle.trim().is_empty() {
-                title = mtitle;
+            id = meta.id;
+            if !meta.title.trim().is_empty() {
+                title = meta.title;
             }
-            if c > 0 {
-                created_at = c;
+            if meta.created_at > 0 {
+                created_at = meta.created_at;
             }
-            if u > 0 {
-                updated_at = u;
+            if meta.updated_at > 0 {
+                updated_at = meta.updated_at;
             }
             continue;
         }
-        if trimmed.starts_with("{\"type\":\"message\"") || trimmed.contains("\"type\":\"message\"") {
+        if trimmed.starts_with(b"{\"type\":\"message\"")
+            || contains_bytes(trimmed, b"\"type\":\"message\"")
+        {
             message_count += 1;
         }
     }
@@ -888,5 +935,26 @@ mod tests {
         // Summary counts actual user/assistant messages (3), not compact checkpoints.
         let summary = read_chat_summary(&path).expect("summary");
         assert_eq!(summary.message_count, 3);
+    }
+
+    #[test]
+    fn read_chat_summary_streams_large_image_lines_and_reordered_fields() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("Heavy Images.chat");
+        let big_b64 = "A".repeat(2 * 1024 * 1024);
+        let content = format!(
+            "{{\"type\":\"meta\",\"v\":1,\"id\":\"heavy-1\",\"title\":\"Heavy Images\",\"created_at\":1000,\"updated_at\":2000}}\n\
+             {{\"type\":\"message\",\"role\":\"user\",\"content\":\"mentions \\\"meta\\\" inside body\",\"images_json\":\"[{{\\\"data_url\\\":\\\"data:image/png;base64,{big_b64}\\\"}}]\",\"tools_json\":\"[]\"}}\n\
+             {{\"type\":\"compact\",\"summary\":\"checkpoint\",\"compacted_count\":1,\"created_at\":1500}}\n\
+             {{\"role\":\"assistant\",\"type\":\"message\",\"content\":\"done\"}}\n"
+        );
+        fs::write(&path, content.as_bytes()).expect("write heavy chat");
+
+        let summary = read_chat_summary(&path).expect("read heavy summary");
+        assert_eq!(summary.id, "heavy-1");
+        assert_eq!(summary.title, "Heavy Images");
+        assert_eq!(summary.created_at, 1000);
+        assert_eq!(summary.updated_at, 2000);
+        assert_eq!(summary.message_count, 2);
     }
 }
