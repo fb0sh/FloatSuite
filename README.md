@@ -138,6 +138,54 @@ curl -k -x http://127.0.0.1:8080 \
 | --- | --- |
 | ![Framework Fingerprint — Active/Passive Detection & Detail Drawer](./assets/screenshots/plugin-fingerprint.png) | ![Codec Workbench — QuickJS-NG Declarative Native UI](./assets/screenshots/plugins-ui.png) |
 
+### 插件开发与插件商店（QuickJS-NG SDK v2.8）
+
+FloatSuite 内嵌 QuickJS-NG 引擎，**无需安装 Node.js 或构建打包器**，一个插件即一个包含 `package.json` 与 `index.js`（纯 ESM）的目录包（`.plugin/`），也可直接在内置 AI Agent 中调用 `plugin-dev` / `plugin-ui-design` 技能与 `check_plugin` 自动开发并自检。
+
+**最小插件目录结构：**
+
+```text
+my-plugin/
+├── package.json       # 元数据（name/version/main/floatsuite 配置）
+├── index.js           # ESM 入口：导出 manifest、钩子与声明式 UI render(ctx)
+└── lib/               # 可选：相对 ESM 子模块与 JSON 资源
+```
+
+**最小可运行示例（`index.js`）：**
+
+```js
+export const manifest = {
+  id: "jwt-inspector",
+  name: "JWT 检视器",
+  version: "1.0.0",
+  scopes: ["*"],
+};
+
+export function onResponse(req, res) {
+  if (res.headers["set-cookie"]?.includes("eyJ")) {
+    return { tags: ["jwt"], note: "响应 Set-Cookie 含 JWT 令牌" };
+  }
+  return null;
+}
+
+export function render(ctx) {
+  const ui = floatsuite.ui;
+  return ui.page("JWT 检视器", [
+    ui.text("实时监控响应中的 JWT 令牌，并支持右键或弹窗解析。"),
+  ]);
+}
+```
+
+- **原生宿主能力**：支持 `onRequest` / `onResponse` / `onAction`（右键菜单）/ `onTask`（后台任务）/ `onEvent` / `render(ctx)`（声明式原生 Winc 组件），开箱提供 `floatsuite.data.sqlite`（插件隔离 SQLite）、`floatsuite.http`、`floatsuite.browser`（CDP 联动）、`floatsuite.ai`、`floatsuite.crypto`、`floatsuite.workspace` 等原生加速 API。完整文档会在首次启动时自动同步至 `~/.floatsuite/docs/PLUGIN_SDK.md` 与 `PLUGIN_UI_DESIGN.md`。
+- **插件商店（1 Repo = 1 插件 · 独立 [`registry`](https://github.com/fb0sh/FloatSuite/tree/registry) 分支）**：
+  - 在应用内打开 `Plugins` → **`插件商店`** 即可浏览、搜索、一键安装/更新/卸载社区插件，或点击 **「从 GitHub 安装」** 直接填入 `owner/repo[@ref]`。
+  - 商店 PR 与桌面端安装共用同一套 **5 层有效性验真器**（锁定 40 位 commit SHA、归档安全边界、manifest 一致性、确定性内容 `sha256`、QuickJS-NG 真实沙箱编译与 `render(ctx)` 实测）。
+  - 开发者提交插件前，可在本地用校验 CLI 自检后向 [`registry`](https://github.com/fb0sh/FloatSuite/tree/registry) 分支提交 `plugins/<id>.json` PR：
+
+```bash
+cargo run -p floatsuite-plugin --bin floatsuite-plugin-verify -- verify-dir /path/to/your-plugin
+```
+
 ### 更多工作台界面
 
 | Proxy 双向拦截队列（`stream.proxy`） | 代码编辑器与底部浮动多标签终端 |

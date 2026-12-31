@@ -138,6 +138,54 @@ Four flagship QuickJS-NG plugins are bundled out of the box (extracted automatic
 | --- | --- |
 | ![Framework Fingerprint — Active/Passive Detection & Detail Drawer](./assets/screenshots/plugin-fingerprint.png) | ![Codec Workbench — QuickJS-NG Declarative Native UI](./assets/screenshots/plugins-ui.png) |
 
+### Plugin Development & Registry Store (QuickJS-NG SDK v2.8)
+
+FloatSuite embeds QuickJS-NG with **zero Node.js or bundler dependency**. Every plugin is a self-contained ESM directory (`package.json` + `index.js` + optional `lib/`). You can also use FloatSuite's built-in AI Agent (preloaded with `plugin-dev` & `plugin-ui-design` skills and `check_plugin`) to scaffold, iterate, and self-verify plugins directly inside the IDE.
+
+**Minimal plugin layout:**
+
+```text
+my-plugin/
+├── package.json       # Metadata (name, version, main, floatsuite manifest config)
+├── index.js           # ESM entry exporting manifest, hooks, and declarative render(ctx)
+└── lib/               # Optional relative ESM modules and JSON assets
+```
+
+**Minimal runnable example (`index.js`):**
+
+```js
+export const manifest = {
+  id: "jwt-inspector",
+  name: "JWT Inspector",
+  version: "1.0.0",
+  scopes: ["*"],
+};
+
+export function onResponse(req, res) {
+  if (res.headers["set-cookie"]?.includes("eyJ")) {
+    return { tags: ["jwt"], note: "Set-Cookie contains a JWT token" };
+  }
+  return null;
+}
+
+export function render(ctx) {
+  const ui = floatsuite.ui;
+  return ui.page("JWT Inspector", [
+    ui.text("Passively flags JWT tokens in responses and inspects claims natively."),
+  ]);
+}
+```
+
+- **Native Host APIs**: Export `onRequest`, `onResponse`, `onAction` (context menu), `onTask` (background workers), `onEvent`, and `render(ctx)` (native declarative Winc UI) with Rust-accelerated `floatsuite.data.sqlite`, `floatsuite.http`, `floatsuite.browser` (CDP), `floatsuite.ai`, `floatsuite.crypto`, and `floatsuite.workspace`. Full SDK & UI guides sync automatically to `~/.floatsuite/docs/PLUGIN_SDK.md` and `PLUGIN_UI_DESIGN.md`.
+- **Plugin Store (1 Repo = 1 Plugin · [`registry`](https://github.com/fb0sh/FloatSuite/tree/registry) branch)**:
+  - Open `Plugins` → **Plugin Store** in FloatSuite to browse, search, install, update, or uninstall verified community plugins — or click **Install from GitHub** with any `owner/repo[@ref]` URL.
+  - Both PR CI and the desktop installer share the same **5-layer verifier** (pinned 40-char commit SHA, archive security limits, manifest parity, deterministic content `sha256`, and live QuickJS-NG sandbox compilation + `render(ctx)` check).
+  - Verify your plugin repository locally before opening a `plugins/<id>.json` PR against the [`registry`](https://github.com/fb0sh/FloatSuite/tree/registry) branch:
+
+```bash
+cargo run -p floatsuite-plugin --bin floatsuite-plugin-verify -- verify-dir /path/to/your-plugin
+```
+
 ### More Screenshots
 
 | Proxy Intercept Queue (`stream.proxy`) | Code Editor & Floating Terminal |
