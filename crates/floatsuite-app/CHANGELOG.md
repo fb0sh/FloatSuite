@@ -1,5 +1,35 @@
 # Changelog
 
+<!-- semifold:release version=0.1.0 -->
+## v0.1.0
+
+### New Features
+
+- **FloatSuite `v0.1.0` 首个稳定版本发布**：完整交付 Winc 风格轻量级跨平台 HTTP/HTTPS 抓包调试 IDE（Proxy · History · Repeater · Fuzzer · Site · Browser Console · Plugins · AI · Terminal），提供原生 Linux / macOS (Apple Silicon & Intel) / Windows 桌面打包与 A1 品牌图标。
+- **去中心化插件生态与内置插件商店（Plugin Store）**：推出「一仓一插件（1-repo = 1-plugin）」Registry 机制、应用内 Plugin Store 一键浏览/安装/升级/卸载与 5 层 QuickJS-NG 插件校验器（Manifest 校验、源码静态检查、QuickJS 沙箱加载、UI 节点树校验与归档完整性校验）。
+- **4 款内置旗舰插件全面成熟**：内置 `codec.plugin`、`framework-fingerprint.plugin`、`vuln-scan.plugin` 与 `js-backend-mapper.plugin`，全面支持 SDK v2.8 非模态抽屉、AI 研判复核与工作区报告导出。
+- **无侵入 CDP Browser Console 与 Browser Tunnel**：支持独立 `:8081` 浏览器隧道与主代理 `:8080` `X-FloatSuite-Browser` 按需触发，零页面注入、零修改 CSP，内置 Winc JS 编辑器、同源标签页自动路由与 DevTools 可折叠 JSON 树。
+- **跨平台 AI Agent `run_shell` 工具**：内置三档权限确认与进程树清理，全面兼容 Windows PowerShell / cmd / Git Bash 与 macOS / Linux Shell，并支持流式思维链与实时速率统计。
+
+### Performance Improvements
+
+- **R5 全栈性能优化**：
+  - **代理与运行时**：新增上游 HTTP/HTTPS Keep-Alive 连接池、流式请求/响应头 Match & Replace、零拷贝 Browser Tunnel 与流式 tar/SHA-256 校验，消除插件、CA 与终端热路径冗余分配。
+  - **核心存储与索引**：`HistoryStore` 拆分元数据与全文检索 FTS 索引，`PluginStorage` 接入 SQLite 缓存达到 596k rec/s 吞吐，并同步优化 Fuzzer、ChatStore、Site、SQLite 查看器与工作区扫描。
+  - **UI 渲染与文件监听**：虚拟化 AI 对话流、Plugin Store 列表与 JSON 树，缓存视图过滤结果与 Site Scope 模型，消除每帧壳层/状态克隆，并引入作用域异步文件树监听。
+
+### Bug Fixes
+
+- 修复虚拟化 AI 对话列表行宽未锁定问题（通过 `Sizing::Percent(1.0)` 固定行宽）及界面头部图标一致性，恢复清爽的 Winc 工作区视觉风格。
+
+### Dependencies
+
+- Update floatsuite-core to 0.1.0.
+- Update floatsuite-plugin to 0.1.0.
+- Update floatsuite-proxy to 0.1.0.
+- Update floatsuite-terminal to 0.1.0.
+<!-- semifold:release:end -->
+
 <!-- semifold:release version=0.1.0-beta.2 -->
 ## v0.1.0-beta.2
 
