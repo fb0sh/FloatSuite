@@ -62,13 +62,6 @@ pub fn show_status_bar_notice_button(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let dnd = app.notices.do_not_disturb;
     let highest_tone = app.notices.highest_unread_tone().unwrap_or(NoticeTone::Info);
 
-    let tip = if dnd {
-        format!("通知中心（免打扰已开启 · {unread} 条未读 / 共 {total} 条）")
-    } else if unread > 0 {
-        format!("通知中心（{unread} 条未读 / 共 {total} 条）")
-    } else {
-        format!("通知中心（共 {total} 条）")
-    };
     let icon = if dnd {
         IconName::BellOff
     } else {
@@ -96,14 +89,24 @@ pub fn show_status_bar_notice_button(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         })
         .children_with_response(|ui| {
             ui.with_theme(active_theme, |ui| {
-                let btn = ui
+                let builder = ui
                     .button("通知中心")
                     .icon(icon)
                     .icon_only()
                     .small()
                     .ghost()
-                    .aria_label("通知中心")
-                    .tooltip(tip.as_str());
+                    .aria_label("通知中心");
+                let btn = if dnd {
+                    builder.tooltip(format_args!(
+                        "通知中心（免打扰已开启 · {unread} 条未读 / 共 {total} 条）"
+                    ))
+                } else if unread > 0 {
+                    builder.tooltip(format_args!(
+                        "通知中心（{unread} 条未读 / 共 {total} 条）"
+                    ))
+                } else {
+                    builder.tooltip(format_args!("通知中心（共 {total} 条）"))
+                };
                 if btn.clicked() {
                     toggle_clicked = true;
                 }
@@ -141,18 +144,19 @@ pub fn show_status_bar_notice_button(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 /// popup stack (when closed and not muted). Must be called inside the root workbench container.
 pub fn show_notice_overlay(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     // Prune stale plugin-sourced notices when workspace switches or trust is revoked.
-    let current_ws: Option<PathBuf> = app.workspace.as_ref().map(|ws| ws.root.clone());
-    let init_ws = current_ws.clone();
+    let current_ws = app.workspace.as_ref().map(|ws| ws.root.as_path());
     let current_trusted = app.workspace_trusted;
     let mut should_prune_plugin_notices = false;
     ui.local_mut(
         "notice_ws_guard",
-        move || (init_ws, current_trusted),
+        || (current_ws.map(PathBuf::from), current_trusted),
         |prev| {
-            if prev.0 != current_ws || (prev.1 && !current_trusted) {
+            if prev.0.as_deref() != current_ws || (prev.1 && !current_trusted) {
                 should_prune_plugin_notices = true;
             }
-            prev.0 = current_ws;
+            if prev.0.as_deref() != current_ws {
+                prev.0 = current_ws.map(PathBuf::from);
+            }
             prev.1 = current_trusted;
         },
     );
@@ -556,21 +560,19 @@ fn render_notice_card_content(
             }
 
             with_chrome_icons(ui, |ui| {
-                let close_aria = if is_popup {
-                    format!("关闭通知弹窗 {id}")
-                } else {
-                    format!("移除通知 {id}")
-                };
-                if ui
+                let btn = ui
                     .button("关闭")
                     .icon(IconName::Close)
                     .icon_only()
                     .small()
                     .ghost()
-                    .aria_label(close_aria.as_str())
-                    .tooltip(if is_popup { "收起弹窗" } else { "移除通知" })
-                    .clicked()
-                {
+                    .tooltip(if is_popup { "收起弹窗" } else { "移除通知" });
+                let clicked = if is_popup {
+                    btn.aria_label(format_args!("关闭通知弹窗 {id}")).clicked()
+                } else {
+                    btn.aria_label(format_args!("移除通知 {id}")).clicked()
+                };
+                if clicked {
                     *action = Some(if is_popup {
                         NoticeUiAction::DismissPopup(id)
                     } else {

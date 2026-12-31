@@ -52,6 +52,7 @@ pub(crate) struct CachedTomlDoc {
     pub has_non_default: bool,
     pub uses_ai_models: bool,
     pub uses_plugins_slot: bool,
+    pub uses_browser_slot: bool,
     pub top_scalar_keys: Vec<CachedTomlKeyPlan>,
     pub top_sections: Vec<(String, CachedTomlSectionPlan)>,
 }
@@ -61,6 +62,12 @@ struct CachedTomlSlot {
     fp: ContentFingerprint,
     valid: bool,
     doc: Option<Arc<CachedTomlDoc>>,
+}
+
+#[derive(Default)]
+struct CachedAiModelPairsSlot {
+    key: Option<(usize, u64, String)>,
+    pairs: Arc<Vec<(String, String)>>,
 }
 
 #[derive(Default)]
@@ -143,6 +150,15 @@ pub(crate) fn get_or_parse_toml_cached(
                     .iter()
                     .any(|it| matches!(it, LayoutItem::Slot { id, .. } if id == "plugins.list"))
             });
+            let uses_browser_slot = meta.groups.iter().any(|g| {
+                g.items.iter().any(|it| {
+                    matches!(
+                        it,
+                        LayoutItem::Slot { id, .. }
+                            if id == "browser.engines" || id == "workbench.browser"
+                    )
+                })
+            });
             let (top_scalar_keys, top_sections) = match &parsed {
                 Ok(tbl) => build_top_level_plans(tbl, &meta),
                 Err(_) => (Vec::new(), Vec::new()),
@@ -156,6 +172,7 @@ pub(crate) fn get_or_parse_toml_cached(
                 has_non_default,
                 uses_ai_models,
                 uses_plugins_slot,
+                uses_browser_slot,
                 top_scalar_keys,
                 top_sections,
             }));
@@ -1940,15 +1957,50 @@ fn show_generic_field(
                                     let models = host.map(|h| h.ai_models).unwrap_or(&[]);
                                     let loading = host.is_some_and(|h| h.ai_models_loading);
                                     ui.row().w_fill().gap(6).items_center().children(|ui| {
-                                        let mut pairs: Vec<(String, String)> = models
-                                            .iter()
-                                            .map(|m| (m.clone(), m.clone()))
-                                            .collect();
-                                        if !cur.trim().is_empty()
-                                            && !pairs.iter().any(|(v, _)| v == &cur)
-                                        {
-                                            pairs.insert(0, (cur.clone(), cur.clone()));
-                                        }
+                                        let pairs: Arc<Vec<(String, String)>> = if readonly {
+                                            Arc::new(Vec::new())
+                                        } else {
+                                            let mut hasher =
+                                                std::collections::hash_map::DefaultHasher::new();
+                                            std::hash::Hash::hash(&models.len(), &mut hasher);
+                                            for m in models {
+                                                std::hash::Hash::hash(m.as_str(), &mut hasher);
+                                            }
+                                            let models_hash = hasher.finish();
+                                            ui.local_mut(
+                                                ("toml_ai_model_pairs", hash_key(&full_id)),
+                                                CachedAiModelPairsSlot::default,
+                                                |slot| {
+                                                    let hit = slot.key.as_ref().is_some_and(
+                                                        |(len, h, c)| {
+                                                            *len == models.len()
+                                                                && *h == models_hash
+                                                                && c == &cur
+                                                        },
+                                                    );
+                                                    if !hit {
+                                                        let need_cur = !cur.trim().is_empty()
+                                                            && !models.iter().any(|m| m == &cur);
+                                                        let mut built = Vec::with_capacity(
+                                                            models.len() + usize::from(need_cur),
+                                                        );
+                                                        if need_cur {
+                                                            built.push((cur.clone(), cur.clone()));
+                                                        }
+                                                        for m in models {
+                                                            built.push((m.clone(), m.clone()));
+                                                        }
+                                                        slot.pairs = Arc::new(built);
+                                                        slot.key = Some((
+                                                            models.len(),
+                                                            models_hash,
+                                                            cur.clone(),
+                                                        ));
+                                                    }
+                                                    Arc::clone(&slot.pairs)
+                                                },
+                                            )
+                                        };
                                         if pairs.is_empty() || readonly {
                                             let mut inp = ui
                                                 .text_input(&mut cur)
@@ -1978,7 +2030,7 @@ fn show_generic_field(
                                             }
                                         } else {
                                             let resp = ui
-                                                .combobox(&mut cur, &pairs)
+                                                .combobox(&mut cur, pairs.as_slice())
                                                 .small()
                                                 .w_fill()
                                                 .placeholder(

@@ -4358,6 +4358,101 @@ pub struct FilePluginActionRequest {
     pub action_title: String,
 }
 
+/// Scope flags selecting which sidebar directory trees to rescan asynchronously.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileTreeScanScope {
+    pub scan_global: bool,
+    pub scan_floatsuite: bool,
+    pub scan_workspace: bool,
+}
+
+impl FileTreeScanScope {
+    pub const ALL: Self = Self {
+        scan_global: true,
+        scan_floatsuite: true,
+        scan_workspace: true,
+    };
+    pub const GLOBAL_ONLY: Self = Self {
+        scan_global: true,
+        scan_floatsuite: false,
+        scan_workspace: false,
+    };
+    pub const FLOATSUITE_ONLY: Self = Self {
+        scan_global: false,
+        scan_floatsuite: true,
+        scan_workspace: false,
+    };
+    pub const WORKSPACE_ALL: Self = Self {
+        scan_global: false,
+        scan_floatsuite: true,
+        scan_workspace: true,
+    };
+
+    pub const fn is_empty(self) -> bool {
+        !self.scan_global && !self.scan_floatsuite && !self.scan_workspace
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self {
+            scan_global: self.scan_global || other.scan_global,
+            scan_floatsuite: self.scan_floatsuite || other.scan_floatsuite,
+            scan_workspace: self.scan_workspace || other.scan_workspace,
+        }
+    }
+}
+
+/// Lightweight summary fields used to evaluate `scope.toml` auto-capture rules before fetching
+/// full up-to-20 MiB request/response blobs from SQLite.
+#[derive(Debug, Clone)]
+pub struct SiteSyncCandidate {
+    pub id: i64,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+}
+
+#[derive(Debug, Clone)]
+struct PendingFileTreeScan {
+    global_root: PathBuf,
+    workspace_root: Option<PathBuf>,
+    scope: FileTreeScanScope,
+}
+
+#[derive(Debug, Default)]
+struct FileTreeScanCoalescer {
+    in_flight: bool,
+    pending: Option<PendingFileTreeScan>,
+}
+
+type SiteScopeCacheEntry = (
+    PathBuf,
+    Option<(Option<std::time::SystemTime>, u64)>,
+    floatsuite_core::site::SiteScopeConfig,
+);
+
+fn load_site_scope_cached(
+    cache: &Mutex<Option<SiteScopeCacheEntry>>,
+    site_dir: &Path,
+) -> floatsuite_core::site::SiteScopeConfig {
+    let scope_path = site_dir.join(floatsuite_core::site::SITE_SCOPE_FILENAME);
+    let stamp = std::fs::metadata(&scope_path)
+        .ok()
+        .map(|m| (m.modified().ok(), m.len()));
+    {
+        let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((cached_dir, cached_stamp, cached_cfg)) = guard.as_ref()
+            && cached_dir == site_dir
+            && cached_stamp == &stamp
+        {
+            return cached_cfg.clone();
+        }
+    }
+    let loaded = floatsuite_core::site::SiteScopeConfig::load_from_site_dir(site_dir);
+    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    *guard = Some((site_dir.to_path_buf(), stamp, loaded.clone()));
+    loaded
+}
+
 /// Owns background IO resources so `cpui` UI passes never block.
 pub struct BackendBridge {
     runtime: Runtime,
@@ -4401,6 +4496,8 @@ pub struct BackendBridge {
     browser_tunnel_actor_tx: mpsc::UnboundedSender<BrowserTunnelActorCmd>,
     browser_tunnel_latest_gen: Arc<AtomicU64>,
     browser_tunnel_gen: u64,
+    file_tree_scan_state: Arc<Mutex<FileTreeScanCoalescer>>,
+    site_scope_cache: Arc<Mutex<Option<SiteScopeCacheEntry>>>,
 }
 
 impl BackendBridge {
@@ -4533,6 +4630,8 @@ impl BackendBridge {
             browser_tunnel_actor_tx,
             browser_tunnel_latest_gen,
             browser_tunnel_gen: 0,
+            file_tree_scan_state: Arc::new(Mutex::new(FileTreeScanCoalescer::default())),
+            site_scope_cache: Arc::new(Mutex::new(None)),
         };
         bridge.start_global_watch(&global_root);
         bridge
@@ -4649,36 +4748,135 @@ impl BackendBridge {
         global_root: PathBuf,
         workspace_root: Option<PathBuf>,
     ) {
-        let workspace_gen = self.workspace_gen();
+        self.scan_file_trees_async_scoped(global_root, workspace_root, FileTreeScanScope::ALL);
+    }
+
+    /// Scoped, coalesced background tree scan that only traverses the requested trees
+    /// (`scan_global`, `scan_floatsuite`, `scan_workspace`) and avoids calling `Workspace::open`
+    /// (zero redundant `create_dir_all` / `scope.toml` / `stream.proxy` side-effect I/O).
+    pub fn scan_file_trees_async_scoped(
+        &self,
+        global_root: PathBuf,
+        workspace_root: Option<PathBuf>,
+        scope: FileTreeScanScope,
+    ) {
+        if scope.is_empty() {
+            return;
+        }
+        {
+            let mut st = self
+                .file_tree_scan_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if st.in_flight {
+                match st.pending.as_mut() {
+                    Some(pend) => {
+                        pend.global_root = global_root;
+                        pend.workspace_root = workspace_root;
+                        pend.scope = pend.scope.union(scope);
+                    }
+                    None => {
+                        st.pending = Some(PendingFileTreeScan {
+                            global_root,
+                            workspace_root,
+                            scope,
+                        });
+                    }
+                }
+                return;
+            }
+            st.in_flight = true;
+        }
+
+        let scan_state = Arc::clone(&self.file_tree_scan_state);
+        let workspace_gen_atomic = Arc::clone(&self.workspace_gen);
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
         self.runtime.spawn_blocking(move || {
-            let global_dir = GlobalConfigDir {
-                root: global_root,
-                config: Default::default(),
-            };
-            let global_tree = global_dir.scan_tree().ok();
-            let (floatsuite_tree, file_tree, stream_proxy_template) =
-                if let Some(ws_root) = workspace_root {
-                    match Workspace::open(ws_root) {
-                        Ok(ws) => (
-                            ws.scan_floatsuite_tree().ok(),
-                            ws.scan_tree().ok(),
-                            Some(ws.read_stream_proxy_content()),
-                        ),
-                        Err(_) => (None, None, None),
-                    }
+            struct InFlightGuard(Arc<Mutex<FileTreeScanCoalescer>>);
+            impl Drop for InFlightGuard {
+                fn drop(&mut self) {
+                    let mut st = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.in_flight = false;
+                }
+            }
+            let _guard = InFlightGuard(Arc::clone(&scan_state));
+
+            let mut cur_global = global_root;
+            let mut cur_ws = workspace_root;
+            let mut cur_scope = scope;
+
+            loop {
+                let workspace_gen = workspace_gen_atomic.load(Ordering::Acquire);
+                let global_tree = if cur_scope.scan_global {
+                    let global_dir = GlobalConfigDir {
+                        root: cur_global,
+                        config: Default::default(),
+                    };
+                    global_dir.scan_tree().ok()
                 } else {
-                    (None, None, None)
+                    None
                 };
-            let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::FileTreeScanned {
-                workspace_gen,
-                global_tree,
-                floatsuite_tree,
-                file_tree,
-                stream_proxy_template,
-            }));
-            wake();
+
+                let (floatsuite_tree, file_tree, stream_proxy_template) =
+                    if (cur_scope.scan_floatsuite || cur_scope.scan_workspace)
+                        && let Some(ws_root) = cur_ws
+                        && ws_root.is_dir()
+                    {
+                        let ws = Workspace {
+                            root: ws_root,
+                            name: String::new(),
+                            config: Default::default(),
+                        };
+                        let fs_tree = if cur_scope.scan_floatsuite {
+                            ws.scan_floatsuite_tree().ok()
+                        } else {
+                            None
+                        };
+                        let ws_tree = if cur_scope.scan_workspace {
+                            ws.scan_tree().ok()
+                        } else {
+                            None
+                        };
+                        let tpl = if cur_scope.scan_floatsuite {
+                            Some(ws.read_stream_proxy_content())
+                        } else {
+                            None
+                        };
+                        (fs_tree, ws_tree, tpl)
+                    } else {
+                        (None, None, None)
+                    };
+
+                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::FileTreeScanned {
+                    workspace_gen,
+                    global_tree,
+                    floatsuite_tree,
+                    file_tree,
+                    stream_proxy_template,
+                }));
+                wake();
+
+                let next = {
+                    let mut st = scan_state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if let Some(pend) = st.pending.take() {
+                        Some(pend)
+                    } else {
+                        st.in_flight = false;
+                        None
+                    }
+                };
+                match next {
+                    Some(pend) => {
+                        cur_global = pend.global_root;
+                        cur_ws = pend.workspace_root;
+                        cur_scope = pend.scope;
+                    }
+                    None => break,
+                }
+            }
         });
     }
 
@@ -7182,6 +7380,68 @@ impl BackendBridge {
         });
     }
 
+    /// Materializes live captured `history.flow` candidates into `.floatsuite/site/` on the
+    /// background pool, evaluating `scope.toml` (`should_auto_capture`) on lightweight summary
+    /// metadata BEFORE fetching full request/response payloads from SQLite.
+    pub fn sync_history_summaries_to_site(
+        &self,
+        site_dir: PathBuf,
+        candidates: Vec<SiteSyncCandidate>,
+    ) {
+        if candidates.is_empty() {
+            return;
+        }
+        let Some(store) = self.history_store.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let workspace_gen = self.workspace_gen();
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        let scope_cache = Arc::clone(&self.site_scope_cache);
+
+        self.runtime.spawn_blocking(move || {
+            let scope = load_site_scope_cached(&scope_cache, &site_dir);
+            if scope.mode == floatsuite_core::site::SiteCaptureMode::Manual {
+                return;
+            }
+            let mut imported = 0usize;
+            let mut last_dir: Option<PathBuf> = None;
+            let mut first_err: Option<String> = None;
+            for cand in candidates {
+                if !scope.should_auto_capture(&cand.host, cand.port, &cand.path) {
+                    continue;
+                }
+                let Ok(Some(detail)) = store.get_detail(cand.id) else {
+                    continue;
+                };
+                match floatsuite_core::site::materialize_record_to_site(
+                    &site_dir, &detail, &scope, false,
+                ) {
+                    Ok(Some(dir)) => {
+                        imported += 1;
+                        last_dir = Some(dir);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err.to_string());
+                        }
+                    }
+                }
+            }
+            if imported > 0 || first_err.is_some() {
+                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::SiteSyncCompleted {
+                    workspace_gen,
+                    imported,
+                    manual: false,
+                    target_dir: last_dir,
+                    error: first_err,
+                }));
+                wake();
+            }
+        });
+    }
+
     /// Materializes specific `history.flow` record IDs into `.floatsuite/site/` on the background pool.
     ///
     /// When `force == false`, applies `.floatsuite/site/scope.toml` auto-capture rules; when
@@ -7196,9 +7456,10 @@ impl BackendBridge {
         let workspace_gen = self.workspace_gen();
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
+        let scope_cache = Arc::clone(&self.site_scope_cache);
 
         self.runtime.spawn_blocking(move || {
-            let scope = floatsuite_core::site::SiteScopeConfig::load_from_site_dir(&site_dir);
+            let scope = load_site_scope_cached(&scope_cache, &site_dir);
             if !force && scope.mode == floatsuite_core::site::SiteCaptureMode::Manual {
                 return;
             }
@@ -7245,9 +7506,10 @@ impl BackendBridge {
         let workspace_gen = self.workspace_gen();
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
+        let scope_cache = Arc::clone(&self.site_scope_cache);
 
         self.runtime.spawn_blocking(move || {
-            let mut scope = floatsuite_core::site::SiteScopeConfig::load_from_site_dir(&site_dir);
+            let mut scope = load_site_scope_cached(&scope_cache, &site_dir);
             if include_all_non_static {
                 scope.mode = floatsuite_core::site::SiteCaptureMode::All;
                 scope.ignore_static = true;
@@ -7266,6 +7528,9 @@ impl BackendBridge {
             let mut first_err: Option<String> = None;
             // Import oldest first so latest responses win when `overwrite_existing == true`.
             for row in rows.into_iter().rev() {
+                if !scope.should_auto_capture(&row.host, row.port, &row.path) {
+                    continue;
+                }
                 let Ok(Some(detail)) = store.get_detail(row.id) else {
                     continue;
                 };
@@ -7301,6 +7566,7 @@ impl BackendBridge {
         let workspace_gen = self.workspace_gen();
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
+        let scope_cache = Arc::clone(&self.site_scope_cache);
 
         self.runtime.spawn_blocking(move || {
             let has_hosts = std::fs::read_dir(&site_dir)
@@ -7312,7 +7578,7 @@ impl BackendBridge {
             if has_hosts {
                 return;
             }
-            let scope = floatsuite_core::site::SiteScopeConfig::load_from_site_dir(&site_dir);
+            let scope = load_site_scope_cached(&scope_cache, &site_dir);
             if scope.mode == floatsuite_core::site::SiteCaptureMode::Manual {
                 return;
             }
@@ -7328,6 +7594,9 @@ impl BackendBridge {
                 .unwrap_or_default();
             let mut imported = 0usize;
             for row in rows.into_iter().rev() {
+                if !scope.should_auto_capture(&row.host, row.port, &row.path) {
+                    continue;
+                }
                 let Ok(Some(detail)) = store.get_detail(row.id) else {
                     continue;
                 };
@@ -10701,5 +10970,107 @@ mod tests {
             non_empty_batches < 12,
             "browser console fuzzer must coalesce batches instead of emitting 12 single-item events (got {non_empty_batches})"
         );
+    }
+
+    #[test]
+    fn scoped_file_tree_scan_avoids_workspace_open_and_respects_scope_flags() {
+        let global_dir = tempfile::tempdir().expect("global tempdir");
+        let ws_dir = tempfile::tempdir().expect("ws tempdir");
+        let mut bridge = BackendBridge::new_with_global_dir(
+            global_dir.path().to_path_buf(),
+            global_dir.path().to_path_buf(),
+        );
+
+        // 1) GLOBAL_ONLY scans only global_tree and never touches workspace (nor runs Workspace::open).
+        bridge.scan_file_trees_async_scoped(
+            global_dir.path().to_path_buf(),
+            Some(ws_dir.path().to_path_buf()),
+            FileTreeScanScope::GLOBAL_ONLY,
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut got_global_only = false;
+        while !got_global_only {
+            assert!(Instant::now() < deadline, "timed out waiting for GLOBAL_ONLY scan");
+            for ev in bridge.drain_events() {
+                if let BackendEvent::FileTreeScanned {
+                    global_tree,
+                    floatsuite_tree,
+                    file_tree,
+                    stream_proxy_template,
+                    ..
+                } = ev
+                {
+                    assert!(global_tree.is_some());
+                    assert!(floatsuite_tree.is_none());
+                    assert!(file_tree.is_none());
+                    assert!(stream_proxy_template.is_none());
+                    got_global_only = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !ws_dir.path().join(".floatsuite").exists(),
+            "scoped scan must never call Workspace::open or auto-create .floatsuite/"
+        );
+
+        // 2) FLOATSUITE_ONLY scans only floatsuite_tree without scanning workspace project root.
+        bridge.scan_file_trees_async_scoped(
+            global_dir.path().to_path_buf(),
+            Some(ws_dir.path().to_path_buf()),
+            FileTreeScanScope::FLOATSUITE_ONLY,
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut got_fs_only = false;
+        while !got_fs_only {
+            assert!(Instant::now() < deadline, "timed out waiting for FLOATSUITE_ONLY scan");
+            for ev in bridge.drain_events() {
+                if let BackendEvent::FileTreeScanned {
+                    global_tree,
+                    floatsuite_tree,
+                    file_tree,
+                    ..
+                } = ev
+                {
+                    assert!(global_tree.is_none());
+                    assert!(floatsuite_tree.is_some());
+                    assert!(file_tree.is_none());
+                    got_fs_only = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !ws_dir.path().join(".floatsuite").exists(),
+            "FLOATSUITE_ONLY scan must not call Workspace::open"
+        );
+    }
+
+    #[test]
+    fn site_scope_cache_reloads_on_mtime_or_len_change() {
+        let dir = tempfile::tempdir().expect("site tempdir");
+        let cache: Mutex<Option<SiteScopeCacheEntry>> = Mutex::new(None);
+        let s1 = load_site_scope_cached(&cache, dir.path());
+        assert_eq!(s1.mode, floatsuite_core::site::SiteCaptureMode::All);
+
+        // Write a scope.toml restricting mode to `manual`.
+        std::fs::write(
+            dir.path().join(floatsuite_core::site::SITE_SCOPE_FILENAME),
+            "mode = \"manual\"\n",
+        )
+        .expect("write scope.toml");
+        let s2 = load_site_scope_cached(&cache, dir.path());
+        assert_eq!(s2.mode, floatsuite_core::site::SiteCaptureMode::Manual);
+
+        // Update scope.toml to `in_scope` with different length -> invalidates cache immediately.
+        std::fs::write(
+            dir.path().join(floatsuite_core::site::SITE_SCOPE_FILENAME),
+            "mode = \"in_scope\"\ninclude = [\"api.example.com\"]\n",
+        )
+        .expect("update scope.toml");
+        let s3 = load_site_scope_cached(&cache, dir.path());
+        assert_eq!(s3.mode, floatsuite_core::site::SiteCaptureMode::InScope);
+        assert!(s3.should_auto_capture("api.example.com", 443, "/v1/users"));
+        assert!(!s3.should_auto_capture("other.example.com", 443, "/v1/users"));
     }
 }

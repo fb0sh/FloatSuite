@@ -50,9 +50,9 @@ struct HostSlotSnapshot {
     ai_test_status: AiConnectionTestStatus,
     ai_active_model: String,
     ai_model_profiles: Vec<AiModelProfile>,
-    ai_model_info: Option<crate::backend::AiModelInfo>,
+    ai_model_info: Option<Arc<crate::backend::AiModelInfo>>,
     ai_model_info_loading: bool,
-    ai_models: Vec<String>,
+    ai_models: Arc<Vec<String>>,
     ai_models_loading: bool,
     ai_save_notice: Option<String>,
     doc_dirty: bool,
@@ -115,6 +115,60 @@ struct BrowserPathDraftState {
     synced_release_url: String,
 }
 
+#[derive(Default)]
+struct CachedMergedAiModels {
+    key: Option<(usize, usize, u64)>,
+    models: Arc<Vec<String>>,
+}
+
+fn cached_merged_ai_models(
+    ui: &mut Ui<'_>,
+    doc_path_hash: u64,
+    discovered: &[String],
+    profiles: &[AiModelProfile],
+) -> Arc<Vec<String>> {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    discovered.len().hash(&mut h);
+    for m in discovered {
+        m.hash(&mut h);
+    }
+    profiles.len().hash(&mut h);
+    for p in profiles {
+        p.id.trim().hash(&mut h);
+    }
+    let key = (discovered.len(), profiles.len(), h.finish());
+    ui.local_mut(
+        ("settings_merged_ai_models", doc_path_hash),
+        CachedMergedAiModels::default,
+        |slot| {
+            if slot.key != Some(key) {
+                let mut seen: std::collections::HashSet<String> =
+                    std::collections::HashSet::with_capacity(discovered.len() + profiles.len());
+                for m in discovered {
+                    seen.insert(m.to_ascii_lowercase());
+                }
+                let mut prepended: Vec<String> = Vec::new();
+                for prof in profiles {
+                    let id = prof.id.trim();
+                    if !id.is_empty() && seen.insert(id.to_ascii_lowercase()) {
+                        prepended.push(id.to_owned());
+                    }
+                }
+                let mut merged = Vec::with_capacity(prepended.len() + discovered.len());
+                // Match legacy `for prof { merged.insert(0, id) }` ordering in O(K + M).
+                for id in prepended.into_iter().rev() {
+                    merged.push(id);
+                }
+                merged.extend(discovered.iter().cloned());
+                slot.models = Arc::new(merged);
+                slot.key = Some(key);
+            }
+            Arc::clone(&slot.models)
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn capture_host_snapshot(
     app: &FloatSuiteApp,
     doc_path: &Path,
@@ -123,11 +177,26 @@ fn capture_host_snapshot(
     is_dark: bool,
     need_ai: bool,
     need_plugins: bool,
+    need_browser: bool,
+    ui: &mut Ui<'_>,
 ) -> HostSlotSnapshot {
-    let doc_is_ai = app.settings_section_for_path(doc_path) == Some(SettingsSection::Ai);
+    let doc_section = app.settings_section_for_path(doc_path);
+    let doc_is_ai = doc_section == Some(SettingsSection::Ai);
     let include_ai = need_ai || doc_is_ai;
+    let include_browser = need_browser || doc_section == Some(SettingsSection::Browser);
+    let doc_path_hash = hash_path(doc_path);
+    let ai_models = if include_ai {
+        cached_merged_ai_models(
+            ui,
+            doc_path_hash,
+            &app.ai.models,
+            &app.global_dir.config.ai_models,
+        )
+    } else {
+        Arc::new(Vec::new())
+    };
     HostSlotSnapshot {
-        doc_path_hash: hash_path(doc_path),
+        doc_path_hash,
         is_standalone,
         is_dark,
         ca_cert_path: app.backend.ca_cert_path().display().to_string(),
@@ -148,23 +217,12 @@ fn capture_host_snapshot(
             Vec::new()
         },
         ai_model_info: if include_ai {
-            app.effective_ai_model_info()
+            app.effective_ai_model_info_arc()
         } else {
             None
         },
         ai_model_info_loading: include_ai && app.ai.model_info_loading,
-        ai_models: if include_ai {
-            let mut merged = app.ai.models.clone();
-            for prof in &app.global_dir.config.ai_models {
-                let id = prof.id.trim();
-                if !id.is_empty() && !merged.iter().any(|m| m.eq_ignore_ascii_case(id)) {
-                    merged.insert(0, id.to_owned());
-                }
-            }
-            merged
-        } else {
-            Vec::new()
-        },
+        ai_models,
         ai_models_loading: include_ai && app.ai.models_loading,
         ai_save_notice: if include_ai {
             app.ai.settings_draft.save_notice.clone()
@@ -192,18 +250,58 @@ fn capture_host_snapshot(
             Vec::new()
         },
         global_catalog_count: app.plugins.global_catalog.len(),
-        detected_browsers: app.browser.detected.clone(),
-        browser_scanning: app.browser.scanning,
-        preferred_browser: app.global_dir.config.browser.preferred_browser.clone(),
-        custom_browser_path: app.global_dir.config.browser.custom_browser_path.clone(),
-        moli_path: app.global_dir.config.browser.moli_path.clone(),
-        moli_release_base_url: app.global_dir.config.browser.moli_release_base_url.clone(),
-        moli_downloading: app.browser.downloading_moli,
-        moli_download_bytes: app.browser.download_bytes,
-        moli_download_total: app.browser.download_total,
-        moli_download_stage: app.browser.download_stage.clone(),
-        browser_status_notice: app.browser.status_notice.clone(),
-        browser_last_error: app.browser.last_error.clone(),
+        detected_browsers: if include_browser {
+            app.browser.detected.clone()
+        } else {
+            Vec::new()
+        },
+        browser_scanning: include_browser && app.browser.scanning,
+        preferred_browser: if include_browser {
+            app.global_dir.config.browser.preferred_browser.clone()
+        } else {
+            String::new()
+        },
+        custom_browser_path: if include_browser {
+            app.global_dir.config.browser.custom_browser_path.clone()
+        } else {
+            String::new()
+        },
+        moli_path: if include_browser {
+            app.global_dir.config.browser.moli_path.clone()
+        } else {
+            String::new()
+        },
+        moli_release_base_url: if include_browser {
+            app.global_dir.config.browser.moli_release_base_url.clone()
+        } else {
+            String::new()
+        },
+        moli_downloading: include_browser && app.browser.downloading_moli,
+        moli_download_bytes: if include_browser {
+            app.browser.download_bytes
+        } else {
+            0
+        },
+        moli_download_total: if include_browser {
+            app.browser.download_total
+        } else {
+            None
+        },
+        moli_download_stage: if include_browser {
+            app.browser.download_stage.clone()
+        } else {
+            String::new()
+        },
+        browser_status_notice: if include_browser {
+            app.browser.status_notice.clone()
+        } else {
+            None
+        },
+        browser_last_error: if include_browser {
+            app.browser.last_error.clone()
+        } else {
+            None
+        },
     }
 }
 
@@ -1782,6 +1880,7 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 } else {
                     let need_ai = active_cached.as_ref().is_some_and(|c| c.uses_ai_models);
                     let need_plugins = active_cached.as_ref().is_some_and(|c| c.uses_plugins_slot);
+                    let need_browser = active_cached.as_ref().is_some_and(|c| c.uses_browser_slot);
                     let snap = capture_host_snapshot(
                         app,
                         path,
@@ -1790,6 +1889,8 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         is_dark,
                         need_ai,
                         need_plugins,
+                        need_browser,
+                        ui,
                     );
                     let mut slot_events = HostSlotEvents::default();
                     let force_readonly = dirty_tab_id.is_some();
@@ -1982,7 +2083,18 @@ pub fn show_standalone_config_toml_tab(
         .map(|f| get_or_parse_toml_cached(ui, hash_path(&doc_path), &f.content));
     let need_ai = cached_preview.as_ref().is_some_and(|c| c.uses_ai_models);
     let need_plugins = cached_preview.as_ref().is_some_and(|c| c.uses_plugins_slot);
-    let snap = capture_host_snapshot(app, &doc_path, true, doc_dirty, is_dark, need_ai, need_plugins);
+    let need_browser = cached_preview.as_ref().is_some_and(|c| c.uses_browser_slot);
+    let snap = capture_host_snapshot(
+        app,
+        &doc_path,
+        true,
+        doc_dirty,
+        is_dark,
+        need_ai,
+        need_plugins,
+        need_browser,
+        ui,
+    );
     let mut slot_events = HostSlotEvents::default();
 
     let outcome = if let Some(file) = app.files.get_mut(&file_id) {

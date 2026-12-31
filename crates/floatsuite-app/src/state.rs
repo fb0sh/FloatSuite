@@ -3757,6 +3757,18 @@ impl AiStreamSpeed {
 }
 
 #[derive(Debug, Clone, Default)]
+struct EffectiveAiModelInfoCache {
+    valid: bool,
+    ai_model: String,
+    ai_context_window: u64,
+    ai_max_tokens: u64,
+    ai_reasoning_effort: String,
+    matched_profile: Option<floatsuite_core::workspace::AiModelProfile>,
+    base_info: Option<AiModelInfo>,
+    cached: Option<Arc<AiModelInfo>>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct AiState {
     pub input: String,
     pub messages: Vec<AiChatMessage>,
@@ -3857,6 +3869,7 @@ pub struct AiState {
     /// Shared atomic mirror of `permission_mode` read live by in-flight AI tool executions.
     pub live_permission_mode: Arc<std::sync::atomic::AtomicU8>,
     token_cache: RefCell<AiTokenCache>,
+    effective_model_info_cache: RefCell<EffectiveAiModelInfoCache>,
 }
 
 /// Pending interactive confirmation modal when AI attempts to write to `~/.floatsuite/plugins/`.
@@ -5111,6 +5124,11 @@ impl FloatSuiteApp {
             self.last_observed_status_message = None;
             self.status_message_set_at = None;
         }
+    }
+
+    /// Returns a borrow of the active runtime configuration loaded from `~/.floatsuite/config/*.toml`.
+    pub fn effective_config_ref(&self) -> &WorkspaceConfig {
+        &self.global_dir.config
     }
 
     /// Returns the active runtime configuration loaded from `~/.floatsuite/config/*.toml`.
@@ -6598,10 +6616,16 @@ impl FloatSuiteApp {
     /// Dispatches a non-blocking background tree scan (`BackendEvent::FileTreeScanned`) so
     /// filesystem watcher events and async `.chat` saves never stall the UI thread.
     pub fn refresh_file_tree_async(&self) {
+        self.refresh_file_tree_async_scoped(crate::backend::FileTreeScanScope::ALL);
+    }
+
+    /// Dispatches a scoped, coalesced non-blocking background tree scan that only traverses the
+    /// affected trees (`global_tree`, `floatsuite_tree`, and/or `file_tree`).
+    pub fn refresh_file_tree_async_scoped(&self, scope: crate::backend::FileTreeScanScope) {
         let global_root = self.global_dir.root.clone();
         let workspace_root = self.workspace.as_ref().map(|ws| ws.root.clone());
         self.backend
-            .scan_file_trees_async(global_root, workspace_root);
+            .scan_file_trees_async_scoped(global_root, workspace_root, scope);
     }
 
     /// Returns `true` if `path` is currently pinned at the top of the sidebar tree.
@@ -10524,7 +10548,18 @@ impl FloatSuiteApp {
             self.refresh_mcp_servers();
         }
 
-        self.refresh_file_tree_async();
+        let all_under_floatsuite = all_under_site
+            || self.workspace.as_ref().is_some_and(|ws| {
+                let fs_dir = ws.floatsuite_dir();
+                changed_paths
+                    .iter()
+                    .all(|p| p == &fs_dir || p.starts_with(&fs_dir))
+            });
+        if all_under_floatsuite {
+            self.refresh_file_tree_async_scoped(crate::backend::FileTreeScanScope::FLOATSUITE_ONLY);
+        } else {
+            self.refresh_file_tree_async_scoped(crate::backend::FileTreeScanScope::WORKSPACE_ALL);
+        }
     }
 
     /// Applies external changes inside global `~/.floatsuite` in real time: refreshes clean open
@@ -10625,7 +10660,7 @@ impl FloatSuiteApp {
             }
         }
 
-        self.refresh_file_tree_async();
+        self.refresh_file_tree_async_scoped(crate::backend::FileTreeScanScope::GLOBAL_ONLY);
     }
 
     /// Toggles a plugin's enabled state, persists `disabled` to `~/.floatsuite/config/plugins.toml`,
@@ -10722,10 +10757,10 @@ impl FloatSuiteApp {
     /// Pushes the active user AI settings + discovered models into `PluginManager` so plugins
     /// always see up-to-date model options and borrow live credentials via `floatsuite.ai.*`.
     pub fn sync_plugin_ai_config(&self) {
-        let eff = self.effective_config();
+        let eff = self.effective_config_ref();
         self.backend
             .set_plugin_ai_config(Self::plugin_ai_config_from_workspace(
-                &eff,
+                eff,
                 &self.ai.models,
             ));
     }
@@ -10913,16 +10948,31 @@ impl FloatSuiteApp {
         Ok(msg)
     }
 
-    /// Returns effective metadata for the active AI model by overlaying any user-defined
-    /// `AiModelProfile` (`[[models]]` in `ai.toml`) and top-level `context_window` / `max_tokens`
-    /// overrides onto `models.dev` metadata.
-    pub fn effective_ai_model_info(&self) -> Option<AiModelInfo> {
-        let eff = self.effective_config();
+    /// Returns a cached `Option<Arc<AiModelInfo>>` for the active AI model by overlaying any
+    /// user-defined `AiModelProfile` (`[[models]]` in `ai.toml`) and top-level
+    /// `context_window` / `max_tokens` overrides onto `models.dev` metadata — with ZERO
+    /// `WorkspaceConfig` deep clones per frame.
+    pub fn effective_ai_model_info_arc(&self) -> Option<Arc<AiModelInfo>> {
+        let eff = self.effective_config_ref();
         let profile = eff.find_ai_model_profile(&eff.ai_model);
-        let base = self.ai.model_info.clone();
+        let base_ref = self.ai.model_info.as_ref();
 
-        if let Some(prof) = profile {
-            let mut info = base.unwrap_or_else(|| AiModelInfo {
+        {
+            let cache = self.ai.effective_model_info_cache.borrow();
+            if cache.valid
+                && cache.ai_model == eff.ai_model
+                && cache.ai_context_window == eff.ai_context_window
+                && cache.ai_max_tokens == eff.ai_max_tokens
+                && cache.ai_reasoning_effort == eff.ai_reasoning_effort
+                && cache.matched_profile.as_ref() == profile
+                && cache.base_info.as_ref() == base_ref
+            {
+                return cache.cached.clone();
+            }
+        }
+
+        let computed: Option<AiModelInfo> = if let Some(prof) = profile {
+            let mut info = base_ref.cloned().unwrap_or_else(|| AiModelInfo {
                 provider: "自定义".to_owned(),
                 id: prof.id.clone(),
                 name: prof.display_name().to_owned(),
@@ -10979,11 +11029,9 @@ impl FloatSuiteApp {
                 mods.push("image".to_owned());
             }
             info.modalities_input = mods;
-            return Some(info);
-        }
-
-        if eff.ai_context_window > 0 || eff.ai_max_tokens > 0 {
-            let mut info = base.unwrap_or_else(|| AiModelInfo {
+            Some(info)
+        } else if eff.ai_context_window > 0 || eff.ai_max_tokens > 0 {
+            let mut info = base_ref.cloned().unwrap_or_else(|| AiModelInfo {
                 provider: "自定义".to_owned(),
                 id: eff.ai_model.clone(),
                 name: eff.ai_model.clone(),
@@ -11004,16 +11052,35 @@ impl FloatSuiteApp {
             if eff.ai_max_tokens > 0 {
                 info.limit_output = Some(eff.ai_max_tokens);
             }
-            return Some(info);
-        }
+            Some(info)
+        } else {
+            base_ref.cloned()
+        };
 
-        base
+        let cached = computed.map(Arc::new);
+        let mut cache = self.ai.effective_model_info_cache.borrow_mut();
+        cache.valid = true;
+        cache.ai_model.clone_from(&eff.ai_model);
+        cache.ai_context_window = eff.ai_context_window;
+        cache.ai_max_tokens = eff.ai_max_tokens;
+        cache.ai_reasoning_effort.clone_from(&eff.ai_reasoning_effort);
+        cache.matched_profile = profile.cloned();
+        cache.base_info = base_ref.cloned();
+        cache.cached = cached.clone();
+        cached
+    }
+
+    /// Returns effective metadata for the active AI model by overlaying any user-defined
+    /// `AiModelProfile` (`[[models]]` in `ai.toml`) and top-level `context_window` / `max_tokens`
+    /// overrides onto `models.dev` metadata.
+    pub fn effective_ai_model_info(&self) -> Option<AiModelInfo> {
+        self.effective_ai_model_info_arc().map(|info| (*info).clone())
     }
 
     /// Returns whether the currently selected AI model accepts image input attachments.
     /// Defaults to `true` when unknown so users are never blocked on uncatalogued vision models.
     pub fn active_ai_model_supports_image(&self) -> bool {
-        let eff = self.effective_config();
+        let eff = self.effective_config_ref();
         if let Some(prof) = eff.find_ai_model_profile(&eff.ai_model) {
             return prof.input_image;
         }
@@ -11029,9 +11096,9 @@ impl FloatSuiteApp {
     }
 
     pub fn build_ai_chat_config(&self) -> AiChatConfig {
-        let eff = self.effective_config();
+        let eff = self.effective_config_ref();
         let profile = eff.find_ai_model_profile(&eff.ai_model);
-        let eff_info = self.effective_ai_model_info();
+        let eff_info = self.effective_ai_model_info_arc();
         let max_tokens = profile
             .filter(|p| p.max_output_tokens > 0)
             .map(|p| p.max_output_tokens)
@@ -11051,9 +11118,9 @@ impl FloatSuiteApp {
             .ok()
             .filter(|v| v.is_finite() && (0.0..=2.0).contains(v));
         AiChatConfig {
-            base_url: eff.ai_base_url,
-            api_key: eff.ai_api_key,
-            model: eff.ai_model,
+            base_url: eff.ai_base_url.clone(),
+            api_key: eff.ai_api_key.clone(),
+            model: eff.ai_model.clone(),
             max_tokens,
             temperature,
             reasoning_effort,
@@ -11451,7 +11518,7 @@ impl FloatSuiteApp {
         };
         let total_tokens = base_total + attached_tokens + draft_tokens;
         let limit_tokens = self
-            .effective_ai_model_info()
+            .effective_ai_model_info_arc()
             .and_then(|i| i.limit_context);
         let last_cache_hit_rate = match (self.ai.last_prompt_tokens, self.ai.last_cached_tokens) {
             (Some(p), Some(c)) if p > 0 => Some(((c.min(p) as f64 / p as f64) * 100.0) as f32),
@@ -21598,10 +21665,18 @@ impl FloatSuiteApp {
         if pending.is_empty() {
             return;
         }
-        let added_ids: Vec<i64> = pending.iter().map(|s| s.id).collect();
         if let Some(site_dir) = self.workspace.as_ref().map(|ws| ws.site_dir()) {
+            let candidates: Vec<crate::backend::SiteSyncCandidate> = pending
+                .iter()
+                .map(|s| crate::backend::SiteSyncCandidate {
+                    id: s.id,
+                    host: s.host.clone(),
+                    port: s.port,
+                    path: s.path.clone(),
+                })
+                .collect();
             self.backend
-                .sync_history_ids_to_site(site_dir, added_ids, false);
+                .sync_history_summaries_to_site(site_dir, candidates);
         }
         let batch_len = pending.len();
         self.history.total_count = self.history.total_count.saturating_add(batch_len);
@@ -21682,7 +21757,7 @@ impl FloatSuiteApp {
         {
             self.pending_site_tree_refresh = false;
             self.last_site_tree_refresh_at = Some(Instant::now());
-            self.refresh_file_tree_async();
+            self.refresh_file_tree_async_scoped(crate::backend::FileTreeScanScope::FLOATSUITE_ONLY);
         }
         if self.pending_site_tabs_refresh
             && self
@@ -22360,7 +22435,9 @@ impl FloatSuiteApp {
                         self.ai.active_chat_path = Some(path);
                         self.hydrate_persisted_ai_messages(rows);
                     }
-                    self.refresh_file_tree_async();
+                    self.refresh_file_tree_async_scoped(
+                        crate::backend::FileTreeScanScope::FLOATSUITE_ONLY,
+                    );
                 }
                 BackendEvent::AiSessionMessagesLoaded {
                     workspace_gen,
@@ -22509,7 +22586,9 @@ impl FloatSuiteApp {
                     {
                         self.ai.sessions = list;
                     }
-                    self.refresh_file_tree_async();
+                    self.refresh_file_tree_async_scoped(
+                        crate::backend::FileTreeScanScope::FLOATSUITE_ONLY,
+                    );
                 }
                 BackendEvent::AiChatUsage { request_id, usage } => {
                     if request_id == self.ai.request_id {
@@ -23637,7 +23716,9 @@ impl FloatSuiteApp {
                             if manual {
                                 self.pending_site_tree_refresh = false;
                                 self.last_site_tree_refresh_at = Some(Instant::now());
-                                self.refresh_file_tree_async();
+                                self.refresh_file_tree_async_scoped(
+                                    crate::backend::FileTreeScanScope::FLOATSUITE_ONLY,
+                                );
                                 self.pending_site_tabs_refresh = false;
                                 self.last_site_tabs_refresh_at = Some(Instant::now());
                                 let ids: Vec<u64> = self.site_tabs.keys().copied().collect();
@@ -23651,7 +23732,9 @@ impl FloatSuiteApp {
                                 {
                                     self.pending_site_tree_refresh = false;
                                     self.last_site_tree_refresh_at = Some(Instant::now());
-                                    self.refresh_file_tree_async();
+                                    self.refresh_file_tree_async_scoped(
+                                        crate::backend::FileTreeScanScope::FLOATSUITE_ONLY,
+                                    );
                                 } else {
                                     self.pending_site_tree_refresh = true;
                                     self.backend.schedule_wake_after(SITE_SYNC_COALESCE);
@@ -24119,7 +24202,17 @@ impl FloatSuiteApp {
                 );
             }
             ProxyEvent::HistoryAdded(summary) => {
-                let added_id = summary.id;
+                let site_candidate = self.workspace.as_ref().map(|ws| {
+                    (
+                        ws.site_dir(),
+                        crate::backend::SiteSyncCandidate {
+                            id: summary.id,
+                            host: summary.host.clone(),
+                            port: summary.port,
+                            path: summary.path.clone(),
+                        },
+                    )
+                });
                 self.history.total_count = self.history.total_count.saturating_add(1);
                 if self.history.filter == HistoryFilter::default() {
                     self.history.rows.insert(0, summary);
@@ -24127,9 +24220,9 @@ impl FloatSuiteApp {
                     self.active_history_req_id =
                         self.backend.query_history(self.history.filter.clone());
                 }
-                if let Some(site_dir) = self.workspace.as_ref().map(|ws| ws.site_dir()) {
+                if let Some((site_dir, cand)) = site_candidate {
                     self.backend
-                        .sync_history_ids_to_site(site_dir, vec![added_id], false);
+                        .sync_history_summaries_to_site(site_dir, vec![cand]);
                 }
                 if !self.plugins.list.is_empty() {
                     self.plugins.list = self.backend.plugin_manager().list_plugins();
@@ -26787,5 +26880,51 @@ mod tests {
             notices_before,
             "viewing the active AI chat tab must suppress redundant completion/progress notifications"
         );
+    }
+
+    #[test]
+    fn effective_ai_model_info_arc_caches_without_cloning_and_invalidates_on_change() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+        app.global_dir.config.ai_model = "custom/model-a".to_owned();
+        app.global_dir.config.ai_context_window = 128_000;
+        app.global_dir.config.ai_max_tokens = 8_192;
+
+        assert_eq!(app.effective_config_ref().ai_model, "custom/model-a");
+
+        let first = app
+            .effective_ai_model_info_arc()
+            .expect("custom context_window synthesizes model info");
+        let second = app
+            .effective_ai_model_info_arc()
+            .expect("cached model info");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "repeated calls with unchanged config must return the exact cached Arc"
+        );
+        assert_eq!(first.limit_context, Some(128_000));
+        assert_eq!(first.limit_output, Some(8_192));
+
+        // Mutating config directly must immediately invalidate the cache.
+        app.global_dir.config.ai_context_window = 256_000;
+        let third = app
+            .effective_ai_model_info_arc()
+            .expect("invalidated model info");
+        assert!(!Arc::ptr_eq(&first, &third));
+        assert_eq!(third.limit_context, Some(256_000));
+
+        // Adding a matching custom AiModelProfile with input_image=false updates both cache and supports_image.
+        let prof = floatsuite_core::workspace::AiModelProfile {
+            id: "custom/model-a".to_owned(),
+            input_image: false,
+            context_window: 512_000,
+            ..Default::default()
+        };
+        app.global_dir.config.ai_models.push(prof);
+        assert!(!app.active_ai_model_supports_image());
+        let fourth = app
+            .effective_ai_model_info_arc()
+            .expect("profile-overlaid model info");
+        assert_eq!(fourth.limit_context, Some(512_000));
     }
 }

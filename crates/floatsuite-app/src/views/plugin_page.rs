@@ -146,9 +146,19 @@ fn decode_data_url_bitmap(src: &str) -> Option<Bitmap> {
     Bitmap::from_rgba(w, h, rgba.into_raw())
 }
 
-/// Maps semantic icon names from plugin UI specs to native `cpui::IconName`.
+/// Maps semantic icon names from plugin UI specs to native `cpui::IconName` without allocating.
 fn resolve_plugin_icon(name: &str) -> Option<IconName> {
-    match name.trim().to_ascii_lowercase().as_str() {
+    let trimmed = name.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 || !trimmed.is_ascii() {
+        return None;
+    }
+    let mut buf = [0u8; 32];
+    for (dst, &src) in buf.iter_mut().zip(bytes.iter()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let lower = std::str::from_utf8(&buf[..bytes.len()]).ok()?;
+    match lower {
         "search" => Some(IconName::Search),
         "refresh" | "reload" => Some(IconName::Refresh),
         "play" | "run" | "start" => Some(IconName::Play),
@@ -279,6 +289,33 @@ struct CachedHighlightedCode {
 struct CachedHttpPretty {
     key: (usize, u64),
     pretty: Option<Arc<String>>,
+}
+
+#[derive(Debug, Default)]
+struct CachedHttpViewSynth {
+    raw_key: Option<(u64, usize, usize, Option<u16>)>,
+    synthesized_raw: Option<Arc<String>>,
+    headers_key: Option<(u64, usize, usize)>,
+    parsed_headers: Arc<Vec<(String, String)>>,
+}
+
+fn format_hex_prefixed<'a>(prefix: &[u8], hash: u64, buf: &'a mut [u8; 32]) -> &'a str {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let p_len = prefix.len().min(16);
+    buf[..p_len].copy_from_slice(&prefix[..p_len]);
+    for i in 0..16 {
+        let shift = (15 - i) * 4;
+        buf[p_len + i] = HEX[((hash >> shift) & 0xf) as usize];
+    }
+    std::str::from_utf8(&buf[..p_len + 16]).unwrap_or("")
+}
+
+fn has_non_null_json_headers(map: &HashMap<String, serde_json::Value>) -> bool {
+    map.values().any(|v| match v {
+        serde_json::Value::Null => false,
+        serde_json::Value::Array(arr) => arr.iter().any(|x| !x.is_null()),
+        _ => true,
+    })
 }
 
 #[derive(Clone, Default)]
@@ -3831,18 +3868,26 @@ fn render_node_table(
                 }
             };
             let is_multi = *selectable == PluginUiTableSelectionMode::Multi;
-            let active_selected: Option<String> = match selected_id.as_deref() {
-                Some("") => None,
-                Some(s) => Some(s.to_owned()),
-                None => page_state.selected_rows.get(tbl_key).cloned(),
+            let active_selected: Option<String> = if is_multi {
+                None
+            } else {
+                match selected_id.as_deref() {
+                    Some("") => None,
+                    Some(s) => Some(s.to_owned()),
+                    None => page_state.selected_rows.get(tbl_key).cloned(),
+                }
             };
-            let mut active_multi: BTreeSet<String> = match selected_ids.as_ref() {
-                Some(ids) => ids.iter().cloned().collect(),
-                None => page_state
-                    .selected_rows_multi
-                    .get(tbl_key)
-                    .cloned()
-                    .unwrap_or_default(),
+            let mut active_multi: BTreeSet<String> = if is_multi {
+                match selected_ids.as_ref() {
+                    Some(ids) => ids.iter().cloned().collect(),
+                    None => page_state
+                        .selected_rows_multi
+                        .get(tbl_key)
+                        .cloned()
+                        .unwrap_or_default(),
+                }
+            } else {
+                BTreeSet::new()
             };
             let current_sort_ref = page_state.table_sorts.get(tbl_key);
             let mut next_sort_click: Option<String> = None;
@@ -6880,84 +6925,128 @@ fn render_http_view_node(
         Color::hex(0xf7f8fb)
     };
 
-    let view_key = id
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("http_{path_hash:016x}"));
-    let mut mode = *page_state
-        .http_modes
-        .entry(view_key.clone())
-        .or_insert(default_mode);
+    let mut fallback_key_buf = [0u8; 32];
+    let view_key: &str = match id {
+        Some(s) => s,
+        None => format_hex_prefixed(b"http_", path_hash, &mut fallback_key_buf),
+    };
+    let stored_mode = page_state.http_modes.get(view_key).copied();
+    let mut mode = stored_mode.unwrap_or(default_mode);
 
-    let flat_headers = flatten_json_headers(headers);
-    let raw_text: Cow<'_, str> = if let Some(r) = raw.filter(|s| !s.is_empty()) {
-        Cow::Borrowed(r)
+    let raw_non_empty = raw.filter(|s| !s.is_empty());
+    let synthesized_raw_arc: Option<Arc<String>> = if raw_non_empty.is_some() {
+        None
     } else {
-        let mut s = String::new();
-        if let Some(st) = status {
-            use std::fmt::Write;
-            let _ = writeln!(s, "HTTP/1.1 {st}");
-        } else if method.is_some() || path.is_some() {
-            use std::fmt::Write;
-            let _ = writeln!(
-                s,
-                "{} {} HTTP/1.1",
-                method.unwrap_or("GET"),
-                path.unwrap_or("/")
-            );
-        }
-        for (k, v) in &flat_headers {
-            s.push_str(k);
-            s.push_str(": ");
-            s.push_str(v);
-            s.push('\n');
-        }
-        if let Some(b) = body.filter(|b| !b.is_empty()) {
-            if !s.is_empty() {
-                s.push('\n');
-            }
-            s.push_str(b);
-        }
-        Cow::Owned(s)
+        let raw_key = (
+            page_state.page_render_seq,
+            headers.len(),
+            body.map_or(0, str::len),
+            status,
+        );
+        Some(ui.local_mut(
+            ("phttp_synth", rctx.plugin_id, path_hash),
+            CachedHttpViewSynth::default,
+            |cache| {
+                if cache.raw_key != Some(raw_key) || cache.synthesized_raw.is_none() {
+                    let flat_headers = flatten_json_headers(headers);
+                    let mut s = String::new();
+                    if let Some(st) = status {
+                        use std::fmt::Write;
+                        let _ = writeln!(s, "HTTP/1.1 {st}");
+                    } else if method.is_some() || path.is_some() {
+                        use std::fmt::Write;
+                        let _ = writeln!(
+                            s,
+                            "{} {} HTTP/1.1",
+                            method.unwrap_or("GET"),
+                            path.unwrap_or("/")
+                        );
+                    }
+                    for (k, v) in &flat_headers {
+                        s.push_str(k);
+                        s.push_str(": ");
+                        s.push_str(v);
+                        s.push('\n');
+                    }
+                    if let Some(b) = body.filter(|b| !b.is_empty()) {
+                        if !s.is_empty() {
+                            s.push('\n');
+                        }
+                        s.push_str(b);
+                    }
+                    cache.synthesized_raw = Some(Arc::new(s));
+                    cache.raw_key = Some(raw_key);
+                }
+                Arc::clone(
+                    cache
+                        .synthesized_raw
+                        .as_ref()
+                        .expect("synthesized_raw initialized"),
+                )
+            },
+        ))
+    };
+    let raw_text: &str = match (raw_non_empty, synthesized_raw_arc.as_deref()) {
+        (Some(r), _) => r,
+        (None, Some(s)) => s.as_str(),
+        (None, None) => "",
     };
 
-    let (parsed_headers, body_str): (Vec<(String, String)>, Cow<'_, str>) =
-        if mode == PluginUiHttpMode::Raw {
-            (Vec::new(), Cow::Borrowed(""))
-        } else if flat_headers.is_empty() && raw.is_some() {
-            if let Some((head, b)) = raw_text
+    let has_json_headers = if mode == PluginUiHttpMode::Raw {
+        false
+    } else {
+        has_non_null_json_headers(headers)
+    };
+    let body_str: &str = if mode == PluginUiHttpMode::Pretty {
+        if !has_json_headers && raw.is_some() {
+            raw_text
                 .split_once("\r\n\r\n")
                 .or_else(|| raw_text.split_once("\n\n"))
-            {
-                let pairs = if mode == PluginUiHttpMode::Headers {
-                    head.lines()
-                        .skip(1)
-                        .filter_map(|line| {
-                            let (k, v) = line.split_once(':')?;
-                            Some((k.trim().to_owned(), v.trim().to_owned()))
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                (pairs, Cow::Borrowed(b))
-            } else {
-                let pairs = if mode == PluginUiHttpMode::Headers {
-                    raw_text
-                        .lines()
-                        .skip(1)
-                        .filter_map(|line| {
-                            let (k, v) = line.split_once(':')?;
-                            Some((k.trim().to_owned(), v.trim().to_owned()))
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                (pairs, Cow::Borrowed(""))
-            }
+                .map(|(_, b)| b)
+                .unwrap_or("")
         } else {
-            (flat_headers, Cow::Borrowed(body.unwrap_or("")))
-        };
+            body.unwrap_or("")
+        }
+    } else {
+        ""
+    };
+
+    let parsed_headers: Option<Arc<Vec<(String, String)>>> = if mode == PluginUiHttpMode::Headers {
+        let headers_key = (
+            page_state.page_render_seq,
+            headers.len(),
+            raw.map_or(0, str::len),
+        );
+        Some(ui.local_mut(
+            ("phttp_synth", rctx.plugin_id, path_hash),
+            CachedHttpViewSynth::default,
+            |cache| {
+                if cache.headers_key != Some(headers_key) {
+                    let pairs = if !has_json_headers && raw.is_some() {
+                        let head = raw_text
+                            .split_once("\r\n\r\n")
+                            .or_else(|| raw_text.split_once("\n\n"))
+                            .map(|(h, _)| h)
+                            .unwrap_or(raw_text);
+                        head.lines()
+                            .skip(1)
+                            .filter_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                Some((k.trim().to_owned(), v.trim().to_owned()))
+                            })
+                            .collect()
+                    } else {
+                        flatten_json_headers(headers)
+                    };
+                    cache.parsed_headers = Arc::new(pairs);
+                    cache.headers_key = Some(headers_key);
+                }
+                Arc::clone(&cache.parsed_headers)
+            },
+        ))
+    } else {
+        None
+    };
 
     // Cache Pretty JSON formatting per `(plugin_id, path_hash)` so large JSON HTTP bodies are
     // not re-parsed & re-serialized up to 4x per frame.
@@ -7036,7 +7125,7 @@ fn render_http_view_node(
                         .tooltip("复制完整报文")
                         .clicked()
                     {
-                        *out_action = Some(PluginPageAction::CopyText(raw_text.as_ref().to_owned()));
+                        *out_action = Some(PluginPageAction::CopyText(raw_text.to_owned()));
                     }
                 });
             });
@@ -7052,7 +7141,7 @@ fn render_http_view_node(
                     render_highlighted_code_block(
                         ui,
                         mix_node_hash(path_hash, 0x101, 0),
-                        raw_text.as_ref(),
+                        raw_text,
                         SyntaxLang::Http,
                         is_dark,
                     );
@@ -7070,7 +7159,7 @@ fn render_http_view_node(
                         render_highlighted_code_block(
                             ui,
                             mix_node_hash(path_hash, 0x103, 0),
-                            body_str.as_ref(),
+                            body_str,
                             SyntaxLang::Plain,
                             is_dark,
                         );
@@ -7078,20 +7167,21 @@ fn render_http_view_node(
                         render_highlighted_code_block(
                             ui,
                             mix_node_hash(path_hash, 0x104, 0),
-                            raw_text.as_ref(),
+                            raw_text,
                             SyntaxLang::Http,
                             is_dark,
                         );
                     }
                 }
                 PluginUiHttpMode::Headers => {
-                    if parsed_headers.is_empty() {
+                    let hdrs = parsed_headers.as_deref().map(Vec::as_slice).unwrap_or(&[]);
+                    if hdrs.is_empty() {
                         ui.column().w_fill().p(12).children(|ui| {
                             ui.text("无请求/响应头").text_size(12.0).muted();
                         });
                     } else {
                         ui.column().w_fill().min_w(0).p(10).gap(4).children(|ui| {
-                            for (idx, (k, v)) in parsed_headers.iter().enumerate() {
+                            for (idx, (k, v)) in hdrs.iter().enumerate() {
                                 ui.key(("phttp_hdr", path_hash, idx), |ui| {
                                     ui.row().w_fill().min_w(0).gap(8).items_start().children(|ui| {
                                         ui.text(k.as_str())
@@ -7111,7 +7201,9 @@ fn render_http_view_node(
             });
     });
 
-    page_state.http_modes.insert(view_key, mode);
+    if stored_mode != Some(mode) {
+        page_state.http_modes.insert(view_key.to_owned(), mode);
+    }
     let has_any_menu = !context_menu.is_empty()
         || context.is_some_and(|c| !c.is_empty())
         || !raw_text.is_empty()
@@ -7122,7 +7214,7 @@ fn render_http_view_node(
         ui.context_menu(&resp).children(|ui| {
             let synthesized_ctx = synthesize_http_view_context(
                 context,
-                raw_text.as_ref(),
+                raw_text,
                 method,
                 path,
                 status,
@@ -8023,5 +8115,27 @@ mod tests {
         for n in [0usize, 1, 9, 10, 42, 999_999, usize::MAX] {
             assert_eq!(format_usize_stack(n, &mut buf), n.to_string());
         }
+    }
+
+    #[test]
+    fn resolve_plugin_icon_zero_alloc_stack_buffer_matches_mixed_case_and_rejects_long_names() {
+        assert_eq!(resolve_plugin_icon("  Search  "), Some(IconName::Search));
+        assert_eq!(
+            resolve_plugin_icon("External-Link"),
+            Some(IconName::ExternalLink)
+        );
+        assert_eq!(resolve_plugin_icon("CHEVRON-DOWN"), Some(IconName::ChevronDown));
+        assert_eq!(resolve_plugin_icon(""), None);
+        assert_eq!(resolve_plugin_icon("搜索"), None);
+        assert_eq!(
+            resolve_plugin_icon("this-icon-name-is-definitely-over-thirty-two-bytes-long"),
+            None
+        );
+
+        let mut hex_buf = [0u8; 32];
+        assert_eq!(
+            format_hex_prefixed(b"http_", 0x0123_4567_89ab_cdef, &mut hex_buf),
+            "http_0123456789abcdef"
+        );
     }
 }

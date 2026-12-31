@@ -465,21 +465,7 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
                 // Burp-style "Open Browser" picker: lists all detected system GUI browsers
                 // (Chrome / Edge / Brave / Chromium / Arc / Custom) pre-wired to FloatSuite proxy,
-                // plus on-demand Moli headless engine status.
-                let gui_browsers: Vec<(String, String)> = app
-                    .browser
-                    .detected
-                    .iter()
-                    .filter(|b| b.supports_gui)
-                    .map(|b| (b.id.clone(), b.name.clone()))
-                    .collect();
-                let moli_ver = app
-                    .browser
-                    .detected
-                    .iter()
-                    .find(|b| b.kind == floatsuite_core::browser::BrowserKind::Moli)
-                    .map(|b| b.version.clone().unwrap_or_else(|| "已就绪".to_owned()));
-                let preferred_browser = app.global_dir.config.browser.preferred_browser.clone();
+                // plus on-demand Moli headless engine status — collected lazily only while open.
                 let browser_btn = ui
                     .button("打开浏览器")
                     .icon(IconName::Globe)
@@ -491,34 +477,35 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     .response();
                 ui.dropdown_menu(&browser_btn).children(|ui| {
                     app.preview_webview_obscured = true;
-                    if gui_browsers.is_empty() {
-                        if ui
+                    let preferred_browser = app.global_dir.config.browser.preferred_browser.trim();
+                    let mut gui_count = 0usize;
+                    for b in app.browser.detected.iter().filter(|b| b.supports_gui) {
+                        let is_def = if preferred_browser.is_empty() {
+                            gui_count == 0
+                        } else {
+                            b.id.eq_ignore_ascii_case(preferred_browser)
+                        };
+                        gui_count += 1;
+                        let clicked = if is_def {
+                            ui.menu_item(format_args!("{}（默认）", b.name))
+                                .icon(IconName::Globe)
+                                .clicked()
+                        } else {
+                            ui.menu_item(b.name.as_str())
+                                .icon(IconName::Globe)
+                                .clicked()
+                        };
+                        if clicked {
+                            launch_browser_id = Some(Some(b.id.clone()));
+                        }
+                    }
+                    if gui_count == 0
+                        && ui
                             .menu_item("重新扫描本机浏览器")
                             .icon(IconName::Refresh)
                             .clicked()
-                        {
-                            rescan_browsers = true;
-                        }
-                    } else {
-                        for (idx, (bid, bname)) in gui_browsers.iter().enumerate() {
-                            let is_def = if preferred_browser.trim().is_empty() {
-                                idx == 0
-                            } else {
-                                bid.eq_ignore_ascii_case(preferred_browser.trim())
-                            };
-                            let label = if is_def {
-                                format!("{bname}（默认）")
-                            } else {
-                                bname.clone()
-                            };
-                            if ui
-                                .menu_item(label)
-                                .icon(IconName::Globe)
-                                .clicked()
-                            {
-                                launch_browser_id = Some(Some(bid.clone()));
-                            }
-                        }
+                    {
+                        rescan_browsers = true;
                     }
                     ui.menu_separator();
                     let console_item_label = if app.browser_console.connected {
@@ -533,15 +520,23 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     {
                         open_browser_console = true;
                     }
-                    let moli_item_label = match moli_ver.as_deref() {
-                        Some(v) => format!("Moli 无头引擎：{v}"),
-                        None => "下载 Moli 无头引擎（按需）...".to_owned(),
+                    let moli_ver = app
+                        .browser
+                        .detected
+                        .iter()
+                        .find(|b| b.kind == floatsuite_core::browser::BrowserKind::Moli)
+                        .map(|b| b.version.as_deref().unwrap_or("已就绪"));
+                    let moli_clicked = match moli_ver {
+                        Some(v) => ui
+                            .menu_item(format_args!("Moli 无头引擎：{v}"))
+                            .icon(IconName::Sparkle)
+                            .clicked(),
+                        None => ui
+                            .menu_item("下载 Moli 无头引擎（按需）...")
+                            .icon(IconName::Sparkle)
+                            .clicked(),
                     };
-                    if ui
-                        .menu_item(moli_item_label)
-                        .icon(IconName::Sparkle)
-                        .clicked()
-                    {
+                    if moli_clicked {
                         open_browser_settings = true;
                     }
                     if ui

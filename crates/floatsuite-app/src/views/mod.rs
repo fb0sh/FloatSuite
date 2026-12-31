@@ -29,6 +29,7 @@ pub mod toml_editor;
 pub mod toml_meta;
 pub mod webview_host;
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -713,18 +714,10 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         .children(|ui| {
             ui.row().h(chrome.height).items_center().children(|ui| {
                 with_top_chrome_icons(ui, |ui| {
-                    let (label, icon, tip) = if app.sidebar_visible {
-                        (
-                            "折叠侧栏",
-                            IconName::Sidebar,
-                            format!("折叠侧栏 ({toggle_sb_key})"),
-                        )
+                    let (label, icon, tip_prefix) = if app.sidebar_visible {
+                        ("折叠侧栏", IconName::Sidebar, "折叠侧栏")
                     } else {
-                        (
-                            "展开侧栏",
-                            IconName::SidebarCollapsed,
-                            format!("展开侧栏 ({toggle_sb_key})"),
-                        )
+                        ("展开侧栏", IconName::SidebarCollapsed, "展开侧栏")
                     };
                     if ui
                         .button(label)
@@ -732,7 +725,7 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         .icon_only()
                         .ghost()
                         .aria_label(label)
-                        .tooltip(tip)
+                        .tooltip(format_args!("{tip_prefix} ({toggle_sb_key})"))
                         .clicked()
                     {
                         app.sidebar_visible = !app.sidebar_visible;
@@ -1548,7 +1541,15 @@ fn show_tab_bar(
     let tab_active_fill = active_tab_bg(is_dark);
     let active_id = app.active_tab_id;
     let queue_len = app.proxy.queue.len();
-    let ws_history_db = app.workspace.as_ref().map(|ws| ws.history_db_path());
+    let need_history_db = app
+        .tabs
+        .iter()
+        .any(|tab| matches!(tab.kind, TabKind::Repeater(_) | TabKind::File(_)));
+    let ws_history_db = if need_history_db {
+        app.workspace.as_ref().map(|ws| ws.history_db_path())
+    } else {
+        None
+    };
     let mut action: Option<TabBarAction> = None;
     let mut menu_open = false;
 
@@ -1582,7 +1583,12 @@ fn show_tab_bar(
     let active_dragging_tab = drag_state.filter(|st| st.dragging).map(|st| st.tab_id);
     let suppress_tab_click = active_dragging_tab.is_some() || drag_was_active_on_release;
     let pinned_count = app.tabs.iter().take_while(|t| t.pinned).count();
-    let mut tab_rects: Vec<(usize, u64, Rect)> = Vec::with_capacity(app.tabs.len());
+    let collect_tab_rects = active_dragging_tab.is_some() || pending_drop.is_some();
+    let mut tab_rects: Vec<(usize, u64, Rect)> = if collect_tab_rects {
+        Vec::with_capacity(app.tabs.len())
+    } else {
+        Vec::new()
+    };
     let mut strip_rect = Rect::new(0.0, 0.0, 0.0, 0.0);
 
     ui.row()
@@ -1599,7 +1605,8 @@ fn show_tab_bar(
             // Winc-style flat tab strip: active tab is a solid rounded pill, inactive tabs are
             // transparent with a thin hairline divider between adjacent plain tabs. Overflow
             // scrolls horizontally with NO visible scrollbar; a ``⌄`` menu lists every tab.
-            let any_unpinned = app.tabs.iter().any(|t| !t.pinned);
+            let unpinned_count = app.tabs.iter().filter(|t| !t.pinned).count();
+            let any_unpinned = unpinned_count > 0;
             let mut tab_overflow = ui.local("tab_bar_overflow", || false);
             let (_, strip_resp) = ui
                 .scroll()
@@ -1617,10 +1624,11 @@ fn show_tab_bar(
                             let is_pinned = tab.pinned;
                             let kind = tab.kind;
                             let title = &tab.title;
-                            let has_other_unpinned = app
-                                .tabs
-                                .iter()
-                                .any(|other| other.id != tab_id && !other.pinned);
+                            let has_other_unpinned = if is_pinned {
+                                unpinned_count > 0
+                            } else {
+                                unpinned_count > 1
+                            };
                             let prev_plain = index
                                 .checked_sub(1)
                                 .and_then(|i| app.tabs.get(i))
@@ -1670,19 +1678,20 @@ fn show_tab_bar(
                                 TabKind::SiteNode(_) => IconName::Globe,
                                 TabKind::AiChat(_) => IconName::MessageSquare,
                             };
-                            let label_text = if matches!(kind, TabKind::Proxy) && queue_len > 0 {
-                                format!("{title} •{queue_len}")
-                            } else if matches!(kind, TabKind::BrowserConsole)
-                                && app.browser_console.connected
-                            {
-                                format!("{title} ●")
-                            } else if let TabKind::AiChat(cid) = kind
-                                && app.is_ai_chat_tab_busy(cid)
-                            {
-                                format!("{title} ●")
-                            } else {
-                                title.clone()
-                            };
+                            let label_text: Cow<'_, str> =
+                                if matches!(kind, TabKind::Proxy) && queue_len > 0 {
+                                    Cow::Owned(format!("{title} •{queue_len}"))
+                                } else if matches!(kind, TabKind::BrowserConsole)
+                                    && app.browser_console.connected
+                                {
+                                    Cow::Owned(format!("{title} ●"))
+                                } else if let TabKind::AiChat(cid) = kind
+                                    && app.is_ai_chat_tab_busy(cid)
+                                {
+                                    Cow::Owned(format!("{title} ●"))
+                                } else {
+                                    Cow::Borrowed(title.as_str())
+                                };
                             ui.key(tab_id, |ui| {
                                 // Hover state comes from the previous frame's pill hit area, so
                                 // hovering anywhere in `[icon title ×]` reveals the close button.
@@ -1728,9 +1737,9 @@ fn show_tab_bar(
                                                         .button(display_label.as_ref())
                                                         .icon(tab_icon)
                                                         .ghost()
-                                                        .aria_label(label_text.as_str());
-                                                    if display_label.as_ref() != label_text.as_str() {
-                                                        btn = btn.tooltip(label_text.as_str());
+                                                        .aria_label(label_text.as_ref());
+                                                    if display_label.as_ref() != label_text.as_ref() {
+                                                        btn = btn.tooltip(label_text.as_ref());
                                                     }
                                                     btn.response()
                                                 })
@@ -1890,7 +1899,9 @@ fn show_tab_bar(
                                 ui.local_mut(("tab_pill_hover", tab_id), || false, |h| {
                                     *h = pill_resp.hovered() || label_hovered || trail_hovered;
                                 });
-                                tab_rects.push((index, tab_id, pill_resp.rect()));
+                                if collect_tab_rects {
+                                    tab_rects.push((index, tab_id, pill_resp.rect()));
+                                }
                                 if pill_resp.middle_clicked() && !is_pinned && action.is_none() {
                                     action = Some(TabBarAction::Close(tab_id));
                                 }
@@ -3348,30 +3359,6 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let tunnel_running = app.browser_console.tunnel_running;
     let tunnel_starting = app.browser_console.tunnel_starting;
     let tunnel_transport = app.browser_console.tunnel_transport;
-    let tunnel_addr_display = app
-        .browser_console
-        .tunnel_bound_addr
-        .clone()
-        .unwrap_or_else(|| {
-            let s = app.browser_console.tunnel_addr_input.trim();
-            if s.is_empty() {
-                "127.0.0.1:8081".to_owned()
-            } else {
-                s.to_owned()
-            }
-        });
-    let browser_engine_label = app.browser_console.engine_label.clone();
-    let browser_target_title = app
-        .browser_console
-        .selected_target()
-        .map(|tg| {
-            if !tg.title.trim().is_empty() {
-                tg.title.clone()
-            } else {
-                tg.url.clone()
-            }
-        })
-        .unwrap_or_default();
     let has_moli = app
         .browser
         .detected
@@ -3441,12 +3428,6 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         .overflow_hidden()
         .bg(outer_bg)
         .children(|ui| {
-            let addr_label = app
-                .proxy
-                .bound_addr
-                .as_deref()
-                .unwrap_or(app.proxy.listen_addr_input.as_str())
-                .to_owned();
             let dot_color = if proxy_running {
                 t.success
             } else {
@@ -3454,6 +3435,11 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             };
 
             ui.with_theme(footer_theme, |ui| {
+                let addr_label: &str = app
+                    .proxy
+                    .bound_addr
+                    .as_deref()
+                    .unwrap_or(app.proxy.listen_addr_input.as_str());
                 let (proxy_btn, proxy_row_resp) = ui
                     .row()
                     .h(22)
@@ -3499,7 +3485,7 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         }
                         ui.menu_separator();
                         if ui.menu_item("复制代理地址").icon(IconName::Copy).clicked() {
-                            action = Some(StatusBarAction::CopyProxyAddr(addr_label.clone()));
+                            action = Some(StatusBarAction::CopyProxyAddr(addr_label.to_owned()));
                         }
                         if ui
                             .menu_item("复制 HTTPS_PROXY 命令")
@@ -3525,13 +3511,6 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 ui.context_menu(&proxy_row_resp)
                     .children(&mut show_proxy_menu);
 
-                let intercept_text = if intercept_on && queue_len > 0 {
-                    format!("Intercept ON ({queue_len})")
-                } else if intercept_on {
-                    "Intercept ON".to_owned()
-                } else {
-                    "Intercept OFF".to_owned()
-                };
                 let intercept_dot = if intercept_on && queue_len > 0 {
                     t.warning
                 } else if intercept_on {
@@ -3566,11 +3545,23 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             p.rounded(cpui::Rect::new(0.0, 0.0, 6.0, 6.0), 3.0, intercept_dot);
                         });
                         ui.with_theme(intercept_theme, |ui| {
-                            ui.button(intercept_text.as_str())
+                            if intercept_on && queue_len > 0 {
+                                ui.button(format_args!("Intercept ON ({queue_len})"))
+                                    .ghost()
+                                    .small()
+                                    .aria_label("切换拦截状态")
+                                    .response()
+                            } else {
+                                ui.button(if intercept_on {
+                                    "Intercept ON"
+                                } else {
+                                    "Intercept OFF"
+                                })
                                 .ghost()
                                 .small()
                                 .aria_label("切换拦截状态")
                                 .response()
+                            }
                         })
                     });
                 if intercept_btn.clicked() || intercept_row_resp.clicked() {
@@ -3619,6 +3610,32 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     .children(&mut show_intercept_menu);
 
                 // Live Browser Console & Browser Tunnel status pill
+                let tunnel_addr_display: &str = app
+                    .browser_console
+                    .tunnel_bound_addr
+                    .as_deref()
+                    .unwrap_or_else(|| {
+                        let s = app.browser_console.tunnel_addr_input.trim();
+                        if s.is_empty() { "127.0.0.1:8081" } else { s }
+                    });
+                let browser_engine_label: &str = if app.browser_console.engine_label.is_empty() {
+                    "CDP"
+                } else {
+                    app.browser_console.engine_label.as_str()
+                };
+                let browser_target_title: &str = app
+                    .browser_console
+                    .selected_target()
+                    .map(|tg| {
+                        if !tg.title.trim().is_empty() {
+                            tg.title.as_str()
+                        } else if !tg.url.is_empty() {
+                            tg.url.as_str()
+                        } else {
+                            "空白页"
+                        }
+                    })
+                    .unwrap_or("空白页");
                 let browser_dot = if browser_connected {
                     t.success
                 } else if tunnel_running || browser_connecting || tunnel_starting {
@@ -3626,57 +3643,9 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 } else {
                     t.muted_foreground.alpha(0.45)
                 };
-                let tunnel_port_tag = tunnel_addr_display
-                    .rsplit_once(':')
-                    .map(|(_, p)| format!(":{p}"))
-                    .unwrap_or_else(|| tunnel_addr_display.clone());
-                let browser_label = if tunnel_running && browser_connected {
-                    format!("Browser · {tunnel_port_tag}")
-                } else if tunnel_running {
-                    format!("Tunnel {tunnel_port_tag}")
-                } else if browser_connecting {
-                    "Browser...".to_owned()
-                } else {
-                    "Browser".to_owned()
-                };
-                let browser_tip = match (browser_connected, tunnel_running) {
-                    (true, true) => format!(
-                        "Browser Console 已连接（{} · {}）· Browser Tunnel 运行于 {}（{}）· 右键快捷操作",
-                        if browser_engine_label.is_empty() {
-                            "CDP"
-                        } else {
-                            browser_engine_label.as_str()
-                        },
-                        if browser_target_title.is_empty() {
-                            "空白页"
-                        } else {
-                            browser_target_title.as_str()
-                        },
-                        tunnel_addr_display,
-                        match tunnel_transport {
-                            floatsuite_core::browser_cdp::CdpHttpTransport::Fetch => "Fetch",
-                            floatsuite_core::browser_cdp::CdpHttpTransport::Xhr => "XHR",
-                        }
-                    ),
-                    (true, false) => format!(
-                        "Browser Console 已连接（{} · {}）· 点击打开，右键可启停隧道",
-                        if browser_engine_label.is_empty() {
-                            "CDP"
-                        } else {
-                            browser_engine_label.as_str()
-                        },
-                        if browser_target_title.is_empty() {
-                            "空白页"
-                        } else {
-                            browser_target_title.as_str()
-                        }
-                    ),
-                    (false, true) => format!(
-                        "Browser Tunnel 已监听 {tunnel_addr_display}，但尚未连接浏览器 · 点击打开 console.browser"
-                    ),
-                    (false, false) => {
-                        "Browser Console 未连接 · 点击打开，右键可一键启动浏览器或隧道".to_owned()
-                    }
+                let tunnel_port_tag: &str = match tunnel_addr_display.rfind(':') {
+                    Some(idx) => &tunnel_addr_display[idx..],
+                    None => tunnel_addr_display,
                 };
                 let browser_active = browser_connected || tunnel_running;
                 let browser_theme = if browser_active {
@@ -3706,14 +3675,52 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             p.rounded(cpui::Rect::new(0.0, 0.0, 6.0, 6.0), 3.0, browser_dot);
                         });
                         ui.with_theme(browser_theme, |ui| {
-                            ui.button(browser_label.as_str())
+                            let btn = if tunnel_running && browser_connected {
+                                ui.button(format_args!("Browser · {tunnel_port_tag}"))
+                            } else if tunnel_running {
+                                ui.button(format_args!("Tunnel {tunnel_port_tag}"))
+                            } else if browser_connecting {
+                                ui.button("Browser...")
+                            } else {
+                                ui.button("Browser")
+                            };
+                            let btn = btn
                                 .icon(IconName::Globe)
                                 .when(compact_pills, |b| b.icon_only())
                                 .ghost()
                                 .small()
-                                .aria_label("Browser Console 状态")
-                                .tooltip(browser_tip.as_str())
-                                .response()
+                                .aria_label("Browser Console 状态");
+                            match (browser_connected, tunnel_running) {
+                                (true, true) => {
+                                    let tr_name = match tunnel_transport {
+                                        floatsuite_core::browser_cdp::CdpHttpTransport::Fetch => {
+                                            "Fetch"
+                                        }
+                                        floatsuite_core::browser_cdp::CdpHttpTransport::Xhr => {
+                                            "XHR"
+                                        }
+                                    };
+                                    btn.tooltip(format_args!(
+                                        "Browser Console 已连接（{browser_engine_label} · {browser_target_title}）· Browser Tunnel 运行于 {tunnel_addr_display}（{tr_name}）· 右键快捷操作"
+                                    ))
+                                    .response()
+                                }
+                                (true, false) => btn
+                                    .tooltip(format_args!(
+                                        "Browser Console 已连接（{browser_engine_label} · {browser_target_title}）· 点击打开，右键可启停隧道"
+                                    ))
+                                    .response(),
+                                (false, true) => btn
+                                    .tooltip(format_args!(
+                                        "Browser Tunnel 已监听 {tunnel_addr_display}，但尚未连接浏览器 · 点击打开 console.browser"
+                                    ))
+                                    .response(),
+                                (false, false) => btn
+                                    .tooltip(
+                                        "Browser Console 未连接 · 点击打开，右键可一键启动浏览器或隧道",
+                                    )
+                                    .response(),
+                            }
                         })
                     });
                 if browser_btn.clicked() || browser_row_resp.clicked() {
@@ -3755,23 +3762,16 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             }
                         }
                         ui.menu_separator();
-                        let (tunnel_toggle_label, tunnel_toggle_icon) =
-                            if tunnel_running || tunnel_starting {
-                                (
-                                    format!("停止隧道 ({tunnel_port_tag})"),
-                                    IconName::Pause,
-                                )
-                            } else {
-                                (
-                                    format!("启动 Browser Tunnel ({tunnel_port_tag})"),
-                                    IconName::Link,
-                                )
-                            };
-                        if ui
-                            .menu_item(tunnel_toggle_label)
-                            .icon(tunnel_toggle_icon)
-                            .clicked()
-                        {
+                        let tunnel_toggle_clicked = if tunnel_running || tunnel_starting {
+                            ui.menu_item(format_args!("停止隧道 ({tunnel_port_tag})"))
+                                .icon(IconName::Pause)
+                                .clicked()
+                        } else {
+                            ui.menu_item(format_args!("启动 Browser Tunnel ({tunnel_port_tag})"))
+                                .icon(IconName::Link)
+                                .clicked()
+                        };
+                        if tunnel_toggle_clicked {
                             action = Some(StatusBarAction::ToggleBrowserTunnel);
                         }
                         let next_tr = match tunnel_transport {
@@ -3798,7 +3798,7 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             action = Some(StatusBarAction::SetBrowserTunnelTransport(next_tr));
                         }
                         if ui
-                            .menu_item(format!("复制隧道代理 http://{tunnel_addr_display}"))
+                            .menu_item(format_args!("复制隧道代理 http://{tunnel_addr_display}"))
                             .icon(IconName::Copy)
                             .clicked()
                         {
@@ -3828,11 +3828,6 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
                 // Smart proxy-rules badge (only shown when upstream proxy or Match & Replace is active)
                 if show_rich_left_badges && (enabled_upstream_count > 0 || enabled_mr_count > 0) {
-                    let rule_label = match (enabled_upstream_count, enabled_mr_count) {
-                        (u, 0) => format!("上游代理 ({u})"),
-                        (0, m) => format!("替换规则 ({m})"),
-                        (u, m) => format!("上游 {u} · 替换 {m}"),
-                    };
                     let rule_btn = ui
                         .row()
                         .h(22)
@@ -3841,8 +3836,12 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         .rounded(5)
                         .bg(t.warning.alpha(if is_dark { 0.18 } else { 0.12 }))
                         .children(|ui| {
-                            ui.button(rule_label.as_str())
-                                .icon(IconName::ExternalLink)
+                            let btn = match (enabled_upstream_count, enabled_mr_count) {
+                                (u, 0) => ui.button(format_args!("上游代理 ({u})")),
+                                (0, m) => ui.button(format_args!("替换规则 ({m})")),
+                                (u, m) => ui.button(format_args!("上游 {u} · 替换 {m}")),
+                            };
+                            btn.icon(IconName::ExternalLink)
                                 .ghost()
                                 .small()
                                 .aria_label("活跃代理规则状态")
@@ -4105,20 +4104,6 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 });
 
                 // Plugins status pill (count + error highlight + right-click hot reload)
-                let plugin_btn_label = if error_plugins_count > 0 {
-                    format!("{enabled_plugins_count} !")
-                } else {
-                    format!("{enabled_plugins_count}")
-                };
-                let plugin_tip = if error_plugins_count > 0 {
-                    format!(
-                        "插件：{enabled_plugins_count}/{total_plugins_count} 已启用 · {error_plugins_count} 个加载失败（点击查看，右键热重载）"
-                    )
-                } else {
-                    format!(
-                        "插件：{enabled_plugins_count}/{total_plugins_count} 已启用（点击管理，右键热重载）"
-                    )
-                };
                 let plugin_btn = ui
                     .row()
                     .h(22)
@@ -4129,14 +4114,29 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     })
                     .tabular_nums(true)
                     .children(|ui| {
-                        ui.button(plugin_btn_label.as_str())
-                            .icon(IconName::Plug)
-                            .when(compact_pills, |b| b.icon_only())
-                            .ghost()
-                            .small()
-                            .aria_label("插件状态")
-                            .tooltip(plugin_tip.as_str())
-                            .response()
+                        if error_plugins_count > 0 {
+                            ui.button(format_args!("{enabled_plugins_count} !"))
+                                .icon(IconName::Plug)
+                                .when(compact_pills, |b| b.icon_only())
+                                .ghost()
+                                .small()
+                                .aria_label("插件状态")
+                                .tooltip(format_args!(
+                                    "插件：{enabled_plugins_count}/{total_plugins_count} 已启用 · {error_plugins_count} 个加载失败（点击查看，右键热重载）"
+                                ))
+                                .response()
+                        } else {
+                            ui.button(format_args!("{enabled_plugins_count}"))
+                                .icon(IconName::Plug)
+                                .when(compact_pills, |b| b.icon_only())
+                                .ghost()
+                                .small()
+                                .aria_label("插件状态")
+                                .tooltip(format_args!(
+                                    "插件：{enabled_plugins_count}/{total_plugins_count} 已启用（点击管理，右键热重载）"
+                                ))
+                                .response()
+                        }
                     });
                 if plugin_btn.clicked() {
                     action = Some(StatusBarAction::OpenPluginsTab);
@@ -4313,11 +4313,6 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 } else {
                     footer_theme
                 };
-                let ai_tooltip = if ai_busy {
-                    format!("AI 助手 · Agent 正在后台运行 ({toggle_ai_key})")
-                } else {
-                    format!("AI 助手 ({toggle_ai_key})")
-                };
                 let ai_btn = ui
                     .row()
                     .h(22)
@@ -4333,14 +4328,22 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             });
                         }
                         ui.with_theme(ai_theme, |ui| {
-                            ui.button("切换 AI 面板")
+                            let btn = ui
+                                .button("切换 AI 面板")
                                 .icon(IconName::MessageSquare)
                                 .icon_only()
                                 .small()
                                 .ghost()
-                                .aria_label("切换 AI 面板")
-                                .tooltip(ai_tooltip.as_str())
+                                .aria_label("切换 AI 面板");
+                            if ai_busy {
+                                btn.tooltip(format_args!(
+                                    "AI 助手 · Agent 正在后台运行 ({toggle_ai_key})"
+                                ))
                                 .response()
+                            } else {
+                                btn.tooltip(format_args!("AI 助手 ({toggle_ai_key})"))
+                                    .response()
+                            }
                         })
                     });
                 if ai_btn.clicked() {
