@@ -22,7 +22,9 @@ use floatsuite_app::{
     BrowserConsoleOutputTab, BrowserConsoleSource, FileTabState, FloatSuiteApp, FuzzerSendMode,
     PayloadViewMode, RepeaterHistoryItem, RepeaterMode, RepeaterSendMode, ThemeMode, build_theme,
 };
-use floatsuite_core::browser_cdp::{CdpHttpTransport, CdpTarget};
+use floatsuite_core::browser_cdp::{
+    CdpCompletionItem, CdpCompletionKind, CdpHttpTransport, CdpTarget,
+};
 use floatsuite_core::builtin_plugins::{builtin_plugins, extract_builtin_plugin};
 use floatsuite_core::fuzzer::{AttackMode, FuzzResultItem};
 use floatsuite_core::http_wire::{RawHttpResponse, RequestBody, TargetEndpoint};
@@ -694,6 +696,60 @@ fn populate_demo_browser_console(h: &mut Harness<FloatSuiteApp>) {
         }
     });
 
+    let pre_sign_js = concat!(
+        "// 工作区前置签名钩子：Repeater / Fuzzer / Browser Tunnel 发包前在真实页面上下文自动执行\n",
+        "async function preRequest(req) {\n",
+        "  const nonce = String(Date.now());\n",
+        "  const bodyObj = req.body ? JSON.parse(req.body) : {};\n",
+        "  const sig = await window.__acmeSign(bodyObj, nonce);\n",
+        "\n",
+        "  req.headers['X-Signature'] = sig;\n",
+        "  req.headers['X-Nonce'] = nonce;\n",
+        "  req.headers['X-Client-Fp'] = window.__acmeConfig.fingerprint;\n",
+        "  return req;\n",
+        "}\n"
+    );
+    bc.pre_request_js = pre_sign_js.to_owned();
+    bc.pre_request_editor =
+        FileTabState::new(PathBuf::from("pre_request.js"), pre_sign_js.to_owned(), None, false);
+
+    bc.completion_cache.insert(
+        ("tgt_dashboard".to_owned(), "window".to_owned()),
+        vec![
+            CdpCompletionItem {
+                label: "__acmeSign".to_owned(),
+                kind: CdpCompletionKind::Function,
+                detail: "async ƒ(payload, nonce)".to_owned(),
+                is_own: true,
+            },
+            CdpCompletionItem {
+                label: "__acmeConfig".to_owned(),
+                kind: CdpCompletionKind::Object,
+                detail: "Object { env, fingerprint }".to_owned(),
+                is_own: true,
+            },
+            CdpCompletionItem {
+                label: "__acmeAuthState".to_owned(),
+                kind: CdpCompletionKind::Object,
+                detail: "AuthStore".to_owned(),
+                is_own: true,
+            },
+            CdpCompletionItem {
+                label: "__acmeEncryptPayload".to_owned(),
+                kind: CdpCompletionKind::Function,
+                detail: "ƒ(data)".to_owned(),
+                is_own: true,
+            },
+            CdpCompletionItem {
+                label: "__acmeRefreshCsrf".to_owned(),
+                kind: CdpCompletionKind::Function,
+                detail: "async ƒ()".to_owned(),
+                is_own: true,
+            },
+        ],
+    );
+    bc.completion_cache_rev = 1;
+
     bc.entries = vec![
         BrowserConsoleEntry {
             id: 1,
@@ -702,7 +758,7 @@ fn populate_demo_browser_console(h: &mut Harness<FloatSuiteApp>) {
             source_label: "隧道 · XHR".to_owned(),
             target_title: "ACME Console — Dashboard".to_owned(),
             code_or_summary: "GET https://api.acme.test/v2/users/me?include=permissions".to_owned(),
-            result_text: r#"{"id":1042,"email":"alice@acme.test","org":"ACME Corp","scopes":["orders:read","orders:write"]}"#.to_owned(),
+            result_text: r#"{"id":1042,"email":"alice@acme.test","org":"ACME Corp","scopes":["orders:read","orders:write","billing:view"]}"#.to_owned(),
             value_type: "object".to_owned(),
             console_logs: Vec::new(),
             dialogs: Vec::new(),
@@ -714,6 +770,23 @@ fn populate_demo_browser_console(h: &mut Harness<FloatSuiteApp>) {
         },
         BrowserConsoleEntry {
             id: 2,
+            timestamp_ms: 1_767_141_914_000,
+            source: BrowserConsoleSource::Agent,
+            source_label: "AI Agent".to_owned(),
+            target_title: "ACME Console — Dashboard".to_owned(),
+            code_or_summary: "Object.keys(window).filter(k => k.startsWith('__acme'))".to_owned(),
+            result_text: r#"["__acmeSign", "__acmeConfig", "__acmeAuthState", "__acmeEncryptPayload", "__acmeRefreshCsrf"]"#.to_owned(),
+            value_type: "object".to_owned(),
+            console_logs: Vec::new(),
+            dialogs: Vec::new(),
+            ok: true,
+            elapsed_ms: 4,
+            detail_text: None,
+            replay_js: None,
+            jump_target: None,
+        },
+        BrowserConsoleEntry {
+            id: 3,
             timestamp_ms: 1_767_141_918_000,
             source: BrowserConsoleSource::Repeater,
             source_label: "Repeater · XHR".to_owned(),
@@ -732,11 +805,11 @@ fn populate_demo_browser_console(h: &mut Harness<FloatSuiteApp>) {
             jump_target: None,
         },
     ];
-    bc.next_entry_id = 3;
-    bc.entries_rev = 2;
-    bc.selected_entry_id = Some(2);
-    bc.expanded_json_paths.insert("2:$".to_owned());
-    bc.expanded_json_paths.insert("2:$.data".to_owned());
+    bc.next_entry_id = 4;
+    bc.entries_rev = 3;
+    bc.selected_entry_id = Some(3);
+    bc.expanded_json_paths.insert("3:$".to_owned());
+    bc.expanded_json_paths.insert("3:$.data".to_owned());
 }
 
 fn populate_demo_repeater(h: &mut Harness<FloatSuiteApp>, ws: &Path) {
@@ -849,6 +922,11 @@ fn populate_demo_fuzzer(h: &mut Harness<FloatSuiteApp>, rep_id: u64) {
     rep.fuzz.stage = FuzzViewStage::Results;
     rep.fuzz.attack_mode = AttackMode::Sniper;
     rep.fuzz.send_mode = FuzzerSendMode::BrowserXhr;
+    if let Some(set0) = rep.fuzz.payload_sets.first_mut() {
+        set0.list_text = "WELCOME10\nSPRING20\nVIP50\nSTAFF100\nTEST000\nBLACKFRI\nINTERNAL99\nRATE_TEST".to_owned();
+    }
+    rep.fuzz.grep_pattern = "signature_verified".to_owned();
+    rep.fuzz.concurrency_text = "8".to_owned();
     rep.fuzz.status = FuzzRunStatus::Completed;
     rep.fuzz.total_requests = 8;
     rep.fuzz.completed_requests = 8;
@@ -977,15 +1055,51 @@ fn capture_readme_screenshots() {
         save_retina_png(&h, &out_dir.join("hero-light.png"));
 
         // 3) Browser Console & Browser Tunnel (Light, wide view without AI panel)
+        // 3a) Split mode: JS Editor + DevTools Object Tree
         h.app.ai_panel_visible = false;
         h.app.open_browser_console_tab();
         h.frame();
         save_retina_png(&h, &out_dir.join("browser-console.png"));
 
+        // 3b) Pre-Sign Hook + Browser Tunnel Popover open
+        h.app.browser_console.editor_tab = BrowserConsoleEditorTab::PreRequest;
+        h.frame();
+        if h.find(Role::Button, "配置与启停 Browser Tunnel 浏览器隧道").is_some() {
+            h.click(Role::Button, "配置与启停 Browser Tunnel 浏览器隧道");
+            h.frame();
+        }
+        save_retina_png(&h, &out_dir.join("browser-tunnel.png"));
+        h.key(cpui::Key::Escape);
+        h.frame();
+
+        // 3c) Default DevTools Console Stream mode with live V8 autocomplete popup
+        h.app.browser_console.layout_mode = BrowserConsoleLayoutMode::Console;
+        h.app.browser_console.js_input = "window.__acme".to_owned();
+        h.app.browser_console.completion_dismissed_for = None;
+        h.app.browser_console.completion_selected_idx = 0;
+        h.app.browser_console.focus_js_input = true;
+        h.frame();
+        h.frame();
+        save_retina_png(&h, &out_dir.join("browser-console-stream.png"));
+
+        // Restore Split mode for subsequent screenshots
+        h.app.browser_console.layout_mode = BrowserConsoleLayoutMode::Split;
+        h.app.browser_console.editor_tab = BrowserConsoleEditorTab::Script;
+        h.frame();
+
         // 4) Repeater with Browser XHR transport (Light)
         h.app.open_repeater_file(ws.join(".floatsuite").join("requests").join("checkout.http"));
         h.frame();
         save_retina_png(&h, &out_dir.join("repeater-browser.png"));
+
+        // 4b) Repeater Browser Transport & Same-Origin Tab Switcher Dropdown open
+        if h.find(Role::Button, "切换 Repeater 发包通道").is_some() {
+            h.click(Role::Button, "切换 Repeater 发包通道");
+            h.frame();
+        }
+        save_retina_png(&h, &out_dir.join("repeater-transport.png"));
+        h.key(cpui::Key::Escape);
+        h.frame();
 
         // 5) Built-in QuickJS-NG Plugin UI (codec.plugin rendered live with decoded output)
         let codec_bundle = ws
@@ -1041,10 +1155,19 @@ fn capture_readme_screenshots() {
         h.frame();
         save_retina_png(&h, &out_dir.join("proxy-intercept.png"));
 
-        // 7) Integrated concurrent Fuzzer (`checkout.http` in Fuzzer results view)
+        // 7) Integrated concurrent Fuzzer (`checkout.http` — Config & Results views)
         let rep_id = *h.app.repeaters.keys().next().expect("repeater id");
         populate_demo_fuzzer(&mut h, rep_id);
         h.app.open_repeater_file(ws.join(".floatsuite").join("requests").join("checkout.http"));
+        if let Some(rep) = h.app.repeaters.get_mut(&rep_id) {
+            rep.fuzz.stage = FuzzViewStage::Config;
+        }
+        h.frame();
+        save_retina_png(&h, &out_dir.join("fuzzer-config.png"));
+
+        if let Some(rep) = h.app.repeaters.get_mut(&rep_id) {
+            rep.fuzz.stage = FuzzViewStage::Results;
+        }
         h.frame();
         save_retina_png(&h, &out_dir.join("fuzzer.png"));
 

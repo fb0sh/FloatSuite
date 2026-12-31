@@ -66,8 +66,12 @@ FloatSuite 是以 Rust 和纯 CPU 光栅化界面库 [CPUI](https://github.com/D
 FloatSuite 采用**完全带外（Out-of-Band）的 CDP 架构**：直接驱动本机 Chrome / Edge / Brave（或按需拉起的 Moli 无头引擎），不改动目标页面任何 HTML、JS 与响应头。Repeater、Fuzzer、Proxy、插件、AI 工具与外部脚本均可复用目标页面的真实上下文，并按 `Origin` 自动路由到对应的同源标签页。
 
 <p align="center">
-  <img src="./assets/screenshots/browser-console.png" alt="Browser Console — Out-of-Band CDP JS Editor, DevTools Object Tree & Browser Tunnel" width="100%" />
+  <img src="./assets/screenshots/browser-console-stream.png" alt="Browser Console — Chrome DevTools Stream, Multi-Source Execution & Live V8 Autocomplete" width="100%" />
 </p>
+
+| Browser Tunnel 配置浮层与前置签名钩子 | 分栏模式：Winc JS 编辑器 + DevTools 对象树 |
+| --- | --- |
+| ![Browser Tunnel Popover & Workspace Pre-Sign Hook](./assets/screenshots/browser-tunnel.png) | ![Browser Console Split Mode — JS Editor & DevTools Tree](./assets/screenshots/browser-console.png) |
 
 ```text
   curl / Python / 外部工具
@@ -100,11 +104,22 @@ curl -k -x http://127.0.0.1:8080 \
   https://target.example.com/api/user/profile
 ```
 
-所有经隧道转发的请求都会实时记录在 `console.browser` 中，支持一键查看完整请求/响应详情、导出可复现 JS 或跳转 `history.flow`。在 Repeater 与 Fuzzer 中同样可以直接切换 **浏览器 Fetch / XHR**（自动按同源匹配已登录标签页）进行交互式改包重放与并发模糊测试：
+所有经隧道转发的请求都会实时记录在 `console.browser` 中，支持一键查看完整请求/响应详情、导出可复现 JS 或跳转 `history.flow`。
 
-| Repeater（同源浏览器 XHR 发包） | Fuzzer（并发模糊测试与异常筛选） |
+### Requests：Repeater 与并发 Fuzzer（`.http`）
+
+所有重放与模糊测试请求都以可读、可版本控制的纯文本 `.http` 文件保存在 `.floatsuite/requests/`（二进制 Body 自动以 `# @body-encoding base64` 无损落盘）：
+
+- **三通道随时切换**：在工具栏一键切换 **Rust 直连**、**浏览器 Fetch** 与 **浏览器 XHR**，自动按 `Origin` 匹配已登录同源浏览器标签页，并支持自动执行工作区「前置签名」JS 钩子。
+- **一体化 Fuzzer**：同一 `.http` 文件直接切至 `Fuzzer` 模式，支持 `§payload§` 自动标点、`Sniper` / `Battering Ram` / `Pitchfork` / `Cluster Bomb` 四种攻击模式、**AI 生成载荷**、状态码与 Grep 异常筛选，以及浏览器 `Fetch`/`XHR` 与 CDP DOM-XSS 探测。
+
+<p align="center">
+  <img src="./assets/screenshots/repeater-transport.png" alt="Repeater — Native / Browser Fetch / Browser XHR Transport & Same-Origin Tab Switcher" width="100%" />
+</p>
+
+| Fuzzer 模板标点（`§payload§`）与载荷配置 | Fuzzer 并发结果表、Grep 与异常筛选 |
 | --- | --- |
-| ![Repeater — Same-Origin Browser XHR Transport](./assets/screenshots/repeater-browser.png) | ![Fuzzer — Concurrent Browser XHR Fuzzing & Anomaly Filtering](./assets/screenshots/fuzzer.png) |
+| ![Fuzzer Config — Payload Markers, Attack Modes & AI Wordlist](./assets/screenshots/fuzzer-config.png) | ![Fuzzer Results — Concurrent Browser XHR Fuzzing & Anomaly Filtering](./assets/screenshots/fuzzer.png) |
 
 ### 内置插件
 

@@ -66,8 +66,12 @@ Modern web targets frequently guard APIs with dynamic front-end signatures, comp
 FloatSuite operates **strictly out-of-band over CDP**: it attaches to a real Chrome/Edge/Brave instance (or an on-demand headless Moli engine) without modifying HTML, JS, or response headers. Repeater, Fuzzer, Proxy, plugins, AI tools, and external CLI tools can all execute in the target tab's real page context, routed automatically by `Origin`.
 
 <p align="center">
-  <img src="./assets/screenshots/browser-console.png" alt="Browser Console — Out-of-Band CDP JS Editor, DevTools Object Tree & Browser Tunnel" width="100%" />
+  <img src="./assets/screenshots/browser-console-stream.png" alt="Browser Console — Chrome DevTools Stream, Multi-Source Execution & Live V8 Autocomplete" width="100%" />
 </p>
+
+| Browser Tunnel Popover & Pre-Sign Hook | Split Mode: Winc JS Editor + DevTools Tree |
+| --- | --- |
+| ![Browser Tunnel Popover & Workspace Pre-Sign Hook](./assets/screenshots/browser-tunnel.png) | ![Browser Console Split Mode — JS Editor & DevTools Tree](./assets/screenshots/browser-console.png) |
 
 ```text
   curl / Python / external tools
@@ -100,11 +104,22 @@ curl -k -x http://127.0.0.1:8080 \
   https://target.example.com/api/user/profile
 ```
 
-Every relayed request is logged live inside `console.browser` with one-click detail inspection, reproducible JS export, and jump-to-`history.flow`. In Repeater and Fuzzer, you can also switch directly to **Browser Fetch / XHR** with automatic same-origin tab matching:
+Every relayed request is logged live inside `console.browser` with one-click detail inspection, reproducible JS export, and jump-to-`history.flow`.
 
-| Repeater (Same-Origin Browser XHR) | Fuzzer (Concurrent Browser XHR & Anomalies) |
+### Requests: Repeater & Concurrent Fuzzer (`.http`)
+
+All replay and fuzzing requests are stored as readable, version-controllable plain-text `.http` files under `.floatsuite/requests/` (binary bodies are preserved losslessly via `# @body-encoding base64`):
+
+- **Three Transports on Demand**: Switch per request between **Native Rust HTTP**, **Browser Fetch**, and **Browser XHR** with automatic same-origin browser tab matching and optional workspace pre-sign JS hooks.
+- **Integrated Multi-Threaded Fuzzer**: Flip any `.http` tab directly into `Fuzzer` mode with `§payload§` auto-markers, `Sniper` / `Battering Ram` / `Pitchfork` / `Cluster Bomb` attack modes, **AI payload generation**, status & Grep anomaly filtering, and Browser `Fetch`/`XHR` + CDP DOM-XSS probing.
+
+<p align="center">
+  <img src="./assets/screenshots/repeater-transport.png" alt="Repeater — Native / Browser Fetch / Browser XHR Transport & Same-Origin Tab Switcher" width="100%" />
+</p>
+
+| Fuzzer Template Markers (`§payload§`) & Payloads | Fuzzer Results, Grep & Anomaly Filtering |
 | --- | --- |
-| ![Repeater — Same-Origin Browser XHR Transport](./assets/screenshots/repeater-browser.png) | ![Fuzzer — Concurrent Browser XHR Fuzzing & Anomaly Filtering](./assets/screenshots/fuzzer.png) |
+| ![Fuzzer Config — Payload Markers, Attack Modes & AI Wordlist](./assets/screenshots/fuzzer-config.png) | ![Fuzzer Results — Concurrent Browser XHR Fuzzing & Anomaly Filtering](./assets/screenshots/fuzzer.png) |
 
 ### Built-in Plugins
 
