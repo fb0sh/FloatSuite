@@ -1,0 +1,81 @@
+name: Verify Plugin Registry
+
+on:
+  pull_request:
+    branches: ["registry"]
+    paths:
+      - "plugins/*.json"
+  push:
+    branches: ["registry"]
+    paths:
+      - "plugins/*.json"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify Plugin Submissions (QuickJS-NG Sandbox)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout registry branch
+        uses: actions/checkout@v6
+        with:
+          path: registry
+          fetch-depth: 0
+
+      - name: Checkout FloatSuite verifier (main)
+        uses: actions/checkout@v6
+        with:
+          ref: main
+          path: floatsuite
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: floatsuite
+
+      - name: Build floatsuite-plugin-verify CLI
+        working-directory: floatsuite
+        run: cargo build --release -p floatsuite-plugin --bin floatsuite-plugin-verify
+
+      - name: Verify changed entries (PR)
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="$PWD/floatsuite/target/release/floatsuite-plugin-verify"
+          cd registry
+          git fetch origin registry --depth=1 || true
+          CHANGED=$(git diff --name-only --diff-filter=AM origin/registry...HEAD -- 'plugins/*.json' || true)
+          if [[ -z "$CHANGED" ]]; then
+            echo "No added/modified plugins/*.json files found."
+            exit 0
+          fi
+          for f in $CHANGED; do
+            echo "=== Verifying $f ==="
+            "$BIN" verify-entry "$f"
+          done
+
+      - name: Build and publish index.json (push / manual)
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="$PWD/floatsuite/target/release/floatsuite-plugin-verify"
+          cd registry
+          "$BIN" build-index plugins index.json --existing index.json
+          if [[ -n "$(git status --porcelain index.json)" ]]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add index.json
+            git commit -m "chore(registry): rebuild verified index.json"
+            git push origin registry
+          fi
