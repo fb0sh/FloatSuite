@@ -20,7 +20,7 @@ pub use backend::{
 pub use clipboard::Clipboard;
 pub use state::{
     BrowserConsoleEditorTab, BrowserConsoleLayoutMode, BrowserConsoleOutputTab, CaExportFormat,
-    FileTabState, FloatSuiteApp, HistoryState, PayloadViewMode, ProxyState, RepeaterHistoryItem,
-    RepeaterMode, RepeaterSendMode, RepeaterTabState, SidebarMode, TabEntry, TabKind,
-    TerminalTabState, ThemeMode, build_theme,
+    FileTabState, FloatSuiteApp, HistoryState, PayloadViewMode, PluginsTabView, ProxyState,
+    RepeaterHistoryItem, RepeaterMode, RepeaterSendMode, RepeaterTabState, SidebarMode, TabEntry,
+    TabKind, TerminalTabState, ThemeMode, build_theme,
 };

@@ -6,14 +6,16 @@ use std::path::PathBuf;
 
 use cpui::{FileDialog, IconName, Tone, Ui};
 use floatsuite_plugin::{
-    PluginLogLevel, PluginOrigin, PluginStatus, builtin_templates, bundle_dir_for_entry,
+    PluginLogLevel, PluginOrigin, PluginStatus, RegistryIndexEntry, builtin_templates,
+    bundle_dir_for_entry,
 };
 
 use crate::file_dialog::DialogPurpose;
-use crate::state::FloatSuiteApp;
+use crate::state::{FloatSuiteApp, PluginsTabView, SettingsSection};
 use crate::views::{active_tab_bg, show_quiet_empty, with_chrome_icons};
 
 enum PluginsUiAction {
+    SetView(PluginsTabView),
     Reload,
     RestoreBuiltins,
     OpenImportDialog,
@@ -27,6 +29,15 @@ enum PluginsUiAction {
     OpenPage(PathBuf),
     EditSource(PathBuf),
     ClearLogs,
+    StoreRefresh,
+    StoreSelectCategory(String),
+    StoreInstallEntry(Box<RegistryIndexEntry>),
+    StoreUninstall(String),
+    StoreCancelInstall,
+    StoreOpenGithubDialog,
+    StoreCloseGithubDialog,
+    StoreSubmitGithubInstall,
+    StoreOpenSettings,
 }
 
 /// Renders the Plugins management tab.
@@ -77,6 +88,8 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         .iter()
         .filter(|g| !g.linked_in_workspace)
         .count();
+    let active_view = app.plugins.store.view;
+    let updates_available = app.store_updates_available_count();
 
     ui.column().fill().min_w(0).bg(t.background).children(|ui| {
         // Slim Winc toolbar
@@ -89,99 +102,184 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             .items_center()
             .bg(t.background)
             .children(|ui| {
-                let new_btn = ui
-                    .button("新建插件模板")
-                    .icon(IconName::Plus)
-                    .small()
-                    .primary()
-                    .aria_label("新建插件模板")
-                    .response();
-                ui.dropdown_menu(&new_btn).children(|ui| {
-                    for (idx, tpl) in builtin_templates().iter().enumerate() {
-                        if ui
-                            .menu_item(format_args!("{} ({})", tpl.display_name, tpl.bundle_name))
-                            .icon(IconName::FileCode)
-                            .clicked()
-                        {
-                            action = Some(PluginsUiAction::CreateTemplate(idx));
+                // View switcher: 已安装 | 插件商店
+                ui.row()
+                    .p(2)
+                    .gap(2)
+                    .rounded(6)
+                    .border(1.0, t.border)
+                    .items_center()
+                    .children(|ui| {
+                        let installed_btn = ui
+                            .button("已安装")
+                            .small()
+                            .aria_label("切换到已安装插件")
+                            .ghost();
+                        if active_view == PluginsTabView::Installed {
+                            if installed_btn.primary().clicked() {
+                                action = Some(PluginsUiAction::SetView(PluginsTabView::Installed));
+                            }
+                        } else if installed_btn.clicked() {
+                            action = Some(PluginsUiAction::SetView(PluginsTabView::Installed));
+                        }
+
+                        let store_label = if updates_available > 0 {
+                            format!("插件商店 ({updates_available})")
+                        } else {
+                            "插件商店".to_owned()
+                        };
+                        let store_btn = ui
+                            .button(store_label)
+                            .small()
+                            .aria_label("切换到插件商店")
+                            .ghost();
+                        if active_view == PluginsTabView::Store {
+                            if store_btn.primary().clicked() {
+                                action = Some(PluginsUiAction::SetView(PluginsTabView::Store));
+                            }
+                        } else if store_btn.clicked() {
+                            action = Some(PluginsUiAction::SetView(PluginsTabView::Store));
+                        }
+                    });
+
+                if active_view == PluginsTabView::Store {
+                    if ui
+                        .button("从 GitHub 安装")
+                        .icon(IconName::Download)
+                        .small()
+                        .primary()
+                        .aria_label("从 GitHub 仓库安装插件")
+                        .tooltip("输入任意 GitHub 插件仓库 URL（1 Repo = 1 插件），安装前强制通过 QuickJS-NG 沙箱验真")
+                        .clicked()
+                    {
+                        action = Some(PluginsUiAction::StoreOpenGithubDialog);
+                    }
+
+                    if ui
+                        .button("刷新商店")
+                        .icon(IconName::Refresh)
+                        .small()
+                        .outline()
+                        .disabled(app.plugins.store.loading)
+                        .aria_label("刷新插件商店")
+                        .clicked()
+                    {
+                        action = Some(PluginsUiAction::StoreRefresh);
+                    }
+
+                    if ui
+                        .button("配置商店源")
+                        .icon(IconName::Settings)
+                        .small()
+                        .ghost()
+                        .aria_label("配置插件商店源")
+                        .clicked()
+                    {
+                        action = Some(PluginsUiAction::StoreOpenSettings);
+                    }
+
+                    if toolbar_w >= 760.0 {
+                        ui.spacer();
+                    }
+
+                    ui.badge("1 Repo = 1 插件 · 沙箱验真").tone(Tone::Accent);
+                } else {
+                    let new_btn = ui
+                        .button("新建插件模板")
+                        .icon(IconName::Plus)
+                        .small()
+                        .primary()
+                        .aria_label("新建插件模板")
+                        .response();
+                    ui.dropdown_menu(&new_btn).children(|ui| {
+                        for (idx, tpl) in builtin_templates().iter().enumerate() {
+                            if ui
+                                .menu_item(format_args!("{} ({})", tpl.display_name, tpl.bundle_name))
+                                .icon(IconName::FileCode)
+                                .clicked()
+                            {
+                                action = Some(PluginsUiAction::CreateTemplate(idx));
+                            }
+                        }
+                    });
+
+                    if ui
+                        .button("导入插件")
+                        .icon(IconName::Upload)
+                        .small()
+                        .outline()
+                        .clicked()
+                    {
+                        action = Some(PluginsUiAction::OpenImportDialog);
+                    }
+
+                    if ui
+                        .button("恢复出厂插件")
+                        .icon(IconName::Refresh)
+                        .small()
+                        .ghost()
+                        .aria_label("恢复出厂插件")
+                        .tooltip("恢复被删除的全局出厂插件（不覆盖已修改文件）")
+                        .clicked()
+                    {
+                        action = Some(PluginsUiAction::RestoreBuiltins);
+                    }
+
+                    if ui
+                        .button("重新加载")
+                        .icon(IconName::Refresh)
+                        .small()
+                        .ghost()
+                        .clicked()
+                    {
+                        action = Some(PluginsUiAction::Reload);
+                    }
+
+                    if toolbar_w >= 760.0 {
+                        ui.spacer();
+                    }
+
+                    if has_workspace {
+                        if workspace_trusted {
+                            ui.badge("工作区已信任").tone(Tone::Success);
+                            if ui
+                                .button("撤销信任")
+                                .small()
+                                .ghost()
+                                .aria_label("撤销工作区信任")
+                                .clicked()
+                            {
+                                action = Some(PluginsUiAction::UntrustWorkspace);
+                            }
+                        } else {
+                            ui.badge("受限模式").tone(Tone::Warning);
+                            if ui
+                                .button("信任此工作区")
+                                .icon(IconName::Shield)
+                                .small()
+                                .primary()
+                                .aria_label("插件页信任工作区")
+                                .clicked()
+                            {
+                                action = Some(PluginsUiAction::TrustWorkspace);
+                            }
                         }
                     }
-                });
 
-                if ui
-                    .button("导入插件")
-                    .icon(IconName::Upload)
-                    .small()
-                    .outline()
-                    .clicked()
-                {
-                    action = Some(PluginsUiAction::OpenImportDialog);
+                    ui.text(format_args!(
+                        "已启用 {enabled_count}/{total_count} · 累计命中 {total_hits} 次"
+                    ))
+                    .text_sm()
+                    .muted()
+                    .tabular_nums(true);
                 }
-
-                if ui
-                    .button("恢复出厂插件")
-                    .icon(IconName::Refresh)
-                    .small()
-                    .ghost()
-                    .aria_label("恢复出厂插件")
-                    .tooltip("恢复被删除的全局出厂插件（不覆盖已修改文件）")
-                    .clicked()
-                {
-                    action = Some(PluginsUiAction::RestoreBuiltins);
-                }
-
-                if ui
-                    .button("重新加载")
-                    .icon(IconName::Refresh)
-                    .small()
-                    .ghost()
-                    .clicked()
-                {
-                    action = Some(PluginsUiAction::Reload);
-                }
-
-                if toolbar_w >= 760.0 {
-                    ui.spacer();
-                }
-
-                if has_workspace {
-                    if workspace_trusted {
-                        ui.badge("工作区已信任").tone(Tone::Success);
-                        if ui
-                            .button("撤销信任")
-                            .small()
-                            .ghost()
-                            .aria_label("撤销工作区信任")
-                            .clicked()
-                        {
-                            action = Some(PluginsUiAction::UntrustWorkspace);
-                        }
-                    } else {
-                        ui.badge("受限模式").tone(Tone::Warning);
-                        if ui
-                            .button("信任此工作区")
-                            .icon(IconName::Shield)
-                            .small()
-                            .primary()
-                            .aria_label("插件页信任工作区")
-                            .clicked()
-                        {
-                            action = Some(PluginsUiAction::TrustWorkspace);
-                        }
-                    }
-                }
-
-                ui.text(format_args!(
-                    "已启用 {enabled_count}/{total_count} · 累计命中 {total_hits} 次"
-                ))
-                .text_sm()
-                .muted()
-                .tabular_nums(true);
             });
 
         ui.separator();
 
-        if app.plugins.list.is_empty() && app.plugins.global_catalog.is_empty() {
+        if active_view == PluginsTabView::Store {
+            show_plugin_store_body(app, ui, &mut action);
+        } else if app.plugins.list.is_empty() && app.plugins.global_catalog.is_empty() {
             ui.column()
                 .fill()
                 .center()
@@ -821,8 +919,19 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         }
     });
 
+    show_github_install_dialog(app, ui, &mut action);
+
     if let Some(act) = action {
         match act {
+            PluginsUiAction::SetView(view) => {
+                app.plugins.store.view = view;
+                if view == PluginsTabView::Store {
+                    app.refresh_installed_plugin_provenance();
+                    if app.plugins.store.index.is_none() && !app.plugins.store.loading {
+                        app.refresh_plugin_store_index();
+                    }
+                }
+            }
             PluginsUiAction::Reload => app.reload_plugins(),
             PluginsUiAction::RestoreBuiltins => app.restore_builtin_plugins(),
             PluginsUiAction::OpenImportDialog => {
@@ -861,6 +970,517 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 app.open_file_tab(path);
             }
             PluginsUiAction::ClearLogs => app.clear_selected_plugin_logs(),
+            PluginsUiAction::StoreRefresh => app.refresh_plugin_store_index(),
+            PluginsUiAction::StoreSelectCategory(cat) => {
+                app.plugins.store.selected_category = cat;
+            }
+            PluginsUiAction::StoreInstallEntry(entry) => {
+                let auto_enable = app.workspace.is_some() && app.workspace_trusted;
+                app.install_registry_plugin_entry(*entry, auto_enable);
+            }
+            PluginsUiAction::StoreUninstall(id) => app.uninstall_store_plugin(&id),
+            PluginsUiAction::StoreCancelInstall => {
+                if let Some(cancel) = app.plugins.store.install_cancel.as_ref() {
+                    cancel.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+            PluginsUiAction::StoreOpenGithubDialog => {
+                app.plugins.store.github_dialog_open = true;
+                app.plugins.store.github_error = None;
+                ui.open_dialog("plugin_store_github_install_modal");
+            }
+            PluginsUiAction::StoreCloseGithubDialog => {
+                app.plugins.store.github_dialog_open = false;
+                app.plugins.store.github_error = None;
+                ui.close_dialog("plugin_store_github_install_modal");
+            }
+            PluginsUiAction::StoreSubmitGithubInstall => {
+                let raw = app.plugins.store.github_url_input.clone();
+                let auto_enable = app.plugins.store.github_auto_enable;
+                app.install_plugin_from_github_url(&raw, auto_enable);
+            }
+            PluginsUiAction::StoreOpenSettings => {
+                app.open_settings_tab(SettingsSection::Plugins);
+            }
         }
+    }
+}
+
+fn capability_badge_label(cap: &str) -> (&'static str, Tone) {
+    match cap {
+        "ui" => ("原生 UI", Tone::Accent),
+        "proxy" => ("流量钩子", Tone::Warning),
+        "actions" => ("右键动作", Tone::Neutral),
+        "http" => ("HTTP 发包", Tone::Warning),
+        "ai" => ("AI 能力", Tone::Accent),
+        "browser" => ("浏览器联动", Tone::Accent),
+        "sqlite" => ("SQLite", Tone::Neutral),
+        "workspace" => ("工作区文件", Tone::Warning),
+        "tasks" => ("后台任务", Tone::Neutral),
+        _ => ("扩展", Tone::Neutral),
+    }
+}
+
+fn show_plugin_store_body(
+    app: &mut FloatSuiteApp,
+    ui: &mut Ui<'_>,
+    action: &mut Option<PluginsUiAction>,
+) {
+    let t = ui.theme();
+    let is_dark = t.is_dark();
+    let has_workspace = app.workspace.is_some();
+    let workspace_trusted = app.workspace_trusted;
+    let global_plugins_dir = app.global_dir.plugins_dir();
+
+    // Collect distinct categories from index without allocating per frame unnecessarily
+    let mut categories: Vec<String> = Vec::new();
+    if let Some(ref idx) = app.plugins.store.index {
+        for item in &idx.plugins {
+            for cat in &item.entry.categories {
+                let c = cat.trim();
+                if !c.is_empty() && !categories.iter().any(|x| x.eq_ignore_ascii_case(c)) {
+                    categories.push(c.to_owned());
+                }
+            }
+        }
+    }
+
+    ui.column().fill().min_w(0).bg(t.background).children(|ui| {
+        // Search & category filter row (Winc no-gray-bar)
+        ui.flow()
+            .w_fill()
+            .px(12)
+            .py(8)
+            .gap(8)
+            .items_center()
+            .bg(t.background)
+            .children(|ui| {
+                ui.text_input(&mut app.plugins.store.search)
+                    .w(280)
+                    .placeholder("搜索插件名称、ID、作者、分类或仓库...")
+                    .aria_label("搜索商店插件");
+
+                let sel_cat = app.plugins.store.selected_category.clone();
+                let all_btn = ui.button("全部").small().aria_label("筛选分类 全部").ghost();
+                if sel_cat == "all" {
+                    if all_btn.primary().clicked() {
+                        *action = Some(PluginsUiAction::StoreSelectCategory("all".to_owned()));
+                    }
+                } else if all_btn.clicked() {
+                    *action = Some(PluginsUiAction::StoreSelectCategory("all".to_owned()));
+                }
+
+                for cat in &categories {
+                    ui.key(("cat", cat.as_str()), |ui| {
+                        let b = ui
+                            .button(format_args!("{cat}"))
+                            .small()
+                            .aria_label(format!("筛选分类 {cat}"))
+                            .ghost();
+                        if sel_cat.eq_ignore_ascii_case(cat) {
+                            if b.primary().clicked() {
+                                *action = Some(PluginsUiAction::StoreSelectCategory(cat.clone()));
+                            }
+                        } else if b.clicked() {
+                            *action = Some(PluginsUiAction::StoreSelectCategory(cat.clone()));
+                        }
+                    });
+                }
+            });
+
+        ui.separator();
+
+        // Live progress / notice / error strip
+        if let Some(ref busy_key) = app.plugins.store.busy_key {
+            ui.row()
+                .w_fill()
+                .px(14)
+                .py(8)
+                .gap(8)
+                .items_center()
+                .bg(t.accent.alpha(if is_dark { 0.14 } else { 0.08 }))
+                .children(|ui| {
+                    ui.icon(IconName::Download).size(14).text_color(t.accent);
+                    ui.text(format_args!(
+                        "[{}] {}",
+                        busy_key, app.plugins.store.busy_stage
+                    ))
+                    .text_size(12.0);
+                    ui.spacer();
+                    if ui
+                        .button("取消")
+                        .small()
+                        .ghost()
+                        .aria_label("取消插件下载安装")
+                        .clicked()
+                    {
+                        *action = Some(PluginsUiAction::StoreCancelInstall);
+                    }
+                });
+            ui.separator();
+        } else if let Some(ref err) = app.plugins.store.error {
+            ui.column()
+                .w_fill()
+                .px(14)
+                .py(8)
+                .gap(4)
+                .bg(t.danger.alpha(if is_dark { 0.14 } else { 0.08 }))
+                .children(|ui| {
+                    ui.text(format_args!("{err}"))
+                        .text_size(12.0)
+                        .text_color(t.danger)
+                        .selectable();
+                });
+            ui.separator();
+        } else if let Some(ref notice) = app.plugins.store.notice {
+            ui.row()
+                .w_fill()
+                .px(14)
+                .py(7)
+                .gap(8)
+                .items_center()
+                .bg(t.success.alpha(if is_dark { 0.14 } else { 0.08 }))
+                .children(|ui| {
+                    ui.icon(IconName::Check).size(13).text_color(t.success);
+                    ui.text(format_args!("{notice}"))
+                        .text_size(12.0)
+                        .text_color(t.success);
+                });
+            ui.separator();
+        }
+
+        if app.plugins.store.loading && app.plugins.store.index.is_none() {
+            ui.column().fill().center().p(24).gap(8).children(|ui| {
+                show_quiet_empty(
+                    ui,
+                    IconName::Refresh,
+                    "正在从 registry 分支拉取插件商店索引...",
+                );
+            });
+            return;
+        }
+
+        let query = app.plugins.store.search.trim().to_ascii_lowercase();
+        let sel_cat = app.plugins.store.selected_category.clone();
+        let items: Vec<RegistryIndexEntry> = app
+            .plugins
+            .store
+            .index
+            .as_ref()
+            .map(|idx| {
+                idx.plugins
+                    .iter()
+                    .filter(|item| {
+                        let cat_ok = sel_cat == "all"
+                            || item
+                                .entry
+                                .categories
+                                .iter()
+                                .any(|c| c.eq_ignore_ascii_case(&sel_cat));
+                        if !cat_ok {
+                            return false;
+                        }
+                        if query.is_empty() {
+                            return true;
+                        }
+                        let e = &item.entry;
+                        e.id.to_ascii_lowercase().contains(&query)
+                            || e.display_name.to_ascii_lowercase().contains(&query)
+                            || e.description.to_ascii_lowercase().contains(&query)
+                            || e.author.to_ascii_lowercase().contains(&query)
+                            || e.repo.to_ascii_lowercase().contains(&query)
+                            || e.categories
+                                .iter()
+                                .any(|c| c.to_ascii_lowercase().contains(&query))
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if items.is_empty() {
+            ui.column()
+                .fill()
+                .center()
+                .p(28)
+                .gap(10)
+                .bg(t.background)
+                .children(|ui| {
+                    let msg = if app.plugins.store.index.is_none() {
+                        "暂未拉取到插件商店索引，请检查网络/代理设置后点击「刷新商店」，或直接通过 GitHub URL 安装"
+                    } else if !query.is_empty() || sel_cat != "all" {
+                        "没有匹配当前搜索或分类条件的插件"
+                    } else {
+                        "插件商店目前还没有收录第三方插件：你可以直接点击「从 GitHub 安装」安装任意合规插件仓库，或向 registry 分支提 PR 收录你的插件"
+                    };
+                    show_quiet_empty(ui, IconName::Plug, msg);
+                    ui.row().gap(8).items_center().children(|ui| {
+                        if ui
+                            .button("从 GitHub 安装")
+                            .icon(IconName::Download)
+                            .small()
+                            .primary()
+                            .clicked()
+                        {
+                            *action = Some(PluginsUiAction::StoreOpenGithubDialog);
+                        }
+                        if ui
+                            .button("刷新商店")
+                            .icon(IconName::Refresh)
+                            .small()
+                            .outline()
+                            .clicked()
+                        {
+                            *action = Some(PluginsUiAction::StoreRefresh);
+                        }
+                    });
+                });
+            return;
+        }
+
+        let busy = app.plugins.store.busy_key.is_some();
+        ui.scroll()
+            .fill()
+            .min_w(0)
+            .min_h(0)
+            .p(14)
+            .bg(t.background)
+            .children(|ui| {
+                ui.column().w_fill().min_w(0).gap(10).children(|ui| {
+                    for item in &items {
+                        let id = &item.entry.id;
+                        let prov = app.plugins.store.installed_provenance.get(id);
+                        let expected_dir_name = format!("{id}.plugin");
+                        let global_cat_entry = app
+                            .plugins
+                            .global_catalog
+                            .iter()
+                            .find(|g| g.dir_name == expected_dir_name);
+                        let is_installed = prov.is_some() || global_cat_entry.is_some();
+                        let has_update = prov.is_some_and(|p| {
+                            p.commit != item.entry.commit || p.version != item.entry.version
+                        });
+                        let is_linked = global_cat_entry.is_some_and(|g| g.linked_in_workspace);
+                        let bundle_path = global_plugins_dir.join(format!("{id}.plugin"));
+                        let short_sha: String = item.entry.commit.chars().take(7).collect();
+
+                        ui.key(("store_item", id.as_str()), |ui| {
+                            ui.column()
+                                .w_fill()
+                                .min_w(0)
+                                .p(12)
+                                .gap(6)
+                                .rounded(8)
+                                .bg(t.background)
+                                .border(1.0, t.border)
+                                .children(|ui| {
+                                    ui.row()
+                                        .w_fill()
+                                        .min_w(0)
+                                        .gap(8)
+                                        .items_center()
+                                        .children(|ui| {
+                                            ui.icon(IconName::Plug)
+                                                .size(15)
+                                                .text_color(t.accent);
+                                            ui.text(format_args!("{}", item.entry.display_name))
+                                                .text_size(13.5);
+                                            ui.badge(format!("v{}", item.entry.version))
+                                                .tone(Tone::Neutral);
+                                            if !item.sha256.is_empty() {
+                                                ui.badge("已验证 ✓").tone(Tone::Success);
+                                            }
+                                            if is_installed && !has_update {
+                                                ui.badge("已安装").tone(Tone::Accent);
+                                            }
+                                            ui.spacer();
+
+                                            if has_update {
+                                                if ui
+                                                    .button(format_args!(
+                                                        "更新到 v{}",
+                                                        item.entry.version
+                                                    ))
+                                                    .icon(IconName::Download)
+                                                    .small()
+                                                    .primary()
+                                                    .disabled(busy)
+                                                    .aria_label(format!("更新插件 {id}"))
+                                                    .clicked()
+                                                {
+                                                    *action =
+                                                        Some(PluginsUiAction::StoreInstallEntry(
+                                                            Box::new(item.clone()),
+                                                        ));
+                                                }
+                                            } else if !is_installed {
+                                                if ui
+                                                    .button("校验并安装")
+                                                    .icon(IconName::Download)
+                                                    .small()
+                                                    .primary()
+                                                    .disabled(busy)
+                                                    .aria_label(format!("安装插件 {id}"))
+                                                    .clicked()
+                                                {
+                                                    *action =
+                                                        Some(PluginsUiAction::StoreInstallEntry(
+                                                            Box::new(item.clone()),
+                                                        ));
+                                                }
+                                            } else if has_workspace
+                                                && workspace_trusted
+                                                && !is_linked
+                                                && ui
+                                                    .button("启用到工作区")
+                                                    .icon(IconName::Plug)
+                                                    .small()
+                                                    .outline()
+                                                    .aria_label(format!("在当前工作区启用 {id}"))
+                                                    .clicked()
+                                            {
+                                                *action = Some(
+                                                    PluginsUiAction::EnableGlobalPlugin(
+                                                        bundle_path.clone(),
+                                                    ),
+                                                );
+                                            }
+
+                                            if prov.is_some()
+                                                && ui
+                                                    .button("卸载")
+                                                    .icon(IconName::Trash)
+                                                    .small()
+                                                    .ghost()
+                                                    .disabled(busy)
+                                                    .aria_label(format!("卸载插件 {id}"))
+                                                    .clicked()
+                                            {
+                                                *action = Some(PluginsUiAction::StoreUninstall(
+                                                    id.clone(),
+                                                ));
+                                            }
+                                        });
+
+                                    ui.text(format_args!("{}", item.entry.description))
+                                        .text_size(12.0)
+                                        .muted();
+
+                                    ui.flow()
+                                        .w_fill()
+                                        .gap(6)
+                                        .items_center()
+                                        .children(|ui| {
+                                            ui.text(format_args!(
+                                                "{} · {}@{}",
+                                                item.entry.author, item.entry.repo, short_sha
+                                            ))
+                                            .text_size(11.0)
+                                            .mono()
+                                            .muted();
+
+                                            for cap in &item.capabilities {
+                                                let (lbl, tone) = capability_badge_label(cap);
+                                                ui.badge(lbl).tone(tone);
+                                            }
+                                            for cat in &item.entry.categories {
+                                                ui.badge(format!("#{cat}")).tone(Tone::Neutral);
+                                            }
+                                        });
+                                });
+                        });
+                    }
+                });
+            });
+    });
+}
+
+fn show_github_install_dialog(
+    app: &mut FloatSuiteApp,
+    ui: &mut Ui<'_>,
+    action: &mut Option<PluginsUiAction>,
+) {
+    const MODAL_ID: &str = "plugin_store_github_install_modal";
+    if !app.plugins.store.github_dialog_open {
+        if ui.is_dialog_open(MODAL_ID) {
+            ui.close_dialog(MODAL_ID);
+        }
+        return;
+    }
+    let t = ui.theme();
+    let busy = app.plugins.store.busy_key.is_some();
+
+    ui.dialog(MODAL_ID)
+        .title("从 GitHub 仓库安装插件")
+        .children(|ui| {
+            ui.column().w(500).gap(10).children(|ui| {
+                ui.text(
+                    "1 Repo = 1 插件：输入仓库地址后将拉取归档并在本地 QuickJS-NG 沙箱完成 5 层有效性验真",
+                )
+                .text_size(12.0)
+                .muted();
+
+                ui.field("GitHub 仓库地址（owner/repo、owner/repo@ref 或完整 URL）")
+                    .children(|ui| {
+                        let resp = ui
+                            .text_input(&mut app.plugins.store.github_url_input)
+                            .w_fill()
+                            .placeholder("https://github.com/owner/floatsuite-my-plugin")
+                            .aria_label("GitHub 插件仓库地址");
+                        if resp.submitted() && !busy {
+                            *action = Some(PluginsUiAction::StoreSubmitGithubInstall);
+                        }
+                    });
+
+                ui.checkbox(
+                    &mut app.plugins.store.github_auto_enable,
+                    "安装并通过校验后，自动在当前受信任工作区启用",
+                );
+
+                if busy {
+                    ui.row().w_fill().gap(6).items_center().children(|ui| {
+                        ui.icon(IconName::Refresh).size(13).text_color(t.accent);
+                        ui.text(format_args!("{}", app.plugins.store.busy_stage))
+                            .text_size(12.0)
+                            .muted();
+                    });
+                }
+
+                if let Some(ref err) = app.plugins.store.github_error {
+                    ui.column()
+                        .w_fill()
+                        .p(8)
+                        .rounded(6)
+                        .bg(t.danger.alpha(0.08))
+                        .border(1.0, t.danger.alpha(0.3))
+                        .children(|ui| {
+                            ui.text(format_args!("{err}"))
+                                .text_size(11.5)
+                                .text_color(t.danger)
+                                .selectable();
+                        });
+                }
+
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.spacer();
+                    if ui.button("取消").ghost().clicked() {
+                        *action = Some(PluginsUiAction::StoreCloseGithubDialog);
+                    }
+                    if ui
+                        .button("校验并安装")
+                        .icon(IconName::Download)
+                        .primary()
+                        .disabled(busy || app.plugins.store.github_url_input.trim().is_empty())
+                        .aria_label("确认从 GitHub 校验并安装插件")
+                        .clicked()
+                    {
+                        *action = Some(PluginsUiAction::StoreSubmitGithubInstall);
+                    }
+                });
+            });
+        });
+
+    if !ui.is_dialog_open(MODAL_ID) {
+        app.plugins.store.github_dialog_open = false;
     }
 }

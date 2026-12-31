@@ -14,6 +14,7 @@ pub(crate) mod module_loader;
 pub mod net_api;
 pub mod pool;
 pub mod quickjs;
+pub mod registry;
 pub mod runtime;
 pub mod scope;
 pub(crate) mod sdk_v2_js;
@@ -32,6 +33,17 @@ pub use host_api::{
 };
 pub use manager::{PluginManager, apply_header_edit};
 pub use pool::QuickJsWorkerPool;
+pub use registry::{
+    GitHubRepoSpec, InstalledPluginProvenance, MAX_PLUGIN_ARCHIVE_BYTES, MAX_PLUGIN_FILE_COUNT,
+    MAX_PLUGIN_SINGLE_FILE_BYTES, MAX_PLUGIN_UNPACKED_BYTES, PROVENANCE_FILENAME,
+    PluginVerificationReport, REGISTRY_SCHEMA_VERSION, RegistryIndex, RegistryIndexEntry,
+    RegistryPluginEntry, compute_plugin_dir_sha256, detect_plugin_capabilities,
+    download_and_verify_github_plugin, extract_plugin_tar_gz, fetch_registry_index,
+    github_archive_url, install_verified_plugin_atomic, list_installed_provenance,
+    parse_github_repo_spec, read_plugin_provenance, resolve_github_head_ref,
+    uninstall_global_plugin, validate_commit_sha, validate_plugin_id, validate_registry_entry,
+    validate_repo_slug, validate_subdir, verify_plugin_dir,
+};
 pub use runtime::{CompiledPlugin, LogSink, PluginError, PluginRuntime};
 pub use scope::ScopeMatcher;
 pub use templates::{

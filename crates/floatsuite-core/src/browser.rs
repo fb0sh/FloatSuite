@@ -1138,8 +1138,13 @@ fn resolve_download_redirect(base: &SimpleUrl, loc: &str) -> Result<SimpleUrl, S
     })
 }
 
-async fn download_bytes_following_redirects<F>(
+/// Downloads bytes from an HTTP/HTTPS URL following up to 8 redirects, honoring FloatSuite's
+/// upstream proxy rules, host overrides, byte limit, timeout, and cancellation flag.
+pub async fn download_bytes_with_limit<F>(
     initial_url: &str,
+    max_bytes: usize,
+    timeout: Duration,
+    user_agent: &str,
     proxy_rules: &ProxyRuntimeRules,
     cancel: Arc<AtomicBool>,
     mut on_progress: F,
@@ -1148,21 +1153,20 @@ where
     F: FnMut(u64, Option<u64>, &str),
 {
     let mut url = parse_download_url(initial_url)?;
-    let max_bytes: usize = 200 * 1024 * 1024;
-    let overall_deadline = Instant::now() + Duration::from_secs(300);
+    let overall_deadline = Instant::now() + timeout;
 
     for hop in 0..=8 {
         if cancel.load(Ordering::Acquire) {
             return Err("下载已取消".to_owned());
         }
         if Instant::now() >= overall_deadline {
-            return Err("下载 Moli 超时（超过 5 分钟）".to_owned());
+            return Err("下载超时".to_owned());
         }
         on_progress(
             0,
             None,
             if hop == 0 {
-                "正在连接 GitHub Releases..."
+                "正在连接服务器..."
             } else {
                 "正在跟随重定向下载..."
             },
@@ -1227,7 +1231,7 @@ where
             url.path_and_query.clone()
         };
         let mut req_wire = format!(
-            "GET {target_req} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: FloatSuite-Moli-Downloader/1.0\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n"
+            "GET {target_req} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: {user_agent}\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n"
         );
         if let Some(auth) = proxy_auth {
             req_wire.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
@@ -1282,7 +1286,28 @@ where
             DownloadRead::Body(bytes) => return Ok(bytes),
         }
     }
-    Err("下载 Moli 重定向次数过多".to_owned())
+    Err("下载重定向次数过多".to_owned())
+}
+
+async fn download_bytes_following_redirects<F>(
+    initial_url: &str,
+    proxy_rules: &ProxyRuntimeRules,
+    cancel: Arc<AtomicBool>,
+    on_progress: F,
+) -> Result<Vec<u8>, String>
+where
+    F: FnMut(u64, Option<u64>, &str),
+{
+    download_bytes_with_limit(
+        initial_url,
+        200 * 1024 * 1024,
+        Duration::from_secs(300),
+        "FloatSuite-Moli-Downloader/1.0",
+        proxy_rules,
+        cancel,
+        on_progress,
+    )
+    .await
 }
 
 enum DownloadRead {
@@ -1362,7 +1387,7 @@ where
         return Ok(DownloadRead::Redirect(loc));
     }
     if !(200..300).contains(&status) {
-        return Err(format!("下载 Moli 失败: HTTP {status}"));
+        return Err(format!("HTTP 请求失败: HTTP {status}"));
     }
 
     let mut body = Vec::with_capacity(

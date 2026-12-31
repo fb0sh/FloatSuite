@@ -124,18 +124,26 @@ locked = true
 default = false
 "#;
 
+/// Default official plugin registry index URL hosted on the orphan `registry` branch.
+pub const DEFAULT_PLUGIN_REGISTRY_URL: &str =
+    "https://raw.githubusercontent.com/fb0sh/FloatSuite/registry/index.json";
+
+fn default_plugin_registry_url() -> String {
+    DEFAULT_PLUGIN_REGISTRY_URL.to_owned()
+}
+
 const DEFAULT_PLUGINS_META_TOML: &str = r#"
 [meta]
 title = "插件控制"
 subtitle = "保存后自动热重载"
-description = "管理 QuickJS 插件的启停状态、线程池并发规模、各钩子执行超时与单 VM 内存上限，修改后即时热生效。"
+description = "管理 QuickJS 插件商店源、启停状态、线程池并发规模、各钩子执行超时与单 VM 内存上限，修改后即时热生效。"
 icon = "plug"
 locked = true
 auto_save = true
 
 [layout]
 columns = 1
-group_order = ["installed", "runtime_pools", "runtime_timeouts", "disabled_raw"]
+group_order = ["installed", "store", "runtime_pools", "runtime_timeouts", "disabled_raw"]
 
 [layout.sections.runtime]
 hidden = true
@@ -146,6 +154,19 @@ items = [
   "@action:plugins.reload|重新加载|outline|refresh",
   "@slot:plugins.list",
 ]
+
+[layout.groups.store]
+title = "插件商店源（Registry）"
+description = "配置在线插件商店索引地址（支持官方 registry 分支或自建私有镜像）"
+items = ["registry_url"]
+
+[layout.fields.registry_url]
+label = "Registry 索引地址"
+description = "指向 registry 分支 index.json 的 HTTPS 地址，留空则恢复官方默认源"
+placeholder = "https://raw.githubusercontent.com/fb0sh/FloatSuite/registry/index.json"
+mono = true
+locked = true
+default = "https://raw.githubusercontent.com/fb0sh/FloatSuite/registry/index.json"
 
 [layout.groups.runtime_pools]
 title = "线程池与并发限制"
@@ -844,6 +865,8 @@ impl PluginRuntimeConfig {
 #[serde(default)]
 pub struct PluginsFileConfig {
     pub disabled: Vec<String>,
+    #[serde(default = "default_plugin_registry_url")]
+    pub registry_url: String,
     #[serde(default)]
     pub runtime: PluginRuntimeConfig,
 }
@@ -1106,6 +1129,8 @@ pub struct WorkspaceConfig {
     pub proxy_rules: ProxyRuntimeRules,
     pub open_tabs: Vec<String>,
     pub disabled_plugins: Vec<String>,
+    #[serde(default = "default_plugin_registry_url")]
+    pub plugin_registry_url: String,
     #[serde(default)]
     pub plugin_runtime: PluginRuntimeConfig,
     #[serde(default = "default_keymap_preset")]
@@ -1145,6 +1170,7 @@ impl Default for WorkspaceConfig {
             proxy_rules: ProxyRuntimeRules::default(),
             open_tabs: Vec::new(),
             disabled_plugins: Vec::new(),
+            plugin_registry_url: default_plugin_registry_url(),
             plugin_runtime: PluginRuntimeConfig::default(),
             keymap_preset: default_keymap_preset(),
             browser: crate::browser::BrowserFileConfig::default(),
@@ -1186,6 +1212,11 @@ impl WorkspaceConfig {
     fn plugins_file(&self) -> PluginsFileConfig {
         PluginsFileConfig {
             disabled: self.disabled_plugins.clone(),
+            registry_url: if self.plugin_registry_url.trim().is_empty() {
+                default_plugin_registry_url()
+            } else {
+                self.plugin_registry_url.clone()
+            },
             runtime: self.plugin_runtime.normalized(),
         }
     }
@@ -1239,6 +1270,11 @@ impl WorkspaceConfig {
             proxy_rules: proxy.rules,
             open_tabs: workbench.open_tabs,
             disabled_plugins: plugins.disabled,
+            plugin_registry_url: if plugins.registry_url.trim().is_empty() {
+                default_plugin_registry_url()
+            } else {
+                plugins.registry_url
+            },
             plugin_runtime: plugins.runtime.normalized(),
             keymap_preset: workbench.keymap_preset,
             browser: effective_browser,
@@ -1287,6 +1323,11 @@ impl WorkspaceConfig {
             },
             open_tabs: workspace.open_tabs.clone(),
             disabled_plugins,
+            plugin_registry_url: pick_str(
+                &workspace.plugin_registry_url,
+                &global.plugin_registry_url,
+                &def.plugin_registry_url,
+            ),
             plugin_runtime: if workspace.plugin_runtime == def.plugin_runtime {
                 global.plugin_runtime.normalized()
             } else {
@@ -5005,6 +5046,7 @@ items = ["@slot:workbench.browser"]
             proxy_rules: ProxyRuntimeRules::default(),
             open_tabs: vec!["ignored.http".to_owned()],
             disabled_plugins: vec!["global-off".to_owned()],
+            plugin_registry_url: default_plugin_registry_url(),
             plugin_runtime: PluginRuntimeConfig::default(),
             keymap_preset: "idea".to_owned(),
             browser: crate::browser::BrowserFileConfig::default(),

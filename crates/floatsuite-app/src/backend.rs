@@ -104,6 +104,20 @@ pub struct AiModelInfo {
     pub modalities_output: Vec<String>,
 }
 
+/// Result of downloading, sandbox-verifying, and atomically installing a plugin from the Store or GitHub.
+#[derive(Debug, Clone)]
+pub struct PluginStoreInstallOutcome {
+    pub id: String,
+    pub display_name: String,
+    pub version: String,
+    pub commit: String,
+    pub sha256: String,
+    pub installed_dir: PathBuf,
+    pub capabilities: Vec<String>,
+    pub warnings: Vec<String>,
+    pub auto_enable: bool,
+}
+
 /// Exact editable buffer & byte selection captured when a plugin `onAction` is invoked,
 /// enabling safe, undoable `ActionEffects.replace_selection` without naive substring search.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -716,6 +730,27 @@ pub enum BackendEvent {
     /// On-demand Moli download + extraction completed.
     MoliDownloadFinished {
         result: Result<floatsuite_core::browser::MoliInstallResult, String>,
+    },
+    /// Fetching the remote (or cached) Plugin Registry `index.json` completed.
+    PluginStoreIndexFetched {
+        request_id: u64,
+        result: Result<floatsuite_plugin::RegistryIndex, String>,
+        from_cache: bool,
+    },
+    /// Progress update while downloading & verifying a plugin from Registry or GitHub URL.
+    PluginStoreInstallProgress {
+        target_key: String,
+        stage: String,
+    },
+    /// Downloading, QuickJS-NG verifying, and atomically installing a plugin completed.
+    PluginStoreInstallFinished {
+        target_key: String,
+        result: Result<PluginStoreInstallOutcome, String>,
+    },
+    /// Uninstalling a community plugin from `~/.floatsuite/plugins/` completed.
+    PluginStoreUninstallFinished {
+        plugin_id: String,
+        result: Result<(), String>,
     },
     /// Connecting `console.browser` to a Chromium or managed Moli CDP endpoint finished.
     BrowserConsoleConnected {
@@ -4764,6 +4799,327 @@ impl BackendBridge {
             let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::MoliDownloadFinished {
                 result,
             }));
+            wake();
+        });
+    }
+
+    /// Fetches the remote Plugin Registry `index.json` asynchronously (caching on success and
+    /// falling back to local cache when offline).
+    pub fn fetch_plugin_store_index(
+        &self,
+        request_id: u64,
+        registry_url: String,
+        cache_path: PathBuf,
+        proxy_rules: floatsuite_core::proxy_rules::ProxyRuntimeRules,
+        cancel: Arc<AtomicBool>,
+    ) {
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn(async move {
+            match floatsuite_plugin::fetch_registry_index(&registry_url, &proxy_rules, cancel).await
+            {
+                Ok(index) => {
+                    if let Some(parent) = cache_path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if let Ok(json) = serde_json::to_string_pretty(&index) {
+                        let _ = std::fs::write(&cache_path, json);
+                    }
+                    let _ = event_tx.send(RawBackendEvent::Other(
+                        BackendEvent::PluginStoreIndexFetched {
+                            request_id,
+                            result: Ok(index),
+                            from_cache: false,
+                        },
+                    ));
+                }
+                Err(remote_err) => {
+                    let cached = std::fs::read_to_string(&cache_path).ok().and_then(|raw| {
+                        serde_json::from_str::<floatsuite_plugin::RegistryIndex>(&raw).ok()
+                    });
+                    if let Some(index) = cached {
+                        let _ = event_tx.send(RawBackendEvent::Other(
+                            BackendEvent::PluginStoreIndexFetched {
+                                request_id,
+                                result: Ok(index),
+                                from_cache: true,
+                            },
+                        ));
+                    } else {
+                        let _ = event_tx.send(RawBackendEvent::Other(
+                            BackendEvent::PluginStoreIndexFetched {
+                                request_id,
+                                result: Err(remote_err),
+                                from_cache: false,
+                            },
+                        ));
+                    }
+                }
+            }
+            wake();
+        });
+    }
+
+    /// Downloads a registry-listed plugin at its pinned 40-char commit SHA, verifies its SHA-256
+    /// and runs a live QuickJS-NG sandbox dry-run before atomically installing into
+    /// `<global_plugins_dir>/<id>.plugin/`.
+    pub fn install_registry_plugin(
+        &self,
+        target_key: String,
+        item: floatsuite_plugin::RegistryIndexEntry,
+        global_plugins_dir: PathBuf,
+        proxy_rules: floatsuite_core::proxy_rules::ProxyRuntimeRules,
+        auto_enable: bool,
+        cancel: Arc<AtomicBool>,
+    ) {
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn(async move {
+            let outcome = async {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                std::fs::create_dir_all(&global_plugins_dir).map_err(|e| {
+                    format!(
+                        "创建全局插件目录 '{}' 失败: {e}",
+                        global_plugins_dir.display()
+                    )
+                })?;
+                let staging =
+                    global_plugins_dir.join(format!(".staging-{}-{ts}", item.entry.id));
+
+                let tx_prog = event_tx.clone();
+                let wake_prog = wake.clone();
+                let key_prog = target_key.clone();
+                let expected_sha =
+                    (!item.sha256.trim().is_empty()).then_some(item.sha256.as_str());
+                let report = floatsuite_plugin::download_and_verify_github_plugin(
+                    &item.entry.repo,
+                    &item.entry.commit,
+                    &item.entry.subdir,
+                    Some(&item.entry),
+                    expected_sha,
+                    &staging,
+                    &proxy_rules,
+                    cancel,
+                    move |stage| {
+                        let _ = tx_prog.send(RawBackendEvent::Other(
+                            BackendEvent::PluginStoreInstallProgress {
+                                target_key: key_prog.clone(),
+                                stage: stage.to_owned(),
+                            },
+                        ));
+                        wake_prog();
+                    },
+                )
+                .await;
+
+                let report = match report {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = std::fs::remove_dir_all(&staging);
+                        return Err(e);
+                    }
+                };
+                if !report.ok {
+                    let _ = std::fs::remove_dir_all(&staging);
+                    return Err(format!(
+                        "插件有效性校验未通过，已阻止安装：\n• {}",
+                        report.errors.join("\n• ")
+                    ));
+                }
+
+                let prov = floatsuite_plugin::InstalledPluginProvenance {
+                    source: "registry".to_owned(),
+                    id: report.id.clone(),
+                    repo: item.entry.repo.clone(),
+                    commit: item.entry.commit.clone(),
+                    version: report.version.clone(),
+                    sha256: report.sha256.clone(),
+                    subdir: item.entry.subdir.clone(),
+                    homepage: item.entry.homepage.clone(),
+                    installed_at_ms: ts as u64,
+                };
+                let installed_dir = match floatsuite_plugin::install_verified_plugin_atomic(
+                    &staging,
+                    &global_plugins_dir,
+                    &prov,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = std::fs::remove_dir_all(&staging);
+                        return Err(e);
+                    }
+                };
+
+                Ok(PluginStoreInstallOutcome {
+                    id: report.id,
+                    display_name: report.display_name,
+                    version: report.version,
+                    commit: item.entry.commit,
+                    sha256: report.sha256,
+                    installed_dir,
+                    capabilities: report.capabilities,
+                    warnings: report.warnings,
+                    auto_enable,
+                })
+            }
+            .await;
+
+            let _ = event_tx.send(RawBackendEvent::Other(
+                BackendEvent::PluginStoreInstallFinished {
+                    target_key,
+                    result: outcome,
+                },
+            ));
+            wake();
+        });
+    }
+
+    /// Downloads any user-specified GitHub plugin repo (`owner/repo[@ref]`), runs full 5-layer
+    /// QuickJS-NG sandbox verification, and atomically installs into `<global_plugins_dir>/<id>.plugin/`.
+    pub fn install_github_plugin_url(
+        &self,
+        target_key: String,
+        spec: floatsuite_plugin::GitHubRepoSpec,
+        global_plugins_dir: PathBuf,
+        proxy_rules: floatsuite_core::proxy_rules::ProxyRuntimeRules,
+        auto_enable: bool,
+        cancel: Arc<AtomicBool>,
+    ) {
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn(async move {
+            let outcome = async {
+                let slug = spec.slug();
+                let git_ref = match spec.git_ref.clone() {
+                    Some(r) => r,
+                    None => {
+                        let _ = event_tx.send(RawBackendEvent::Other(
+                            BackendEvent::PluginStoreInstallProgress {
+                                target_key: target_key.clone(),
+                                stage: format!("正在解析 {slug} 默认分支最新提交..."),
+                            },
+                        ));
+                        wake();
+                        floatsuite_plugin::resolve_github_head_ref(
+                            &slug,
+                            &proxy_rules,
+                            Arc::clone(&cancel),
+                        )
+                        .await
+                    }
+                };
+
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                std::fs::create_dir_all(&global_plugins_dir).map_err(|e| {
+                    format!(
+                        "创建全局插件目录 '{}' 失败: {e}",
+                        global_plugins_dir.display()
+                    )
+                })?;
+                let staging = global_plugins_dir.join(format!(".staging-gh-{ts}"));
+
+                let tx_prog = event_tx.clone();
+                let wake_prog = wake.clone();
+                let key_prog = target_key.clone();
+                let report = floatsuite_plugin::download_and_verify_github_plugin(
+                    &slug,
+                    &git_ref,
+                    &spec.subdir,
+                    None,
+                    None,
+                    &staging,
+                    &proxy_rules,
+                    cancel,
+                    move |stage| {
+                        let _ = tx_prog.send(RawBackendEvent::Other(
+                            BackendEvent::PluginStoreInstallProgress {
+                                target_key: key_prog.clone(),
+                                stage: stage.to_owned(),
+                            },
+                        ));
+                        wake_prog();
+                    },
+                )
+                .await;
+
+                let report = match report {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = std::fs::remove_dir_all(&staging);
+                        return Err(e);
+                    }
+                };
+                if !report.ok {
+                    let _ = std::fs::remove_dir_all(&staging);
+                    return Err(format!(
+                        "仓库 {slug}@{git_ref} 插件有效性校验未通过，已阻止安装：\n• {}",
+                        report.errors.join("\n• ")
+                    ));
+                }
+
+                let prov = floatsuite_plugin::InstalledPluginProvenance {
+                    source: "github".to_owned(),
+                    id: report.id.clone(),
+                    repo: slug.clone(),
+                    commit: git_ref.clone(),
+                    version: report.version.clone(),
+                    sha256: report.sha256.clone(),
+                    subdir: spec.subdir.clone(),
+                    homepage: format!("https://github.com/{slug}"),
+                    installed_at_ms: ts as u64,
+                };
+                let installed_dir = match floatsuite_plugin::install_verified_plugin_atomic(
+                    &staging,
+                    &global_plugins_dir,
+                    &prov,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = std::fs::remove_dir_all(&staging);
+                        return Err(e);
+                    }
+                };
+
+                Ok(PluginStoreInstallOutcome {
+                    id: report.id,
+                    display_name: report.display_name,
+                    version: report.version,
+                    commit: git_ref,
+                    sha256: report.sha256,
+                    installed_dir,
+                    capabilities: report.capabilities,
+                    warnings: report.warnings,
+                    auto_enable,
+                })
+            }
+            .await;
+
+            let _ = event_tx.send(RawBackendEvent::Other(
+                BackendEvent::PluginStoreInstallFinished {
+                    target_key,
+                    result: outcome,
+                },
+            ));
+            wake();
+        });
+    }
+
+    /// Uninstalls a community plugin from `<global_plugins_dir>/<id>.plugin/` on a blocking thread.
+    pub fn uninstall_store_plugin(&self, plugin_id: String, global_plugins_dir: PathBuf) {
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn_blocking(move || {
+            let result =
+                floatsuite_plugin::uninstall_global_plugin(&global_plugins_dir, &plugin_id);
+            let _ = event_tx.send(RawBackendEvent::Other(
+                BackendEvent::PluginStoreUninstallFinished { plugin_id, result },
+            ));
             wake();
         });
     }

@@ -3926,6 +3926,62 @@ pub const EMBEDDED_APP_CHANGELOG_MD: &str = include_str!("../CHANGELOG.md");
 /// runtime prompts dynamically read `~/.floatsuite/agents/AGENTS.md` so user customizations take effect).
 pub const AI_SYSTEM_PROMPT: &str = floatsuite_core::workspace::DEFAULT_AGENTS_MD;
 
+/// Active sub-view inside the `Plugins` workbench tab (`已安装` | `插件商店`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PluginsTabView {
+    #[default]
+    Installed,
+    Store,
+}
+
+/// Live state for the integrated Plugin Store (`registry` branch catalog + GitHub URL installer).
+#[derive(Debug, Clone)]
+pub struct PluginStoreState {
+    pub view: PluginsTabView,
+    pub index: Option<floatsuite_plugin::RegistryIndex>,
+    pub loading: bool,
+    pub request_id: u64,
+    pub from_cache: bool,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+    pub search: String,
+    pub selected_category: String,
+    /// Provenance metadata (`.floatsuite-source.json`) of community plugins installed in `~/.floatsuite/plugins/`.
+    pub installed_provenance:
+        std::collections::BTreeMap<String, floatsuite_plugin::InstalledPluginProvenance>,
+    pub busy_key: Option<String>,
+    pub busy_stage: String,
+    pub install_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub github_dialog_open: bool,
+    pub github_url_input: String,
+    pub github_auto_enable: bool,
+    pub github_error: Option<String>,
+}
+
+impl Default for PluginStoreState {
+    fn default() -> Self {
+        Self {
+            view: PluginsTabView::Installed,
+            index: None,
+            loading: false,
+            request_id: 0,
+            from_cache: false,
+            error: None,
+            notice: None,
+            search: String::new(),
+            selected_category: "all".to_owned(),
+            installed_provenance: std::collections::BTreeMap::new(),
+            busy_key: None,
+            busy_stage: String::new(),
+            install_cancel: None,
+            github_dialog_open: false,
+            github_url_input: String::new(),
+            github_auto_enable: true,
+            github_error: None,
+        }
+    }
+}
+
 /// State for the embedded QuickJS plugin system and Plugins management tab.
 #[derive(Debug, Clone, Default)]
 pub struct PluginsState {
@@ -3939,6 +3995,7 @@ pub struct PluginsState {
     pub last_reload_summary: Option<String>,
     pub last_reload_id: u64,
     pub was_window_focused: bool,
+    pub store: PluginStoreState,
 }
 
 /// Maximum number of retained notices in the bottom-right Notice Center history.
@@ -9603,6 +9660,7 @@ impl FloatSuiteApp {
     /// Reloads active workspace plugins asynchronously (only when workspace is trusted), preserving
     /// live disabled toggles, and refreshes the read-only global plugin catalog.
     pub fn reload_plugins(&mut self) {
+        self.refresh_installed_plugin_provenance();
         self.backend
             .reload_plugins(self.active_plugins_dir(), self.catalog_plugins_dir(), None);
     }
@@ -9610,12 +9668,144 @@ impl FloatSuiteApp {
     /// Reloads plugins applying the effective `disabled_plugins` list (loading zero plugins when
     /// no workspace is open or the workspace is untrusted).
     pub fn reload_plugins_with_workspace_config(&mut self) {
+        self.refresh_installed_plugin_provenance();
         let disabled = self.effective_config().disabled_plugins;
         self.backend.reload_plugins(
             self.active_plugins_dir(),
             self.catalog_plugins_dir(),
             Some(disabled),
         );
+    }
+
+    /// Scans `~/.floatsuite/plugins/` for `.floatsuite-source.json` provenance metadata.
+    pub fn refresh_installed_plugin_provenance(&mut self) {
+        self.plugins.store.installed_provenance =
+            floatsuite_plugin::list_installed_provenance(&self.global_dir.plugins_dir());
+    }
+
+    /// Returns the effective plugin registry index URL (from `plugins.toml` or official default).
+    pub fn effective_plugin_registry_url(&self) -> String {
+        let configured = self.effective_config().plugin_registry_url;
+        if configured.trim().is_empty() {
+            floatsuite_core::workspace::DEFAULT_PLUGIN_REGISTRY_URL.to_owned()
+        } else {
+            configured.trim().to_owned()
+        }
+    }
+
+    /// Fetches the remote Plugin Store `index.json` asynchronously (with offline cache fallback).
+    pub fn refresh_plugin_store_index(&mut self) {
+        self.refresh_installed_plugin_provenance();
+        self.plugins.store.request_id = self.plugins.store.request_id.wrapping_add(1);
+        let req_id = self.plugins.store.request_id;
+        self.plugins.store.loading = true;
+        self.plugins.store.error = None;
+        let url = self.effective_plugin_registry_url();
+        let cache_path = self
+            .global_dir
+            .root
+            .join("cache")
+            .join("registry-index.json");
+        let proxy_rules = self.effective_config().proxy_rules;
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.backend
+            .fetch_plugin_store_index(req_id, url, cache_path, proxy_rules, cancel);
+    }
+
+    /// Starts downloading, locally QuickJS-verifying, and installing/updating a registry plugin.
+    pub fn install_registry_plugin_entry(
+        &mut self,
+        item: floatsuite_plugin::RegistryIndexEntry,
+        auto_enable: bool,
+    ) {
+        if self.plugins.store.busy_key.is_some() {
+            return;
+        }
+        let key = item.entry.id.clone();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.plugins.store.busy_key = Some(key.clone());
+        self.plugins.store.busy_stage = format!("准备下载 {} ...", item.entry.display_name);
+        self.plugins.store.error = None;
+        self.plugins.store.notice = None;
+        self.plugins.store.install_cancel = Some(Arc::clone(&cancel));
+        let proxy_rules = self.effective_config().proxy_rules;
+        self.backend.install_registry_plugin(
+            key,
+            item,
+            self.global_dir.plugins_dir(),
+            proxy_rules,
+            auto_enable,
+            cancel,
+        );
+    }
+
+    /// Validates a GitHub repo URL/slug (`owner/repo[@ref]`), downloads it, runs full 5-layer
+    /// QuickJS-NG sandbox verification, and atomically installs it into `~/.floatsuite/plugins/`.
+    pub fn install_plugin_from_github_url(&mut self, raw_url: &str, auto_enable: bool) {
+        if self.plugins.store.busy_key.is_some() {
+            return;
+        }
+        let spec = match floatsuite_plugin::parse_github_repo_spec(raw_url) {
+            Ok(s) => s,
+            Err(err) => {
+                self.plugins.store.github_error = Some(err);
+                return;
+            }
+        };
+        let key = format!("github:{}", spec.slug());
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.plugins.store.github_error = None;
+        self.plugins.store.busy_key = Some(key.clone());
+        self.plugins.store.busy_stage = format!("正在准备拉取 {} ...", spec.slug());
+        self.plugins.store.error = None;
+        self.plugins.store.notice = None;
+        self.plugins.store.install_cancel = Some(Arc::clone(&cancel));
+        let proxy_rules = self.effective_config().proxy_rules;
+        self.backend.install_github_plugin_url(
+            key,
+            spec,
+            self.global_dir.plugins_dir(),
+            proxy_rules,
+            auto_enable,
+            cancel,
+        );
+    }
+
+    /// Uninstalls a community plugin from `~/.floatsuite/plugins/` (unlinking active workspace symlink first).
+    pub fn uninstall_store_plugin(&mut self, plugin_id: &str) {
+        if self.plugins.store.busy_key.is_some() {
+            return;
+        }
+        let bundle_name = format!("{plugin_id}.plugin");
+        if self.workspace.is_some() {
+            let _ = self.disable_global_plugin_in_workspace(&bundle_name);
+        }
+        self.plugins.store.busy_key = Some(plugin_id.to_owned());
+        self.plugins.store.busy_stage = format!("正在卸载 {plugin_id} ...");
+        self.plugins.store.error = None;
+        self.plugins.store.notice = None;
+        self.backend
+            .uninstall_store_plugin(plugin_id.to_owned(), self.global_dir.plugins_dir());
+    }
+
+    /// Returns how many installed store plugins currently have a newer verified commit/version in the registry.
+    pub fn store_updates_available_count(&self) -> usize {
+        let Some(index) = self.plugins.store.index.as_ref() else {
+            return 0;
+        };
+        index
+            .plugins
+            .iter()
+            .filter(|item| {
+                self.plugins
+                    .store
+                    .installed_provenance
+                    .get(&item.entry.id)
+                    .is_some_and(|prov| {
+                        prov.commit != item.entry.commit || prov.version != item.entry.version
+                    })
+            })
+            .count()
     }
 
     /// Lightweight `mtime` check invoked on window focus gain to pick up external edits.
@@ -22931,6 +23121,98 @@ impl FloatSuiteApp {
                         }
                         Err(err) => {
                             self.browser.last_error = Some(err);
+                        }
+                    }
+                }
+                BackendEvent::PluginStoreIndexFetched {
+                    request_id,
+                    result,
+                    from_cache,
+                } => {
+                    if request_id != self.plugins.store.request_id {
+                        continue;
+                    }
+                    self.plugins.store.loading = false;
+                    self.plugins.store.from_cache = from_cache;
+                    match result {
+                        Ok(index) => {
+                            self.plugins.store.index = Some(index);
+                            self.plugins.store.error = None;
+                            if from_cache {
+                                self.plugins.store.notice = Some(
+                                    "当前网络不可达，已加载本地缓存的插件商店索引".to_owned(),
+                                );
+                            }
+                            self.refresh_installed_plugin_provenance();
+                        }
+                        Err(err) => {
+                            self.plugins.store.error = Some(format!("拉取插件商店失败：{err}"));
+                        }
+                    }
+                }
+                BackendEvent::PluginStoreInstallProgress { target_key, stage } => {
+                    if self.plugins.store.busy_key.as_deref() == Some(target_key.as_str()) {
+                        self.plugins.store.busy_stage = stage;
+                    }
+                }
+                BackendEvent::PluginStoreInstallFinished { target_key, result } => {
+                    if self.plugins.store.busy_key.as_deref() == Some(target_key.as_str()) {
+                        self.plugins.store.busy_key = None;
+                        self.plugins.store.busy_stage.clear();
+                        self.plugins.store.install_cancel = None;
+                    }
+                    match result {
+                        Ok(outcome) => {
+                            self.plugins.store.github_dialog_open = false;
+                            self.plugins.store.github_url_input.clear();
+                            self.plugins.store.github_error = None;
+                            self.plugins.store.error = None;
+                            self.refresh_installed_plugin_provenance();
+                            self.refresh_file_tree();
+                            let enabled_note = if outcome.auto_enable
+                                && self.workspace.is_some()
+                                && self.workspace_trusted
+                            {
+                                match self.enable_global_plugin_in_workspace(&outcome.installed_dir)
+                                {
+                                    Ok(_) => "，并已在当前工作区启用",
+                                    Err(_) => "",
+                                }
+                            } else {
+                                ""
+                            };
+                            self.reload_plugins();
+                            let msg = format!(
+                                "插件「{}」v{} 已通过 QuickJS 沙箱校验并安装{enabled_note}",
+                                outcome.display_name, outcome.version
+                            );
+                            self.plugins.store.notice = Some(msg.clone());
+                            self.set_status_message(msg);
+                        }
+                        Err(err) => {
+                            if target_key.starts_with("github:") {
+                                self.plugins.store.github_error = Some(err.clone());
+                            }
+                            self.plugins.store.error = Some(err);
+                        }
+                    }
+                }
+                BackendEvent::PluginStoreUninstallFinished { plugin_id, result } => {
+                    if self.plugins.store.busy_key.as_deref() == Some(plugin_id.as_str()) {
+                        self.plugins.store.busy_key = None;
+                        self.plugins.store.busy_stage.clear();
+                    }
+                    match result {
+                        Ok(()) => {
+                            self.refresh_installed_plugin_provenance();
+                            self.refresh_file_tree();
+                            self.reload_plugins();
+                            let msg = format!("已卸载全局插件：{plugin_id}");
+                            self.plugins.store.notice = Some(msg.clone());
+                            self.set_status_message(msg);
+                        }
+                        Err(err) => {
+                            self.plugins.store.error = Some(err);
                         }
                     }
                 }
