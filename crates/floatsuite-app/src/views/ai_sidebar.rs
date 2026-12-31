@@ -1352,8 +1352,13 @@ fn show_ai_surface(
                             let show_compact_divider =
                                 latest_compact_idx == Some(idx) && idx > 0 && earlier_count > 0;
 
+                            // `ui.list` wraps each row in `Style::row().w_fill()`; using
+                            // `Sizing::Percent(1.0)` instead of `w_fill()` pins the row column to
+                            // the exact list viewport width on the main axis instead of letting
+                            // bottom-up child `min_w` (e.g. narrow-sidebar tables/code cards)
+                            // push the row past the right edge.
                             ui.column()
-                                .w_fill()
+                                .w(cpui::Sizing::Percent(1.0))
                                 .min_w(0)
                                 .pl(list_pl)
                                 .pr(list_pr)
