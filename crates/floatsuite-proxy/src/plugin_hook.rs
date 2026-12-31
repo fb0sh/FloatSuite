@@ -3,6 +3,7 @@
 //! `floatsuite-proxy` stays completely decoupled from any scripting VM (QuickJS, WASM, etc.) by
 //! depending only on [`ProxyPluginHook`].
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 /// Lightweight request metadata evaluated before entering any plugin runtime.
@@ -132,11 +133,6 @@ pub(crate) fn rebuild_request_head(
     body_len: usize,
     auto_content_length: bool,
 ) -> Vec<u8> {
-    let target = if query.is_empty() {
-        path.to_string()
-    } else {
-        format!("{path}?{query}")
-    };
     let had_framing_header = headers.iter().any(|(k, _)| {
         k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("transfer-encoding")
     });
@@ -145,7 +141,15 @@ pub(crate) fn rebuild_request_head(
         || method.eq_ignore_ascii_case("PATCH");
     let should_emit_cl = body_len > 0 || had_framing_header || method_expects_body;
 
-    let mut out = format!("{method} {target} HTTP/1.{minor_version}");
+    let header_bytes: usize = headers.iter().map(|(k, v)| k.len() + v.len() + 4).sum();
+    let mut out = String::with_capacity(
+        method.len() + path.len() + query.len() + header_bytes + 64,
+    );
+    if query.is_empty() {
+        let _ = write!(out, "{method} {path} HTTP/1.{minor_version}");
+    } else {
+        let _ = write!(out, "{method} {path}?{query} HTTP/1.{minor_version}");
+    }
     let mut wrote_cl = false;
     for (k, v) in headers {
         if auto_content_length
@@ -153,8 +157,7 @@ pub(crate) fn rebuild_request_head(
                 || k.eq_ignore_ascii_case("content-length"))
         {
             if k.eq_ignore_ascii_case("content-length") && !wrote_cl && should_emit_cl {
-                out.push_str("\r\nContent-Length: ");
-                out.push_str(&body_len.to_string());
+                let _ = write!(out, "\r\nContent-Length: {body_len}");
                 wrote_cl = true;
             }
             continue;
@@ -165,8 +168,7 @@ pub(crate) fn rebuild_request_head(
         out.push_str(v);
     }
     if auto_content_length && !wrote_cl && should_emit_cl {
-        out.push_str("\r\nContent-Length: ");
-        out.push_str(&body_len.to_string());
+        let _ = write!(out, "\r\nContent-Length: {body_len}");
     }
     out.into_bytes()
 }
@@ -197,7 +199,9 @@ pub(crate) fn rebuild_response_head(
     let is_head = request_method.eq_ignore_ascii_case("HEAD");
     let rewrite_cl = auto_content_length && !status_forbids_cl && !is_head;
 
-    let mut out = format!("HTTP/1.{minor_version} {status} {reason_str}");
+    let header_bytes: usize = headers.iter().map(|(k, v)| k.len() + v.len() + 4).sum();
+    let mut out = String::with_capacity(reason_str.len() + header_bytes + 64);
+    let _ = write!(out, "HTTP/1.{minor_version} {status} {reason_str}");
     let mut wrote_cl = false;
     for (k, v) in headers {
         if body_modified && k.eq_ignore_ascii_case("content-encoding") {
@@ -213,8 +217,7 @@ pub(crate) fn rebuild_response_head(
         }
         if rewrite_cl && k.eq_ignore_ascii_case("content-length") {
             if !wrote_cl {
-                out.push_str("\r\nContent-Length: ");
-                out.push_str(&body_len.to_string());
+                let _ = write!(out, "\r\nContent-Length: {body_len}");
                 wrote_cl = true;
             }
             continue;
@@ -225,8 +228,7 @@ pub(crate) fn rebuild_response_head(
         out.push_str(v);
     }
     if rewrite_cl && !wrote_cl {
-        out.push_str("\r\nContent-Length: ");
-        out.push_str(&body_len.to_string());
+        let _ = write!(out, "\r\nContent-Length: {body_len}");
     }
     out.into_bytes()
 }

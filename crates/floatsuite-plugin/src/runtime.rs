@@ -2,6 +2,7 @@
 //! (QuickJS-NG in v1; future WASM runtime can implement the same trait).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use thiserror::Error;
 
@@ -128,6 +129,79 @@ pub trait PluginRuntime: Send + Sync {
         _cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<RawPluginSearchHit>, PluginError> {
         self.invoke_search(generation, plugin, query)
+    }
+
+    /// Executes `onRequest(req)` sharing an `Arc<CompiledPlugin>` and `Arc<RequestHookInput>`
+    /// to avoid cloning JS source, manifests, and request headers across worker threads.
+    fn invoke_request_shared(
+        &self,
+        generation: u64,
+        plugin: &Arc<CompiledPlugin>,
+        input: Arc<RequestHookInput>,
+    ) -> Result<RequestPatch, PluginError> {
+        self.invoke_request(generation, plugin, &input)
+    }
+
+    /// Executes `onResponse(req, resp)` sharing an `Arc<CompiledPlugin>` and `Arc<ResponseHookInput>`.
+    fn invoke_response_shared(
+        &self,
+        generation: u64,
+        plugin: &Arc<CompiledPlugin>,
+        input: Arc<ResponseHookInput>,
+    ) -> Result<ResponsePatch, PluginError> {
+        self.invoke_response(generation, plugin, &input)
+    }
+
+    /// Executes `onAction(actionId, ctx)` sharing an `Arc<CompiledPlugin>` and moving `ctx`.
+    fn invoke_action_shared(
+        &self,
+        generation: u64,
+        plugin: &Arc<CompiledPlugin>,
+        action_id: &str,
+        ctx: ActionContext,
+    ) -> Result<ActionEffects, PluginError> {
+        self.invoke_action(generation, plugin, action_id, &ctx)
+    }
+
+    /// Executes `render(ctx)` sharing an `Arc<CompiledPlugin>` and taking ownership of `info`,
+    /// capped `logs`, and `ctx`.
+    fn invoke_render_shared(
+        &self,
+        generation: u64,
+        plugin: &Arc<CompiledPlugin>,
+        info: PluginInfo,
+        logs: Vec<PluginLogEntry>,
+        ctx: PluginUiContext,
+    ) -> Result<PluginUiPage, PluginError> {
+        self.invoke_render(generation, plugin, &info, &logs, &ctx)
+    }
+
+    /// Executes `onEvent(eventId, payload, ctx)` sharing an `Arc<CompiledPlugin>` and taking
+    /// ownership of `info`, capped `logs`, `payload`, and `ctx`.
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_event_shared(
+        &self,
+        generation: u64,
+        plugin: &Arc<CompiledPlugin>,
+        info: PluginInfo,
+        logs: Vec<PluginLogEntry>,
+        event_id: &str,
+        payload: serde_json::Value,
+        ctx: PluginUiContext,
+    ) -> Result<PluginEventOutcome, PluginError> {
+        self.invoke_event(generation, plugin, &info, &logs, event_id, &payload, &ctx)
+    }
+
+    /// Executes optional read-only `onSearch(query, ctx)` with cooperative cancellation while
+    /// sharing an `Arc<CompiledPlugin>`.
+    fn invoke_search_cancellable_shared(
+        &self,
+        generation: u64,
+        plugin: &Arc<CompiledPlugin>,
+        query: &PluginSearchQuery,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Vec<RawPluginSearchHit>, PluginError> {
+        self.invoke_search_cancellable(generation, plugin, query, cancel)
     }
 
     /// Applies updated runtime pool/timeout/memory configuration dynamically without restart.

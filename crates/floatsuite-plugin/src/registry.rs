@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -358,6 +358,97 @@ pub fn github_archive_url(repo: &str, git_ref: &str) -> String {
     format!("https://codeload.github.com/{repo}/tar.gz/{git_ref}")
 }
 
+const STREAM_IO_BUF_BYTES: usize = 32 * 1024;
+const MAX_TAR_STREAM_BYTES: usize = MAX_PLUGIN_UNPACKED_BYTES * 2 + 2 * 1024 * 1024;
+const MAX_TAR_METADATA_BYTES: usize = 256 * 1024;
+
+struct BoundedTarReader<'a> {
+    decoder: GzDecoder<&'a [u8]>,
+    total_read: usize,
+    max_bytes: usize,
+}
+
+impl<'a> BoundedTarReader<'a> {
+    fn new(archive_bytes: &'a [u8], max_bytes: usize) -> Self {
+        Self {
+            decoder: GzDecoder::new(archive_bytes),
+            total_read: 0,
+            max_bytes,
+        }
+    }
+
+    fn read_chunk(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+        let n = self
+            .decoder
+            .read(buf)
+            .map_err(|e| format!("解压 gzip 归档失败: {e}"))?;
+        if n > 0 {
+            self.total_read = self.total_read.saturating_add(n);
+            if self.total_read > self.max_bytes {
+                return Err("归档解压后体积超过安全上限（疑似压缩炸弹）".to_owned());
+            }
+        }
+        Ok(n)
+    }
+
+    fn read_header_block(&mut self, header: &mut [u8; 512]) -> Result<bool, String> {
+        let mut filled = 0usize;
+        while filled < 512 {
+            let n = self.read_chunk(&mut header[filled..])?;
+            if n == 0 {
+                return Ok(false);
+            }
+            filled += n;
+        }
+        Ok(true)
+    }
+
+    fn read_exact_vec(&mut self, len: usize) -> Result<Vec<u8>, String> {
+        let mut out = vec![0u8; len];
+        let mut filled = 0usize;
+        while filled < len {
+            let n = self.read_chunk(&mut out[filled..])?;
+            if n == 0 {
+                return Err("tar 归档截断或条目长度越界".to_owned());
+            }
+            filled += n;
+        }
+        Ok(out)
+    }
+
+    fn skip_exact(&mut self, mut remaining: usize, scratch: &mut [u8]) -> Result<(), String> {
+        while remaining > 0 {
+            let to_read = remaining.min(scratch.len());
+            let n = self.read_chunk(&mut scratch[..to_read])?;
+            if n == 0 {
+                return Err("tar 归档截断或条目长度越界".to_owned());
+            }
+            remaining -= n;
+        }
+        Ok(())
+    }
+
+    fn copy_exact_to_file(
+        &mut self,
+        mut remaining: usize,
+        scratch: &mut [u8],
+        file: &mut fs::File,
+        target: &Path,
+    ) -> Result<(), String> {
+        while remaining > 0 {
+            let to_read = remaining.min(scratch.len());
+            let n = self.read_chunk(&mut scratch[..to_read])?;
+            if n == 0 {
+                return Err("tar 归档截断或条目长度越界".to_owned());
+            }
+            file.write_all(&scratch[..n])
+                .map_err(|e| format!("写入文件 '{}' 失败: {e}", target.display()))?;
+            remaining -= n;
+        }
+        Ok(())
+    }
+}
+
 /// Extracts a GitHub `.tar.gz` repository archive safely into `dest_dir`.
 ///
 /// Enforces:
@@ -372,68 +463,62 @@ pub fn extract_plugin_tar_gz(
     dest_dir: &Path,
 ) -> Result<(usize, u64), String> {
     let subdir = validate_subdir(subdir)?;
-    let mut decoder = GzDecoder::new(archive_bytes);
-    let mut tar_bytes = Vec::new();
-    let mut chunk = [0u8; 32 * 1024];
-    loop {
-        let n = decoder
-            .read(&mut chunk)
-            .map_err(|e| format!("解压 gzip 归档失败: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        // Tar headers add overhead above unpacked file payload; allow 2x unpacked limit + 2 MiB.
-        if tar_bytes.len().saturating_add(n) > MAX_PLUGIN_UNPACKED_BYTES * 2 + 2 * 1024 * 1024 {
-            return Err("归档解压后体积超过安全上限（疑似压缩炸弹）".to_owned());
-        }
-        tar_bytes.extend_from_slice(&chunk[..n]);
-    }
+    // Tar headers add overhead above unpacked file payload; allow 2x unpacked limit + 2 MiB.
+    let mut reader = BoundedTarReader::new(archive_bytes, MAX_TAR_STREAM_BYTES);
 
     fs::create_dir_all(dest_dir)
         .map_err(|e| format!("创建插件暂存目录 '{}' 失败: {e}", dest_dir.display()))?;
 
-    let mut pos = 0usize;
+    let mut header = [0u8; 512];
+    let mut copy_buf = vec![0u8; STREAM_IO_BUF_BYTES];
     let mut file_count = 0usize;
     let mut total_bytes = 0u64;
     let mut next_gnu_long_name: Option<String> = None;
     let mut next_pax_path: Option<String> = None;
 
-    while pos + 512 <= tar_bytes.len() {
-        let header = &tar_bytes[pos..pos + 512];
-        pos += 512;
-
+    while reader.read_header_block(&mut header)? {
         if header.iter().all(|&b| b == 0) {
             break;
         }
 
         let size = parse_tar_size(&header[124..136])?;
         let typeflag = header[156];
-        let padded = size.div_ceil(512) * 512;
-        if pos.checked_add(padded).is_none_or(|end| end > tar_bytes.len()) {
-            return Err("tar 归档截断或条目长度越界".to_owned());
-        }
-        let data = &tar_bytes[pos..pos + size];
-        pos += padded;
+        let padded = size
+            .checked_add(511)
+            .map(|v| (v / 512) * 512)
+            .ok_or_else(|| "tar 归档截断或条目长度越界".to_owned())?;
+        let pad_len = padded - size;
 
         match typeflag {
             // GNU LongName extension
             b'L' => {
-                let raw = std::str::from_utf8(data)
+                if size > MAX_TAR_METADATA_BYTES {
+                    return Err("tar 归档截断或条目长度越界".to_owned());
+                }
+                let data = reader.read_exact_vec(size)?;
+                reader.skip_exact(pad_len, &mut copy_buf)?;
+                let raw = std::str::from_utf8(&data)
                     .map_err(|_| "tar GNU LongName 非合法 UTF-8".to_owned())?;
                 next_gnu_long_name = Some(raw.trim_end_matches('\0').to_owned());
                 continue;
             }
             // PAX extended header for next file (`x`) or global (`g`)
             b'x' => {
-                if let Some(p) = parse_pax_path(data) {
+                if size > MAX_TAR_METADATA_BYTES {
+                    return Err("tar 归档截断或条目长度越界".to_owned());
+                }
+                let data = reader.read_exact_vec(size)?;
+                reader.skip_exact(pad_len, &mut copy_buf)?;
+                if let Some(p) = parse_pax_path(&data) {
                     next_pax_path = Some(p);
                 }
                 continue;
             }
             b'g' => {
+                reader.skip_exact(padded, &mut copy_buf)?;
                 continue;
             }
-            // Reject symlinks, hardlinks, char/block devices, FIFOs
+            // Reject symlinks, hardlinks, char/block devices, FIFOs (fail fast before payload read)
             b'1' | b'2' | b'3' | b'4' | b'6' => {
                 return Err(format!(
                     "插件归档包含禁止的链接或特殊设备条目（typeflag={}）",
@@ -444,6 +529,7 @@ pub fn extract_plugin_tar_gz(
             b'5' => {
                 next_gnu_long_name = None;
                 next_pax_path = None;
+                reader.skip_exact(padded, &mut copy_buf)?;
                 continue;
             }
             // Regular file (0 or NUL)
@@ -451,6 +537,7 @@ pub fn extract_plugin_tar_gz(
             _ => {
                 next_gnu_long_name = None;
                 next_pax_path = None;
+                reader.skip_exact(padded, &mut copy_buf)?;
                 continue;
             }
         }
@@ -473,9 +560,11 @@ pub fn extract_plugin_tar_gz(
         let normalized = entry_name.trim_start_matches("./");
         // Strip single GitHub top-level archive folder `<repo>-<ref>/`
         let Some((_, after_root)) = normalized.split_once('/') else {
+            reader.skip_exact(padded, &mut copy_buf)?;
             continue;
         };
         if after_root.is_empty() {
+            reader.skip_exact(padded, &mut copy_buf)?;
             continue;
         }
 
@@ -485,11 +574,13 @@ pub fn extract_plugin_tar_gz(
         } else {
             let prefix = format!("{subdir}/");
             let Some(rest) = after_root.strip_prefix(&prefix) else {
+                reader.skip_exact(padded, &mut copy_buf)?;
                 continue;
             };
             rest
         };
         if rel_str.is_empty() {
+            reader.skip_exact(padded, &mut copy_buf)?;
             continue;
         }
 
@@ -500,6 +591,7 @@ pub fn extract_plugin_tar_gz(
             || rel_str.starts_with(".github/")
             || rel_str == PROVENANCE_FILENAME
         {
+            reader.skip_exact(padded, &mut copy_buf)?;
             continue;
         }
 
@@ -533,8 +625,14 @@ pub fn extract_plugin_tar_gz(
             fs::create_dir_all(parent)
                 .map_err(|e| format!("创建目录 '{}' 失败: {e}", parent.display()))?;
         }
-        fs::write(&target, data)
+        let mut out_file = fs::File::create(&target)
             .map_err(|e| format!("写入文件 '{}' 失败: {e}", target.display()))?;
+        if let Err(err) = reader.copy_exact_to_file(size, &mut copy_buf, &mut out_file, &target) {
+            drop(out_file);
+            let _ = fs::remove_file(&target);
+            return Err(err);
+        }
+        reader.skip_exact(pad_len, &mut copy_buf)?;
     }
 
     if file_count == 0 {
@@ -630,14 +728,37 @@ pub fn compute_plugin_dir_sha256(dir: &Path) -> Result<(String, usize, u64), Str
 
     let mut hasher = Sha256::new();
     let mut total_bytes = 0u64;
+    let mut buf = vec![0u8; STREAM_IO_BUF_BYTES];
     for (rel_unix, abs_path) in &files {
-        let data = fs::read(abs_path)
+        let mut file = fs::File::open(abs_path)
             .map_err(|e| format!("读取插件文件 '{}' 失败: {e}", abs_path.display()))?;
-        total_bytes = total_bytes.saturating_add(data.len() as u64);
+        let file_len = file
+            .metadata()
+            .map_err(|e| format!("读取插件文件 '{}' 失败: {e}", abs_path.display()))?
+            .len();
         hasher.update(rel_unix.as_bytes());
         hasher.update(b"\0");
-        hasher.update((data.len() as u64).to_be_bytes());
-        hasher.update(&data);
+        hasher.update(file_len.to_be_bytes());
+        let mut read_bytes = 0u64;
+        loop {
+            let n = file
+                .read(&mut buf)
+                .map_err(|e| format!("读取插件文件 '{}' 失败: {e}", abs_path.display()))?;
+            if n == 0 {
+                break;
+            }
+            read_bytes = read_bytes.saturating_add(n as u64);
+            hasher.update(&buf[..n]);
+        }
+        if read_bytes != file_len {
+            return Err(format!(
+                "插件文件 '{}' 在校验过程中大小发生变化（期望 {} B，实际读取 {} B）",
+                abs_path.display(),
+                file_len,
+                read_bytes
+            ));
+        }
+        total_bytes = total_bytes.saturating_add(read_bytes);
         hasher.update(b"\n");
     }
     Ok((hex::encode(hasher.finalize()), files.len(), total_bytes))
@@ -1225,7 +1346,6 @@ mod tests {
     use super::*;
     use flate2::Compression;
     use flate2::write::GzEncoder;
-    use std::io::Write as _;
 
     fn build_tar_gz(files: &[(&str, u8, &[u8])]) -> Vec<u8> {
         let mut tar = Vec::new();
@@ -1428,5 +1548,27 @@ export function onRequest(req) {
         let mismatch = verify_plugin_dir(&good_dir, Some(&wrong_entry), None);
         assert!(!mismatch.ok);
         assert!(mismatch.errors.iter().any(|e| e.contains("版本不一致")));
+    }
+
+    #[test]
+    fn streaming_tar_extract_and_sha256_handle_multi_chunk_files_consistently() {
+        let large_js = format!("// {}\n{VALID_INDEX_JS}", "x".repeat(96 * 1024));
+        let archive = build_tar_gz(&[
+            ("repo-sha/package.json", b'0', VALID_PKG_JSON.as_bytes()),
+            ("repo-sha/index.js", b'0', large_js.as_bytes()),
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let staging = tmp.path().join("multi-chunk");
+        let (count, bytes) = extract_plugin_tar_gz(&archive, "", &staging).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(bytes, (VALID_PKG_JSON.len() + large_js.len()) as u64);
+        assert_eq!(fs::read_to_string(staging.join("index.js")).unwrap(), large_js);
+
+        let (sha1, c1, b1) = compute_plugin_dir_sha256(&staging).unwrap();
+        let (sha2, c2, b2) = compute_plugin_dir_sha256(&staging).unwrap();
+        assert_eq!(sha1, sha2);
+        assert_eq!((c1, b1), (c2, b2));
+        assert_eq!(c1, 2);
+        assert_eq!(b1, bytes);
     }
 }

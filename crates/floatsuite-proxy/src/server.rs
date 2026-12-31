@@ -1,7 +1,8 @@
 //! Async HTTP/HTTPS MITM proxy server with streaming oversized bypass and tunnel fallbacks.
 
 use std::borrow::Cow;
-use std::io;
+use std::collections::{HashMap, VecDeque};
+use std::io::{self, IoSlice};
 use std::net::{Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,6 +55,10 @@ const CLIENT_IDLE_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(60);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const UPSTREAM_RESPONSE_HEAD_TIMEOUT: Duration = Duration::from_secs(60);
+const UPSTREAM_POOL_MAX_PER_TARGET: usize = 8;
+const UPSTREAM_POOL_MAX_TOTAL: usize = 128;
+const UPSTREAM_POOL_IDLE_TTL: Duration = Duration::from_secs(45);
+const RESPONSE_MR_OFFLOAD_THRESHOLD: usize = 16 * 1024;
 
 fn generate_plugin_internal_token() -> String {
     let mut bytes = [0u8; 16];
@@ -153,6 +158,7 @@ pub struct ProxyHandle {
     pub listen_addr: SocketAddr,
     pub intercept: InterceptController,
     rules: Arc<RwLock<(Arc<ProxyRuntimeRules>, u64)>>,
+    upstream_pool: Arc<UpstreamPool>,
     plugin_internal_token: String,
     enforce_plugin_internal_token: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
@@ -177,6 +183,7 @@ impl ProxyHandle {
             let next_version = guard.1.wrapping_add(1);
             *guard = (Arc::new(rules), next_version);
         }
+        self.upstream_pool.clear();
     }
 
     /// Stops accepting new connections, aborts active connection tasks, and waits for shutdown.
@@ -189,6 +196,7 @@ impl ProxyHandle {
 struct ProxyContext {
     ca: Arc<CaAuthority>,
     upstream_tls: Arc<ClientConfig>,
+    upstream_pool: Arc<UpstreamPool>,
     intercept: InterceptController,
     rules: Arc<RwLock<(Arc<ProxyRuntimeRules>, u64)>>,
     plugin_internal_token: String,
@@ -334,6 +342,143 @@ struct UpstreamConn {
     reader: BufReader<ProxyStream>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct UpstreamPoolKey {
+    scheme: String,
+    host: String,
+    port: u16,
+    rules_version: u64,
+}
+
+impl UpstreamPoolKey {
+    fn from_target(target: &TargetEndpoint, rules_version: u64) -> Self {
+        Self {
+            scheme: target.scheme.clone(),
+            host: target.host.clone(),
+            port: target.port,
+            rules_version,
+        }
+    }
+}
+
+struct PooledUpstream {
+    conn: UpstreamConn,
+    idle_since: Instant,
+}
+
+struct UpstreamPoolInner {
+    buckets: HashMap<UpstreamPoolKey, VecDeque<PooledUpstream>>,
+    total: usize,
+}
+
+/// Bounded cross-connection keep-alive pool keyed by `(TargetEndpoint, rules_version)`.
+struct UpstreamPool {
+    inner: Mutex<UpstreamPoolInner>,
+}
+
+impl UpstreamPool {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(UpstreamPoolInner {
+                buckets: HashMap::new(),
+                total: 0,
+            }),
+        }
+    }
+
+    fn take(&self, target: &TargetEndpoint, rules_version: u64) -> Option<UpstreamConn> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let UpstreamPoolInner { buckets, total } = &mut *inner;
+        if *total == 0 {
+            return None;
+        }
+        let key = UpstreamPoolKey::from_target(target, rules_version);
+        let now = Instant::now();
+        let mut result = None;
+        let mut remove_bucket = false;
+        if let Some(bucket) = buckets.get_mut(&key) {
+            while let Some(entry) = bucket.pop_back() {
+                *total = total.saturating_sub(1);
+                if now.saturating_duration_since(entry.idle_since) <= UPSTREAM_POOL_IDLE_TTL
+                    && !is_upstream_idle_dead(&entry.conn)
+                {
+                    result = Some(entry.conn);
+                    break;
+                }
+            }
+            remove_bucket = bucket.is_empty();
+        }
+        if remove_bucket {
+            buckets.remove(&key);
+        }
+        result
+    }
+
+    fn put(&self, conn: UpstreamConn) {
+        if is_upstream_idle_dead(&conn) {
+            return;
+        }
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let UpstreamPoolInner { buckets, total } = &mut *inner;
+        if *total >= UPSTREAM_POOL_MAX_TOTAL {
+            let mut evicted = 0usize;
+            buckets.retain(|_, bucket| {
+                let before = bucket.len();
+                bucket.retain(|entry| {
+                    now.saturating_duration_since(entry.idle_since) <= UPSTREAM_POOL_IDLE_TTL
+                });
+                evicted += before - bucket.len();
+                !bucket.is_empty()
+            });
+            *total = total.saturating_sub(evicted);
+
+            while *total >= UPSTREAM_POOL_MAX_TOTAL {
+                let oldest_key = buckets
+                    .iter()
+                    .filter_map(|(k, q)| q.front().map(|e| (k.clone(), e.idle_since)))
+                    .min_by_key(|(_, ts)| *ts)
+                    .map(|(k, _)| k);
+                let Some(key) = oldest_key else {
+                    break;
+                };
+                let mut remove_bucket = false;
+                if let Some(bucket) = buckets.get_mut(&key) {
+                    if bucket.pop_front().is_some() {
+                        *total = total.saturating_sub(1);
+                    }
+                    remove_bucket = bucket.is_empty();
+                }
+                if remove_bucket {
+                    buckets.remove(&key);
+                }
+            }
+        }
+
+        let key = UpstreamPoolKey::from_target(&conn.target, conn.rules_version);
+        let mut popped = 0usize;
+        {
+            let bucket = buckets.entry(key).or_default();
+            while bucket.len() >= UPSTREAM_POOL_MAX_PER_TARGET {
+                if bucket.pop_front().is_some() {
+                    popped += 1;
+                }
+            }
+            bucket.push_back(PooledUpstream {
+                conn,
+                idle_since: now,
+            });
+        }
+        *total = total.saturating_sub(popped) + 1;
+    }
+
+    fn clear(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.buckets.clear();
+        inner.total = 0;
+    }
+}
+
 struct RequestHead {
     raw_head: Vec<u8>,
     parsed: ParsedRequestHead,
@@ -351,14 +496,14 @@ struct StreamedResponse {
 
 struct ResponseHookCtx<'a> {
     hook: Option<&'a Arc<dyn ProxyPluginHook>>,
-    rules: &'a ProxyRuntimeRules,
+    rules: &'a Arc<ProxyRuntimeRules>,
     intercept: &'a InterceptController,
     force_intercept_response: bool,
     target: &'a TargetEndpoint,
     method: &'a str,
     eff_target: &'a str,
     req_head: &'a [u8],
-    req_body: &'a Arc<[u8]>,
+    req_body: Option<&'a Arc<[u8]>>,
 }
 
 enum ResponseFailure {
@@ -489,7 +634,8 @@ async fn start_proxy_inner(
                         Err(_) => break,
                     }
                 }
-                let entries = std::mem::take(&mut batch);
+                let entries =
+                    std::mem::replace(&mut batch, Vec::with_capacity(HISTORY_WRITER_MAX_BATCH));
                 match writer_store.insert_batch(entries) {
                     Ok(summaries) => {
                         for summary in summaries {
@@ -511,9 +657,11 @@ async fn start_proxy_inner(
         (None, None)
     };
 
+    let upstream_pool = Arc::new(UpstreamPool::new());
     let ctx = Arc::new(ProxyContext {
         ca,
         upstream_tls,
+        upstream_pool: Arc::clone(&upstream_pool),
         intercept: intercept.clone(),
         rules: Arc::clone(&rules),
         plugin_internal_token: plugin_internal_token.clone(),
@@ -579,6 +727,7 @@ async fn start_proxy_inner(
         listen_addr,
         intercept,
         rules,
+        upstream_pool,
         plugin_internal_token,
         enforce_plugin_internal_token,
         shutdown_tx,
@@ -704,7 +853,13 @@ where
             .await
             {
                 Ok(Ok(Some(head))) => head,
-                Ok(Ok(None)) | Err(_) => return Ok(()),
+                Ok(Ok(None)) => {
+                    if let Some(conn) = upstream_slot.take() {
+                        ctx.upstream_pool.put(conn);
+                    }
+                    return Ok(());
+                }
+                Err(_) => return Ok(()),
                 Ok(Err(err)) => {
                     let _ = write_simple_response(client.get_mut(), "400 Bad Request").await;
                     return Err(err.into());
@@ -800,12 +955,13 @@ where
             };
             match relay.relay(relay_req).await {
                 Ok(relay_resp) => {
-                    let resp_wire = build_browser_relay_response_wire(
+                    let (resp_head, omit_body) = build_browser_relay_response_head(
                         &req_head.parsed.method,
                         &relay_resp,
                         req_head.parsed.keep_alive,
                     );
-                    client.get_mut().write_all(&resp_wire).await?;
+                    let body_slice: &[u8] = if omit_body { &[] } else { &relay_resp.body };
+                    write_two_slices_all(client.get_mut(), &resp_head, body_slice).await?;
                     client.get_mut().flush().await?;
 
                     if let Some((hist_head, hist_body)) = hist_req {
@@ -820,13 +976,18 @@ where
                             .map(|s| s.trim().to_ascii_lowercase())
                             .unwrap_or_default();
                         let req_raw = build_capped_raw_message(&hist_head, &hist_body);
-                        let mut resp_hist = resp_wire;
-                        let resp_truncated = if resp_hist.len() > MAX_CAPTURE_BODY_BYTES {
+                        let full_resp_len = resp_head.len().saturating_add(body_slice.len());
+                        let resp_truncated = full_resp_len > MAX_CAPTURE_BODY_BYTES;
+                        let mut resp_hist = resp_head;
+                        if resp_hist.len() > MAX_CAPTURE_BODY_BYTES {
                             resp_hist.truncate(MAX_CAPTURE_BODY_BYTES);
-                            true
-                        } else {
-                            false
-                        };
+                        } else if !body_slice.is_empty() {
+                            let keep = body_slice
+                                .len()
+                                .min(MAX_CAPTURE_BODY_BYTES.saturating_sub(resp_hist.len()));
+                            resp_hist.reserve(keep);
+                            resp_hist.extend_from_slice(&body_slice[..keep]);
+                        }
                         ctx.record_history(NewHistoryEntry {
                             timestamp_ms: now_unix_ms(),
                             scheme: target.scheme.clone(),
@@ -907,7 +1068,14 @@ where
                 started,
             } => {
                 let req_raw = build_capped_raw_message(&forward_head, &captured_prefix);
-                let req_prefix_arc: Arc<[u8]> = Arc::from(captured_prefix);
+                let need_req_body_arc = !is_plugin_internal
+                    && (ctx.intercept.is_enabled()
+                        || ctx
+                            .plugin_hook
+                            .as_ref()
+                            .is_some_and(|h| h.has_response_hooks()));
+                let req_prefix_arc: Option<Arc<[u8]>> =
+                    need_req_body_arc.then(|| Arc::from(captured_prefix));
                 let resp = match forward_and_capture_response(
                     &mut upstream.reader,
                     client.get_mut(),
@@ -925,7 +1093,7 @@ where
                             method: &req_head.parsed.method,
                             eff_target: &origin_target,
                             req_head: &forward_head,
-                            req_body: &req_prefix_arc,
+                            req_body: req_prefix_arc.as_ref(),
                         })
                     },
                 )
@@ -1200,14 +1368,18 @@ where
                     (wire, None)
                 };
 
-                let req_body_arc = if is_plugin_internal {
-                    None
-                } else {
-                    Some(final_body.share_arc())
-                };
+                let need_req_body_arc = !is_plugin_internal
+                    && (force_intercept_response
+                        || ctx.intercept.is_enabled()
+                        || ctx
+                            .plugin_hook
+                            .as_ref()
+                            .is_some_and(|h| h.has_response_hooks()));
+                let req_body_arc = need_req_body_arc.then(|| final_body.share_arc());
 
                 let (mut upstream, mut reused) = match take_or_connect_upstream(
                     &mut upstream_slot,
+                    &ctx.upstream_pool,
                     &effective_upstream_target,
                     &ctx.upstream_tls,
                     &post_rules,
@@ -1233,17 +1405,21 @@ where
                             client.get_mut(),
                             &method,
                             sent_100_continue,
-                            req_body_arc.as_ref().map(|body_arc| ResponseHookCtx {
-                                hook: ctx.plugin_hook.as_ref(),
-                                rules: &post_rules,
-                                intercept: &ctx.intercept,
-                                force_intercept_response,
-                                target: &effective_upstream_target,
-                                method: &method,
-                                eff_target: &eff_target,
-                                req_head: &final_head,
-                                req_body: body_arc,
-                            }),
+                            if is_plugin_internal {
+                                None
+                            } else {
+                                Some(ResponseHookCtx {
+                                    hook: ctx.plugin_hook.as_ref(),
+                                    rules: &post_rules,
+                                    intercept: &ctx.intercept,
+                                    force_intercept_response,
+                                    target: &effective_upstream_target,
+                                    method: &method,
+                                    eff_target: &eff_target,
+                                    req_head: &final_head,
+                                    req_body: req_body_arc.as_ref(),
+                                })
+                            },
                         )
                         .await
                         {
@@ -1358,7 +1534,12 @@ where
             return Ok(());
         }
 
-        if !effective_keep_alive || !resp.parsed.keep_alive {
+        if !resp.parsed.keep_alive {
+            return Ok(());
+        }
+
+        if !effective_keep_alive {
+            ctx.upstream_pool.put(upstream);
             return Ok(());
         }
 
@@ -1418,6 +1599,53 @@ async fn write_all_and_flush<W: AsyncWrite + Unpin>(
     writer.flush().await.map_err(|e| (e, wrote_any))
 }
 
+fn has_response_header_mr(rules: &ProxyRuntimeRules) -> bool {
+    rules
+        .match_replace
+        .iter()
+        .any(|r| r.enabled && r.scope == MatchReplaceScope::ResponseHeader)
+}
+
+fn has_response_body_mr(rules: &ProxyRuntimeRules) -> bool {
+    rules
+        .match_replace
+        .iter()
+        .any(|r| r.enabled && r.scope == MatchReplaceScope::ResponseBody)
+}
+
+fn run_response_mr(
+    rules: &ProxyRuntimeRules,
+    raw_head: &[u8],
+    body: &[u8],
+    content_encoding: Option<&str>,
+    has_body_mr: bool,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let decompressed_mr: Option<(Vec<u8>, Vec<u8>)> = if has_body_mr
+        && let Some(enc) = content_encoding
+        && let Some(dec_bytes) = decompress_body_prefix(body, Some(enc), MAX_CAPTURE_BODY_BYTES)
+        && dec_bytes.len() < MAX_CAPTURE_BODY_BYTES
+    {
+        Some((
+            strip_content_encoding_header(&String::from_utf8_lossy(raw_head)).into_bytes(),
+            dec_bytes,
+        ))
+    } else {
+        None
+    };
+    let decompressed_for_mr = decompressed_mr.is_some();
+    let (mr_head_in, mr_body_in): (&[u8], &[u8]) = match decompressed_mr.as_ref() {
+        Some((h, b)) => (h.as_slice(), b.as_slice()),
+        None => (raw_head, body),
+    };
+    let (new_h, new_b) = rules.apply_response_match_replace(mr_head_in, mr_body_in)?;
+    let final_head = if decompressed_for_mr {
+        apply_auto_content_length(&String::from_utf8_lossy(&new_h), &new_b, true).into_bytes()
+    } else {
+        new_h
+    };
+    Some((final_head, new_b))
+}
+
 async fn forward_and_capture_response<R, W>(
     upstream: &mut BufReader<R>,
     client: &mut W,
@@ -1429,11 +1657,13 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let (raw_head, parsed) =
+    let (mut raw_head, parsed) =
         read_final_response_head(upstream, client, request_method, suppress_100_continue).await?;
+    let mut header_edited = false;
+    let mut streamed_result_parsed: Option<ParsedResponseHead> = None;
 
-    // Fast-path check: buffer response only when plugin `onResponse`, response Match & Replace,
-    // or Response Interception (per-request "Do intercept -> Response" or global toggle) applies.
+    // Fast-path check: buffer response only when plugin `onResponse`, response-body Match &
+    // Replace, framing-changing response-header Match & Replace, or Response Interception applies.
     if let Some(hc) = hook_ctx {
         let within_cap = !parsed.is_upgrade_101
             && !parsed
@@ -1459,21 +1689,44 @@ where
                 };
                 hook.matches_response(&meta).then_some(hook)
             });
-            let need_mr = hc.rules.has_response_match_replace();
+            let need_header_mr = has_response_header_mr(hc.rules);
+            let need_body_mr = has_response_body_mr(hc.rules);
             let need_intercept = hc.force_intercept_response
                 || (hc.intercept.is_enabled()
                     && hc
                         .rules
                         .intercept
                         .should_intercept_response(&hc.target.host, hc.eff_target));
-            if active_hook.is_some() || need_mr || need_intercept {
+            let mut must_buffer = active_hook.is_some() || need_body_mr || need_intercept;
+            if !must_buffer
+                && need_header_mr
+                && let Some((new_head, _)) = hc.rules.apply_response_match_replace(&raw_head, &[])
+            {
+                if let Ok(mut reparsed) = parse_response_head(&new_head, request_method) {
+                    if reparsed.framing.is_chunked != parsed.framing.is_chunked
+                        || reparsed.no_body != parsed.no_body
+                    {
+                        must_buffer = true;
+                    } else {
+                        reparsed.keep_alive = parsed.keep_alive && reparsed.keep_alive;
+                        reparsed.is_upgrade_101 = parsed.is_upgrade_101;
+                        raw_head = new_head;
+                        streamed_result_parsed = Some(reparsed);
+                        header_edited = true;
+                    }
+                } else {
+                    raw_head = new_head;
+                    header_edited = true;
+                }
+            }
+            if must_buffer {
                 return buffer_hook_and_forward_response(
                     upstream,
                     client,
                     raw_head,
                     parsed,
                     active_hook,
-                    need_mr,
+                    need_header_mr || need_body_mr,
                     need_intercept,
                     hc,
                 )
@@ -1499,10 +1752,10 @@ where
             }
         })?;
         return Ok(StreamedResponse {
-            parsed,
+            parsed: streamed_result_parsed.unwrap_or(parsed),
             raw_message,
             truncated: false,
-            edited: false,
+            edited: header_edited,
             dropped: false,
             plugin_tags: Vec::new(),
             plugin_note: String::new(),
@@ -1582,10 +1835,10 @@ where
         })?;
 
     Ok(StreamedResponse {
-        parsed,
+        parsed: streamed_result_parsed.unwrap_or(parsed),
         raw_message,
         truncated,
-        edited: false,
+        edited: header_edited,
         dropped: false,
         plugin_tags: Vec::new(),
         plugin_note: String::new(),
@@ -1791,41 +2044,43 @@ where
     let mut plugin_tags = Vec::new();
     let mut plugin_note = String::new();
 
-    // 1) Burp Match & Replace on response headers/body.
+    // 1) Burp Match & Replace on response headers/body (offloading >= 16 KiB decompression + M&R
+    // to the blocking pool so CPU-bound gzip/br/deflate never stalls Tokio reactor workers).
     if need_mr {
-        let has_body_mr = hc
-            .rules
-            .match_replace
-            .iter()
-            .any(|r| r.enabled && r.scope == MatchReplaceScope::ResponseBody);
-        let decompressed_mr: Option<(Vec<u8>, Vec<u8>)> = if has_body_mr
-            && let Some(enc) = parsed.framing.content_encoding.as_deref()
-            && let Some(dec_bytes) =
-                decompress_body_prefix(&body, Some(enc), MAX_CAPTURE_BODY_BYTES)
-            && dec_bytes.len() < MAX_CAPTURE_BODY_BYTES
-        {
-            Some((
-                strip_content_encoding_header(&String::from_utf8_lossy(&raw_head)).into_bytes(),
-                dec_bytes,
-            ))
+        let has_body_mr = has_response_body_mr(hc.rules);
+        let mr_result = if has_body_mr && body.len() >= RESPONSE_MR_OFFLOAD_THRESHOLD {
+            let rules_c = Arc::clone(hc.rules);
+            let enc_c = parsed.framing.content_encoding.clone();
+            let head_in = std::mem::take(&mut raw_head);
+            let body_in = std::mem::take(&mut body);
+            match tokio::task::spawn_blocking(move || {
+                let res = run_response_mr(&rules_c, &head_in, &body_in, enc_c.as_deref(), true);
+                (head_in, body_in, res)
+            })
+            .await
+            {
+                Ok((orig_head, orig_body, Some((new_h, new_b)))) => {
+                    drop((orig_head, orig_body));
+                    Some((new_h, new_b))
+                }
+                Ok((orig_head, orig_body, None)) => {
+                    raw_head = orig_head;
+                    body = orig_body;
+                    None
+                }
+                Err(_) => None,
+            }
         } else {
-            None
+            run_response_mr(
+                hc.rules,
+                &raw_head,
+                &body,
+                parsed.framing.content_encoding.as_deref(),
+                has_body_mr,
+            )
         };
-        let decompressed_for_mr = decompressed_mr.is_some();
-        let (mr_head_in, mr_body_in): (&[u8], &[u8]) = match decompressed_mr.as_ref() {
-            Some((h, b)) => (h.as_slice(), b.as_slice()),
-            None => (raw_head.as_slice(), body.as_slice()),
-        };
-        if let Some((new_h, new_b)) = hc
-            .rules
-            .apply_response_match_replace(mr_head_in, mr_body_in)
-        {
-            raw_head = if decompressed_for_mr {
-                apply_auto_content_length(&String::from_utf8_lossy(&new_h), &new_b, true)
-                    .into_bytes()
-            } else {
-                new_h
-            };
+        if let Some((new_h, new_b)) = mr_result {
+            raw_head = new_h;
             body = new_b;
             raw_trailers.clear();
             wire_modified = true;
@@ -1853,6 +2108,10 @@ where
         let req_ct = parse_request_head(hc.req_head)
             .ok()
             .and_then(|h| h.framing.content_type);
+        let req_body = hc
+            .req_body
+            .map(Arc::clone)
+            .unwrap_or_else(|| Arc::from(&[][..]));
         let hook_input = ProxyResponseHookInput {
             req_meta: ProxyRequestMeta {
                 scheme: hc.target.scheme.clone(),
@@ -1862,10 +2121,10 @@ where
                 path: req_path,
                 query: req_query,
                 content_type: req_ct,
-                body_len: hc.req_body.len(),
+                body_len: req_body.len(),
             },
             req_headers,
-            req_body: Arc::clone(hc.req_body),
+            req_body,
             status: parsed.status_code,
             reason: parsed.reason.clone(),
             resp_headers,
@@ -1958,7 +2217,7 @@ where
         let request_summary = format!("{} {}", hc.method, hc.eff_target);
         let associated_request = Some(format_associated_request_preview(
             hc.req_head,
-            hc.req_body.as_ref(),
+            hc.req_body.map(AsRef::as_ref).unwrap_or(&[]),
         ));
         if let Some(pending) = hc.intercept.enqueue_response(
             hc.target.clone(),
@@ -2211,6 +2470,7 @@ where
             forward_head,
             target,
             upstream_slot,
+            &ctx.upstream_pool,
             &ctx.upstream_tls,
             rules,
             rules_version,
@@ -2229,6 +2489,7 @@ where
     if content_length > MAX_CAPTURE_BODY_BYTES {
         let (mut upstream, _) = take_or_connect_upstream(
             upstream_slot,
+            &ctx.upstream_pool,
             target,
             &ctx.upstream_tls,
             rules,
@@ -2271,11 +2532,13 @@ async fn write_head_block<W: AsyncWrite + Unpin>(writer: &mut W, head: &[u8]) ->
     writer.write_all(&buf).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn read_chunked_or_stream<S>(
     client: &mut BufReader<S>,
     forward_head: &[u8],
     target: &TargetEndpoint,
     upstream_slot: &mut Option<UpstreamConn>,
+    upstream_pool: &UpstreamPool,
     upstream_tls: &Arc<ClientConfig>,
     rules: &ProxyRuntimeRules,
     rules_version: u64,
@@ -2307,6 +2570,7 @@ where
         if exceeds {
             let (mut upstream, _) = take_or_connect_upstream(
                 upstream_slot,
+                upstream_pool,
                 target,
                 upstream_tls,
                 rules,
@@ -2581,16 +2845,25 @@ fn is_upstream_idle_dead(conn: &UpstreamConn) -> bool {
 
 async fn take_or_connect_upstream(
     slot: &mut Option<UpstreamConn>,
+    pool: &UpstreamPool,
     target: &TargetEndpoint,
     upstream_tls: &Arc<ClientConfig>,
     rules: &ProxyRuntimeRules,
     rules_version: u64,
 ) -> Result<(UpstreamConn, bool), ConnError> {
-    if let Some(conn) = slot.take()
-        && conn.target == *target
-        && conn.rules_version == rules_version
-        && !is_upstream_idle_dead(&conn)
-    {
+    if let Some(conn) = slot.take() {
+        if conn.target == *target
+            && conn.rules_version == rules_version
+            && !is_upstream_idle_dead(&conn)
+        {
+            return Ok((conn, true));
+        }
+        if conn.rules_version == rules_version && !is_upstream_idle_dead(&conn) {
+            pool.put(conn);
+        }
+    }
+
+    if let Some(conn) = pool.take(target, rules_version) {
         return Ok((conn, true));
     }
 
@@ -3132,11 +3405,46 @@ fn default_http_reason_phrase(status: u16) -> &'static str {
     }
 }
 
-fn build_browser_relay_response_wire(
+async fn write_two_slices_all<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    mut first: &[u8],
+    mut second: &[u8],
+) -> io::Result<()> {
+    if second.is_empty() {
+        return writer.write_all(first).await;
+    }
+    if first.is_empty() {
+        return writer.write_all(second).await;
+    }
+    if !writer.is_write_vectored() {
+        writer.write_all(first).await?;
+        return writer.write_all(second).await;
+    }
+    while !first.is_empty() || !second.is_empty() {
+        let bufs = [IoSlice::new(first), IoSlice::new(second)];
+        let n = writer.write_vectored(&bufs).await?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write whole vectored response to client",
+            ));
+        }
+        if n < first.len() {
+            first = &first[n..];
+        } else {
+            let rem = n - first.len();
+            first = &[];
+            second = &second[rem.min(second.len())..];
+        }
+    }
+    Ok(())
+}
+
+fn build_browser_relay_response_head(
     request_method: &str,
     resp: &BrowserRelayResponse,
     keep_alive: bool,
-) -> Vec<u8> {
+) -> (Vec<u8>, bool) {
     let clean_reason = if resp.status_text.contains(['\r', '\n']) {
         Cow::Owned(resp.status_text.replace(['\r', '\n'], " "))
     } else {
@@ -3159,7 +3467,12 @@ fn build_browser_relay_response_wire(
     });
     let strip_upstream_cl = !is_head || had_content_encoding || no_body_status;
 
-    let mut out = Vec::with_capacity(256 + if omit_body { 0 } else { resp.body.len() });
+    let header_bytes: usize = resp
+        .headers
+        .iter()
+        .map(|(k, v)| k.len() + v.len() + 4)
+        .sum();
+    let mut out = Vec::with_capacity(96 + reason.len() + resp.transport_label.len() + header_bytes);
     let _ = io::Write::write_fmt(&mut out, format_args!("HTTP/1.1 {} {}\r\n", resp.status, reason));
     for (k, v) in &resp.headers {
         let name = k.trim();
@@ -3179,7 +3492,11 @@ fn build_browser_relay_response_wire(
         {
             continue;
         }
-        let clean_val = v.replace(['\r', '\n'], " ");
+        let clean_val = if v.as_bytes().iter().any(|&b| b == b'\r' || b == b'\n') {
+            Cow::Owned(v.replace(['\r', '\n'], " "))
+        } else {
+            Cow::Borrowed(v.as_str())
+        };
         let _ = io::Write::write_fmt(&mut out, format_args!("{name}: {clean_val}\r\n"));
     }
     let _ = io::Write::write_fmt(
@@ -3194,7 +3511,18 @@ fn build_browser_relay_response_wire(
     } else {
         out.extend_from_slice(b"Connection: close\r\n\r\n");
     }
+    (out, omit_body)
+}
+
+#[cfg(test)]
+fn build_browser_relay_response_wire(
+    request_method: &str,
+    resp: &BrowserRelayResponse,
+    keep_alive: bool,
+) -> Vec<u8> {
+    let (mut out, omit_body) = build_browser_relay_response_head(request_method, resp, keep_alive);
     if !omit_body {
+        out.reserve(resp.body.len());
         out.extend_from_slice(&resp.body);
     }
     out
@@ -3486,5 +3814,92 @@ mod tests {
         assert!(wire_get.contains("\r\nContent-Length: 5\r\n"));
         assert!(!wire_get.contains("\r\nContent-Length: 9999\r\n"));
         assert!(wire_get.ends_with("\r\n\r\nhello"));
+    }
+
+    #[tokio::test]
+    async fn upstream_pool_reuses_healthy_sockets_enforces_version_and_discards_dead() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let target = TargetEndpoint {
+            scheme: "http".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port,
+        };
+        let pool = UpstreamPool::new();
+
+        // Establish a live loopback TCP pair.
+        let (client_res, server_res) = tokio::join!(
+            TcpStream::connect(("127.0.0.1", port)),
+            listener.accept()
+        );
+        let client = client_res.expect("connect");
+        let (server_sock, _) = server_res.expect("accept");
+        pool.put(UpstreamConn {
+            target: target.clone(),
+            rules_version: 7,
+            reader: BufReader::with_capacity(IO_BUF_BYTES, ProxyStream::Plain(client)),
+        });
+
+        // Wrong rules_version misses.
+        assert!(pool.take(&target, 8).is_none());
+        // Matching target + rules_version hits.
+        let reused = pool.take(&target, 7).expect("pool hit");
+        assert_eq!(reused.rules_version, 7);
+        assert!(pool.take(&target, 7).is_none());
+
+        // Put back, then close peer so live probe rejects the dead socket.
+        pool.put(reused);
+        drop(server_sock);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            pool.take(&target, 7).is_none(),
+            "dead pooled socket must be discarded on take"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_two_slices_all_writes_head_and_body_without_concatenation() {
+        let mut sink = Vec::new();
+        write_two_slices_all(&mut sink, b"HTTP/1.1 200 OK\r\n\r\n", b"payload-bytes")
+            .await
+            .expect("write");
+        assert_eq!(sink, b"HTTP/1.1 200 OK\r\n\r\npayload-bytes");
+    }
+
+    #[test]
+    fn response_mr_helpers_split_header_vs_body_and_handle_large_bodies() {
+        use floatsuite_core::proxy_rules::MatchReplaceRule;
+        let mut rules = ProxyRuntimeRules::default();
+        rules.match_replace.push(MatchReplaceRule {
+            enabled: true,
+            scope: MatchReplaceScope::ResponseHeader,
+            match_pattern: String::new(),
+            replace: "X-Streamed: yes".to_owned(),
+            case_sensitive: false,
+            comment: String::new(),
+        });
+        assert!(has_response_header_mr(&rules));
+        assert!(!has_response_body_mr(&rules));
+
+        let head = b"HTTP/1.1 200 OK\r\nContent-Length: 4";
+        let (new_head, _) = run_response_mr(&rules, head, &[], None, false).expect("header mr");
+        assert!(
+            String::from_utf8_lossy(&new_head).contains("X-Streamed: yes"),
+            "header-only M&R must inject header without reading body"
+        );
+
+        rules.match_replace.push(MatchReplaceRule {
+            enabled: true,
+            scope: MatchReplaceScope::ResponseBody,
+            match_pattern: "NEEDLE".to_owned(),
+            replace: "FOUND".to_owned(),
+            case_sensitive: true,
+            comment: String::new(),
+        });
+        assert!(has_response_body_mr(&rules));
+        let large_body = format!("{}NEEDLE", "a".repeat(RESPONSE_MR_OFFLOAD_THRESHOLD));
+        let (_, new_body) =
+            run_response_mr(&rules, head, large_body.as_bytes(), None, true).expect("body mr");
+        assert!(new_body.ends_with(b"FOUND"));
     }
 }

@@ -235,7 +235,12 @@ impl CaAuthority {
     /// Fast lock-free-for-readers cache probe returning an already-signed `ServerConfig` for
     /// `host` without blocking or performing ECDSA key generation.
     pub fn cached_server_config_for_host(&self, host: &str) -> Option<Arc<rustls::ServerConfig>> {
-        let (cache_key, _) = normalize_host_and_san(host).ok()?;
+        let trimmed = host.trim();
+        if is_fast_path_cache_key(trimmed) {
+            let cache = self.leaf_cache.read().unwrap_or_else(|e| e.into_inner());
+            return cache.get(trimmed);
+        }
+        let (cache_key, _) = normalize_host_and_san(trimmed).ok()?;
         let cache = self.leaf_cache.read().unwrap_or_else(|e| e.into_inner());
         cache.get(&cache_key)
     }
@@ -244,7 +249,16 @@ impl CaAuthority {
     /// `rustls::ServerConfig` for `host` advertising `http/1.1`.
     pub fn server_config_for_host(&self, host: &str) -> Result<Arc<rustls::ServerConfig>, CaError> {
         ensure_crypto_provider();
-        let (cache_key, san) = normalize_host_and_san(host)?;
+        let trimmed = host.trim();
+        // Zero-alloc fast path for already-canonical lowercase ASCII DNS / IPv4 hosts.
+        if is_fast_path_cache_key(trimmed) {
+            let cache = self.leaf_cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(cfg) = cache.get(trimmed) {
+                return Ok(cfg);
+            }
+        }
+
+        let (cache_key, san) = normalize_host_and_san(trimmed)?;
 
         // Fast path: shared read lock (zero contention across concurrent TLS handshakes).
         {
@@ -343,6 +357,17 @@ impl CaAuthority {
         server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(Arc::new(server_config))
     }
+}
+
+#[inline]
+fn is_fast_path_cache_key(trimmed: &str) -> bool {
+    !trimmed.is_empty()
+        && trimmed.bytes().all(|b| {
+            b.is_ascii()
+                && !b.is_ascii_uppercase()
+                && !b.is_ascii_whitespace()
+                && !matches!(b, b':' | b'/' | b'\\' | b'[' | b']' | b'@' | b'?' | b'#')
+        })
 }
 
 fn normalize_host_and_san(host: &str) -> Result<(String, SanType), CaError> {
@@ -562,5 +587,44 @@ mod tests {
             .cached_server_config_for_host("race.example.test")
             .expect("cached hit");
         assert!(Arc::ptr_eq(&configs[0], &cached));
+    }
+
+    #[test]
+    fn cached_server_config_fast_path_handles_lowercase_dns_ipv4_ipv6_and_invalid_hosts() {
+        let ca_dir = tempfile::tempdir().expect("ca tempdir");
+        let ca = CaAuthority::load_or_generate(ca_dir.path()).expect("generate ca");
+
+        let dns = ca
+            .server_config_for_host("fast.example.com")
+            .expect("sign dns");
+        let ip4 = ca.server_config_for_host("127.0.0.1").expect("sign ipv4");
+        let ip6 = ca.server_config_for_host("[::1]").expect("sign ipv6");
+
+        // Zero-alloc lowercase ASCII fast-path hits.
+        assert!(Arc::ptr_eq(
+            &dns,
+            &ca.cached_server_config_for_host("fast.example.com")
+                .expect("fast dns hit")
+        ));
+        assert!(Arc::ptr_eq(
+            &ip4,
+            &ca.cached_server_config_for_host("127.0.0.1")
+                .expect("fast ipv4 hit")
+        ));
+        // Slow-path fallback (uppercase, whitespace, bracketed IPv6).
+        assert!(Arc::ptr_eq(
+            &dns,
+            &ca.cached_server_config_for_host("  FAST.Example.COM ")
+                .expect("slow dns hit")
+        ));
+        assert!(Arc::ptr_eq(
+            &ip6,
+            &ca.cached_server_config_for_host("[::1]")
+                .expect("slow ipv6 hit")
+        ));
+        // Invalid hosts return None without panicking.
+        for bad in ["", "   ", "fast.example.com:443", "[bad]", "a/b"] {
+            assert!(ca.cached_server_config_for_host(bad).is_none());
+        }
     }
 }

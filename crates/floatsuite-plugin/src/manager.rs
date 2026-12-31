@@ -24,6 +24,7 @@ use crate::types::{
 };
 
 const MAX_LOGS_PER_PLUGIN: usize = 200;
+const UI_CONTEXT_MAX_LOGS: usize = 50;
 
 struct PluginMetrics {
     hits: AtomicU64,
@@ -42,7 +43,7 @@ impl Default for PluginMetrics {
 }
 
 struct RegisteredPlugin {
-    compiled: Option<CompiledPlugin>,
+    compiled: Option<Arc<CompiledPlugin>>,
     manifest: PluginManifest,
     origin: PluginOrigin,
     path: PathBuf,
@@ -238,7 +239,7 @@ impl PluginManager {
             snap.plugins
                 .iter()
                 .find(|p| p.manifest.id == plugin_id)
-                .and_then(|p| p.compiled.as_ref().map(|c| (snap.generation, c.clone())))
+                .and_then(|p| p.compiled.as_ref().map(|c| (snap.generation, (**c).clone())))
         });
         let tasks_rev = Arc::new(AtomicU64::new(0));
         let tasks_rev_sink = Arc::clone(&tasks_rev);
@@ -708,7 +709,7 @@ impl PluginManager {
                     let manifest = compiled.manifest.clone();
                     let resolved_bundle = compiled.bundle_dir.clone().or(bundle_dir);
                     RegisteredPlugin {
-                        compiled: Some(compiled),
+                        compiled: Some(Arc::new(compiled)),
                         manifest,
                         origin,
                         path,
@@ -973,7 +974,7 @@ impl PluginManager {
     }
 
     /// Runs every matching `onRequest` plugin in ascending priority order.
-    pub fn run_request_hooks(&self, mut input: RequestHookInput) -> RequestPatch {
+    pub fn run_request_hooks(&self, input: RequestHookInput) -> RequestPatch {
         if !self.has_request_hooks() {
             return RequestPatch::Pass;
         }
@@ -981,6 +982,7 @@ impl PluginManager {
         let is_self_proxy =
             is_self_proxy_target(proxy_addr.as_deref(), &input.meta.host, input.meta.port);
         let reg = self.snapshot();
+        let mut shared_input = Arc::new(input);
         let mut modified = false;
         let mut body_modified = false;
         let mut final_auto_cl = true;
@@ -992,14 +994,16 @@ impl PluginManager {
             if !p.enabled
                 || (is_self_proxy && p.manifest.ignore_self_proxy)
                 || !compiled.has_request_hook
-                || !p.matcher.matches_request(&input.meta)
+                || !p.matcher.matches_request(&shared_input.meta)
             {
                 continue;
             }
             let started = Instant::now();
-            let res = self
-                .runtime
-                .invoke_request(reg.generation, compiled, &input);
+            let res = self.runtime.invoke_request_shared(
+                reg.generation,
+                compiled,
+                Arc::clone(&shared_input),
+            );
             let elapsed_us = started.elapsed().as_micros() as u64;
             p.metrics.hits.fetch_add(1, Ordering::Relaxed);
             p.metrics.total_us.fetch_add(elapsed_us, Ordering::Relaxed);
@@ -1015,26 +1019,28 @@ impl PluginManager {
                     if p.manifest.observe_only {
                         continue;
                     }
+                    let input_mut = Arc::make_mut(&mut shared_input);
                     modified = true;
                     final_auto_cl &= m.auto_content_length;
                     if let Some(method) = m.method {
-                        input.meta.method = method;
+                        input_mut.meta.method = method;
                     }
                     let (new_path, new_query) = resolve_updated_target(
-                        &input.meta.path,
-                        &input.meta.query,
+                        &input_mut.meta.path,
+                        &input_mut.meta.query,
                         m.path.as_deref(),
                         m.query.as_deref(),
                     );
-                    input.meta.path = new_path;
-                    input.meta.query = new_query;
+                    input_mut.meta.path = new_path;
+                    input_mut.meta.query = new_query;
                     if let Some(hdr_edit) = m.headers {
-                        apply_header_edit(&mut input.headers, hdr_edit);
-                        input.meta.content_type = header_value_ci(&input.headers, "content-type");
+                        apply_header_edit(&mut input_mut.headers, hdr_edit);
+                        input_mut.meta.content_type =
+                            header_value_ci(&input_mut.headers, "content-type");
                     }
                     if let Some(body) = m.body {
-                        input.meta.body_len = body.len();
-                        input.body = Arc::from(body.into_boxed_slice());
+                        input_mut.meta.body_len = body.len();
+                        input_mut.body = Arc::from(body.into_boxed_slice());
                         body_modified = true;
                     }
                 }
@@ -1058,6 +1064,7 @@ impl PluginManager {
         if !modified {
             RequestPatch::Pass
         } else {
+            let input = Arc::try_unwrap(shared_input).unwrap_or_else(|a| (*a).clone());
             RequestPatch::Modify(RequestMutation {
                 method: Some(input.meta.method),
                 path: Some(input.meta.path),
@@ -1071,7 +1078,7 @@ impl PluginManager {
 
     /// Runs every matching `onResponse` plugin in ascending priority order, merging tags/notes and
     /// chaining wire-level modifications safely.
-    pub fn run_response_hooks(&self, mut input: ResponseHookInput) -> ResponsePatch {
+    pub fn run_response_hooks(&self, input: ResponseHookInput) -> ResponsePatch {
         if !self.has_response_hooks() {
             return ResponsePatch::default();
         }
@@ -1099,6 +1106,7 @@ impl PluginManager {
             content_type: header_value_ci(&input.resp_headers, "content-type"),
             content_length: Some(input.resp_body.len()),
         };
+        let mut shared_input = Arc::new(input);
 
         for p in &reg.plugins {
             let Some(compiled) = &p.compiled else {
@@ -1112,9 +1120,11 @@ impl PluginManager {
                 continue;
             }
             let started = Instant::now();
-            let res = self
-                .runtime
-                .invoke_response(reg.generation, compiled, &input);
+            let res = self.runtime.invoke_response_shared(
+                reg.generation,
+                compiled,
+                Arc::clone(&shared_input),
+            );
             let elapsed_us = started.elapsed().as_micros() as u64;
             p.metrics.hits.fetch_add(1, Ordering::Relaxed);
             p.metrics.total_us.fetch_add(elapsed_us, Ordering::Relaxed);
@@ -1135,16 +1145,17 @@ impl PluginManager {
                         }
                     }
                     if modifies_wire {
+                        let input_mut = Arc::make_mut(&mut shared_input);
                         wire_modified = true;
                         final_auto_cl &= patch.auto_content_length;
                         if let Some(status) = patch.status {
-                            input.status = status;
+                            input_mut.status = status;
                             meta.status = status;
                         }
                         if let Some(reason) = patch.reason {
-                            input.reason = reason;
+                            input_mut.reason = reason;
                         }
-                        let prev_ce = header_value_ci(&input.resp_headers, "content-encoding");
+                        let prev_ce = header_value_ci(&input_mut.resp_headers, "content-encoding");
                         let patch_explicitly_set_ce = match &patch.headers {
                             Some(HeaderEdit::Patch(ops)) => ops.iter().any(|(k, v)| {
                                 k.eq_ignore_ascii_case("content-encoding")
@@ -1157,24 +1168,24 @@ impl PluginManager {
                             None => false,
                         };
                         if let Some(hdr_edit) = patch.headers {
-                            apply_header_edit(&mut input.resp_headers, hdr_edit);
+                            apply_header_edit(&mut input_mut.resp_headers, hdr_edit);
                             meta.content_type =
-                                header_value_ci(&input.resp_headers, "content-type");
-                            input.content_encoding =
-                                header_value_ci(&input.resp_headers, "content-encoding");
+                                header_value_ci(&input_mut.resp_headers, "content-type");
+                            input_mut.content_encoding =
+                                header_value_ci(&input_mut.resp_headers, "content-encoding");
                         }
                         if let Some(body) = patch.body {
                             body_modified = true;
                             meta.content_length = Some(body.len());
-                            input.resp_body = Arc::from(body.into_boxed_slice());
+                            input_mut.resp_body = Arc::from(body.into_boxed_slice());
                             if !patch_explicitly_set_ce {
-                                input
+                                input_mut
                                     .resp_headers
                                     .retain(|(k, _)| !k.eq_ignore_ascii_case("content-encoding"));
-                                input.content_encoding = None;
+                                input_mut.content_encoding = None;
                             } else {
-                                input.content_encoding =
-                                    header_value_ci(&input.resp_headers, "content-encoding");
+                                input_mut.content_encoding =
+                                    header_value_ci(&input_mut.resp_headers, "content-encoding");
                             }
                         }
                     }
@@ -1209,6 +1220,7 @@ impl PluginManager {
                 ..ResponsePatch::default()
             }
         } else {
+            let input = Arc::try_unwrap(shared_input).unwrap_or_else(|a| (*a).clone());
             ResponsePatch {
                 status: Some(input.status),
                 reason: Some(input.reason),
@@ -1245,7 +1257,7 @@ impl PluginManager {
         let started = Instant::now();
         let res = self
             .runtime
-            .invoke_action(reg.generation, compiled, action_id, &ctx);
+            .invoke_action_shared(reg.generation, compiled, action_id, ctx);
         let elapsed_us = started.elapsed().as_micros() as u64;
         p.metrics.hits.fetch_add(1, Ordering::Relaxed);
         p.metrics.total_us.fetch_add(elapsed_us, Ordering::Relaxed);
@@ -1292,10 +1304,10 @@ impl PluginManager {
         }
         ctx.tasks = self.task_manager.list_for_plugin(plugin_id);
         let info = plugin_info_from_registered(p);
-        let logs = self.logs_for_plugin(plugin_id);
+        let logs = self.recent_logs_for_plugin(plugin_id, UI_CONTEXT_MAX_LOGS);
         match self
             .runtime
-            .invoke_render(reg.generation, compiled, &info, &logs, &ctx)
+            .invoke_render_shared(reg.generation, compiled, info, logs, ctx)
         {
             Ok(page) => Ok(Some(page)),
             Err(err) => {
@@ -1337,10 +1349,16 @@ impl PluginManager {
         };
         ctx.tasks = self.task_manager.list_for_plugin(plugin_id);
         let info = plugin_info_from_registered(p);
-        let logs = self.logs_for_plugin(plugin_id);
-        match self
-            .runtime
-            .invoke_event(reg.generation, compiled, &info, &logs, event_id, &payload, &ctx)
+        let logs = self.recent_logs_for_plugin(plugin_id, UI_CONTEXT_MAX_LOGS);
+        match self.runtime.invoke_event_shared(
+            reg.generation,
+            compiled,
+            info,
+            logs,
+            event_id,
+            payload,
+            ctx,
+        )
         {
             Ok(outcome) => Ok(outcome),
             Err(err) => {
@@ -1393,6 +1411,20 @@ impl PluginManager {
             .lock()
             .ok()
             .and_then(|map| map.get(plugin_id).map(|q| q.iter().cloned().collect()))
+            .unwrap_or_default()
+    }
+
+    /// Returns at most the newest `max_entries` logs for `plugin_id` in chronological order.
+    fn recent_logs_for_plugin(&self, plugin_id: &str, max_entries: usize) -> Vec<PluginLogEntry> {
+        self.logs
+            .lock()
+            .ok()
+            .and_then(|map| {
+                map.get(plugin_id).map(|q| {
+                    let start = q.len().saturating_sub(max_entries);
+                    q.iter().skip(start).cloned().collect()
+                })
+            })
             .unwrap_or_default()
     }
 
@@ -1477,8 +1509,8 @@ impl PluginManager {
             if out.len() >= limit {
                 break;
             }
-            let logs = self.logs_for_plugin(&p.manifest.id);
-            for entry in logs.iter().rev().take(60) {
+            let logs = self.recent_logs_for_plugin(&p.manifest.id, 60);
+            for entry in logs.iter().rev() {
                 if cancel.load(Ordering::Relaxed) || out.len() >= limit {
                     break;
                 }
@@ -1552,7 +1584,9 @@ impl PluginManager {
                                     if lc.load(Ordering::Acquire) {
                                         return Ok(Vec::new());
                                     }
-                                    rt.invoke_search_cancellable(generation, compiled, pq_ref, lc)
+                                    rt.invoke_search_cancellable_shared(
+                                        generation, compiled, pq_ref, lc,
+                                    )
                                 })
                             })
                             .collect();
@@ -1987,7 +2021,11 @@ fn push_log(
         .unwrap_or(0);
     let seq = log_seq.fetch_add(1, Ordering::Relaxed).saturating_add(1);
     if let Ok(mut map) = logs.lock() {
-        let queue = map.entry(plugin_id.to_string()).or_default();
+        let queue = if let Some(existing) = map.get_mut(plugin_id) {
+            existing
+        } else {
+            map.entry(plugin_id.to_owned()).or_default()
+        };
         if queue.len() >= MAX_LOGS_PER_PLUGIN {
             queue.pop_front();
         }
@@ -3758,5 +3796,62 @@ export function render() {
             )
             .expect("run_action");
         assert_eq!(eff.notify.as_deref(), Some("fp-probe:shiro.test"));
+    }
+
+    #[test]
+    fn render_and_event_cap_logs_to_newest_50_and_push_log_reuses_existing_key() {
+        let global = tempfile::tempdir().expect("global");
+        let ws = tempfile::tempdir().expect("ws");
+        write_bundle(
+            ws.path(),
+            "logcap.plugin",
+            r#"
+            export const manifest = { id: "logcap", name: "LogCap", scopes: ["*"] };
+            export function render(ctx) {
+                const first = ctx.logs.length > 0 ? ctx.logs[0].message : "";
+                const last = ctx.logs.length > 0 ? ctx.logs[ctx.logs.length - 1].message : "";
+                return {
+                    title: "LogCap",
+                    body: [{ type: "text", text: `count=${ctx.logs.length};first=${first};last=${last}` }],
+                };
+            }
+            export function onEvent(id, payload, ctx) {
+                return { notify: `ev:${id}:${ctx.logs.length}:${ctx.logs[0]?.message ?? ""}` };
+            }
+            "#,
+        );
+
+        let mgr = PluginManager::new(global.path().to_path_buf());
+        let rep = mgr.reload(Some(ws.path()), &[]);
+        assert_eq!(rep.errors, 0);
+        assert_eq!(rep.loaded, 1);
+
+        for i in 1..=80 {
+            push_log(
+                &mgr.logs,
+                &mgr.logs_rev,
+                &mgr.log_seq,
+                "logcap",
+                PluginLogLevel::Info,
+                format!("msg-{i:02}"),
+            );
+        }
+        assert_eq!(mgr.logs_for_plugin("logcap").len(), 80);
+        assert_eq!(mgr.recent_logs_for_plugin("logcap", UI_CONTEXT_MAX_LOGS).len(), 50);
+
+        let page = mgr
+            .render_plugin("logcap", PluginUiContext::default())
+            .expect("render")
+            .expect("some page");
+        let serialized = serde_json::to_string(&page).expect("json");
+        assert!(
+            serialized.contains("count=50;first=msg-80;last=msg-31"),
+            "expected newest 50 logs in reverse chronological order, got: {serialized}"
+        );
+
+        let ev = mgr
+            .dispatch_plugin_event("logcap", "ping", serde_json::Value::Null, PluginUiContext::default())
+            .expect("dispatch event");
+        assert_eq!(ev.effects.notify.as_deref(), Some("ev:ping:50:msg-80"));
     }
 }

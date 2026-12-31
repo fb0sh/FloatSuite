@@ -22,26 +22,26 @@ use crate::types::{
 enum WorkItem {
     Request {
         generation: u64,
-        plugin: CompiledPlugin,
-        input: RequestHookInput,
+        plugin: Arc<CompiledPlugin>,
+        input: Arc<RequestHookInput>,
         reply: Sender<Result<RequestPatch, PluginError>>,
     },
     Response {
         generation: u64,
-        plugin: CompiledPlugin,
-        input: ResponseHookInput,
+        plugin: Arc<CompiledPlugin>,
+        input: Arc<ResponseHookInput>,
         reply: Sender<Result<ResponsePatch, PluginError>>,
     },
     Action {
         generation: u64,
-        plugin: CompiledPlugin,
+        plugin: Arc<CompiledPlugin>,
         action_id: String,
         ctx: ActionContext,
         reply: Sender<Result<ActionEffects, PluginError>>,
     },
     Render {
         generation: u64,
-        plugin: CompiledPlugin,
+        plugin: Arc<CompiledPlugin>,
         info: PluginInfo,
         logs: Vec<PluginLogEntry>,
         ctx: PluginUiContext,
@@ -49,7 +49,7 @@ enum WorkItem {
     },
     Event {
         generation: u64,
-        plugin: CompiledPlugin,
+        plugin: Arc<CompiledPlugin>,
         info: PluginInfo,
         logs: Vec<PluginLogEntry>,
         event_id: String,
@@ -59,7 +59,7 @@ enum WorkItem {
     },
     Search {
         generation: u64,
-        plugin: CompiledPlugin,
+        plugin: Arc<CompiledPlugin>,
         query: crate::types::PluginSearchQuery,
         cancel: Option<Arc<AtomicBool>>,
         reply: Sender<Result<Vec<crate::types::RawPluginSearchHit>, PluginError>>,
@@ -242,14 +242,27 @@ impl PluginRuntime for QuickJsWorkerPool {
         plugin: &CompiledPlugin,
         input: &RequestHookInput,
     ) -> Result<RequestPatch, PluginError> {
+        self.invoke_request_shared(
+            generation,
+            &Arc::new(plugin.clone()),
+            Arc::new(input.clone()),
+        )
+    }
+
+    fn invoke_request_shared(
+        &self,
+        generation: u64,
+        plugin: &Arc<CompiledPlugin>,
+        input: Arc<RequestHookInput>,
+    ) -> Result<RequestPatch, PluginError> {
         let Some(tx) = &self.fast_tx else {
             return Err(PluginError::Runtime("plugin pool shut down".to_string()));
         };
         let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
         tx.send(WorkItem::Request {
             generation,
-            plugin: plugin.clone(),
-            input: input.clone(),
+            plugin: Arc::clone(plugin),
+            input,
             reply: reply_tx,
         })
         .map_err(|_| PluginError::Runtime("plugin pool disconnected".to_string()))?;
@@ -264,14 +277,27 @@ impl PluginRuntime for QuickJsWorkerPool {
         plugin: &CompiledPlugin,
         input: &ResponseHookInput,
     ) -> Result<ResponsePatch, PluginError> {
+        self.invoke_response_shared(
+            generation,
+            &Arc::new(plugin.clone()),
+            Arc::new(input.clone()),
+        )
+    }
+
+    fn invoke_response_shared(
+        &self,
+        generation: u64,
+        plugin: &Arc<CompiledPlugin>,
+        input: Arc<ResponseHookInput>,
+    ) -> Result<ResponsePatch, PluginError> {
         let Some(tx) = &self.fast_tx else {
             return Err(PluginError::Runtime("plugin pool shut down".to_string()));
         };
         let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
         tx.send(WorkItem::Response {
             generation,
-            plugin: plugin.clone(),
-            input: input.clone(),
+            plugin: Arc::clone(plugin),
+            input,
             reply: reply_tx,
         })
         .map_err(|_| PluginError::Runtime("plugin pool disconnected".to_string()))?;
@@ -287,15 +313,25 @@ impl PluginRuntime for QuickJsWorkerPool {
         action_id: &str,
         ctx: &ActionContext,
     ) -> Result<ActionEffects, PluginError> {
+        self.invoke_action_shared(generation, &Arc::new(plugin.clone()), action_id, ctx.clone())
+    }
+
+    fn invoke_action_shared(
+        &self,
+        generation: u64,
+        plugin: &Arc<CompiledPlugin>,
+        action_id: &str,
+        ctx: ActionContext,
+    ) -> Result<ActionEffects, PluginError> {
         let Some(tx) = &self.interactive_tx else {
             return Err(PluginError::Runtime("plugin pool shut down".to_string()));
         };
         let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
         tx.send(WorkItem::Action {
             generation,
-            plugin: plugin.clone(),
+            plugin: Arc::clone(plugin),
             action_id: action_id.to_string(),
-            ctx: ctx.clone(),
+            ctx,
             reply: reply_tx,
         })
         .map_err(|_| PluginError::Runtime("plugin pool disconnected".to_string()))?;
@@ -312,16 +348,34 @@ impl PluginRuntime for QuickJsWorkerPool {
         logs: &[PluginLogEntry],
         ctx: &PluginUiContext,
     ) -> Result<PluginUiPage, PluginError> {
+        let tail = &logs[logs.len().saturating_sub(50)..];
+        self.invoke_render_shared(
+            generation,
+            &Arc::new(plugin.clone()),
+            info.clone(),
+            tail.to_vec(),
+            ctx.clone(),
+        )
+    }
+
+    fn invoke_render_shared(
+        &self,
+        generation: u64,
+        plugin: &Arc<CompiledPlugin>,
+        info: PluginInfo,
+        logs: Vec<PluginLogEntry>,
+        ctx: PluginUiContext,
+    ) -> Result<PluginUiPage, PluginError> {
         let Some(tx) = &self.fast_tx else {
             return Err(PluginError::Runtime("plugin pool shut down".to_string()));
         };
         let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
         tx.send(WorkItem::Render {
             generation,
-            plugin: plugin.clone(),
-            info: info.clone(),
-            logs: logs.to_vec(),
-            ctx: ctx.clone(),
+            plugin: Arc::clone(plugin),
+            info,
+            logs,
+            ctx,
             reply: reply_tx,
         })
         .map_err(|_| PluginError::Runtime("plugin pool disconnected".to_string()))?;
@@ -340,18 +394,40 @@ impl PluginRuntime for QuickJsWorkerPool {
         payload: &serde_json::Value,
         ctx: &PluginUiContext,
     ) -> Result<PluginEventOutcome, PluginError> {
+        let tail = &logs[logs.len().saturating_sub(50)..];
+        self.invoke_event_shared(
+            generation,
+            &Arc::new(plugin.clone()),
+            info.clone(),
+            tail.to_vec(),
+            event_id,
+            payload.clone(),
+            ctx.clone(),
+        )
+    }
+
+    fn invoke_event_shared(
+        &self,
+        generation: u64,
+        plugin: &Arc<CompiledPlugin>,
+        info: PluginInfo,
+        logs: Vec<PluginLogEntry>,
+        event_id: &str,
+        payload: serde_json::Value,
+        ctx: PluginUiContext,
+    ) -> Result<PluginEventOutcome, PluginError> {
         let Some(tx) = &self.interactive_tx else {
             return Err(PluginError::Runtime("plugin pool shut down".to_string()));
         };
         let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
         tx.send(WorkItem::Event {
             generation,
-            plugin: plugin.clone(),
-            info: info.clone(),
-            logs: logs.to_vec(),
+            plugin: Arc::clone(plugin),
+            info,
+            logs,
             event_id: event_id.to_string(),
-            payload: payload.clone(),
-            ctx: ctx.clone(),
+            payload,
+            ctx,
             reply: reply_tx,
         })
         .map_err(|_| PluginError::Runtime("plugin pool disconnected".to_string()))?;
@@ -372,7 +448,7 @@ impl PluginRuntime for QuickJsWorkerPool {
         let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
         tx.send(WorkItem::Search {
             generation,
-            plugin: plugin.clone(),
+            plugin: Arc::new(plugin.clone()),
             query: query.clone(),
             cancel: None,
             reply: reply_tx,
@@ -390,6 +466,16 @@ impl PluginRuntime for QuickJsWorkerPool {
         query: &crate::types::PluginSearchQuery,
         cancel: Arc<AtomicBool>,
     ) -> Result<Vec<crate::types::RawPluginSearchHit>, PluginError> {
+        self.invoke_search_cancellable_shared(generation, &Arc::new(plugin.clone()), query, cancel)
+    }
+
+    fn invoke_search_cancellable_shared(
+        &self,
+        generation: u64,
+        plugin: &Arc<CompiledPlugin>,
+        query: &crate::types::PluginSearchQuery,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Vec<crate::types::RawPluginSearchHit>, PluginError> {
         if cancel.load(Ordering::Acquire) {
             return Ok(Vec::new());
         }
@@ -399,7 +485,7 @@ impl PluginRuntime for QuickJsWorkerPool {
         let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
         tx.send(WorkItem::Search {
             generation,
-            plugin: plugin.clone(),
+            plugin: Arc::clone(plugin),
             query: query.clone(),
             cancel: Some(cancel),
             reply: reply_tx,
@@ -529,6 +615,10 @@ fn worker_loop(
                     &log_sink,
                     &state_store,
                 );
+                // Drop shared `input` before replying so the caller can mutate `Arc::make_mut`
+                // in-place without cloning when a plugin returns `RequestPatch::Modify`.
+                drop(input);
+                drop(plugin);
                 let reset = should_reset_worker_vm(&res);
                 let _ = reply.send(res);
                 reset
@@ -546,6 +636,8 @@ fn worker_loop(
                     &log_sink,
                     &state_store,
                 );
+                drop(input);
+                drop(plugin);
                 let reset = should_reset_worker_vm(&res);
                 let _ = reply.send(res);
                 reset
@@ -870,7 +962,7 @@ mod tests {
             .unwrap()
             .send(WorkItem::Action {
                 generation: 1,
-                plugin: slow,
+                plugin: Arc::new(slow),
                 action_id: "spin".to_owned(),
                 ctx: ActionContext {
                     target: ActionTarget::History,

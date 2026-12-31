@@ -45,6 +45,7 @@ struct WakeState {
 /// their final frame and idle/interactive sessions spawn no extra thread.
 struct WakeCoalescer {
     shared: Arc<(Mutex<WakeState>, Condvar)>,
+    wake_armed: Arc<AtomicBool>,
     wake: Arc<dyn Fn() + Send + Sync>,
     dropped: Arc<AtomicBool>,
     timer_thread: Option<JoinHandle<()>>,
@@ -71,6 +72,7 @@ impl WakeCoalescer {
     ) -> Self {
         Self {
             shared,
+            wake_armed: Arc::new(AtomicBool::new(false)),
             wake,
             dropped,
             timer_thread: None,
@@ -79,6 +81,11 @@ impl WakeCoalescer {
 
     fn notify_output(&mut self) {
         if self.dropped.load(Ordering::Acquire) {
+            return;
+        }
+        // Fast path during bursts: a trailing timer wake is already armed, so skip
+        // `Instant::now()` and the shared mutex until the timer thread clears the flag.
+        if self.wake_armed.load(Ordering::SeqCst) {
             return;
         }
         let now = Instant::now();
@@ -96,6 +103,7 @@ impl WakeCoalescer {
                 if state.pending_deadline.is_none() {
                     let last = state.last_wake.expect("checked above");
                     state.pending_deadline = Some(last + WAKE_COALESCE_INTERVAL);
+                    self.wake_armed.store(true, Ordering::SeqCst);
                     cvar.notify_one();
                 }
                 false
@@ -110,6 +118,7 @@ impl WakeCoalescer {
             let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
             state.pending_deadline = None;
             state.last_wake = Some(Instant::now());
+            self.wake_armed.store(false, Ordering::SeqCst);
             drop(state);
             (self.wake)();
         }
@@ -117,6 +126,7 @@ impl WakeCoalescer {
 
     fn spawn_timer_thread(&mut self) -> bool {
         let shared = Arc::clone(&self.shared);
+        let wake_armed = Arc::clone(&self.wake_armed);
         let wake = Arc::clone(&self.wake);
         let dropped = Arc::clone(&self.dropped);
         match std::thread::Builder::new()
@@ -128,6 +138,7 @@ impl WakeCoalescer {
                         let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
                         loop {
                             if state.closed {
+                                wake_armed.store(false, Ordering::SeqCst);
                                 return;
                             }
                             match state.pending_deadline {
@@ -139,6 +150,7 @@ impl WakeCoalescer {
                                     if now >= deadline {
                                         state.pending_deadline = None;
                                         state.last_wake = Some(now);
+                                        wake_armed.store(false, Ordering::SeqCst);
                                         break true;
                                     }
                                     let wait = deadline.saturating_duration_since(now);
@@ -176,6 +188,7 @@ impl WakeCoalescer {
             let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
             state.pending_deadline = None;
             state.closed = true;
+            self.wake_armed.store(false, Ordering::SeqCst);
             cvar.notify_all();
         }
         if let Some(handle) = self.timer_thread.take() {
@@ -298,6 +311,7 @@ struct TerminalCallbacks {
     icon_name: String,
     shared_title: Arc<Mutex<String>>,
     title_revision: Arc<AtomicU64>,
+    scrollback_rev: Arc<AtomicU64>,
     reply_tx: Weak<Mutex<Option<SyncSender<Vec<u8>>>>>,
 }
 
@@ -305,6 +319,7 @@ impl TerminalCallbacks {
     fn new(
         shared_title: Arc<Mutex<String>>,
         title_revision: Arc<AtomicU64>,
+        scrollback_rev: Arc<AtomicU64>,
         reply_tx: Weak<Mutex<Option<SyncSender<Vec<u8>>>>>,
     ) -> Self {
         Self {
@@ -312,6 +327,7 @@ impl TerminalCallbacks {
             icon_name: String::new(),
             shared_title,
             title_revision,
+            scrollback_rev,
             reply_tx,
         }
     }
@@ -402,6 +418,29 @@ impl vt100::Callbacks for TerminalCallbacks {
             _ => {}
         }
     }
+
+    fn on_scroll(&mut self, _contents: vt100::capture::RowContents<'_>, alternate_screen: bool) {
+        if !alternate_screen {
+            self.scrollback_rev.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PeekRowCacheKey {
+    scrollback_rev: u64,
+    scrollback_len: usize,
+    scrollback_offset: usize,
+    cols: u16,
+    alternate_screen: bool,
+}
+
+#[derive(Default)]
+struct SnapshotCache {
+    peek_key: Option<PeekRowCacheKey>,
+    peek_row: Vec<TerminalCell>,
+    title_rev: u64,
+    title: String,
 }
 
 #[cfg(windows)]
@@ -430,6 +469,8 @@ pub struct TerminalSession {
     parser: Arc<Mutex<vt100::Parser<TerminalCallbacks>>>,
     live_title: Arc<Mutex<String>>,
     title_revision: Arc<AtomicU64>,
+    scrollback_rev: Arc<AtomicU64>,
+    snapshot_cache: Mutex<SnapshotCache>,
     revision: Arc<AtomicU64>,
     exited: Arc<AtomicBool>,
     dropped: Arc<AtomicBool>,
@@ -498,6 +539,7 @@ impl TerminalSession {
         let writer_tx_shared = Arc::new(Mutex::new(Some(writer_tx)));
         let live_title = Arc::new(Mutex::new(String::new()));
         let title_revision = Arc::new(AtomicU64::new(0));
+        let scrollback_rev = Arc::new(AtomicU64::new(0));
         let parser = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(
             nz_rows,
             nz_cols,
@@ -505,6 +547,7 @@ impl TerminalSession {
             TerminalCallbacks::new(
                 Arc::clone(&live_title),
                 Arc::clone(&title_revision),
+                Arc::clone(&scrollback_rev),
                 Arc::downgrade(&writer_tx_shared),
             ),
         )));
@@ -632,6 +675,8 @@ impl TerminalSession {
             parser,
             live_title,
             title_revision,
+            scrollback_rev,
+            snapshot_cache: Mutex::new(SnapshotCache::default()),
             revision,
             exited,
             dropped,
@@ -715,6 +760,7 @@ impl TerminalSession {
         let mut parser_guard = self.parser.lock().map_err(|_| TerminalError::Poisoned)?;
         if parser_guard.screen().size() != (nz_rows, nz_cols) {
             parser_guard.set_size(nz_rows, nz_cols);
+            self.scrollback_rev.fetch_add(1, Ordering::Release);
             self.revision.fetch_add(1, Ordering::Release);
         }
         Ok(())
@@ -736,6 +782,7 @@ impl TerminalSession {
     pub fn clear_scrollback(&self) {
         let mut parser = self.parser.lock().unwrap_or_else(PoisonError::into_inner);
         parser.screen_mut().clear_scrollback();
+        self.scrollback_rev.fetch_add(1, Ordering::Release);
         self.revision.fetch_add(1, Ordering::Release);
     }
 
@@ -773,23 +820,70 @@ impl TerminalSession {
         let application_cursor = screen.application_cursor();
         let mouse_reporting = screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None;
         let mouse_sgr = screen.mouse_protocol_encoding() == vt100::MouseProtocolEncoding::Sgr;
+        let scrollback_rev = self.scrollback_rev.load(Ordering::Acquire);
 
         // Capture 1 extra line immediately above row 0 when more scrollback exists so the UI
         // can slide sub-row offsets pixel-by-pixel smoothly without snapping whole rows.
+        // Cache keyed by `(scrollback_rev, scrollback_len, scrollback_offset, cols, alternate_screen)`
+        // so in-place TUI redraws avoid `set_scrollback`/`grow_visible_scrollback` churn.
+        let need_peek = !alternate_screen && scrollback_offset < scrollback_len;
+        let peek_key = PeekRowCacheKey {
+            scrollback_rev,
+            scrollback_len,
+            scrollback_offset,
+            cols,
+            alternate_screen,
+        };
+        let mut cache = self
+            .snapshot_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         dst.peek_top_row.clear();
-        if !alternate_screen && scrollback_offset < scrollback_len {
-            parser.screen_mut().set_scrollback(scrollback_offset + 1);
-            let peek_screen = parser.screen();
-            let cols_u = usize::from(cols);
-            if dst.peek_top_row.capacity() < cols_u {
-                dst.peek_top_row.reserve(cols_u - dst.peek_top_row.capacity());
+        if need_peek {
+            if cache.peek_key == Some(peek_key) {
+                drop(parser);
+                dst.peek_top_row.extend_from_slice(&cache.peek_row);
+            } else {
+                parser.screen_mut().set_scrollback(scrollback_offset + 1);
+                let peek_screen = parser.screen();
+                let cols_u = usize::from(cols);
+                if dst.peek_top_row.capacity() < cols_u {
+                    dst.peek_top_row.reserve(cols_u - dst.peek_top_row.capacity());
+                }
+                for col in 0..cols {
+                    dst.peek_top_row.push(convert_cell(peek_screen.cell(0, col)));
+                }
+                parser.screen_mut().set_scrollback(scrollback_offset);
+                drop(parser);
+                cache.peek_key = Some(peek_key);
+                cache.peek_row.clear();
+                cache.peek_row.extend_from_slice(&dst.peek_top_row);
             }
-            for col in 0..cols {
-                dst.peek_top_row.push(convert_cell(peek_screen.cell(0, col)));
-            }
-            parser.screen_mut().set_scrollback(scrollback_offset);
+        } else {
+            drop(parser);
+            cache.peek_key = None;
+            cache.peek_row.clear();
         }
-        drop(parser);
+
+        let cur_title_rev = self.title_revision.load(Ordering::Acquire);
+        if cur_title_rev == 0 {
+            dst.title.clear();
+        } else {
+            if cache.title_rev != cur_title_rev {
+                let title_guard = self
+                    .live_title
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                cache.title.clear();
+                cache.title.push_str(&title_guard);
+                cache.title_rev = cur_title_rev;
+            }
+            if dst.title != cache.title {
+                dst.title.clear();
+                dst.title.push_str(&cache.title);
+            }
+        }
+        drop(cache);
 
         dst.rows = rows;
         dst.cols = cols;
@@ -802,14 +896,6 @@ impl TerminalSession {
         dst.application_cursor = application_cursor;
         dst.mouse_reporting = mouse_reporting;
         dst.mouse_sgr = mouse_sgr;
-        {
-            let title_guard = self
-                .live_title
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            dst.title.clear();
-            dst.title.push_str(&title_guard);
-        }
         dst.exited = self.exited.load(Ordering::Acquire);
     }
 
@@ -1834,6 +1920,7 @@ mod tests {
     fn osc_window_title_updates_live_title_and_snapshot() {
         let shared_title = Arc::new(Mutex::new(String::new()));
         let title_rev = Arc::new(AtomicU64::new(0));
+        let scrollback_rev = Arc::new(AtomicU64::new(0));
         let (reply_tx, reply_rx) = mpsc::sync_channel::<Vec<u8>>(8);
         let reply_tx_shared = Arc::new(Mutex::new(Some(reply_tx)));
         let mut parser = vt100::Parser::new_with_callbacks(
@@ -1843,6 +1930,7 @@ mod tests {
             TerminalCallbacks::new(
                 Arc::clone(&shared_title),
                 Arc::clone(&title_rev),
+                Arc::clone(&scrollback_rev),
                 Arc::downgrade(&reply_tx_shared),
             ),
         );
@@ -1867,5 +1955,59 @@ mod tests {
         assert_eq!(reply_rx.try_recv().unwrap(), b"\x1b[3;6R");
         assert_eq!(reply_rx.try_recv().unwrap(), b"\x1b[0n");
         assert_eq!(reply_rx.try_recv().unwrap(), b"\x1b[?62;c");
+
+        // Scrollback capacity eviction bumps `scrollback_rev` via `Callbacks::on_scroll`.
+        let rev_before = scrollback_rev.load(Ordering::Acquire);
+        for i in 0..130 {
+            parser.process(format!("line-{i}\r\n").as_bytes());
+        }
+        assert!(
+            scrollback_rev.load(Ordering::Acquire) > rev_before,
+            "expected scrollback_rev to increment once scrollback overflows capacity"
+        );
+    }
+
+    #[test]
+    fn snapshot_into_caches_peek_top_row_and_gates_live_title_updates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = TerminalSession::spawn(
+            TerminalConfig {
+                cwd: dir.path().to_path_buf(),
+                rows: 4,
+                cols: 40,
+                shell: test_shell(),
+                scrollback: 6,
+            },
+            Arc::new(|| {}),
+        )
+        .expect("spawn shell");
+
+        #[cfg(unix)]
+        let cmd: &[u8] = b"printf '\\033]0;Title-One\\007'; i=1; while [ $i -le 12 ]; do printf 'ROW-%02d\\n' $i; i=$((i+1)); done; exit\n";
+        #[cfg(windows)]
+        let cmd: &[u8] = b"for /L %i in (1,1,12) do @echo ROW-%i\r\nexit\r\n";
+        session.write_bytes(cmd).expect("write");
+        wait_for_exit(&session, Duration::from_secs(5));
+
+        let mut reused = TerminalSnapshot::default();
+        session.snapshot_into(&mut reused);
+        assert!(reused.scrollback_len > 0);
+        assert_eq!(reused.peek_top_row.len(), usize::from(reused.cols));
+        #[cfg(unix)]
+        assert_eq!(reused.title, "Title-One");
+
+        // Second snapshot_into hits peek_top_row & title caches and produces identical output.
+        let expected_peek = reused.peek_top_row.clone();
+        session.snapshot_into(&mut reused);
+        assert_eq!(reused.peek_top_row, expected_peek);
+        let fresh = session.snapshot();
+        assert_eq!(fresh.peek_top_row, expected_peek);
+        assert_eq!(fresh.title, reused.title);
+
+        // Clearing scrollback invalidates peek_top_row cache immediately.
+        session.clear_scrollback();
+        session.snapshot_into(&mut reused);
+        assert_eq!(reused.scrollback_len, 0);
+        assert!(reused.peek_top_row.is_empty());
     }
 }
