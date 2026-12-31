@@ -9,20 +9,25 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use cpui::FontSpec;
 use cpui_test::{Harness, Role, Setup};
-use floatsuite_app::state::{AiChatMessage, AiRole, AiToolCallStep};
+use floatsuite_app::state::{
+    AiChatMessage, AiRole, AiToolCallStep, FuzzRunStatus, FuzzViewStage, SettingsSection,
+};
 use floatsuite_app::{
     BrowserConsoleEditorTab, BrowserConsoleEntry, BrowserConsoleLayoutMode,
-    BrowserConsoleOutputTab, BrowserConsoleSource, FileTabState, FloatSuiteApp, PayloadViewMode,
-    RepeaterHistoryItem, RepeaterSendMode, ThemeMode, build_theme,
+    BrowserConsoleOutputTab, BrowserConsoleSource, FileTabState, FloatSuiteApp, FuzzerSendMode,
+    PayloadViewMode, RepeaterHistoryItem, RepeaterMode, RepeaterSendMode, ThemeMode, build_theme,
 };
 use floatsuite_core::browser_cdp::{CdpHttpTransport, CdpTarget};
 use floatsuite_core::builtin_plugins::{builtin_plugins, extract_builtin_plugin};
-use floatsuite_core::http_wire::RawHttpResponse;
+use floatsuite_core::fuzzer::{AttackMode, FuzzResultItem};
+use floatsuite_core::http_wire::{RawHttpResponse, RequestBody, TargetEndpoint};
 use floatsuite_core::storage::NewHistoryEntry;
+use floatsuite_proxy::{InterceptDirection, InterceptedRequest};
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ColorType, ImageEncoder};
 
@@ -138,11 +143,195 @@ fn setup_demo_workspace(root: &Path) -> PathBuf {
     .expect("write notes.md");
     fs::write(
         ws.join("tunnel_test.py"),
-        "import requests\n\nproxies = {\"https\": \"http://127.0.0.1:8081\"}\nr = requests.get(\"https://api.acme.test/v2/users/me\", proxies=proxies, verify=False)\nprint(r.status_code, r.json())\n",
+        concat!(
+            "\"\"\"Out-of-Band Browser Tunnel client example.\"\"\"\n",
+            "import json\n",
+            "import requests\n",
+            "\n",
+            "TUNNEL = {\"https\": \"http://127.0.0.1:8081\"}\n",
+            "\n",
+            "def fetch_profile() -> dict:\n",
+            "    \"\"\"Relay request through the authenticated Chrome tab without page injection.\"\"\"\n",
+            "    resp = requests.get(\n",
+            "        \"https://api.acme.test/v2/users/me\",\n",
+            "        params={\"include\": \"permissions\"},\n",
+            "        proxies=TUNNEL,\n",
+            "        verify=False,\n",
+            "        timeout=10,\n",
+            "    )\n",
+            "    resp.raise_for_status()\n",
+            "    return resp.json()\n",
+            "\n",
+            "if __name__ == \"__main__\":\n",
+            "    print(json.dumps(fetch_profile(), indent=2, ensure_ascii=False))\n",
+        ),
     )
     .expect("write tunnel_test.py");
 
+    seed_plugin_demo_databases(&ws);
+
     ws
+}
+
+fn seed_plugin_demo_databases(ws: &Path) {
+    let fp_db = ws
+        .join(".floatsuite")
+        .join("data")
+        .join("framework-fingerprint")
+        .join("sites.db");
+    let map_db = ws
+        .join(".floatsuite")
+        .join("data")
+        .join("js-backend-mapper")
+        .join("mapper.db");
+    fs::create_dir_all(fp_db.parent().unwrap()).expect("mkdir fp data");
+    fs::create_dir_all(map_db.parent().unwrap()).expect("mkdir mapper data");
+
+    let py = r#"
+import json, sqlite3, sys
+
+fp_path, map_path = sys.argv[1], sys.argv[2]
+now = 1767141920000
+
+# 1) Seed framework-fingerprint sites.db
+c = sqlite3.connect(fp_path)
+c.executescript("""
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS assets (asset_id TEXT PRIMARY KEY, host TEXT NOT NULL, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, requests INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS services (service_id TEXT PRIMARY KEY, asset_id TEXT NOT NULL, scheme TEXT NOT NULL, host TEXT NOT NULL, port INTEGER NOT NULL, base TEXT NOT NULL, open INTEGER NOT NULL DEFAULT -1, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS apps (app_id TEXT PRIMARY KEY, asset_id TEXT NOT NULL, service_id TEXT NOT NULL, scheme TEXT NOT NULL, host TEXT NOT NULL, port INTEGER NOT NULL, base TEXT NOT NULL, prefix TEXT NOT NULL DEFAULT '', first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, requests INTEGER NOT NULL DEFAULT 0, paths TEXT NOT NULL DEFAULT '[]', state TEXT NOT NULL DEFAULT 'unknown', has_java INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS fingerprints (app_id TEXT NOT NULL, tech_id TEXT NOT NULL, tech_name TEXT NOT NULL, status TEXT NOT NULL, confidence INTEGER NOT NULL, evidence TEXT NOT NULL DEFAULT '[]', hypotheses TEXT NOT NULL DEFAULT '{}', observations INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, last_attempt_at INTEGER, updated_at INTEGER NOT NULL, PRIMARY KEY (app_id, tech_id));
+CREATE TABLE IF NOT EXISTS evidence (id INTEGER PRIMARY KEY AUTOINCREMENT, app_id TEXT NOT NULL, tech_id TEXT NOT NULL, source TEXT NOT NULL, rule_id TEXT NOT NULL, detail TEXT NOT NULL, confidence INTEGER NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS checks (app_id TEXT NOT NULL, check_id TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0, last_at INTEGER NOT NULL, PRIMARY KEY (app_id, check_id));
+CREATE TABLE IF NOT EXISTS findings (id INTEGER PRIMARY KEY AUTOINCREMENT, app_id TEXT NOT NULL, poc_id TEXT NOT NULL, title TEXT NOT NULL, severity TEXT NOT NULL, detail TEXT NOT NULL, evidence TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, app_id TEXT NOT NULL, kind TEXT NOT NULL, method TEXT NOT NULL, path TEXT NOT NULL, status INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS tasks_log (task_key TEXT PRIMARY KEY, kind TEXT NOT NULL, app_id TEXT NOT NULL, tech_id TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, error TEXT);
+CREATE TABLE IF NOT EXISTS app_params (app_id TEXT NOT NULL, name TEXT NOT NULL, seen_at INTEGER NOT NULL, PRIMARY KEY (app_id, name));
+CREATE TABLE IF NOT EXISTS ai_reviews (app_id TEXT PRIMARY KEY, verdict TEXT NOT NULL, risk TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '', fix TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
+""")
+
+apps = [
+    ("https://auth.acme.test:443/iauth", "auth.acme.test", 443, "https://auth.acme.test", "/iauth", 42, ["/iauth/login", "/iauth/token"], "confirmed", 1,
+     [("shiro", "Apache Shiro", "confirmed", 96, ["Set-Cookie: rememberMe=deleteMe", "active rememberMe probe matched"]),
+      ("cms:spring-boot", "spring-boot", "confirmed", 88, ["Whitelabel Error Page signature", "X-Application-Context header"])],
+     ("高风险", "high", "确认运行 Apache Shiro 1.x + Spring Boot，检测到 rememberMe=deleteMe 响应头，建议核查密钥轮换与 Actuator 暴露。", "升级至 Shiro 2.x 并关闭外部 Actuator 端点")),
+    ("https://api.acme.test:443/docs", "api.acme.test", 443, "https://api.acme.test", "/docs", 84, ["/docs", "/openapi.json"], "confirmed", 0,
+     [("cms:Swagger UI", "Swagger UI", "confirmed", 91, ["swagger-ui-bundle.js", "OpenAPI 3.1 schema"])],
+     ("关注", "medium", "检测到 Swagger UI 接口文档公网可访问，建议生产环境禁用或加权保护。", "关闭生产 /docs 与 /openapi.json")),
+    ("https://ops.acme.test:443/grafana", "ops.acme.test", 443, "https://ops.acme.test", "/grafana", 27, ["/grafana/login", "/grafana/api/health"], "confirmed", 0,
+     [("cms:Grafana", "Grafana", "confirmed", 95, ["window.grafanaBootData", "favicon mmh3 match"])],
+     ("关注", "medium", "监控面板公网可达，建议核对 SSO 强制策略与版本号。", "限制内网访问或接入 Zero-Trust")),
+    ("https://git.acme.test:443", "git.acme.test", 443, "https://git.acme.test", "", 63, ["/users/sign_in", "/api/v4/version"], "confirmed", 0,
+     [("cms:Gitlab", "Gitlab", "confirmed", 92, ["_gitlab_session cookie", "GitLab Enterprise title"])],
+     ("正常", "low", "检测到 GitLab 实例，建议保持安全补丁更新与关闭匿名注册。", "开启 2FA 与外部访问白名单")),
+    ("https://admin.acme.test:443/oa", "admin.acme.test", 443, "https://admin.acme.test", "/oa", 15, ["/oa/index.action"], "suspected", 1,
+     [("struts2", "Apache Struts2", "suspected", 72, [".action suffix observed", "JSESSIONID cookie"])],
+     ("待验证", "medium", "存在 .action 路由特征，建议开启授权主动验证核实 Struts2 版本。", "确认 OGNL 沙箱补丁与 WAF 规则")),
+]
+
+for idx, (app_id, host, port, base, prefix, reqs, paths, state, has_java, fps, review) in enumerate(apps):
+    ts = now - (5 - idx) * 60000
+    c.execute("INSERT INTO assets VALUES (?,?,?,?,?)", (host, host, ts, now, reqs))
+    c.execute("INSERT INTO services VALUES (?,?,?,?,?,?,?,?,?,?)", (base, host, "https", host, port, base, 1, ts, now, now))
+    c.execute("INSERT INTO apps VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+              (app_id, host, base, "https", host, port, base, prefix, ts, now, reqs, json.dumps(paths), state, has_java, now))
+    for tid, tname, st, conf, evs in fps:
+        c.execute("INSERT INTO fingerprints VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                  (app_id, tid, tname, st, conf, json.dumps(evs), "{}", reqs, 1, now, now))
+        for ev in evs:
+            c.execute("INSERT INTO evidence(app_id,tech_id,source,rule_id,detail,confidence,created_at) VALUES (?,?,?,?,?,?,?)",
+                      (app_id, tid, "passive", f"rule-{tid}", ev, conf, now))
+    verdict, risk, reason, fix = review
+    c.execute("INSERT INTO ai_reviews VALUES (?,?,?,?,?,?,?)", (app_id, verdict, risk, reason, fix, "claude-sonnet-4", now))
+c.execute("INSERT INTO findings(app_id,poc_id,title,severity,detail,evidence,created_at) VALUES (?,?,?,?,?,?,?)",
+          ("https://auth.acme.test:443/iauth", "shiro-rememberme", "Apache Shiro rememberMe 指纹确认", "medium",
+           "发送 rememberMe=1 探测包返回 Set-Cookie: rememberMe=deleteMe", "HTTP/1.1 302 Found · Set-Cookie: rememberMe=deleteMe", now))
+c.commit()
+c.close()
+
+# 2) Seed js-backend-mapper mapper.db
+m = sqlite3.connect(map_path)
+m.executescript("""
+CREATE TABLE IF NOT EXISTS jobs (
+  id TEXT PRIMARY KEY, name TEXT, url TEXT NOT NULL, target TEXT, host TEXT, status TEXT,
+  source TEXT, params TEXT, stats TEXT, created_at INTEGER, updated_at INTEGER, started_at INTEGER, finished_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS assets (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, job TEXT NOT NULL, target TEXT, url TEXT NOT NULL, filename TEXT,
+  kind TEXT, via TEXT, size INTEGER, source TEXT, clue_count INTEGER DEFAULT 0, clues TEXT, fetched_at INTEGER, UNIQUE(job, url)
+);
+CREATE TABLE IF NOT EXISTS endpoints (
+  id TEXT PRIMARY KEY, job TEXT NOT NULL, target TEXT, method TEXT, base_url TEXT, path TEXT, full_url TEXT,
+  query TEXT, auth_type TEXT, params TEXT, body_example TEXT, caller_module TEXT, source_file TEXT,
+  evidence TEXT, category TEXT, confidence INTEGER, probe_status INTEGER, probe_detail TEXT, created_at INTEGER, updated_at INTEGER
+);
+""")
+
+job_id = "job_0001"
+m.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", (
+    job_id, "ACME Console 前端测绘", "https://app.acme.test/dashboard", "https://app.acme.test", "app.acme.test",
+    "done", "manual",
+    json.dumps({"maxSteps": 12, "maxAssets": 40, "probeReadonly": True}),
+    json.dumps({"assets": 4, "endpoints": 6, "steps": 5, "stopReason": "completed", "reportPath": "reports/job_0001_acme.md"}),
+    now - 180000, now, now - 175000, now - 12000
+))
+
+for url, fn, kind, via, sz, clues in [
+    ("https://app.acme.test/assets/chunk-auth.7e4a9c.js", "chunk-auth.7e4a9c.js", "chunk", "modulepreload", 48210, 14),
+    ("https://app.acme.test/assets/chunk-orders.3b91f2.js", "chunk-orders.3b91f2.js", "chunk", "dynamic-import", 63400, 19),
+    ("https://app.acme.test/assets/chunk-admin.9c12e0.js", "chunk-admin.9c12e0.js", "chunk", "webpack-chunk", 31880, 11),
+    ("https://app.acme.test/assets/runtime.81a0d4.js", "runtime.81a0d4.js", "entry", "html-script", 14200, 5),
+]:
+    m.execute("INSERT INTO assets(job,target,url,filename,kind,via,size,source,clue_count,clues,fetched_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+              (job_id, "https://app.acme.test", url, fn, kind, via, sz, "// bundled module", clues, "[]", now))
+
+endpoints = [
+    ("ep_1", "POST", "https://api.acme.test", "/v2/orders/checkout", "cookie",
+     '{"cart_id":"string","coupon":"string","currency":"USD"}',
+     '{"cart_id":"cart_90421","coupon":"SPRING20","currency":"USD"}',
+     "orders/checkoutApi.ts", "chunk-orders.3b91f2.js", "window.__acmeSign(payload, nonce) + fetch('/v2/orders/checkout')",
+     "business", 96, 200, "200 OK (same-origin verified)"),
+    ("ep_2", "GET", "https://api.acme.test", "/v2/admin/audit-logs", "bearer",
+     '{"page":"number","actor":"string","export":"csv|json"}', "",
+     "admin/auditClient.ts", "chunk-admin.9c12e0.js", "axios.get(`${API_BASE}/v2/admin/audit-logs`, { params })",
+     "admin", 93, 403, "403 Forbidden (admin scope required)"),
+    ("ep_3", "POST", "https://api.acme.test", "/v2/auth/impersonate", "bearer",
+     '{"target_user_id":"number","reason":"string"}',
+     '{"target_user_id":1042,"reason":"support_ticket_491"}',
+     "admin/impersonate.ts", "chunk-admin.9c12e0.js", "postJson('/v2/auth/impersonate', body)",
+     "privileged", 91, 0, "未验活（写操作已跳过）"),
+    ("ep_4", "GET", "https://api.acme.test", "/v2/users/me", "cookie",
+     '{"include":"permissions,roles"}', "",
+     "auth/session.ts", "chunk-auth.7e4a9c.js", "fetch('/v2/users/me?include=permissions')",
+     "auth", 98, 200, "200 OK (18ms)"),
+    ("ep_5", "GET", "https://api.acme.test", "/v2/internal/feature-flags", "none",
+     '{"env":"prod"}', "",
+     "config/flags.ts", "runtime.81a0d4.js", "fetch('/v2/internal/feature-flags?env=prod')",
+     "config", 95, 200, "200 OK (无鉴权返回全量灰度开关)"),
+    ("ep_6", "DELETE", "https://api.acme.test", "/v2/webhooks/:id", "apikey",
+     '{"id":"path"}', "",
+     "billing/webhooks.ts", "chunk-orders.3b91f2.js", "api.delete(`/v2/webhooks/${id}`)",
+     "management", 89, 0, "未验活（写操作已跳过）"),
+]
+
+for eid, method, base, path, auth, params, body, caller, src_file, ev, cat, conf, p_status, p_detail in endpoints:
+    m.execute("INSERT INTO endpoints VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
+        eid, job_id, "https://app.acme.test", method, base, path, base + path, "", auth, params, body,
+        caller, src_file, ev, cat, conf, p_status, p_detail, now, now
+    ))
+
+m.commit()
+m.close()
+"#;
+
+    let status = Command::new("python3")
+        .arg("-c")
+        .arg(py)
+        .arg(&fp_db)
+        .arg(&map_db)
+        .status()
+        .expect("run python3 to seed plugin demo dbs");
+    assert!(status.success(), "python3 sqlite seeding failed");
 }
 
 struct DemoFlow<'a> {
@@ -338,6 +527,18 @@ fn populate_demo_ai_panel(h: &mut Harness<FloatSuiteApp>) {
         ws.config.ai_model = "claude-sonnet-4".to_owned();
         ws.config.ai_context_window = 200_000;
     }
+    h.app
+        .backend
+        .set_plugin_ai_config(floatsuite_plugin::PluginAiHostConfig {
+            base_url: "https://api.anthropic.com/v1".to_owned(),
+            api_key: "sk-demo-floatsuite".to_owned(),
+            model: "claude-sonnet-4".to_owned(),
+            reasoning_effort: "medium".to_owned(),
+            temperature: Some(0.2),
+            max_tokens: 8192,
+            context_window: 200_000,
+            ..Default::default()
+        });
     h.app.ai.last_usage_tokens = Some(18_400);
     h.app.ai.last_usage_msg_count = 2;
     h.app.ai.last_prompt_tokens = Some(16_200);
@@ -590,6 +791,135 @@ fn populate_demo_repeater(h: &mut Harness<FloatSuiteApp>, ws: &Path) {
     }
 }
 
+fn populate_demo_proxy_intercept(h: &mut Harness<FloatSuiteApp>) {
+    h.app.proxy.running = true;
+    h.app.proxy.bound_addr = Some("127.0.0.1:8080".to_owned());
+    h.app.proxy.intercept_enabled = true;
+    h.app.proxy.queue.clear();
+
+    let items = [
+        (
+            1u64,
+            "POST /v2/orders/checkout HTTP/1.1\nHost: api.acme.test\nOrigin: https://app.acme.test\nContent-Type: application/json\nX-Signature: v2.a94f0c2e8b11d7039a5f42\nX-Nonce: 1767141920418\nCookie: sid=live_9f4a8c10; csrf=7b2e19",
+            "{\n  \"cart_id\": \"cart_90421\",\n  \"coupon\": \"SPRING20\",\n  \"currency\": \"USD\",\n  \"items\": [{ \"sku\": \"FS-PRO-ANNUAL\", \"qty\": 1, \"price\": 19900 }]\n}",
+        ),
+        (
+            2u64,
+            "GET /v2/users/me?include=permissions HTTP/1.1\nHost: api.acme.test\nAccept: application/json\nCookie: sid=live_9f4a8c10",
+            "",
+        ),
+        (
+            3u64,
+            "DELETE /v2/sessions/99 HTTP/1.1\nHost: api.acme.test\nOrigin: https://app.acme.test\nCookie: sid=live_9f4a8c10; csrf=7b2e19",
+            "",
+        ),
+    ];
+
+    for (id, head, body) in items {
+        let wire = format!("{}\r\n\r\n{body}", head.replace('\n', "\r\n")).into_bytes();
+        h.app.proxy.queue.push(InterceptedRequest {
+            id,
+            direction: InterceptDirection::Request,
+            received_at_ms: 1_767_141_920_000 + (id as i64) * 1200,
+            target: TargetEndpoint {
+                scheme: "https".to_owned(),
+                host: "api.acme.test".to_owned(),
+                port: 443,
+            },
+            head_text: head.to_owned(),
+            body: RequestBody::Utf8(body.to_owned()),
+            was_chunked: false,
+            original_wire: wire,
+            request_summary: None,
+            associated_request: None,
+            status_code: None,
+            body_decompressed: false,
+        });
+    }
+    h.app.proxy.selected_id = Some(1);
+    h.app.sync_proxy_editor();
+}
+
+fn populate_demo_fuzzer(h: &mut Harness<FloatSuiteApp>, rep_id: u64) {
+    let Some(rep) = h.app.repeaters.get_mut(&rep_id) else {
+        return;
+    };
+    rep.mode = RepeaterMode::Fuzzer;
+    rep.raw_editor = rep.raw_editor.replace("SPRING20", "§SPRING20§");
+    rep.fuzz.stage = FuzzViewStage::Results;
+    rep.fuzz.attack_mode = AttackMode::Sniper;
+    rep.fuzz.send_mode = FuzzerSendMode::BrowserXhr;
+    rep.fuzz.status = FuzzRunStatus::Completed;
+    rep.fuzz.total_requests = 8;
+    rep.fuzz.completed_requests = 8;
+    rep.fuzz.elapsed_secs = 0.42;
+
+    let rows: &[(&str, u16, u64, &str, bool)] = &[
+        ("WELCOME10", 400, 31, r#"{"error":"coupon_expired","code":"COUPON_400"}"#, false),
+        ("SPRING20", 200, 44, r#"{"order_id":"ord_8841","discount":3980,"total":15920,"coupon_applied":"SPRING20"}"#, true),
+        ("VIP50", 200, 49, r#"{"order_id":"ord_8842","discount":9950,"total":9950,"coupon_applied":"VIP50","tier":"internal"}"#, true),
+        ("STAFF100", 403, 27, r#"{"error":"forbidden","message":"staff_only_coupon"}"#, false),
+        ("TEST000", 400, 29, r#"{"error":"coupon_not_found","code":"COUPON_404"}"#, false),
+        ("BLACKFRI", 400, 33, r#"{"error":"coupon_expired","code":"COUPON_400"}"#, false),
+        ("INTERNAL99", 403, 28, r#"{"error":"forbidden","message":"staff_only_coupon"}"#, false),
+        ("RATE_TEST", 429, 18, r#"{"error":"too_many_requests","retry_after":30}"#, false),
+    ];
+
+    rep.fuzz.results.clear();
+    for (idx, (payload, status, ms, resp_body, grep_hit)) in rows.iter().enumerate() {
+        let req_raw = format!(
+            "POST /v2/orders/checkout HTTP/1.1\r\nHost: app.acme.test\r\nContent-Type: application/json\r\nX-Via: FloatSuite-Browser-XHR\r\n\r\n{{\"cart_id\":\"cart_90421\",\"coupon\":\"{payload}\",\"currency\":\"USD\"}}"
+        );
+        let reason = match *status {
+            200 => "OK",
+            400 => "Bad Request",
+            403 => "Forbidden",
+            429 => "Too Many Requests",
+            _ => "OK",
+        };
+        let raw_head = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nX-Request-Id: fz_{:03}\r\nContent-Length: {}",
+            idx + 1,
+            resp_body.len()
+        );
+        let response_len = raw_head.len() + 4 + resp_body.len();
+        rep.fuzz.results.push(FuzzResultItem {
+            index: idx,
+            position_index: Some(0),
+            payloads: vec![(*payload).to_owned()],
+            status_code: *status,
+            response_len,
+            word_count: resp_body.split_whitespace().count().max(1),
+            line_count: 1,
+            duration_ms: *ms,
+            grep_matched: *grep_hit,
+            error: None,
+            note: if *payload == "VIP50" {
+                "50% 内部折扣生效".to_owned()
+            } else {
+                String::new()
+            },
+            request_raw: req_raw.into_bytes(),
+            response: Some(RawHttpResponse {
+                raw_head: raw_head.into_bytes(),
+                body: resp_body.as_bytes().to_vec(),
+                status_code: *status,
+                reason: reason.to_owned(),
+                content_type: Some("application/json; charset=utf-8".to_owned()),
+                content_encoding: None,
+                is_chunked: false,
+                keep_alive: true,
+                is_upgrade_101: false,
+                truncated: false,
+            }),
+        });
+    }
+    rep.fuzz.results_rev = 1;
+    rep.fuzz.selected_result_index = Some(2);
+    rep.fuzz.inspector_view_mode = PayloadViewMode::Pretty;
+    rep.fuzz.sync_inspector();
+}
+
 fn build_harness(ws: &Path, mode: ThemeMode) -> Harness<FloatSuiteApp> {
     let mut app = FloatSuiteApp::new_headless_for_test(Some(ws.to_path_buf()));
     app.theme_mode = mode;
@@ -704,6 +1034,111 @@ fn capture_readme_screenshots() {
         });
         h.frame();
         save_retina_png(&h, &out_dir.join("plugins-ui.png"));
+
+        // 6) Proxy bidirectional intercept queue (`stream.proxy`)
+        populate_demo_proxy_intercept(&mut h);
+        h.app.open_proxy_tab();
+        h.frame();
+        save_retina_png(&h, &out_dir.join("proxy-intercept.png"));
+
+        // 7) Integrated concurrent Fuzzer (`checkout.http` in Fuzzer results view)
+        let rep_id = *h.app.repeaters.keys().next().expect("repeater id");
+        populate_demo_fuzzer(&mut h, rep_id);
+        h.app.open_repeater_file(ws.join(".floatsuite").join("requests").join("checkout.http"));
+        h.frame();
+        save_retina_png(&h, &out_dir.join("fuzzer.png"));
+
+        // 8) Built-in Security Plugin: Framework Fingerprint with live SQLite data + detail drawer
+        let fp_bundle = ws
+            .join(".floatsuite")
+            .join("plugins")
+            .join("framework-fingerprint.plugin");
+        h.app.open_plugin_bundle_tab(fp_bundle);
+        pump_until(&mut h, Duration::from_secs(6), |app| {
+            app.plugin_pages
+                .get("framework-fingerprint")
+                .is_some_and(|st| st.page.as_ref().is_some_and(|p| format!("{p:?}").contains("Apache Shiro")))
+        });
+        if h.find(Role::Label, "https://auth.acme.test/iauth").is_some() {
+            h.click(Role::Label, "https://auth.acme.test/iauth");
+            pump_until(&mut h, Duration::from_secs(3), |app| {
+                app.plugin_pages
+                    .get("framework-fingerprint")
+                    .and_then(|st| st.page.as_ref())
+                    .is_some_and(|p| format!("{p:?}").contains("rememberMe=deleteMe"))
+            });
+        }
+        h.frame();
+        save_retina_png(&h, &out_dir.join("plugin-fingerprint.png"));
+
+        // 9) Built-in Security Plugin: AI JS Backend Mapper with discovered API endpoints
+        let map_bundle = ws
+            .join(".floatsuite")
+            .join("plugins")
+            .join("js-backend-mapper.plugin");
+        h.app.open_plugin_bundle_tab(map_bundle);
+        pump_until(&mut h, Duration::from_secs(6), |app| {
+            app.plugin_pages
+                .get("js-backend-mapper")
+                .is_some_and(|st| st.page.as_ref().is_some_and(|p| format!("{p:?}").contains("/v2/admin/audit-logs")))
+        });
+        h.frame();
+        save_retina_png(&h, &out_dir.join("plugin-js-mapper.png"));
+
+        // 10) Winc Borderless Code Editor + Floating Bottom Terminal
+        h.app.open_file_tab(ws.join("tunnel_test.py"));
+        h.frame();
+        h.app.toggle_bottom_terminal();
+        h.frame();
+        if let Some(term) = h.app.active_bottom_terminal().and_then(|t| t.session.as_ref()) {
+            let _ = term.write_bytes(
+                b"printf '\\033[2J\\033[H\\033[1;34m~/acme-audit\\033[0m \\033[32m$\\033[0m curl -k -x http://127.0.0.1:8081 https://api.acme.test/v2/users/me\\n\\033[32mHTTP/1.1 200 OK\\033[0m\\n{\\n  \"id\": 1042,\\n  \"email\": \"alice@acme.test\",\\n  \"org\": \"ACME Corp\",\\n  \"scopes\": [\"orders:read\", \"orders:write\", \"billing:view\"]\\n}\\n\\033[1;34m~/acme-audit\\033[0m \\033[32m$\\033[0m ' && sleep 30\n",
+            );
+        }
+        pump_until(&mut h, Duration::from_secs(4), |app| {
+            app.active_bottom_terminal()
+                .and_then(|t| t.session.as_ref())
+                .is_some_and(|s| {
+                    let text = s.plain_text();
+                    text.contains("alice@acme.test") && !text.contains("printf")
+                })
+        });
+        h.frame();
+        save_retina_png(&h, &out_dir.join("terminal-editor.png"));
+        h.app.toggle_bottom_terminal();
+        h.frame();
+
+        // 11) Unified WYSIWYG Settings Page (Proxy & TLS visual TOML form)
+        h.app.open_settings_tab(SettingsSection::Proxy);
+        h.frame();
+        save_retina_png(&h, &out_dir.join("settings.png"));
+
+        // 12) Read-only SQLite Database Viewer (`mapper.db`)
+        let map_db = ws
+            .join(".floatsuite")
+            .join("data")
+            .join("js-backend-mapper")
+            .join("mapper.db");
+        h.app.open_database_tab(map_db);
+        pump_until(&mut h, Duration::from_secs(5), |app| {
+            app.databases.values().any(|db| {
+                db.schema.is_some() && db.page.as_ref().is_some_and(|p| !p.rows.is_empty())
+            })
+        });
+        if h.find(Role::Label, "endpoints").is_some() {
+            h.click(Role::Label, "endpoints");
+            pump_until(&mut h, Duration::from_secs(4), |app| {
+                app.databases.values().any(|db| {
+                    db.selected_table.as_deref() == Some("endpoints")
+                        && db.page.as_ref().is_some_and(|p| !p.rows.is_empty())
+                })
+            });
+        }
+        for db in h.app.databases.values_mut() {
+            db.selected_row = Some(0);
+        }
+        h.frame();
+        save_retina_png(&h, &out_dir.join("sqlite-viewer.png"));
     }
 
     // 2) Hero Dark (Exact mirror of Hero Light in Winc Dark theme)

@@ -100,24 +100,36 @@ curl -k -x http://127.0.0.1:8080 \
   https://target.example.com/api/user/profile
 ```
 
-Every relayed request is logged live inside `console.browser` with one-click detail inspection, reproducible JS export, and jump-to-`history.flow`. In Repeater, you can also switch directly to **Browser Fetch / XHR** with automatic same-origin tab matching:
+Every relayed request is logged live inside `console.browser` with one-click detail inspection, reproducible JS export, and jump-to-`history.flow`. In Repeater and Fuzzer, you can also switch directly to **Browser Fetch / XHR** with automatic same-origin tab matching:
 
-<p align="center">
-  <img src="./assets/screenshots/repeater-browser.png" alt="Repeater — Same-Origin Browser XHR Transport & Pretty JSON Inspector" width="100%" />
-</p>
+| Repeater (Same-Origin Browser XHR) | Fuzzer (Concurrent Browser XHR & Anomalies) |
+| --- | --- |
+| ![Repeater — Same-Origin Browser XHR Transport](./assets/screenshots/repeater-browser.png) | ![Fuzzer — Concurrent Browser XHR Fuzzing & Anomaly Filtering](./assets/screenshots/fuzzer.png) |
 
 ### Built-in Plugins
 
 Four flagship QuickJS-NG plugins are bundled out of the box (extracted automatically to `~/.floatsuite/plugins/`):
 
-- **`codec`**: Multi-stage encoding/decoding workbench (URL, Base64, Hex, Unicode, HTML, JWT, Hash, Gzip) with pipeline chaining.
-- **`framework-fingerprint`**: Passive and active web framework / middleware fingerprinting with SQLite persistence and AI review support.
+- **`js-backend-mapper`**: AI-assisted JavaScript asset crawler and backend API endpoint mapper with live trace, auth classification, and Markdown report export.
+- **`framework-fingerprint`**: Passive and active web framework / middleware fingerprinting with SQLite persistence, evidence drawers, and AI review.
 - **`vuln-scan`**: Configurable passive & active security scanner with isolated finding storage, severity filters, and detail drawers.
-- **`js-backend-mapper`**: AI-assisted JavaScript asset crawler and backend API endpoint mapper with live trace and Markdown report export.
+- **`codec`**: Multi-stage encoding/decoding workbench (URL, Base64, Hex, Unicode, HTML, JWT, Hash, Gzip) with pipeline chaining and auto-detect.
 
 <p align="center">
-  <img src="./assets/screenshots/plugins-ui.png" alt="QuickJS-NG Declarative Native Plugin UI — Codec Workbench" width="100%" />
+  <img src="./assets/screenshots/plugin-js-mapper.png" alt="JS Backend Mapper — AI-Assisted JavaScript Asset & API Endpoint Mapping" width="100%" />
 </p>
+
+| Framework Fingerprint (Evidence Drawer & AI Review) | Codec Workbench (QuickJS-NG Native UI) |
+| --- | --- |
+| ![Framework Fingerprint — Active/Passive Detection & Detail Drawer](./assets/screenshots/plugin-fingerprint.png) | ![Codec Workbench — QuickJS-NG Declarative Native UI](./assets/screenshots/plugins-ui.png) |
+
+### More Screenshots
+
+| Proxy Intercept Queue (`stream.proxy`) | Code Editor & Floating Terminal |
+| --- | --- |
+| ![Proxy Intercept Queue](./assets/screenshots/proxy-intercept.png) | ![Code Editor & Floating Terminal](./assets/screenshots/terminal-editor.png) |
+| **Unified Visual `.toml` Settings** | **Read-Only SQLite Viewer (`mapper.db`)** |
+| ![Unified Visual Settings](./assets/screenshots/settings.png) | ![Read-Only SQLite Viewer](./assets/screenshots/sqlite-viewer.png) |
 
 ### Keyboard Shortcuts
 

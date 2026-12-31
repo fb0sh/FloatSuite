@@ -100,24 +100,36 @@ curl -k -x http://127.0.0.1:8080 \
   https://target.example.com/api/user/profile
 ```
 
-所有经隧道转发的请求都会实时记录在 `console.browser` 中，支持一键查看完整请求/响应详情、导出可复现 JS 或跳转 `history.flow`。在 Repeater 中同样可以直接切换 **浏览器 Fetch / XHR**（自动按同源匹配已登录标签页）进行交互式改包重放：
+所有经隧道转发的请求都会实时记录在 `console.browser` 中，支持一键查看完整请求/响应详情、导出可复现 JS 或跳转 `history.flow`。在 Repeater 与 Fuzzer 中同样可以直接切换 **浏览器 Fetch / XHR**（自动按同源匹配已登录标签页）进行交互式改包重放与并发模糊测试：
 
-<p align="center">
-  <img src="./assets/screenshots/repeater-browser.png" alt="Repeater — Same-Origin Browser XHR Transport & Pretty JSON Inspector" width="100%" />
-</p>
+| Repeater（同源浏览器 XHR 发包） | Fuzzer（并发模糊测试与异常筛选） |
+| --- | --- |
+| ![Repeater — Same-Origin Browser XHR Transport](./assets/screenshots/repeater-browser.png) | ![Fuzzer — Concurrent Browser XHR Fuzzing & Anomaly Filtering](./assets/screenshots/fuzzer.png) |
 
 ### 内置插件
 
 发布包默认内置 4 款 QuickJS-NG 插件（首次启动自动同步至 `~/.floatsuite/plugins/`）：
 
-- **`codec`**：多级编解码工作台（URL、Base64、Hex、Unicode、HTML、JWT、Hash、Gzip），支持链式管线处理。
-- **`framework-fingerprint`**：被动与主动 Web 框架/中间件指纹识别，支持 SQLite 持久化与 AI 研判。
-- **`vuln-scan`**：可配置的被动/主动安全检测插件，提供独立数据库存储、严重级别筛选与侧滑详情抽屉。
-- **`js-backend-mapper`**：AI 驱动的 JavaScript 资产分析与后端 API 端点测绘插件，支持实时轨迹与 Markdown 报告导出。
+- **`js-backend-mapper`**：AI 驱动的 JavaScript 资产分析与后端 API 端点测绘插件，支持实时轨迹、鉴权分类与 Markdown 报告导出。
+- **`framework-fingerprint`**：被动与主动 Web 框架/中间件指纹识别，支持 SQLite 持久化、侧滑证据抽屉与 AI 研判。
+- **`vuln-scan`**：可配置的被动/主动安全检测插件，提供独立数据库存储、严重级别筛选与详情抽屉。
+- **`codec`**：多级编解码工作台（URL、Base64、Hex、Unicode、HTML、JWT、Hash、Gzip），支持链式管线与自动识别。
 
 <p align="center">
-  <img src="./assets/screenshots/plugins-ui.png" alt="QuickJS-NG Declarative Native Plugin UI — Codec Workbench" width="100%" />
+  <img src="./assets/screenshots/plugin-js-mapper.png" alt="JS Backend Mapper — AI-Assisted JavaScript Asset & API Endpoint Mapping" width="100%" />
 </p>
+
+| 框架主动识别（SQLite 持久化 + 侧滑抽屉 + AI 研判） | Codec 编解码工作台（实时多级编解码） |
+| --- | --- |
+| ![Framework Fingerprint — Active/Passive Detection & Detail Drawer](./assets/screenshots/plugin-fingerprint.png) | ![Codec Workbench — QuickJS-NG Declarative Native UI](./assets/screenshots/plugins-ui.png) |
+
+### 更多工作台界面
+
+| Proxy 双向拦截队列（`stream.proxy`） | 代码编辑器与底部浮动多标签终端 |
+| --- | --- |
+| ![Proxy Intercept Queue](./assets/screenshots/proxy-intercept.png) | ![Code Editor & Floating Terminal](./assets/screenshots/terminal-editor.png) |
+| **统一可视化设置（`.toml` 双向热重载）** | **只读 SQLite 数据库检视器（`mapper.db`）** |
+| ![Unified Visual Settings](./assets/screenshots/settings.png) | ![Read-Only SQLite Viewer](./assets/screenshots/sqlite-viewer.png) |
 
 ### 常用快捷键
 
