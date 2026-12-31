@@ -1,0 +1,196 @@
+<p align="center">
+  <img src="./assets/branding/floatsuite.svg" alt="FloatSuite" width="128" />
+</p>
+
+<h1 align="center">FloatSuite</h1>
+
+<p align="center">
+  A lighter, faster, browser-native HTTP/HTTPS debugging &amp; security IDE.
+</p>
+
+<p align="center">
+  <a href="./README.md">简体中文</a> | English
+</p>
+
+<p align="center">
+  <a href="https://github.com/fb0sh/FloatSuite/releases"><img alt="Release" src="https://img.shields.io/github/v/release/fb0sh/FloatSuite?include_prereleases&amp;label=Release&amp;color=blue" /></a>
+  <a href="https://github.com/DEEIX-AI/cpui"><img alt="Built with CPUI" src="https://img.shields.io/badge/Built%20with-CPUI-6e40c9" /></a>
+  <img alt="Rust" src="https://img.shields.io/badge/Rust-2024-b7410e" />
+  <img alt="Platforms" src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Linux%20%7C%20Windows-555" />
+</p>
+
+## Overview
+
+FloatSuite is a desktop HTTP/HTTPS interception, replay, and browser-assisted debugging IDE written in Rust with [CPUI](https://github.com/DEEIX-AI/cpui) (`0.4.3`), inspired by the clean, distraction-free workbench of [Winc](https://github.com/DEEIX-AI/winc).
+
+Open any local folder as a project workspace. Traffic captures, interception queues, `.http` requests, browser console hooks, QuickJS plugins, SQLite datasets, AI sessions, and site assets all live cleanly under `<workspace>/.floatsuite/` (with global configs, docs, and shared plugins under `~/.floatsuite/`), managed as first-class tabs in a single native window.
+
+| Path | Role |
+| --- | --- |
+| `.floatsuite/stream.proxy` | Real-time MITM proxy listener and request/response interception queue |
+| `.floatsuite/history.flow` | SQLite WAL traffic capture history with full-text search |
+| `.floatsuite/console.browser` | Out-of-band CDP Browser Console, pre-sign hooks, and Browser Tunnel config |
+| `.floatsuite/requests/*.http` | Plain-text Repeater & Fuzzer requests (lossless Base64 for binary bodies) |
+| `.floatsuite/site/` | Auto-populated Site Map organized by host and path |
+| `.floatsuite/plugins/*.plugin/` | Workspace QuickJS-NG plugin packages |
+| `.floatsuite/data/<plugin-id>/` | Per-plugin isolated data directory and SQLite databases |
+| `.floatsuite/chat/*.chat` | Local persistent AI Agent conversation sessions (JSONL) |
+
+## Features
+
+| Area | Capabilities |
+| --- | --- |
+| Proxy | Local HTTP/HTTPS MITM with auto-generated Root CA (one-click PEM/DER export) and LRU-cached dynamic leaf certificates; bidirectional request/response intercept queue, Match & Replace, HTTP/SOCKS5 upstream & downstream proxies, TLS pass-through, custom host overrides, streaming passthrough for payloads over `10 MiB`, and transparent `101` upgrade tunnels |
+| History | SQLite WAL capture store, virtualized high-throughput table, async indexed filtering, full-text search across decompressed payloads, Site Map tree, multi-select actions, and one-click send to Repeater, Diff, AI, or plugins |
+| Repeater & Fuzzer | Plain-text `.http` editing with Raw / Pretty / Hex views and response history stepping; switch per-request between native HTTP, Browser Fetch, and Browser XHR; multi-threaded Fuzzer (`Sniper`, `Battering Ram`, `Pitchfork`, `Cluster Bomb`) supporting native concurrency, browser `Fetch`/`XHR`, and CDP DOM-XSS probing |
+| Browser Console | Out-of-band Chrome DevTools Protocol (CDP) control over local Chrome / Edge / Brave or on-demand headless Moli — zero page injection, zero in-page WebSocket, zero CSP rewriting; Console mode (DevTools-style live V8 completion, collapsible object tree, history) and Split mode (Winc JS editor + Output/History + workspace pre-sign hooks) |
+| Browser Tunnel | Dedicated local proxy (`127.0.0.1:8081`) or main-proxy header trigger (`X-FloatSuite-Browser: fetch\|xhr`) that relays external `curl`, Python, or CLI HTTP/HTTPS traffic directly through the real browser's `window.fetch` / `XMLHttpRequest` with live cookies, TLS fingerprint, and optional pre-sign hooks |
+| AI Agent | OpenAI / Anthropic / DeepSeek compatible assistant with streaming reasoning strip, calibrated `tok/s` and prompt-cache hit-rate stats, 22 built-in tools (workspace read/edit/write, cross-platform `run_shell`, traffic search, Repeater/Fuzzer/Proxy/Browser Console control, `check_plugin`), Skills, `AGENTS.md`, and stdio / Streamable HTTP MCP servers |
+| Plugins | Embedded QuickJS-NG runtime (SDK v2.8, zero Node.js dependency) with `onRequest`, `onResponse`, `onAction`, background tasks, declarative native UI (`ui.table`, `ui.drawer`, `ui.dialog`, `ui.split`, forms), isolated SQLite, and `fs.crypto` / `http` / `browser` / `ai` / `workspace` host APIs; ships with 4 built-in plugins (`codec`, `framework-fingerprint`, `vuln-scan`, `js-backend-mapper`) |
+| Editor & Preview | Borderless Winc code editor (multi-language syntax highlighting, find/replace, undo/redo), bidirectional visual/source `.toml` configuration editor, read-only SQLite browser (`TabKind::Database`), and rich previews (images, CSV, Markdown, binary hex) |
+| Terminal | Integrated `portable-pty` + `vt100` terminal available both as a collapsible bottom dock and as first-class main tabs, with multi-tab support, maximize/promote, and keybinding arbitration |
+| Interface | Winc-inspired light and dark themes, flat tab bar with drag-reordering and pinning, collapsible `6px` invisible splitters, unified Settings tab, and dual keymap presets (VS Code & IntelliJ IDEA) |
+
+### Browser Console & Browser Tunnel
+
+Modern web targets frequently guard APIs with dynamic front-end signatures, complex session cookies, TLS/browser fingerprints, or wrapped `fetch` / `XMLHttpRequest` interceptors. Injecting scripts into the page, opening an in-page WebSocket RPC, or stripping CSP headers breaks page integrity and is easily detected.
+
+FloatSuite operates **strictly out-of-band over CDP**: it attaches to a real Chrome/Edge/Brave instance (or an on-demand headless Moli engine) without modifying HTML, JS, or response headers. Repeater, Fuzzer, Proxy, plugins, AI tools, and external CLI tools can all execute in the target tab's real page context, routed automatically by `Origin`.
+
+```text
+  curl / Python / external tools
+        │  HTTP/HTTPS Proxy (127.0.0.1:8081)
+        │  or main proxy :8080 + X-FloatSuite-Browser: fetch|xhr
+        ▼
+  FloatSuite Browser Tunnel (local MITM, strips trigger header, no direct upstream TCP)
+        │  Out-of-Band CDP Runtime.evaluate (zero page injection / zero CSP changes)
+        │  Auto-matches logged-in same-origin tab + optional workspace pre-sign JS hook
+        ▼
+  Real Browser Page Context (window.fetch / XMLHttpRequest + real cookies & TLS fingerprint)
+        │  Routes out via main proxy 127.0.0.1:8080 (recorded in history.flow / interceptable)
+        ▼
+  Target Web Service ──▶ decompressed real response returned to caller
+```
+
+To use Browser Tunnel:
+
+1. Open `console.browser` in the sidebar, click **Launch Browser** (or attach to an existing CDP port), and sign in to your target site normally.
+2. Open **Tunnel ▾** in the toolbar and click **Start Tunnel** (defaults to `127.0.0.1:8081`; switch between `Fetch` and `XHR` or toggle the workspace pre-sign hook at any time).
+3. Send requests from any external tool through the tunnel:
+
+```bash
+# Option A: dedicated tunnel port (zero code changes, supports HTTP & HTTPS)
+curl -k -x http://127.0.0.1:8081 https://target.example.com/api/user/profile
+
+# Option B: main proxy :8080 with per-request trigger header (fetch | xhr)
+curl -k -x http://127.0.0.1:8080 \
+  -H "X-FloatSuite-Browser: xhr" \
+  https://target.example.com/api/user/profile
+```
+
+Every relayed request is logged live inside `console.browser` with one-click detail inspection, reproducible JS export, and jump-to-`history.flow`.
+
+### Built-in Plugins
+
+Four flagship QuickJS-NG plugins are bundled out of the box (extracted automatically to `~/.floatsuite/plugins/`):
+
+- **`codec`**: Multi-stage encoding/decoding workbench (URL, Base64, Hex, Unicode, HTML, JWT, Hash, Gzip) with pipeline chaining.
+- **`framework-fingerprint`**: Passive and active web framework / middleware fingerprinting with SQLite persistence and AI review support.
+- **`vuln-scan`**: Configurable passive & active security scanner with isolated finding storage, severity filters, and detail drawers.
+- **`js-backend-mapper`**: AI-assisted JavaScript asset crawler and backend API endpoint mapper with live trace and Markdown report export.
+
+### Keyboard Shortcuts
+
+FloatSuite supports both **VS Code** (default) and **IntelliJ IDEA (Winc)** keymap presets in Settings (`~/.floatsuite/config/workbench.toml`). Defaults (`Mod` = `⌘` on macOS, `Ctrl` on Linux/Windows):
+
+| Shortcut | Action |
+| --- | --- |
+| `Mod + O` | Open workspace folder |
+| `Mod + B` | Toggle left sidebar |
+| `Mod + R` | Toggle right AI Agent panel |
+| ``Ctrl + ` `` / `Mod + J` | Toggle bottom terminal dock |
+| `Mod + N` | New Repeater (`.http`) request |
+| `Mod + Shift + T` | New terminal tab |
+| `Mod + Shift + I` | Toggle Proxy Intercept |
+| `Mod + Enter` | Send active Repeater request / run Browser Console script |
+| `Mod + F` / `Mod + H` | Find / replace in editor or console |
+| `Mod + S` | Save current file (configs hot-reload automatically) |
+| `Mod + W` | Close active unpinned tab |
+
+## Platforms
+
+| Platform | Requirements | Package |
+| --- | --- | --- |
+| macOS | macOS 13 or later, Apple silicon (`aarch64`) or Intel (`x86_64`) | `tar.gz` (`FloatSuite.app` + `floatsuite` CLI) |
+| Linux | `x86_64`, X11 or Wayland | `tar.gz` (`floatsuite` + `.desktop` & hicolor icons) |
+| Windows | Windows 10 or later, `x86_64` | Portable `zip` (`floatsuite.exe`) |
+
+Prebuilt releases are published on [GitHub Releases](https://github.com/fb0sh/FloatSuite/releases).
+
+- **macOS**: Move `FloatSuite.app` to `/Applications`. The `floatsuite` binary at the archive root stays usable from the command line.
+- **Windows**: Extract and run `floatsuite.exe` directly.
+- **Linux**: Run `./floatsuite` directly, or install the desktop entry and icons (ensure `~/.local/bin` is on your `PATH`):
+
+```bash
+install -Dm755 floatsuite ~/.local/bin/floatsuite
+mkdir -p ~/.local/share
+cp -R share/. ~/.local/share/
+```
+
+### Proxy & HTTPS Setup
+
+1. Open a workspace folder and start the proxy in `stream.proxy` (default `127.0.0.1:8080`).
+2. To inspect HTTPS traffic, click **CA 证书** in the bottom status bar to export and trust the local Root CA, or test immediately with `curl`:
+
+```bash
+export HTTP_PROXY=http://127.0.0.1:8080
+export HTTPS_PROXY=http://127.0.0.1:8080
+curl -k https://example.com
+```
+
+## Building from Source
+
+Requires Rust `>= 1.89` (Rust 2024 edition; `.mise.toml` pins the local toolchain).
+
+On Debian/Ubuntu Linux, install desktop development libraries first:
+
+```bash
+sudo apt-get install -y pkg-config libfontconfig1-dev libx11-dev \
+  libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev
+```
+
+Build and run:
+
+```bash
+cargo run -p floatsuite-app
+cargo build --release -p floatsuite-app
+```
+
+## Development
+
+```bash
+cargo check --all-targets
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+All core HTTP/1.1, MITM proxy, Browser Tunnel, QuickJS-NG plugin, SQLite, PTY terminal, and `cpui-test::Harness` UI behavioral tests run completely headless without a display server.
+
+The interface is written in Rust and rendered on the CPU by [CPUI](https://github.com/DEEIX-AI/cpui). The workspace is organized into five crates by responsibility:
+
+| Crate | Responsibility |
+| --- | --- |
+| `floatsuite-core` | HTTP/1.1 codec, `.http` format, Fuzzer engine, CDP client, workspace & config store, SQLite, Root CA, and bundled plugin archive |
+| `floatsuite-plugin` | Embedded QuickJS-NG engine, declarative UI schema, worker pools, and native host APIs (`fs.*`) |
+| `floatsuite-proxy` | Async Tokio HTTP/HTTPS MITM proxy, bidirectional intercept queue, upstream/downstream routing, and Browser Tunnel relay |
+| `floatsuite-terminal` | `portable-pty` session lifecycle and `vt100` terminal grid state |
+| `floatsuite-app` | `cpui` desktop workbench, views, AI Agent & MCP toolchain, and `cpui-test::Harness` integration tests |
+
+## Documentation & Links
+
+- [Project Guidelines & Context Map (`AGENTS.md`)](AGENTS.md)
+- [Architecture & Module Boundaries](.agents/ARCHITECTURE.md)
+- [Brand Assets & Guidelines](assets/branding/BRAND.md)
+- [CPUI Agent Handbook](docs/guides/cpui-agent-handbook.md)
+- [CPUI Evaluation & Platform Notes](docs/research/cpui-evaluation.md)
+- [CPUI](https://github.com/DEEIX-AI/cpui) · [Winc](https://github.com/DEEIX-AI/winc) · [Rust](https://www.rust-lang.org)
