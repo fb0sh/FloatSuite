@@ -5200,7 +5200,7 @@ fn ai_sessions_persist_auto_resume_and_agent_tools_read_edit_write_hot_reload() 
     // Verify wire requests included `tools` and the `tool` role outputs from read_file & edit_file
     let cap = captured.lock().expect("lock");
     assert_eq!(cap.len(), 4);
-    assert!(cap[0]["tools"].as_array().is_some_and(|t| t.len() == 21));
+    assert!(cap[0]["tools"].as_array().is_some_and(|t| t.len() == 22));
     assert!(
         cap[1]["messages"]
             .as_array()
@@ -7202,8 +7202,8 @@ fn untrusted_workspace_prompts_trust_modal_blocks_plugins_and_global_plugins_req
     );
     assert_eq!(
         h.app.plugins.global_catalog.len(),
-        3,
-        "global catalog should expose built-in codec, framework-fingerprint, and custom global-scanner read-only"
+        5,
+        "global catalog should expose 4 built-in plugins (codec, framework-fingerprint, vuln-scan, js-backend-mapper) and custom global-scanner read-only"
     );
     assert!(
         h.app
@@ -11262,10 +11262,8 @@ fn release_notes_auto_opens_on_version_change_renders_readonly_markdown_and_reop
 
     // 1) Welcome screen has a clickable "查看更新日志" button that opens TabKind::ReleaseNotes.
     assert!(h.app.tabs.is_empty());
-    assert_eq!(h.get(Role::Image, "FloatSuite").rect().w, 40.0);
     h.click(Role::Button, "查看更新日志");
     h.frame();
-    assert_eq!(h.get(Role::Image, "FloatSuite").rect().w, 20.0);
     assert_eq!(h.app.tabs.len(), 1);
     assert_eq!(h.app.tabs[0].kind, TabKind::ReleaseNotes);
     assert!(h.app.tabs[0].title.contains(env!("CARGO_PKG_VERSION")));

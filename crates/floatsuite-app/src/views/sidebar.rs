@@ -618,7 +618,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                 });
 
             // Project header row (Winc-aligned):
-            // - Open workspace: app icon + `<name> ∨` + quick tools
+            // - Open workspace: [FS] + `<name> ∨` + quick tools
             // - No folder open: `未打开目录 ∨` dropdown (matching Winc empty sidebar)
             let has_workspace = app.workspace.is_some();
             let ws_name = app
@@ -636,7 +636,16 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                 .items_center()
                 .children_with_response(|ui| {
                     if has_workspace {
-                        super::brand_icon(ui, 20);
+                        ui.row()
+                            .size(20, 20)
+                            .center()
+                            .rounded(5)
+                            .bg(t.accent)
+                            .children(|ui| {
+                                ui.text("FS")
+                                    .text_size(10.5)
+                                    .text_color(t.accent_foreground);
+                            });
                     }
 
                     ui.row()
