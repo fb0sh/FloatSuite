@@ -19,6 +19,14 @@
   <img alt="Platforms" src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Linux%20%7C%20Windows-555" />
 </p>
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/screenshots/hero-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/screenshots/hero-light.png" />
+    <img src="./assets/screenshots/hero-light.png" alt="FloatSuite Workbench — History, Request/Response Inspector & AI Agent" width="100%" />
+  </picture>
+</p>
+
 ## Overview
 
 FloatSuite is a desktop HTTP/HTTPS interception, replay, and browser-assisted debugging IDE written in Rust with [CPUI](https://github.com/DEEIX-AI/cpui) (`0.4.3`), inspired by the clean, distraction-free workbench of [Winc](https://github.com/DEEIX-AI/winc).
@@ -57,6 +65,10 @@ Modern web targets frequently guard APIs with dynamic front-end signatures, comp
 
 FloatSuite operates **strictly out-of-band over CDP**: it attaches to a real Chrome/Edge/Brave instance (or an on-demand headless Moli engine) without modifying HTML, JS, or response headers. Repeater, Fuzzer, Proxy, plugins, AI tools, and external CLI tools can all execute in the target tab's real page context, routed automatically by `Origin`.
 
+<p align="center">
+  <img src="./assets/screenshots/browser-console.png" alt="Browser Console — Out-of-Band CDP JS Editor, DevTools Object Tree & Browser Tunnel" width="100%" />
+</p>
+
 ```text
   curl / Python / external tools
         │  HTTP/HTTPS Proxy (127.0.0.1:8081)
@@ -88,7 +100,11 @@ curl -k -x http://127.0.0.1:8080 \
   https://target.example.com/api/user/profile
 ```
 
-Every relayed request is logged live inside `console.browser` with one-click detail inspection, reproducible JS export, and jump-to-`history.flow`.
+Every relayed request is logged live inside `console.browser` with one-click detail inspection, reproducible JS export, and jump-to-`history.flow`. In Repeater, you can also switch directly to **Browser Fetch / XHR** with automatic same-origin tab matching:
+
+<p align="center">
+  <img src="./assets/screenshots/repeater-browser.png" alt="Repeater — Same-Origin Browser XHR Transport & Pretty JSON Inspector" width="100%" />
+</p>
 
 ### Built-in Plugins
 
@@ -98,6 +114,10 @@ Four flagship QuickJS-NG plugins are bundled out of the box (extracted automatic
 - **`framework-fingerprint`**: Passive and active web framework / middleware fingerprinting with SQLite persistence and AI review support.
 - **`vuln-scan`**: Configurable passive & active security scanner with isolated finding storage, severity filters, and detail drawers.
 - **`js-backend-mapper`**: AI-assisted JavaScript asset crawler and backend API endpoint mapper with live trace and Markdown report export.
+
+<p align="center">
+  <img src="./assets/screenshots/plugins-ui.png" alt="QuickJS-NG Declarative Native Plugin UI — Codec Workbench" width="100%" />
+</p>
 
 ### Keyboard Shortcuts
 

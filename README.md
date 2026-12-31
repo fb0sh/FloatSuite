@@ -19,6 +19,14 @@
   <img alt="Platforms" src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Linux%20%7C%20Windows-555" />
 </p>
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/screenshots/hero-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/screenshots/hero-light.png" />
+    <img src="./assets/screenshots/hero-light.png" alt="FloatSuite Workbench — History, Request/Response Inspector & AI Agent" width="100%" />
+  </picture>
+</p>
+
 ## 概述
 
 FloatSuite 是以 Rust 和纯 CPU 光栅化界面库 [CPUI](https://github.com/DEEIX-AI/cpui)（`0.4.3`）构建的桌面级 HTTP/HTTPS 抓包与浏览器协同调试 IDE，界面与交互延续 [Winc](https://github.com/DEEIX-AI/winc) 的轻量、留白与极速响应体验。
@@ -57,6 +65,10 @@ FloatSuite 是以 Rust 和纯 CPU 光栅化界面库 [CPUI](https://github.com/D
 
 FloatSuite 采用**完全带外（Out-of-Band）的 CDP 架构**：直接驱动本机 Chrome / Edge / Brave（或按需拉起的 Moli 无头引擎），不改动目标页面任何 HTML、JS 与响应头。Repeater、Fuzzer、Proxy、插件、AI 工具与外部脚本均可复用目标页面的真实上下文，并按 `Origin` 自动路由到对应的同源标签页。
 
+<p align="center">
+  <img src="./assets/screenshots/browser-console.png" alt="Browser Console — Out-of-Band CDP JS Editor, DevTools Object Tree & Browser Tunnel" width="100%" />
+</p>
+
 ```text
   curl / Python / 外部工具
         │  HTTP/HTTPS Proxy (127.0.0.1:8081)
@@ -88,7 +100,11 @@ curl -k -x http://127.0.0.1:8080 \
   https://target.example.com/api/user/profile
 ```
 
-所有经隧道转发的请求都会实时记录在 `console.browser` 中，支持一键查看完整请求/响应详情、导出可复现 JS 或跳转 `history.flow`。
+所有经隧道转发的请求都会实时记录在 `console.browser` 中，支持一键查看完整请求/响应详情、导出可复现 JS 或跳转 `history.flow`。在 Repeater 中同样可以直接切换 **浏览器 Fetch / XHR**（自动按同源匹配已登录标签页）进行交互式改包重放：
+
+<p align="center">
+  <img src="./assets/screenshots/repeater-browser.png" alt="Repeater — Same-Origin Browser XHR Transport & Pretty JSON Inspector" width="100%" />
+</p>
 
 ### 内置插件
 
@@ -98,6 +114,10 @@ curl -k -x http://127.0.0.1:8080 \
 - **`framework-fingerprint`**：被动与主动 Web 框架/中间件指纹识别，支持 SQLite 持久化与 AI 研判。
 - **`vuln-scan`**：可配置的被动/主动安全检测插件，提供独立数据库存储、严重级别筛选与侧滑详情抽屉。
 - **`js-backend-mapper`**：AI 驱动的 JavaScript 资产分析与后端 API 端点测绘插件，支持实时轨迹与 Markdown 报告导出。
+
+<p align="center">
+  <img src="./assets/screenshots/plugins-ui.png" alt="QuickJS-NG Declarative Native Plugin UI — Codec Workbench" width="100%" />
+</p>
 
 ### 常用快捷键
 
