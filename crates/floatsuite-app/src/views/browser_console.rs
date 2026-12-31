@@ -16,6 +16,8 @@
 //!    - Right Pane: segmented `Output` | `History (N)` with cached wrapping & 54px virtual list
 
 use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -53,6 +55,10 @@ enum ConsoleAction {
     RunConsoleJs(String),
     /// Executes JS in Split mode or via snippet/rerun (keeps `js_input` intact).
     RunScriptJs(String),
+    /// Executes the full Split editor `js_input` (resolved after UI pass to avoid per-pass cloning).
+    RunAllScriptJs,
+    /// Executes the selected Split editor slice (or full script if empty), resolved after UI pass.
+    RunSelectedScriptJs,
     LoadIntoEditor(String),
     FocusPrompt,
     RecallHistory(isize),
@@ -853,27 +859,94 @@ fn devtools_json_palette(t: &cpui::Theme) -> DevToolsJsonPalette {
     }
 }
 
-/// Interactive Chrome DevTools-style collapsible JSON / Object tree renderer.
-#[allow(clippy::too_many_arguments)]
-fn render_devtools_json_node(
-    ui: &mut Ui<'_>,
+#[derive(Clone)]
+enum JsonNavStep {
+    Key(String),
+    Index(usize),
+}
+
+fn resolve_json_at<'a>(
+    root: &'a serde_json::Value,
+    steps: &[JsonNavStep],
+) -> Option<&'a serde_json::Value> {
+    let mut cur = root;
+    for step in steps {
+        match step {
+            JsonNavStep::Key(k) => cur = cur.get(k.as_str())?,
+            JsonNavStep::Index(i) => cur = cur.get(*i)?,
+        }
+    }
+    Some(cur)
+}
+
+#[derive(Clone, Copy)]
+enum FlatScalarKind {
+    String,
+    Number,
+    Bool,
+    Null,
+    Other,
+}
+
+enum FlatJsonRowKind {
+    Container {
+        arrow: &'static str,
+        label: String,
+        container_len: usize,
+        toggle_key: String,
+        aria_label: String,
+        nav_steps: Vec<JsonNavStep>,
+    },
+    Scalar {
+        val_text: String,
+        val_kind: FlatScalarKind,
+        nav_steps: Vec<JsonNavStep>,
+    },
+    ArrayLength {
+        len_text: String,
+    },
+    MoreTruncated {
+        remaining: usize,
+    },
+}
+
+struct FlatJsonRow {
+    path: String,
+    key_label: Option<String>,
+    depth: usize,
+    kind: FlatJsonRowKind,
+}
+
+#[derive(Default)]
+struct FlatJsonTreeCache {
     entry_id: u64,
-    key_label: Option<&str>,
+    val_ptr: usize,
+    root_default_expanded: bool,
+    expanded_len: usize,
+    expanded_sig: u64,
+    valid: bool,
+    reached_cap: bool,
+    rows: Arc<Vec<FlatJsonRow>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flatten_devtools_json_node(
+    entry_id: u64,
+    key_label: Option<String>,
     val: &serde_json::Value,
-    path: &str,
+    path: String,
     depth: usize,
     root_default_expanded: bool,
     expanded_paths: &HashSet<String>,
-    pal: DevToolsJsonPalette,
-    rendered_count: &mut usize,
-    action: &mut Option<ConsoleAction>,
+    nav_steps: &mut Vec<JsonNavStep>,
+    node_count: &mut usize,
+    out: &mut Vec<FlatJsonRow>,
 ) {
-    if *rendered_count >= MAX_JSON_TREE_NODES {
+    if *node_count >= MAX_JSON_TREE_NODES {
         return;
     }
-    *rendered_count += 1;
+    *node_count += 1;
 
-    let indent = (depth as f32) * 14.0;
     let is_container = matches!(
         val,
         serde_json::Value::Object(_) | serde_json::Value::Array(_)
@@ -883,79 +956,259 @@ fn render_devtools_json_node(
         serde_json::Value::Array(a) => a.len(),
         _ => 0,
     };
-    let toggle_key = if depth == 0 && root_default_expanded {
-        format!("{entry_id}:$:collapsed")
-    } else {
-        format!("{entry_id}:{path}")
-    };
-    let is_expanded = if !is_container || container_len == 0 {
-        false
-    } else if depth == 0 && root_default_expanded {
-        !expanded_paths.contains(&toggle_key)
-    } else {
-        expanded_paths.contains(&toggle_key)
-    };
 
-    ui.key(("bc_json", entry_id, path), |ui| {
-        if is_container {
-            let arrow = if container_len == 0 {
-                " "
-            } else if is_expanded {
-                "▾"
-            } else {
-                "▸"
+    if is_container {
+        let toggle_key = if depth == 0 && root_default_expanded {
+            format!("{entry_id}:$:collapsed")
+        } else {
+            format!("{entry_id}:{path}")
+        };
+        let is_expanded = if container_len == 0 {
+            false
+        } else if depth == 0 && root_default_expanded {
+            !expanded_paths.contains(&toggle_key)
+        } else {
+            expanded_paths.contains(&toggle_key)
+        };
+        let arrow = if container_len == 0 {
+            " "
+        } else if is_expanded {
+            "▾"
+        } else {
+            "▸"
+        };
+        let label = if is_expanded {
+            match val {
+                serde_json::Value::Array(a) => format!("Array({})", a.len()),
+                serde_json::Value::Object(m) => format!("Object ({})", m.len()),
+                _ => format_devtools_inline_preview(val, 84),
+            }
+        } else {
+            format_devtools_inline_preview(val, 84)
+        };
+        let aria_label = match key_label.as_deref() {
+            Some(k) => format!("展开或折叠属性 {k}"),
+            None => format!("展开或折叠结果树 {path}"),
+        };
+        let parent_path = path.clone();
+        out.push(FlatJsonRow {
+            path,
+            key_label,
+            depth,
+            kind: FlatJsonRowKind::Container {
+                arrow,
+                label,
+                container_len,
+                toggle_key,
+                aria_label,
+                nav_steps: nav_steps.clone(),
+            },
+        });
+
+        if is_expanded {
+            let total_children = match val {
+                serde_json::Value::Object(map) => {
+                    for (k, child_v) in map.iter().take(MAX_JSON_CHILDREN_PER_NODE) {
+                        if *node_count >= MAX_JSON_TREE_NODES {
+                            break;
+                        }
+                        let child_path = format!("{parent_path}.{k}");
+                        nav_steps.push(JsonNavStep::Key(k.clone()));
+                        flatten_devtools_json_node(
+                            entry_id,
+                            Some(k.clone()),
+                            child_v,
+                            child_path,
+                            depth + 1,
+                            root_default_expanded,
+                            expanded_paths,
+                            nav_steps,
+                            node_count,
+                            out,
+                        );
+                        nav_steps.pop();
+                    }
+                    map.len()
+                }
+                serde_json::Value::Array(arr) => {
+                    for (idx, child_v) in arr.iter().take(MAX_JSON_CHILDREN_PER_NODE).enumerate() {
+                        if *node_count >= MAX_JSON_TREE_NODES {
+                            break;
+                        }
+                        let child_path = format!("{parent_path}[{idx}]");
+                        nav_steps.push(JsonNavStep::Index(idx));
+                        flatten_devtools_json_node(
+                            entry_id,
+                            Some(idx.to_string()),
+                            child_v,
+                            child_path,
+                            depth + 1,
+                            root_default_expanded,
+                            expanded_paths,
+                            nav_steps,
+                            node_count,
+                            out,
+                        );
+                        nav_steps.pop();
+                    }
+                    if *node_count < MAX_JSON_TREE_NODES {
+                        out.push(FlatJsonRow {
+                            path: format!("{parent_path}.__length"),
+                            key_label: None,
+                            depth: depth + 1,
+                            kind: FlatJsonRowKind::ArrayLength {
+                                len_text: arr.len().to_string(),
+                            },
+                        });
+                    }
+                    arr.len()
+                }
+                _ => 0,
             };
+            if total_children > MAX_JSON_CHILDREN_PER_NODE {
+                out.push(FlatJsonRow {
+                    path: format!("{parent_path}.__more"),
+                    key_label: None,
+                    depth: depth + 1,
+                    kind: FlatJsonRowKind::MoreTruncated {
+                        remaining: total_children - MAX_JSON_CHILDREN_PER_NODE,
+                    },
+                });
+            }
+        }
+    } else {
+        let (val_text, val_kind) = match val {
+            serde_json::Value::String(s) => (
+                format!("\"{}\"", truncate_chars(s, 240)),
+                FlatScalarKind::String,
+            ),
+            serde_json::Value::Number(n) => (n.to_string(), FlatScalarKind::Number),
+            serde_json::Value::Bool(b) => (b.to_string(), FlatScalarKind::Bool),
+            serde_json::Value::Null => ("null".to_owned(), FlatScalarKind::Null),
+            _ => (String::new(), FlatScalarKind::Other),
+        };
+        out.push(FlatJsonRow {
+            path,
+            key_label,
+            depth,
+            kind: FlatJsonRowKind::Scalar {
+                val_text,
+                val_kind,
+                nav_steps: nav_steps.clone(),
+            },
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn get_or_flatten_devtools_json(
+    ui: &mut Ui<'_>,
+    is_split: bool,
+    entry_id: u64,
+    val: &Arc<serde_json::Value>,
+    root_default_expanded: bool,
+    expanded_paths: &HashSet<String>,
+    expanded_sig: (usize, u64),
+) -> (Arc<Vec<FlatJsonRow>>, bool) {
+    let val_ptr = Arc::as_ptr(val) as usize;
+    ui.local_mut(
+        ("bc_json_flat_cache", is_split, entry_id),
+        FlatJsonTreeCache::default,
+        |cache| {
+            if !cache.valid
+                || cache.entry_id != entry_id
+                || cache.val_ptr != val_ptr
+                || cache.root_default_expanded != root_default_expanded
+                || cache.expanded_len != expanded_sig.0
+                || cache.expanded_sig != expanded_sig.1
+            {
+                let mut rows = Vec::new();
+                let mut nav_steps = Vec::new();
+                let mut node_count = 0usize;
+                flatten_devtools_json_node(
+                    entry_id,
+                    None,
+                    val,
+                    "$".to_owned(),
+                    0,
+                    root_default_expanded,
+                    expanded_paths,
+                    &mut nav_steps,
+                    &mut node_count,
+                    &mut rows,
+                );
+                cache.entry_id = entry_id;
+                cache.val_ptr = val_ptr;
+                cache.root_default_expanded = root_default_expanded;
+                cache.expanded_len = expanded_sig.0;
+                cache.expanded_sig = expanded_sig.1;
+                cache.valid = true;
+                cache.reached_cap = node_count >= MAX_JSON_TREE_NODES;
+                cache.rows = Arc::new(rows);
+            }
+            (Arc::clone(&cache.rows), cache.reached_cap)
+        },
+    )
+}
+
+/// Renders one pre-flattened DevTools JSON tree row (zero per-pass string formatting / recursion).
+fn render_flat_devtools_json_row(
+    ui: &mut Ui<'_>,
+    entry_id: u64,
+    row: &FlatJsonRow,
+    root_val: &serde_json::Value,
+    pal: DevToolsJsonPalette,
+    action: &mut Option<ConsoleAction>,
+) {
+    let indent = (row.depth as f32) * 14.0;
+    let _ = pal.guide;
+    ui.key(("bc_json", entry_id, row.path.as_str()), |ui| match &row.kind {
+        FlatJsonRowKind::Container {
+            arrow,
+            label,
+            container_len,
+            toggle_key,
+            aria_label,
+            nav_steps,
+        } => {
             let (_, row_resp) = ui
                 .stack()
                 .w_fill()
                 .min_w(0)
-                .min_h(22)
+                .h(22)
                 .rounded(4)
                 .hover(|s| s.bg(pal.hover_bg))
                 .children_with_response(|ui| {
                     ui.row()
                         .w_fill()
                         .min_w(0)
+                        .h(22)
                         .pl(indent + 4.0)
                         .pr(6)
-                        .py(2)
                         .gap(4)
                         .items_center()
                         .children(|ui| {
-                            ui.text(arrow)
+                            ui.text(*arrow)
                                 .font(FontKind::Mono)
                                 .text_size(11.0)
                                 .text_color(pal.meta);
-                            if let Some(k) = key_label {
+                            if let Some(k) = row.key_label.as_deref() {
                                 ui.text(format_args!("{k}:"))
                                     .font(FontKind::Mono)
                                     .text_size(12.0)
                                     .text_color(pal.key);
                             }
-                            let label = if is_expanded {
-                                match val {
-                                    serde_json::Value::Array(a) => format!("Array({})", a.len()),
-                                    serde_json::Value::Object(m) => format!("Object ({})", m.len()),
-                                    _ => format_devtools_inline_preview(val, 84),
-                                }
-                            } else {
-                                format_devtools_inline_preview(val, 84)
-                            };
-                            ui.text(label)
+                            ui.text(label.as_str())
                                 .font(FontKind::Mono)
                                 .text_size(12.0)
                                 .text_color(pal.meta)
                                 .truncate();
                         });
-                    if container_len > 0 {
-                        let aria = match key_label {
-                            Some(k) => format!("展开或折叠属性 {k}"),
-                            None => format!("展开或折叠结果树 {path}"),
-                        };
+                    if *container_len > 0 {
                         let hit = ui
                             .canvas(Sizing::FILL, Sizing::FILL)
                             .aria_role(Role::Button)
-                            .aria_label(aria.as_str())
+                            .aria_label(aria_label.as_str())
                             .paint(|_| {});
                         if hit.clicked() {
                             *action = Some(ConsoleAction::ToggleJsonPath(toggle_key.clone()));
@@ -964,165 +1217,133 @@ fn render_devtools_json_node(
                 });
             ui.context_menu(&row_resp).children(|ui| {
                 if ui.menu_item("复制 JSON 值").icon(IconName::Copy).clicked() {
-                    let s = serde_json::to_string_pretty(val).unwrap_or_default();
+                    let s = resolve_json_at(root_val, nav_steps)
+                        .and_then(|v| serde_json::to_string_pretty(v).ok())
+                        .unwrap_or_default();
                     *action = Some(ConsoleAction::CopyText(s));
                 }
                 if ui
-                    .menu_item(format_args!("复制路径 ({path})"))
+                    .menu_item(format_args!("复制路径 ({})", row.path))
                     .icon(IconName::Link)
                     .clicked()
                 {
-                    *action = Some(ConsoleAction::CopyText(path.to_owned()));
+                    *action = Some(ConsoleAction::CopyText(row.path.clone()));
                 }
             });
-
-            if is_expanded {
-                let mut total_children = 0usize;
-                ui.row()
-                    .w_fill()
-                    .min_w(0)
-                    .children(|ui| {
-                        ui.column()
-                            .w_fill()
-                            .min_w(0)
-                            .children(|ui| match val {
-                                serde_json::Value::Object(map) => {
-                                    total_children = map.len();
-                                    for (k, child_v) in map.iter().take(MAX_JSON_CHILDREN_PER_NODE) {
-                                        if *rendered_count >= MAX_JSON_TREE_NODES {
-                                            break;
-                                        }
-                                        let child_path = format!("{path}.{k}");
-                                        render_devtools_json_node(
-                                            ui,
-                                            entry_id,
-                                            Some(k.as_str()),
-                                            child_v,
-                                            &child_path,
-                                            depth + 1,
-                                            root_default_expanded,
-                                            expanded_paths,
-                                            pal,
-                                            rendered_count,
-                                            action,
-                                        );
-                                    }
-                                }
-                                serde_json::Value::Array(arr) => {
-                                    total_children = arr.len();
-                                    for (idx, child_v) in
-                                        arr.iter().take(MAX_JSON_CHILDREN_PER_NODE).enumerate()
-                                    {
-                                        if *rendered_count >= MAX_JSON_TREE_NODES {
-                                            break;
-                                        }
-                                        let idx_label = idx.to_string();
-                                        let child_path = format!("{path}[{idx}]");
-                                        render_devtools_json_node(
-                                            ui,
-                                            entry_id,
-                                            Some(idx_label.as_str()),
-                                            child_v,
-                                            &child_path,
-                                            depth + 1,
-                                            root_default_expanded,
-                                            expanded_paths,
-                                            pal,
-                                            rendered_count,
-                                            action,
-                                        );
-                                    }
-                                    if *rendered_count < MAX_JSON_TREE_NODES {
-                                        ui.row()
-                                            .w_fill()
-                                            .pl(((depth + 1) as f32) * 14.0 + 16.0)
-                                            .py(1)
-                                            .gap(4)
-                                            .children(|ui| {
-                                                ui.text("length:")
-                                                    .font(FontKind::Mono)
-                                                    .text_size(11.5)
-                                                    .text_color(pal.meta);
-                                                ui.text(arr.len().to_string())
-                                                    .font(FontKind::Mono)
-                                                    .text_size(11.5)
-                                                    .text_color(pal.number);
-                                            });
-                                    }
-                                }
-                                _ => {}
-                            });
-                    });
-                if total_children > MAX_JSON_CHILDREN_PER_NODE {
-                    let rem = total_children - MAX_JSON_CHILDREN_PER_NODE;
-                    ui.row()
-                        .w_fill()
-                        .pl(((depth + 1) as f32) * 14.0 + 16.0)
-                        .py(2)
-                        .children(|ui| {
-                            ui.text(format_args!(
-                                "… 其余 {rem} 项已折叠，切换「原始」可查看全部"
-                            ))
-                            .font(FontKind::Mono)
-                            .text_size(11.0)
-                            .text_color(pal.meta);
-                        });
-                }
-                let _ = pal.guide;
-            }
-        } else {
-            let (val_str, val_color) = match val {
-                serde_json::Value::String(s) => {
-                    (format!("\"{}\"", truncate_chars(s, 240)), pal.string)
-                }
-                serde_json::Value::Number(n) => (n.to_string(), pal.number),
-                serde_json::Value::Bool(b) => (b.to_string(), pal.boolean),
-                serde_json::Value::Null => ("null".to_owned(), pal.null),
-                _ => (String::new(), pal.meta),
+        }
+        FlatJsonRowKind::Scalar {
+            val_text,
+            val_kind,
+            nav_steps,
+        } => {
+            let val_color = match val_kind {
+                FlatScalarKind::String => pal.string,
+                FlatScalarKind::Number => pal.number,
+                FlatScalarKind::Bool => pal.boolean,
+                FlatScalarKind::Null => pal.null,
+                FlatScalarKind::Other => pal.meta,
             };
             let (_, row_resp) = ui
                 .row()
                 .w_fill()
                 .min_w(0)
-                .min_h(21)
+                .h(22)
                 .pl(indent + 16.0)
                 .pr(6)
-                .py(1)
                 .gap(5)
                 .rounded(4)
                 .hover(|s| s.bg(pal.hover_bg))
-                .items_start()
+                .items_center()
                 .children_with_response(|ui| {
-                    if let Some(k) = key_label {
+                    if let Some(k) = row.key_label.as_deref() {
                         ui.text(format_args!("{k}:"))
                             .font(FontKind::Mono)
                             .text_size(12.0)
                             .text_color(pal.key);
                     }
-                    ui.text(val_str)
+                    ui.text(val_text.as_str())
                         .font(FontKind::Mono)
                         .text_size(12.0)
                         .text_color(val_color)
-                        .w_fill();
+                        .w_fill()
+                        .truncate();
                 });
             ui.context_menu(&row_resp).children(|ui| {
                 if ui.menu_item("复制值").icon(IconName::Copy).clicked() {
-                    let s = match val {
-                        serde_json::Value::String(s) => s.clone(),
-                        other => other.to_string(),
+                    let s = match resolve_json_at(root_val, nav_steps) {
+                        Some(serde_json::Value::String(st)) => st.clone(),
+                        Some(other) => other.to_string(),
+                        None => String::new(),
                     };
                     *action = Some(ConsoleAction::CopyText(s));
                 }
                 if ui
-                    .menu_item(format_args!("复制路径 ({path})"))
+                    .menu_item(format_args!("复制路径 ({})", row.path))
                     .icon(IconName::Link)
                     .clicked()
                 {
-                    *action = Some(ConsoleAction::CopyText(path.to_owned()));
+                    *action = Some(ConsoleAction::CopyText(row.path.clone()));
                 }
             });
         }
+        FlatJsonRowKind::ArrayLength { len_text } => {
+            ui.row()
+                .w_fill()
+                .h(22)
+                .pl(indent + 16.0)
+                .gap(4)
+                .items_center()
+                .children(|ui| {
+                    ui.text("length:")
+                        .font(FontKind::Mono)
+                        .text_size(11.5)
+                        .text_color(pal.meta);
+                    ui.text(len_text.as_str())
+                        .font(FontKind::Mono)
+                        .text_size(11.5)
+                        .text_color(pal.number);
+                });
+        }
+        FlatJsonRowKind::MoreTruncated { remaining } => {
+            ui.row()
+                .w_fill()
+                .h(22)
+                .pl(indent + 16.0)
+                .items_center()
+                .children(|ui| {
+                    ui.text(format_args!(
+                        "… 其余 {remaining} 项已折叠，切换「原始」可查看全部"
+                    ))
+                    .font(FontKind::Mono)
+                    .text_size(11.0)
+                    .text_color(pal.meta);
+                });
+        }
     });
+}
+
+fn selected_script_char_count(bc: &crate::state::BrowserConsoleState) -> Option<usize> {
+    let len = bc.js_input.len();
+    let mut a = bc.script_editor.anchor.min(len);
+    let mut b = bc.script_editor.cursor.min(len);
+    if a == b {
+        return None;
+    }
+    if a > b {
+        std::mem::swap(&mut a, &mut b);
+    }
+    while a > 0 && !bc.js_input.is_char_boundary(a) {
+        a -= 1;
+    }
+    while b < len && !bc.js_input.is_char_boundary(b) {
+        b += 1;
+    }
+    let slice = &bc.js_input[a..b];
+    if slice.trim().is_empty() {
+        None
+    } else {
+        Some(slice.chars().count())
+    }
 }
 
 /// Renders a single full-row-clickable VS Code / Winc-style V8 completion row (`ui.stack` with
@@ -1263,64 +1484,19 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         Color::hex(0x0284C7)
     };
 
-    let gui_browsers: Vec<(String, String, Option<String>)> = app
-        .browser
-        .detected
-        .iter()
-        .filter(|b| b.supports_gui)
-        .map(|b| (b.id.clone(), b.name.clone(), b.version.clone()))
-        .collect();
-    let has_moli = app
-        .browser
-        .detected
-        .iter()
-        .any(|b| b.kind == floatsuite_core::browser::BrowserKind::Moli);
-    let preferred_browser = app.effective_config().browser.preferred_browser;
-
     let connected = app.browser_console.connected;
     let connecting = app.browser_console.connecting;
     let managed_moli = app.browser_console.managed_moli;
-    let engine_label = app.browser_console.engine_label.clone();
-    let browser_product = app.browser_console.browser_product.clone();
-    let cdp_http_url = app.browser_console.cdp_http_url.clone();
-    let selected_target_id = app.browser_console.selected_target_id.clone();
-    let selected_target_label = app
-        .browser_console
-        .selected_target()
-        .map(|tg| short_target_label(&tg.title, &tg.url))
-        .unwrap_or_else(|| "选择标签页".to_owned());
     let eval_busy = app.browser_console.eval_busy;
     let nav_busy = app.browser_console.nav_busy;
     let source_filter = app.browser_console.source_filter;
     let pre_enabled = app.browser_console.pre_request_enabled;
     let tunnel_running = app.browser_console.tunnel_running;
     let tunnel_starting = app.browser_console.tunnel_starting;
-    let tunnel_bound_addr = app.browser_console.tunnel_bound_addr.clone();
     let tunnel_transport = app.browser_console.tunnel_transport;
     let tunnel_header_trigger = app.browser_console.tunnel_header_trigger;
     let tunnel_use_pre_request = app.browser_console.tunnel_use_pre_request;
-    let tunnel_last_error = app.browser_console.tunnel_last_error.clone();
     let tunnel_request_count = app.browser_console.tunnel_request_count;
-    let main_proxy_addr = app
-        .proxy
-        .bound_addr
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| {
-            let trimmed = app.proxy.listen_addr_input.trim();
-            if trimmed.is_empty() {
-                "127.0.0.1:8080".to_owned()
-            } else {
-                trimmed.to_owned()
-            }
-        });
-    let example_target_url = app
-        .browser_console
-        .selected_target()
-        .map(|tg| tg.url.trim())
-        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
-        .map(str::to_owned)
-        .unwrap_or_else(|| "https://target.example.com/api".to_owned());
     let layout_mode = app.browser_console.layout_mode;
     let editor_tab = app.browser_console.editor_tab;
     let output_tab = app.browser_console.output_tab;
@@ -1328,12 +1504,22 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let last_error = app.browser_console.last_error.clone();
     let total_entries = app.browser_console.entries.len();
     let console_cleared_notice = app.browser_console.console_cleared_notice;
-    let selected_script = if layout_mode == BrowserConsoleLayoutMode::Split
+    let selected_script_chars = if layout_mode == BrowserConsoleLayoutMode::Split
         && editor_tab == BrowserConsoleEditorTab::Script
     {
-        app.browser_console.selected_script_code()
+        selected_script_char_count(&app.browser_console)
     } else {
         None
+    };
+    let expanded_json_sig: (usize, u64) = {
+        let set = &app.browser_console.expanded_json_paths;
+        let mut xor_hash = 0u64;
+        for k in set {
+            let mut h = DefaultHasher::new();
+            k.hash(&mut h);
+            xor_hash ^= h.finish();
+        }
+        (set.len(), xor_hash)
     };
 
     // Read editor focus & Split overlay interaction state at top scope (and write back at the
@@ -1473,7 +1659,7 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             BrowserConsoleEditorTab::PreRequest => app.browser_console.pre_request_editor.find.open,
         };
     let popup_open = script_editor_active
-        && selected_script.is_none()
+        && selected_script_chars.is_none()
         && !split_find_open
         && !completion_dismissed
         && app.browser_console.completion_memo_replace_start.is_some()
@@ -1626,11 +1812,10 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             } else if cmd_held && ui.take_key(Key::Enter) {
                 // Split Editor mode: ⌘/Ctrl+Enter executes selected region when non-empty,
                 // or the full script otherwise (without clearing the editor).
-                let code = selected_script
-                    .clone()
-                    .unwrap_or_else(|| app.browser_console.js_input.clone());
-                if !code.trim().is_empty() {
-                    action = Some(ConsoleAction::RunScriptJs(code));
+                if selected_script_chars.is_some() {
+                    action = Some(ConsoleAction::RunSelectedScriptJs);
+                } else if !app.browser_console.js_input.trim().is_empty() {
+                    action = Some(ConsoleAction::RunAllScriptJs);
                 }
             }
         }
@@ -1657,16 +1842,19 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 .bg(t.background)
                 .children(|ui| {
                     if connected {
-                                let label = if !engine_label.is_empty() {
-                                    format!("● {engine_label}")
-                                } else if !browser_product.is_empty() {
-                                    format!("● {browser_product}")
+                                let badge_name = if !app.browser_console.engine_label.is_empty() {
+                                    app.browser_console.engine_label.as_str()
+                                } else if !app.browser_console.browser_product.is_empty() {
+                                    app.browser_console.browser_product.as_str()
                                 } else {
-                                    "● CDP".to_owned()
+                                    "CDP"
                                 };
-                                ui.badge(&label)
+                                ui.badge(format_args!("● {badge_name}"))
                                     .tone(Tone::Success)
-                                    .tooltip(format_args!("已连接 CDP：{cdp_http_url}"));
+                                    .tooltip(format_args!(
+                                        "已连接 CDP：{}",
+                                        app.browser_console.cdp_http_url
+                                    ));
                             } else if connecting {
                                 ui.badge("◌ 连接中...").tone(Tone::Accent);
                             } else {
@@ -1681,31 +1869,51 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                 .aria_label("启动或切换浏览器引擎")
                                 .response();
                             ui.dropdown_menu(&engine_btn).children(|ui| {
-                                if gui_browsers.is_empty() {
-                                    if ui
+                                let preferred_browser =
+                                    app.global_dir.config.browser.preferred_browser.as_str();
+                                let mut any_gui = false;
+                                for b in app.browser.detected.iter().filter(|b| b.supports_gui) {
+                                    any_gui = true;
+                                    let is_def = preferred_browser.eq_ignore_ascii_case(&b.id);
+                                    let clicked = match (b.version.as_deref(), is_def) {
+                                        (Some(v), true) => ui
+                                            .menu_item(format_args!(
+                                                "启动 {} ({v} · 默认)",
+                                                b.name
+                                            ))
+                                            .icon(IconName::Globe)
+                                            .clicked(),
+                                        (Some(v), false) => ui
+                                            .menu_item(format_args!("启动 {} ({v})", b.name))
+                                            .icon(IconName::Globe)
+                                            .clicked(),
+                                        (None, true) => ui
+                                            .menu_item(format_args!("启动 {}（默认）", b.name))
+                                            .icon(IconName::Globe)
+                                            .clicked(),
+                                        (None, false) => ui
+                                            .menu_item(format_args!("启动 {}", b.name))
+                                            .icon(IconName::Globe)
+                                            .clicked(),
+                                    };
+                                    if clicked {
+                                        action = Some(ConsoleAction::LaunchGuiBrowser(Some(
+                                            b.id.clone(),
+                                        )));
+                                    }
+                                }
+                                if !any_gui
+                                    && ui
                                         .menu_item("未检测到本机浏览器 · 打开设置…")
                                         .icon(IconName::Settings)
                                         .clicked()
-                                    {
-                                        action = Some(ConsoleAction::OpenBrowserSettings);
-                                    }
-                                } else {
-                                    for (bid, bname, bver) in &gui_browsers {
-                                        let is_def = preferred_browser.eq_ignore_ascii_case(bid);
-                                        let label = match (bver.as_deref(), is_def) {
-                                            (Some(v), true) => format!("启动 {bname} ({v} · 默认)"),
-                                            (Some(v), false) => format!("启动 {bname} ({v})"),
-                                            (None, true) => format!("启动 {bname}（默认）"),
-                                            (None, false) => format!("启动 {bname}"),
-                                        };
-                                        if ui.menu_item(label).icon(IconName::Globe).clicked() {
-                                            action = Some(ConsoleAction::LaunchGuiBrowser(Some(
-                                                bid.clone(),
-                                            )));
-                                        }
-                                    }
+                                {
+                                    action = Some(ConsoleAction::OpenBrowserSettings);
                                 }
                                 ui.menu_separator();
+                                let has_moli = app.browser.detected.iter().any(|b| {
+                                    b.kind == floatsuite_core::browser::BrowserKind::Moli
+                                });
                                 if has_moli {
                                     if ui
                                         .menu_item("启动 Moli 无头引擎（后台无界面 CDP）")
@@ -1758,8 +1966,13 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                     action = Some(ConsoleAction::ConnectManualCdp);
                                 }
                             } else {
+                                let selected_target_label = app
+                                    .browser_console
+                                    .selected_target()
+                                    .map(|tg| short_target_label(&tg.title, &tg.url))
+                                    .unwrap_or_else(|| "选择标签页".to_owned());
                                 let target_btn = ui
-                                    .button(format!("{selected_target_label} ▾"))
+                                    .button(format_args!("{selected_target_label} ▾"))
                                     .outline()
                                     .small()
                                     .aria_label("选择浏览器页面标签")
@@ -1768,13 +1981,14 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                     if app.browser_console.targets.is_empty() {
                                         let _ = ui.menu_item("暂无打开页面").disabled(true);
                                     } else {
+                                        let sel_tid =
+                                            app.browser_console.selected_target_id.as_deref();
                                         for tg in &app.browser_console.targets {
-                                            let active =
-                                                selected_target_id.as_deref() == Some(tg.id.as_str());
+                                            let active = sel_tid == Some(tg.id.as_str());
                                             let prefix = if active { "● " } else { "" };
                                             let title = short_target_label(&tg.title, &tg.url);
                                             if ui
-                                                .menu_item(format!("{prefix}{title}"))
+                                                .menu_item(format_args!("{prefix}{title}"))
                                                 .icon(IconName::Globe)
                                                 .clicked()
                                             {
@@ -1839,50 +2053,98 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         ui.spacer();
                     }
 
-                    let tunnel_active_addr = tunnel_bound_addr
-                        .clone()
-                        .unwrap_or_else(|| {
-                            let s = app.browser_console.tunnel_addr_input.trim();
-                            if s.is_empty() {
-                                "127.0.0.1:8081".to_owned()
-                            } else {
-                                s.to_owned()
-                            }
-                        });
-                    let tunnel_port_tag = tunnel_active_addr
-                        .rsplit_once(':')
-                        .map(|(_, p)| format!(":{p}"))
-                        .unwrap_or_else(|| tunnel_active_addr.clone());
-                    let tunnel_btn_label = if tunnel_running {
-                        format!("● 隧道 {tunnel_port_tag} ▾")
-                    } else if tunnel_starting {
-                        "◌ 隧道启动中...".to_owned()
+                    let tunnel_btn = if tunnel_running {
+                        let active_addr = app
+                            .browser_console
+                            .tunnel_bound_addr
+                            .as_deref()
+                            .unwrap_or_else(|| {
+                                let s = app.browser_console.tunnel_addr_input.trim();
+                                if s.is_empty() { "127.0.0.1:8081" } else { s }
+                            });
+                        let transport_lbl = match tunnel_transport {
+                            CdpHttpTransport::Fetch => "Fetch",
+                            CdpHttpTransport::Xhr => "XHR",
+                        };
+                        if let Some((_, port)) = active_addr.rsplit_once(':') {
+                            ui.button(format_args!("● 隧道 :{port} ▾"))
+                                .icon(IconName::Link)
+                                .outline()
+                                .small()
+                                .aria_label("配置与启停 Browser Tunnel 浏览器隧道")
+                                .tooltip(format_args!(
+                                    "Browser Tunnel 运行中 ({active_addr} · {transport_lbl})，点击配置或复制代理命令"
+                                ))
+                                .response()
+                        } else {
+                            ui.button(format_args!("● 隧道 {active_addr} ▾"))
+                                .icon(IconName::Link)
+                                .outline()
+                                .small()
+                                .aria_label("配置与启停 Browser Tunnel 浏览器隧道")
+                                .tooltip(format_args!(
+                                    "Browser Tunnel 运行中 ({active_addr} · {transport_lbl})，点击配置或复制代理命令"
+                                ))
+                                .response()
+                        }
                     } else {
-                        "隧道 ▾".to_owned()
-                    };
-                    let tunnel_btn_tip = if tunnel_running {
-                        format!(
-                            "Browser Tunnel 运行中 ({tunnel_active_addr} · {})，点击配置或复制代理命令",
-                            match tunnel_transport {
-                                CdpHttpTransport::Fetch => "Fetch",
-                                CdpHttpTransport::Xhr => "XHR",
-                            }
-                        )
-                    } else {
-                        "Browser Tunnel：将 curl / Python / 外部代理流量经真实浏览器上下文发包".to_owned()
-                    };
-                    let tunnel_btn = ui
-                        .button(&tunnel_btn_label)
+                        ui.button(if tunnel_starting {
+                            "◌ 隧道启动中..."
+                        } else {
+                            "隧道 ▾"
+                        })
                         .icon(IconName::Link)
                         .outline()
                         .small()
                         .aria_label("配置与启停 Browser Tunnel 浏览器隧道")
-                        .tooltip(tunnel_btn_tip)
-                        .response();
+                        .tooltip("Browser Tunnel：将 curl / Python / 外部代理流量经真实浏览器上下文发包")
+                        .response()
+                    };
                     ui.popover(&tunnel_btn)
                         .side(Side::Bottom)
                         .align(Align::End)
                         .children(|ui| {
+                            let tunnel_bound_addr =
+                                app.browser_console.tunnel_bound_addr.clone();
+                            let tunnel_active_addr = tunnel_bound_addr.clone().unwrap_or_else(|| {
+                                let s = app.browser_console.tunnel_addr_input.trim();
+                                if s.is_empty() {
+                                    "127.0.0.1:8081".to_owned()
+                                } else {
+                                    s.to_owned()
+                                }
+                            });
+                            let tunnel_port_tag = tunnel_active_addr
+                                .rsplit_once(':')
+                                .map(|(_, p)| format!(":{p}"))
+                                .unwrap_or_else(|| tunnel_active_addr.clone());
+                            let main_proxy_addr = app
+                                .proxy
+                                .bound_addr
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| {
+                                    let trimmed = app.proxy.listen_addr_input.trim();
+                                    if trimmed.is_empty() {
+                                        "127.0.0.1:8080"
+                                    } else {
+                                        trimmed
+                                    }
+                                })
+                                .to_owned();
+                            let example_target_url = app
+                                .browser_console
+                                .selected_target()
+                                .map(|tg| tg.url.trim())
+                                .filter(|u| {
+                                    u.starts_with("http://") || u.starts_with("https://")
+                                })
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| {
+                                    "https://target.example.com/api".to_owned()
+                                });
+                            let tunnel_last_error =
+                                app.browser_console.tunnel_last_error.clone();
                             ui.column()
                                 .w(332)
                                 .gap(10)
@@ -2689,21 +2951,51 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                                 if let Some(ref json_val) =
                                                                     stream_json
                                                                 {
-                                                                    let mut rendered = 0usize;
-                                                                    render_devtools_json_node(
-                                                                        ui,
-                                                                        entry_id,
-                                                                        None,
-                                                                        json_val,
-                                                                        "$",
-                                                                        0,
-                                                                        false,
-                                                                        &app.browser_console
-                                                                            .expanded_json_paths,
-                                                                        json_pal,
-                                                                        &mut rendered,
-                                                                        &mut action,
-                                                                    );
+                                                                    let (flat_rows, _) =
+                                                                        get_or_flatten_devtools_json(
+                                                                            ui,
+                                                                            false,
+                                                                            entry_id,
+                                                                            json_val,
+                                                                            false,
+                                                                            &app.browser_console
+                                                                                .expanded_json_paths,
+                                                                            expanded_json_sig,
+                                                                        );
+                                                                    if flat_rows.len() <= 16 {
+                                                                        for row in flat_rows.iter()
+                                                                        {
+                                                                            render_flat_devtools_json_row(
+                                                                                ui,
+                                                                                entry_id,
+                                                                                row,
+                                                                                json_val,
+                                                                                json_pal,
+                                                                                &mut action,
+                                                                            );
+                                                                        }
+                                                                    } else {
+                                                                        let list_h = ((flat_rows
+                                                                            .len()
+                                                                            as f32)
+                                                                            * 22.0)
+                                                                            .min(352.0);
+                                                                        ui.list(flat_rows.len())
+                                                                            .row_height(22.0)
+                                                                            .w(Sizing::FILL)
+                                                                            .h(list_h)
+                                                                            .scrollbar_gutter()
+                                                                            .show(|ui, ridx| {
+                                                                                render_flat_devtools_json_row(
+                                                                                    ui,
+                                                                                    entry_id,
+                                                                                    &flat_rows[ridx],
+                                                                                    json_val,
+                                                                                    json_pal,
+                                                                                    &mut action,
+                                                                                );
+                                                                            });
+                                                                    }
                                                                 } else if entry_is_fn && entry_ok {
                                                                     ui.rich_text::<()>(|rt| {
                                                                         rt.text(display_text)
@@ -3165,7 +3457,7 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                             }
                                             match editor_tab {
                                                 BrowserConsoleEditorTab::Script => {
-                                                    let has_sel = selected_script.is_some();
+                                                    let has_sel = selected_script_chars.is_some();
                                                     let run_label = if eval_busy {
                                                         "执行中…"
                                                     } else if has_sel {
@@ -3195,13 +3487,11 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                         .tooltip(run_tip)
                                                         .clicked()
                                                     {
-                                                        let code = selected_script
-                                                            .clone()
-                                                            .unwrap_or_else(|| {
-                                                                app.browser_console.js_input.clone()
-                                                            });
-                                                        action =
-                                                            Some(ConsoleAction::RunScriptJs(code));
+                                                        action = Some(if has_sel {
+                                                            ConsoleAction::RunSelectedScriptJs
+                                                        } else {
+                                                            ConsoleAction::RunAllScriptJs
+                                                        });
                                                     }
                                                     if has_sel
                                                         && ui
@@ -3212,10 +3502,8 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                             .aria_label("运行全部脚本")
                                                             .clicked()
                                                     {
-                                                        let code =
-                                                            app.browser_console.js_input.clone();
                                                         action =
-                                                            Some(ConsoleAction::RunScriptJs(code));
+                                                            Some(ConsoleAction::RunAllScriptJs);
                                                     }
                                                 }
                                                 BrowserConsoleEditorTab::PreRequest => {
@@ -3267,9 +3555,13 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                 .min_h(0)
                                                 .h(Sizing::Grow(1.0))
                                                 .children(|ui| {
-                                                    let sel_for_menu = selected_script.clone();
-                                                    let all_for_menu =
-                                                        app.browser_console.js_input.clone();
+                                                    let has_sel_for_menu =
+                                                        selected_script_chars.is_some();
+                                                    let has_script_for_menu = !app
+                                                        .browser_console
+                                                        .js_input
+                                                        .trim()
+                                                        .is_empty();
                                                     let ed_out = ui.key(
                                                         "browser_console_split_code_editor",
                                                         |ui| {
@@ -3285,8 +3577,7 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                                 &app.clipboard,
                                                                 ui,
                                                                 |ui| {
-                                                                    if let Some(ref sel) =
-                                                                        sel_for_menu
+                                                                    if has_sel_for_menu
                                                                         && ui
                                                                             .menu_item("运行选中代码 (⌘/Ctrl+Enter)")
                                                                             .icon(IconName::Play)
@@ -3294,14 +3585,10 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                                             .clicked()
                                                                     {
                                                                         action = Some(
-                                                                            ConsoleAction::RunScriptJs(
-                                                                                sel.clone(),
-                                                                            ),
+                                                                            ConsoleAction::RunSelectedScriptJs,
                                                                         );
                                                                     }
-                                                                    if !all_for_menu
-                                                                        .trim()
-                                                                        .is_empty()
+                                                                    if has_script_for_menu
                                                                         && ui
                                                                             .menu_item("运行全部脚本")
                                                                             .icon(IconName::Play)
@@ -3309,9 +3596,7 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                                             .clicked()
                                                                     {
                                                                         action = Some(
-                                                                            ConsoleAction::RunScriptJs(
-                                                                                all_for_menu.clone(),
-                                                                            ),
+                                                                            ConsoleAction::RunAllScriptJs,
                                                                         );
                                                                     }
                                                                     ui.menu_separator();
@@ -3367,10 +3652,9 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                             }
                                                         }
                                                     }
-                                                    if let Some(ref sel) = selected_script {
+                                                    if let Some(sel_chars) = selected_script_chars {
                                                         ui.text(format_args!(
-                                                            "已选 {} 字符 · ⌘/Ctrl+Enter 运行选中",
-                                                            sel.chars().count()
+                                                            "已选 {sel_chars} 字符 · ⌘/Ctrl+Enter 运行选中"
                                                         ))
                                                         .text_size(10.5)
                                                         .text_color(t.accent);
@@ -3602,83 +3886,13 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                             }
 
                                             if let Some(idx) = selected_entry_idx
-                                                && let Some(entry) =
-                                                    app.browser_console.entries.get(idx)
+                                                && idx < app.browser_console.entries.len()
                                             {
-                                                let entry_id = entry.id;
-                                                let entry_ok = entry.ok;
-                                                let entry_vtype = entry.value_type.clone();
-                                                let entry_source = entry.source;
-                                                let entry_source_label = entry.source_label.clone();
-                                                let entry_target = entry.target_title.clone();
-                                                let entry_elapsed = entry.elapsed_ms;
-                                                let entry_code =
-                                                    one_line_preview(&entry.code_or_summary, 96);
-                                                let entry_logs = entry.console_logs.clone();
-                                                let entry_dialogs = entry.dialogs.clone();
-
-                                                ui.flow()
-                                                    .w_fill()
-                                                    .min_w(0)
-                                                    .px(12)
-                                                    .py(6)
-                                                    .gap_x(8)
-                                                    .gap_y(4)
-                                                    .items_center()
-                                                    .children(|ui| {
-                                                        ui.badge(if entry_ok {
-                                                            "OK"
-                                                        } else {
-                                                            "ERR"
-                                                        })
-                                                        .tone(if entry_ok {
-                                                            Tone::Success
-                                                        } else {
-                                                            Tone::Danger
-                                                        });
-                                                        ui.badge(&entry_source_label)
-                                                            .tone(source_tone(entry_source));
-                                                        if !entry_target.is_empty() {
-                                                            ui.text(truncate_chars(
-                                                                &entry_target,
-                                                                28,
-                                                            ))
-                                                            .text_size(11.5)
-                                                            .muted();
-                                                        }
-                                                        if entry_elapsed > 0 {
-                                                            ui.text(format!("{entry_elapsed} ms"))
-                                                                .text_size(11.0)
-                                                                .muted()
-                                                                .tabular_nums(true);
-                                                        }
-                                                    });
-                                                if !entry_code.is_empty() {
-                                                    ui.row()
-                                                        .w_fill()
-                                                        .min_w(0)
-                                                        .px(12)
-                                                        .pb(6)
-                                                        .gap(6)
-                                                        .items_center()
-                                                        .children(|ui| {
-                                                            ui.text("›")
-                                                                .font(FontKind::Mono)
-                                                                .text_size(12.0)
-                                                                .text_color(t.accent);
-                                                            ui.text(&entry_code)
-                                                                .font(FontKind::Mono)
-                                                                .text_size(11.5)
-                                                                .muted()
-                                                                .truncate();
-                                                        });
-                                                }
-                                                ui.row()
-                                                    .w_fill()
-                                                    .h(1)
-                                                    .bg(divider_color)
-                                                    .children(|_| {});
-
+                                                // Update output caches BEFORE borrowing `entry` so
+                                                // every field (logs, dialogs, detail, labels) is
+                                                // borrowed with zero per-pass clones.
+                                                let entry_id = app.browser_console.entries[idx].id;
+                                                let entry_ok = app.browser_console.entries[idx].ok;
                                                 let right_w = ui.available_width();
                                                 let wrap_cols =
                                                     (((right_w - 44.0).max(120.0) / 7.4).floor()
@@ -3706,6 +3920,125 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                         .output_json_cache
                                                         .as_ref()
                                                         .and_then(|(_, v)| v.clone());
+                                                let use_tree = output_json.is_some()
+                                                    && output_view_mode
+                                                        == BrowserConsoleOutputViewMode::Tree;
+
+                                                if !use_tree {
+                                                    let cache_hit = app
+                                                        .browser_console
+                                                        .output_wrap_cache
+                                                        .as_ref()
+                                                        .is_some_and(|(cid, ccols, _)| {
+                                                            *cid == entry_id && *ccols == wrap_cols
+                                                        });
+                                                    if !cache_hit {
+                                                        let entry_ref =
+                                                            &app.browser_console.entries[idx];
+                                                        let combined = match &entry_ref.detail_text
+                                                        {
+                                                            Some(detail) => format!(
+                                                                "{}\n\n{detail}",
+                                                                entry_ref.result_text
+                                                            ),
+                                                            None => entry_ref.result_text.clone(),
+                                                        };
+                                                        let capped =
+                                                            if combined.chars().nth(65_536).is_some()
+                                                            {
+                                                                let prefix: String = combined
+                                                                    .chars()
+                                                                    .take(65_536)
+                                                                    .collect();
+                                                                format!(
+                                                                    "{prefix}\n…（内容超过 64 KB，已截断显示，点击右上角「复制」可获取完整文本）"
+                                                                )
+                                                            } else {
+                                                                combined
+                                                            };
+                                                        let wrapped =
+                                                            soft_wrap_long_lines(&capped, wrap_cols);
+                                                        app.browser_console.output_wrap_cache =
+                                                            Some((entry_id, wrap_cols, wrapped));
+                                                    }
+                                                }
+
+                                                let entry = &app.browser_console.entries[idx];
+                                                let entry_vtype = entry.value_type.as_str();
+                                                let entry_source = entry.source;
+                                                let entry_source_label =
+                                                    entry.source_label.as_str();
+                                                let entry_target = entry.target_title.as_str();
+                                                let entry_elapsed = entry.elapsed_ms;
+                                                let entry_code =
+                                                    one_line_preview(&entry.code_or_summary, 96);
+                                                let entry_logs = entry.console_logs.as_slice();
+                                                let entry_dialogs = entry.dialogs.as_slice();
+                                                let detail_extra = entry.detail_text.as_deref();
+
+                                                ui.flow()
+                                                    .w_fill()
+                                                    .min_w(0)
+                                                    .px(12)
+                                                    .py(6)
+                                                    .gap_x(8)
+                                                    .gap_y(4)
+                                                    .items_center()
+                                                    .children(|ui| {
+                                                        ui.badge(if entry_ok {
+                                                            "OK"
+                                                        } else {
+                                                            "ERR"
+                                                        })
+                                                        .tone(if entry_ok {
+                                                            Tone::Success
+                                                        } else {
+                                                            Tone::Danger
+                                                        });
+                                                        ui.badge(entry_source_label)
+                                                            .tone(source_tone(entry_source));
+                                                        if !entry_target.is_empty() {
+                                                            ui.text(truncate_chars(
+                                                                entry_target,
+                                                                28,
+                                                            ))
+                                                            .text_size(11.5)
+                                                            .muted();
+                                                        }
+                                                        if entry_elapsed > 0 {
+                                                            ui.text(format_args!(
+                                                                "{entry_elapsed} ms"
+                                                            ))
+                                                            .text_size(11.0)
+                                                            .muted()
+                                                            .tabular_nums(true);
+                                                        }
+                                                    });
+                                                if !entry_code.is_empty() {
+                                                    ui.row()
+                                                        .w_fill()
+                                                        .min_w(0)
+                                                        .px(12)
+                                                        .pb(6)
+                                                        .gap(6)
+                                                        .items_center()
+                                                        .children(|ui| {
+                                                            ui.text("›")
+                                                                .font(FontKind::Mono)
+                                                                .text_size(12.0)
+                                                                .text_color(t.accent);
+                                                            ui.text(&entry_code)
+                                                                .font(FontKind::Mono)
+                                                                .text_size(11.5)
+                                                                .muted()
+                                                                .truncate();
+                                                        });
+                                                }
+                                                ui.row()
+                                                    .w_fill()
+                                                    .h(1)
+                                                    .bg(divider_color)
+                                                    .children(|_| {});
 
                                                 if let Some(ref json_val) = output_json {
                                                     ui.flow()
@@ -3778,164 +4111,217 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                         .children(|_| {});
                                                 }
 
-                                                let use_tree = output_json.is_some()
-                                                    && output_view_mode
-                                                        == BrowserConsoleOutputViewMode::Tree;
-
-                                                if !use_tree {
-                                                    let cache_hit = app
+                                                let json_pal = devtools_json_palette(&t);
+                                                if use_tree
+                                                    && let Some(ref json_val) = output_json
+                                                {
+                                                    let (flat_rows, reached_cap) =
+                                                        get_or_flatten_devtools_json(
+                                                            ui,
+                                                            true,
+                                                            entry_id,
+                                                            json_val,
+                                                            true,
+                                                            &app.browser_console
+                                                                .expanded_json_paths,
+                                                            expanded_json_sig,
+                                                        );
+                                                    let has_extras = detail_extra.is_some()
+                                                        || !entry_logs.is_empty()
+                                                        || !entry_dialogs.is_empty();
+                                                    ui.column()
+                                                        .fill()
+                                                        .min_w(0)
+                                                        .min_h(0)
+                                                        .p(12)
+                                                        .gap(8)
+                                                        .children(|ui| {
+                                                            ui.column()
+                                                                .w_fill()
+                                                                .h(Sizing::Grow(1.0))
+                                                                .min_w(0)
+                                                                .min_h(120.0)
+                                                                .children(|ui| {
+                                                                    ui.list(flat_rows.len())
+                                                                        .row_height(22.0)
+                                                                        .fill()
+                                                                        .scrollbar_gutter()
+                                                                        .show(|ui, ridx| {
+                                                                            render_flat_devtools_json_row(
+                                                                                ui,
+                                                                                entry_id,
+                                                                                &flat_rows[ridx],
+                                                                                json_val,
+                                                                                json_pal,
+                                                                                &mut action,
+                                                                            );
+                                                                        });
+                                                                });
+                                                            if reached_cap {
+                                                                ui.text("… 已达单次展示节点上限，可折叠部分分支或切换「原始」查看全部")
+                                                                    .text_size(11.0)
+                                                                    .muted();
+                                                            }
+                                                            if has_extras {
+                                                                ui.scroll()
+                                                                    .w_fill()
+                                                                    .max_h(160.0)
+                                                                    .scrollbar_gutter()
+                                                                    .children(|ui| {
+                                                                        ui.column()
+                                                                            .w_fill()
+                                                                            .min_w(0)
+                                                                            .gap(8)
+                                                                            .children(|ui| {
+                                                                                if let Some(det) =
+                                                                                    detail_extra
+                                                                                {
+                                                                                    ui.row()
+                                                                                        .w_fill()
+                                                                                        .h(1)
+                                                                                        .bg(divider_color)
+                                                                                        .children(
+                                                                                            |_| {},
+                                                                                        );
+                                                                                    ui.text(det)
+                                                                                        .font(FontKind::Mono)
+                                                                                        .text_size(11.5)
+                                                                                        .muted();
+                                                                                }
+                                                                                if !entry_logs
+                                                                                    .is_empty()
+                                                                                {
+                                                                                    ui.row()
+                                                                                        .w_fill()
+                                                                                        .h(1)
+                                                                                        .bg(divider_color)
+                                                                                        .children(
+                                                                                            |_| {},
+                                                                                        );
+                                                                                    ui.text("Console 日志")
+                                                                                        .text_size(11.0)
+                                                                                        .muted();
+                                                                                    for log in
+                                                                                        entry_logs
+                                                                                    {
+                                                                                        ui.text(
+                                                                                            log.as_str(),
+                                                                                        )
+                                                                                        .font(FontKind::Mono)
+                                                                                        .text_size(11.5)
+                                                                                        .muted();
+                                                                                    }
+                                                                                }
+                                                                                if !entry_dialogs
+                                                                                    .is_empty()
+                                                                                {
+                                                                                    ui.row()
+                                                                                        .w_fill()
+                                                                                        .h(1)
+                                                                                        .bg(divider_color)
+                                                                                        .children(
+                                                                                            |_| {},
+                                                                                        );
+                                                                                    ui.text("捕获弹窗 (Dialog)")
+                                                                                        .text_size(11.0)
+                                                                                        .text_color(t.warning);
+                                                                                    for dlg in
+                                                                                        entry_dialogs
+                                                                                    {
+                                                                                        ui.text(
+                                                                                            dlg.as_str(),
+                                                                                        )
+                                                                                        .font(FontKind::Mono)
+                                                                                        .text_size(11.5)
+                                                                                        .text_color(t.warning);
+                                                                                    }
+                                                                                }
+                                                                            });
+                                                                    });
+                                                            }
+                                                        });
+                                                } else {
+                                                    let wrapped_res = app
                                                         .browser_console
                                                         .output_wrap_cache
                                                         .as_ref()
-                                                        .is_some_and(|(cid, ccols, _)| {
-                                                            *cid == entry_id && *ccols == wrap_cols
-                                                        });
-                                                    if !cache_hit {
-                                                        let entry_ref =
-                                                            &app.browser_console.entries[idx];
-                                                        let combined = match &entry_ref.detail_text
-                                                        {
-                                                            Some(detail) => format!(
-                                                                "{}\n\n{detail}",
-                                                                entry_ref.result_text
-                                                            ),
-                                                            None => entry_ref.result_text.clone(),
-                                                        };
-                                                        let capped =
-                                                            if combined.chars().nth(65_536).is_some()
-                                                            {
-                                                                let prefix: String = combined
-                                                                    .chars()
-                                                                    .take(65_536)
-                                                                    .collect();
-                                                                format!(
-                                                                    "{prefix}\n…（内容超过 64 KB，已截断显示，点击右上角「复制」可获取完整文本）"
-                                                                )
-                                                            } else {
-                                                                combined
-                                                            };
-                                                        let wrapped =
-                                                            soft_wrap_long_lines(&capped, wrap_cols);
-                                                        app.browser_console.output_wrap_cache =
-                                                            Some((entry_id, wrap_cols, wrapped));
-                                                    }
-                                                }
+                                                        .map(|(_, _, s)| s.as_str())
+                                                        .unwrap_or("");
+                                                    let is_empty_str = entry_ok
+                                                        && entry_vtype == "string"
+                                                        && wrapped_res.is_empty();
+                                                    let display_out = if is_empty_str {
+                                                        "\"\""
+                                                    } else {
+                                                        wrapped_res
+                                                    };
+                                                    let val_col = if is_empty_str {
+                                                        t.muted_foreground
+                                                    } else {
+                                                        result_value_color(
+                                                            &t,
+                                                            entry_vtype,
+                                                            entry_ok,
+                                                        )
+                                                    };
 
-                                                let wrapped_res = app
-                                                    .browser_console
-                                                    .output_wrap_cache
-                                                    .as_ref()
-                                                    .map(|(_, _, s)| s.as_str())
-                                                    .unwrap_or("");
-                                                let is_empty_str = entry_ok
-                                                    && entry_vtype == "string"
-                                                    && wrapped_res.is_empty();
-                                                let display_out = if is_empty_str {
-                                                    "\"\""
-                                                } else {
-                                                    wrapped_res
-                                                };
-                                                let val_col = if is_empty_str {
-                                                    t.muted_foreground
-                                                } else {
-                                                    result_value_color(&t, &entry_vtype, entry_ok)
-                                                };
-                                                let json_pal = devtools_json_palette(&t);
-                                                let detail_extra = app.browser_console.entries[idx]
-                                                    .detail_text
-                                                    .clone();
+                                                    ui.scroll()
+                                                        .fill()
+                                                        .min_w(0)
+                                                        .scrollbar_gutter()
+                                                        .children(|ui| {
+                                                            ui.column()
+                                                                .w_fill()
+                                                                .min_w(0)
+                                                                .p(12)
+                                                                .gap(8)
+                                                                .children(|ui| {
+                                                                    ui.text(display_out)
+                                                                        .font(FontKind::Mono)
+                                                                        .text_size(12.5)
+                                                                        .text_color(val_col);
 
-                                                ui.scroll()
-                                                    .fill()
-                                                    .min_w(0)
-                                                    .scrollbar_gutter()
-                                                    .children(|ui| {
-                                                        ui.column()
-                                                            .w_fill()
-                                                            .min_w(0)
-                                                            .p(12)
-                                                            .gap(8)
-                                                            .children(|ui| {
-                                                                if use_tree
-                                                                    && let Some(ref json_val) =
-                                                                        output_json
-                                                                {
-                                                                    let mut rendered = 0usize;
-                                                                    render_devtools_json_node(
-                                                                        ui,
-                                                                        entry_id,
-                                                                        None,
-                                                                        json_val,
-                                                                        "$",
-                                                                        0,
-                                                                        true,
-                                                                        &app.browser_console
-                                                                            .expanded_json_paths,
-                                                                        json_pal,
-                                                                        &mut rendered,
-                                                                        &mut action,
-                                                                    );
-                                                                    if rendered
-                                                                        >= MAX_JSON_TREE_NODES
-                                                                    {
-                                                                        ui.text("… 已达单次展示节点上限，可折叠部分分支或切换「原始」查看全部")
-                                                                            .text_size(11.0)
-                                                                            .muted();
-                                                                    }
-                                                                    if let Some(ref det) =
-                                                                        detail_extra
-                                                                    {
+                                                                    if !entry_logs.is_empty() {
                                                                         ui.row()
                                                                             .w_fill()
                                                                             .h(1)
                                                                             .bg(divider_color)
                                                                             .children(|_| {});
-                                                                        ui.text(det)
-                                                                            .font(FontKind::Mono)
-                                                                            .text_size(11.5)
+                                                                        ui.text("Console 日志")
+                                                                            .text_size(11.0)
                                                                             .muted();
+                                                                        for log in entry_logs {
+                                                                            ui.text(log.as_str())
+                                                                                .font(
+                                                                                    FontKind::Mono,
+                                                                                )
+                                                                                .text_size(11.5)
+                                                                                .muted();
+                                                                        }
                                                                     }
-                                                                } else {
-                                                                    ui.text(display_out)
-                                                                        .font(FontKind::Mono)
-                                                                        .text_size(12.5)
-                                                                        .text_color(val_col);
-                                                                }
-
-                                                            if !entry_logs.is_empty() {
-                                                                ui.row()
-                                                                    .w_fill()
-                                                                    .h(1)
-                                                                    .bg(divider_color)
-                                                                    .children(|_| {});
-                                                                ui.text("Console 日志")
-                                                                    .text_size(11.0)
-                                                                    .muted();
-                                                                for log in &entry_logs {
-                                                                    ui.text(log)
-                                                                        .font(FontKind::Mono)
-                                                                        .text_size(11.5)
-                                                                        .muted();
-                                                                }
-                                                            }
-                                                            if !entry_dialogs.is_empty() {
-                                                                ui.row()
-                                                                    .w_fill()
-                                                                    .h(1)
-                                                                    .bg(divider_color)
-                                                                    .children(|_| {});
-                                                                ui.text("捕获弹窗 (Dialog)")
-                                                                    .text_size(11.0)
-                                                                    .text_color(t.warning);
-                                                                for dlg in &entry_dialogs {
-                                                                    ui.text(dlg)
-                                                                        .font(FontKind::Mono)
-                                                                        .text_size(11.5)
-                                                                        .text_color(t.warning);
-                                                                }
-                                                            }
+                                                                    if !entry_dialogs.is_empty() {
+                                                                        ui.row()
+                                                                            .w_fill()
+                                                                            .h(1)
+                                                                            .bg(divider_color)
+                                                                            .children(|_| {});
+                                                                        ui.text("捕获弹窗 (Dialog)")
+                                                                            .text_size(11.0)
+                                                                            .text_color(t.warning);
+                                                                        for dlg in entry_dialogs {
+                                                                            ui.text(dlg.as_str())
+                                                                                .font(
+                                                                                    FontKind::Mono,
+                                                                                )
+                                                                                .text_size(11.5)
+                                                                                .text_color(
+                                                                                    t.warning,
+                                                                                );
+                                                                        }
+                                                                    }
+                                                                });
                                                         });
-                                                });
+                                                }
                                             } else {
                                                 ui.column().fill().center().children(|ui| {
                                                     show_quiet_empty(
@@ -4368,6 +4754,27 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 app.browser_console.auto_scroll_bottom = true;
                 app.browser_console_eval(code, BrowserConsoleSource::Manual, "手动".to_owned());
             }
+            ConsoleAction::RunAllScriptJs => {
+                let code = app.browser_console.js_input.clone();
+                if !code.trim().is_empty() {
+                    app.browser_console.output_tab = BrowserConsoleOutputTab::Output;
+                    app.browser_console.focus_js_input = true;
+                    app.browser_console.auto_scroll_bottom = true;
+                    app.browser_console_eval(code, BrowserConsoleSource::Manual, "手动".to_owned());
+                }
+            }
+            ConsoleAction::RunSelectedScriptJs => {
+                let code = app
+                    .browser_console
+                    .selected_script_code()
+                    .unwrap_or_else(|| app.browser_console.js_input.clone());
+                if !code.trim().is_empty() {
+                    app.browser_console.output_tab = BrowserConsoleOutputTab::Output;
+                    app.browser_console.focus_js_input = true;
+                    app.browser_console.auto_scroll_bottom = true;
+                    app.browser_console_eval(code, BrowserConsoleSource::Manual, "手动".to_owned());
+                }
+            }
             ConsoleAction::LoadIntoEditor(code) => {
                 app.browser_console.editor_tab = BrowserConsoleEditorTab::Script;
                 app.browser_console.js_input = code;
@@ -4659,5 +5066,63 @@ mod tests {
         assert!(parse_js_completion_context("// doc").is_none());
         assert!(parse_js_completion_context("3.14").is_none());
         assert!(parse_js_completion_context("...arr").is_none());
+    }
+
+    #[test]
+    fn flatten_devtools_json_respects_expand_collapse_and_resolves_paths() {
+        let val = serde_json::json!({
+            "status": 200,
+            "items": ["alpha", "beta"]
+        });
+        let mut expanded = HashSet::new();
+        let mut rows = Vec::new();
+        let mut nav = Vec::new();
+        let mut count = 0;
+        flatten_devtools_json_node(
+            7,
+            None,
+            &val,
+            "$".to_owned(),
+            0,
+            true,
+            &expanded,
+            &mut nav,
+            &mut count,
+            &mut rows,
+        );
+        // Root expanded by default: $, $.items (collapsed), $.status
+        assert_eq!(rows.len(), 3);
+
+        expanded.insert("7:$.items".to_owned());
+        rows.clear();
+        nav.clear();
+        count = 0;
+        flatten_devtools_json_node(
+            7,
+            None,
+            &val,
+            "$".to_owned(),
+            0,
+            true,
+            &expanded,
+            &mut nav,
+            &mut count,
+            &mut rows,
+        );
+        // Root + items + [0] + [1] + length + status = 6 rows
+        assert_eq!(rows.len(), 6);
+        let beta_row = rows
+            .iter()
+            .find(|r| r.path == "$.items[1]")
+            .expect("second array item row");
+        match &beta_row.kind {
+            FlatJsonRowKind::Scalar { nav_steps, .. } => {
+                assert_eq!(
+                    resolve_json_at(&val, nav_steps),
+                    Some(&serde_json::Value::String("beta".to_owned()))
+                );
+            }
+            _ => panic!("expected scalar row"),
+        }
     }
 }

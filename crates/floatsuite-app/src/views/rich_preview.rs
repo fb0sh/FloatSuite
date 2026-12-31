@@ -4,6 +4,7 @@
 //! - **CSV / TSV Tables** with instant Winc table preview & `表格 | 源码` toggle
 //! - **Binary / Security Inspector** (magic-byte file type, SHA-256 fingerprint, virtualized 16-byte Hex+ASCII dump, and searchable printable `strings`)
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::fs::{self, File};
@@ -14,10 +15,29 @@ use std::sync::Arc;
 
 use cpui::{Bitmap, IconName, Scrollbar, Sizing, Ui, accesskit};
 use floatsuite_core::file_preview::{
-    ArchiveEntry, ArchiveTree, CsvTableData, FilePreviewCategory, HexDumpRow, compute_sha256_hex,
-    csv_delimiter_for_path, detect_file_type, extract_printable_strings, format_byte_size,
-    format_hex_dump, list_tar_entries, list_zip_entries, parse_csv_table,
+    ArchiveEntry, ArchiveTree, ArchiveTreeRow, CsvTableData, FilePreviewCategory, HexDumpRow,
+    compute_sha256_hex, csv_delimiter_for_path, detect_file_type, extract_printable_strings,
+    format_byte_size, format_hex_dump, list_tar_entries, list_zip_entries, parse_csv_table,
 };
+
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if nb.len() > hb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+fn cmp_ignore_ascii_case(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes()
+        .map(|x| x.to_ascii_lowercase())
+        .cmp(b.bytes().map(|x| x.to_ascii_lowercase()))
+        .then_with(|| a.cmp(b))
+}
 
 use crate::state::FileTabState;
 
@@ -279,6 +299,9 @@ pub fn show_rich_file_preview(
     let t = ui.theme();
     let is_dark = t.is_dark();
     let mut action: Option<RichPreviewAction> = None;
+    let mut path_hasher = DefaultHasher::new();
+    path.hash(&mut path_hasher);
+    let path_hash = path_hasher.finish();
 
     let reveal_label = if cfg!(target_os = "macos") {
         "在访达中显示"
@@ -540,6 +563,7 @@ pub fn show_rich_file_preview(
                     ..
                 } => {
                     show_archive_tree_body(
+                        path_hash,
                         entries,
                         tree,
                         expanded_dirs,
@@ -557,7 +581,7 @@ pub fn show_rich_file_preview(
                 show_hex_dump_body(preview, ui);
             }
             RichPreviewSubView::Strings => {
-                show_strings_body(preview, &mut action, ui);
+                show_strings_body(path_hash, preview, &mut action, ui);
             }
         }
     });
@@ -584,7 +608,22 @@ fn archive_file_icon(name: &str) -> IconName {
     }
 }
 
+#[derive(Default)]
+struct ArchiveViewCache {
+    entries_ptr: usize,
+    entries_len: usize,
+    total_files: usize,
+    total_dirs: usize,
+    expanded_rev: u64,
+    expanded_len: usize,
+    visible_rows: Option<Arc<Vec<ArchiveTreeRow>>>,
+    query: String,
+    filtered_indices: Option<Arc<Vec<usize>>>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn show_archive_tree_body(
+    path_hash: u64,
     entries: &[ArchiveEntry],
     tree: &ArchiveTree,
     expanded_dirs: &mut HashSet<String>,
@@ -595,35 +634,61 @@ fn show_archive_tree_body(
 ) {
     let t = ui.theme();
     let is_dark = t.is_dark();
-    let query = filter.trim().to_ascii_lowercase();
+    let query = filter.trim();
     let is_searching = !query.is_empty();
+    let entries_ptr = entries.as_ptr() as usize;
+    let entries_len = entries.len();
+    let total_files = tree.total_files;
+    let total_dirs = tree.total_dirs;
+    let expanded_len = expanded_dirs.len();
+    let cache_key = ("archive_tree_cache", path_hash);
 
-    let visible_tree_rows = if is_searching {
-        Vec::new()
-    } else {
-        tree.visible_rows(expanded_dirs)
-    };
-    let filtered_files: Vec<&ArchiveEntry> = if is_searching {
-        let mut hits: Vec<&ArchiveEntry> = entries
-            .iter()
-            .filter(|e| !e.is_dir && e.path.to_ascii_lowercase().contains(&query))
-            .collect();
-        if hits.is_empty() {
-            hits = entries
-                .iter()
-                .filter(|e| e.path.to_ascii_lowercase().contains(&query))
-                .collect();
+    let (visible_tree_rows, filtered_indices) =
+        ui.local_mut(cache_key, ArchiveViewCache::default, |cache| {
+        let base_changed = cache.entries_ptr != entries_ptr
+            || cache.entries_len != entries_len
+            || cache.total_files != total_files
+            || cache.total_dirs != total_dirs;
+        if base_changed {
+            cache.entries_ptr = entries_ptr;
+            cache.entries_len = entries_len;
+            cache.total_files = total_files;
+            cache.total_dirs = total_dirs;
+            cache.visible_rows = None;
+            cache.filtered_indices = None;
         }
-        hits.sort_by(|a, b| {
-            a.path
-                .to_ascii_lowercase()
-                .cmp(&b.path.to_ascii_lowercase())
-                .then_with(|| a.path.cmp(&b.path))
-        });
-        hits
-    } else {
-        Vec::new()
-    };
+        if is_searching {
+            if cache.filtered_indices.is_none() || cache.query != query {
+                let mut hits: Vec<usize> = entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| !e.is_dir && contains_ignore_ascii_case(&e.path, query))
+                    .map(|(i, _)| i)
+                    .collect();
+                if hits.is_empty() {
+                    hits = entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| contains_ignore_ascii_case(&e.path, query))
+                        .map(|(i, _)| i)
+                        .collect();
+                }
+                hits.sort_by(|&a, &b| cmp_ignore_ascii_case(&entries[a].path, &entries[b].path));
+                cache.query.clear();
+                cache.query.push_str(query);
+                cache.filtered_indices = Some(Arc::new(hits));
+            }
+            (None, cache.filtered_indices.as_ref().map(Arc::clone))
+        } else {
+            if cache.visible_rows.is_none() || cache.expanded_len != expanded_len {
+                cache.expanded_len = expanded_len;
+                cache.visible_rows = Some(Arc::new(tree.visible_rows(expanded_dirs)));
+            }
+            (cache.visible_rows.as_ref().map(Arc::clone), None)
+        }
+    });
+
+    let filtered_len = filtered_indices.as_ref().map_or(0, |v| v.len());
 
     let mut toggle_dir: Option<String> = None;
     let mut click_select: Option<String> = None;
@@ -650,7 +715,7 @@ fn show_archive_tree_body(
                 if is_searching {
                     ui.text(format_args!(
                         "匹配 {} / {} 个文件",
-                        filtered_files.len(),
+                        filtered_len,
                         tree.total_files
                     ))
                     .text_size(11.5)
@@ -742,18 +807,23 @@ fn show_archive_tree_body(
         let guide_color = t.border.alpha(if is_dark { 0.45 } else { 0.65 });
 
         if is_searching {
-            if filtered_files.is_empty() {
+            let filtered_ref = filtered_indices.as_deref().map(Vec::as_slice).unwrap_or(&[]);
+            if filtered_ref.is_empty() {
                 ui.column().fill().center().children(|ui| {
                     ui.text("没有匹配的归档条目").text_sm().muted();
                 });
             } else {
-                ui.list(filtered_files.len())
+                ui.list(filtered_ref.len())
                     .fill()
                     .row_height(28.0)
                     .scrollbar(Scrollbar::Auto)
                     .show(|ui, idx| {
-                        let entry = filtered_files[idx];
-                        let normalized = entry.path.replace('\\', "/");
+                        let entry = &entries[filtered_ref[idx]];
+                        let normalized: Cow<'_, str> = if entry.path.contains('\\') {
+                            Cow::Owned(entry.path.replace('\\', "/"))
+                        } else {
+                            Cow::Borrowed(entry.path.as_str())
+                        };
                         let trimmed = normalized.trim_end_matches('/');
                         let (dir_part, base_name) = match trimmed.rsplit_once('/') {
                             Some((d, b)) => (Some(d), b),
@@ -851,17 +921,19 @@ fn show_archive_tree_body(
                         }
                     });
             }
-        } else if visible_tree_rows.is_empty() {
-            ui.column().fill().center().children(|ui| {
-                ui.text("归档为空").text_sm().muted();
-            });
         } else {
-            ui.list(visible_tree_rows.len())
-                .fill()
-                .row_height(28.0)
-                .scrollbar(Scrollbar::Auto)
-                .show(|ui, idx| {
-                    let row = &visible_tree_rows[idx];
+            let vis_rows = visible_tree_rows.as_deref().map(Vec::as_slice).unwrap_or(&[]);
+            if vis_rows.is_empty() {
+                ui.column().fill().center().children(|ui| {
+                    ui.text("归档为空").text_sm().muted();
+                });
+            } else {
+                ui.list(vis_rows.len())
+                    .fill()
+                    .row_height(28.0)
+                    .scrollbar(Scrollbar::Auto)
+                    .show(|ui, idx| {
+                        let row = &vis_rows[idx];
                     let is_sel = selected_path.as_deref() == Some(row.full_path.as_str());
                     let mut row_clicked = false;
 
@@ -1011,25 +1083,36 @@ fn show_archive_tree_body(
                             }
                         });
 
-                    if row_clicked {
-                        click_select = Some(row.full_path.clone());
-                        if row.is_dir && row.has_children {
-                            toggle_dir = Some(row.full_path.clone());
+                        if row_clicked {
+                            click_select = Some(row.full_path.clone());
+                            if row.is_dir && row.has_children {
+                                toggle_dir = Some(row.full_path.clone());
+                            }
                         }
-                    }
-                });
+                    });
+            }
         }
     });
 
+    let mut expanded_changed = false;
     if expand_all {
         *expanded_dirs = tree.all_dir_paths();
+        expanded_changed = true;
     } else if collapse_all {
         expanded_dirs.clear();
+        expanded_changed = true;
     }
-    if let Some(dir) = toggle_dir
-        && !expanded_dirs.remove(&dir)
-    {
-        expanded_dirs.insert(dir);
+    if let Some(dir) = toggle_dir {
+        if !expanded_dirs.remove(&dir) {
+            expanded_dirs.insert(dir);
+        }
+        expanded_changed = true;
+    }
+    if expanded_changed {
+        ui.local_mut(cache_key, ArchiveViewCache::default, |cache| {
+            cache.expanded_rev = cache.expanded_rev.wrapping_add(1);
+            cache.visible_rows = None;
+        });
     }
     if let Some(sel) = click_select {
         *selected_path = Some(sel);
@@ -1143,22 +1226,57 @@ fn show_hex_dump_body(preview: &RichFilePreview, ui: &mut Ui<'_>) {
     });
 }
 
+#[derive(Default)]
+struct StringsFilterCache {
+    strings_ptr: usize,
+    strings_len: usize,
+    query: String,
+    indices: Option<Arc<Vec<usize>>>,
+}
+
 fn show_strings_body(
+    path_hash: u64,
     preview: &mut RichFilePreview,
     action: &mut Option<RichPreviewAction>,
     ui: &mut Ui<'_>,
 ) {
     let t = ui.theme();
-    let query = preview.filter.trim().to_ascii_lowercase();
-    let filtered: Vec<&(usize, String)> = if query.is_empty() {
-        preview.strings.iter().collect()
+    let query = preview.filter.trim();
+    let filtered_indices: Option<Arc<Vec<usize>>> = if query.is_empty() {
+        None
     } else {
-        preview
-            .strings
-            .iter()
-            .filter(|(_, s)| s.to_ascii_lowercase().contains(&query))
-            .collect()
+        let ptr = preview.strings.as_ptr() as usize;
+        let len = preview.strings.len();
+        ui.local_mut(
+            ("strings_filter_cache", path_hash),
+            StringsFilterCache::default,
+            |cache| {
+                if cache.indices.is_none()
+                    || cache.strings_ptr != ptr
+                    || cache.strings_len != len
+                    || cache.query != query
+                {
+                    let hits: Vec<usize> = preview
+                        .strings
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (_, s))| contains_ignore_ascii_case(s, query))
+                        .map(|(i, _)| i)
+                        .collect();
+                    cache.strings_ptr = ptr;
+                    cache.strings_len = len;
+                    cache.query.clear();
+                    cache.query.push_str(query);
+                    cache.indices = Some(Arc::new(hits));
+                }
+                cache.indices.as_ref().map(Arc::clone)
+            },
+        )
     };
+    let match_len = filtered_indices
+        .as_ref()
+        .map_or(preview.strings.len(), |v| v.len());
+
     ui.column().fill().min_w(0).children(|ui| {
         let str_bar_w = ui.available_width();
         ui.flow()
@@ -1176,7 +1294,7 @@ fn show_strings_body(
                     .aria_label("搜索二进制字符串");
                 ui.text(format_args!(
                     "匹配 {} / {} 条（前 64 KiB）",
-                    filtered.len(),
+                    match_len,
                     preview.strings.len()
                 ))
                 .text_size(11.5)
@@ -1184,17 +1302,18 @@ fn show_strings_body(
             });
         ui.row().w_fill().h(1).bg(t.border);
 
-        if filtered.is_empty() {
+        if match_len == 0 {
             ui.column().fill().center().children(|ui| {
                 ui.text("未提取到匹配的可打印字符串").text_sm().muted();
             });
         } else {
-            ui.list(filtered.len())
+            ui.list(match_len)
                 .fill()
                 .row_height(24.0)
                 .scrollbar(Scrollbar::Auto)
                 .show(|ui, idx| {
-                    let (offset, text) = filtered[idx];
+                    let real_idx = filtered_indices.as_deref().map_or(idx, |v| v[idx]);
+                    let (offset, text) = &preview.strings[real_idx];
                     ui.row()
                         .w_fill()
                         .h(24)
@@ -1242,6 +1361,8 @@ fn show_strings_body(
 struct CachedCsvSlot {
     rev: u64,
     data: Option<Arc<CsvTableData>>,
+    filter_query: String,
+    filtered_rows: Option<Arc<Vec<usize>>>,
 }
 
 /// Renders a clean, searchable Winc data table for `.csv` / `.tsv` files (zero per-frame re-parse).
@@ -1252,8 +1373,9 @@ pub fn show_csv_table_view(file: &mut FileTabState, ui: &mut Ui<'_>) {
     file.path.hash(&mut hasher);
     let path_hash = hasher.finish();
     let rev = file.content_rev;
+    let query = file.csv_filter.trim();
 
-    let table: Arc<CsvTableData> = ui.local_mut(
+    let (table, filtered_rows): (Arc<CsvTableData>, Option<Arc<Vec<usize>>>) = ui.local_mut(
         ("csv_table_cache", path_hash),
         CachedCsvSlot::default,
         |slot| {
@@ -1264,23 +1386,33 @@ pub fn show_csv_table_view(file: &mut FileTabState, ui: &mut Ui<'_>) {
                     MAX_CSV_PREVIEW_ROWS,
                 )));
                 slot.rev = rev;
+                slot.filtered_rows = None;
             }
-            Arc::clone(slot.data.as_ref().expect("csv cache populated"))
+            let tbl = Arc::clone(slot.data.as_ref().expect("csv cache populated"));
+            let filtered = if query.is_empty() {
+                None
+            } else {
+                if slot.filtered_rows.is_none() || slot.filter_query != query {
+                    let hits: Vec<usize> = tbl
+                        .rows
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, row)| {
+                            row.iter()
+                                .any(|cell| contains_ignore_ascii_case(cell, query))
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+                    slot.filter_query.clear();
+                    slot.filter_query.push_str(query);
+                    slot.filtered_rows = Some(Arc::new(hits));
+                }
+                slot.filtered_rows.as_ref().map(Arc::clone)
+            };
+            (tbl, filtered)
         },
     );
-
-    let query = file.csv_filter.trim().to_ascii_lowercase();
-    let filtered_rows: Vec<usize> = if query.is_empty() {
-        (0..table.rows.len()).collect()
-    } else {
-        table
-            .rows
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| row.iter().any(|cell| cell.to_ascii_lowercase().contains(&query)))
-            .map(|(i, _)| i)
-            .collect()
-    };
+    let shown_rows = filtered_rows.as_ref().map_or(table.rows.len(), |v| v.len());
 
     let col_count = table.headers.len().max(1);
     let col_w = ((ui.available_width() - 72.0) / col_count as f32).clamp(110.0, 260.0);
@@ -1297,19 +1429,25 @@ pub fn show_csv_table_view(file: &mut FileTabState, ui: &mut Ui<'_>) {
                     .w(260)
                     .placeholder("筛选表格内容…")
                     .aria_label("筛选 CSV 表格内容");
-                let trunc_note = if table.truncated {
-                    format!("（仅展示前 {MAX_CSV_PREVIEW_ROWS} 行）")
+                if table.truncated {
+                    ui.text(format_args!(
+                        "{} 列 · 显示 {} / {} 行（仅展示前 {MAX_CSV_PREVIEW_ROWS} 行）",
+                        table.headers.len(),
+                        shown_rows,
+                        table.total_rows
+                    ))
+                    .text_size(11.5)
+                    .muted();
                 } else {
-                    String::new()
-                };
-                ui.text(format_args!(
-                    "{} 列 · 显示 {} / {} 行{trunc_note}",
-                    table.headers.len(),
-                    filtered_rows.len(),
-                    table.total_rows
-                ))
-                .text_size(11.5)
-                .muted();
+                    ui.text(format_args!(
+                        "{} 列 · 显示 {} / {} 行",
+                        table.headers.len(),
+                        shown_rows,
+                        table.total_rows
+                    ))
+                    .text_size(11.5)
+                    .muted();
+                }
             });
         ui.row().w_fill().h(1).bg(t.border);
 
@@ -1338,12 +1476,12 @@ pub fn show_csv_table_view(file: &mut FileTabState, ui: &mut Ui<'_>) {
                 });
             ui.row().w_fill().h(1).bg(t.border);
 
-            ui.list(filtered_rows.len())
+            ui.list(shown_rows)
                 .fill()
                 .row_height(26.0)
                 .scrollbar(Scrollbar::Auto)
                 .show(|ui, vis_idx| {
-                    let row_idx = filtered_rows[vis_idx];
+                    let row_idx = filtered_rows.as_deref().map_or(vis_idx, |v| v[vis_idx]);
                     let row = &table.rows[row_idx];
                     ui.row()
                         .w_fill()
@@ -1370,4 +1508,32 @@ pub fn show_csv_table_view(file: &mut FileTabState, ui: &mut Ui<'_>) {
                 });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_alloc_ascii_helpers_match_lowercase_semantics() {
+        let mut paths = vec![
+            "META-INF/MANIFEST.MF",
+            "com/Example/App.class",
+            "com/example/app.class",
+            "assets/图标.png",
+            "Assets/Icon.png",
+        ];
+        let mut expected = paths.clone();
+        paths.sort_by(|a, b| cmp_ignore_ascii_case(a, b));
+        expected.sort_by(|a, b| {
+            a.to_ascii_lowercase()
+                .cmp(&b.to_ascii_lowercase())
+                .then_with(|| a.cmp(b))
+        });
+        assert_eq!(paths, expected);
+
+        assert!(contains_ignore_ascii_case("META-INF/MANIFEST.MF", "manifest"));
+        assert!(contains_ignore_ascii_case("assets/图标.png", "图标"));
+        assert!(!contains_ignore_ascii_case("abc", "abcd"));
+    }
 }

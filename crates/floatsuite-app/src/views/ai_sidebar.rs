@@ -192,6 +192,64 @@ struct AiSeenMessagesState {
     initial_max_id: u64,
 }
 
+#[derive(Default)]
+struct CachedVisibleMsgIndices {
+    session_id: Option<i64>,
+    msg_count: usize,
+    first_id: u64,
+    last_id: u64,
+    latest_compact_idx: Option<usize>,
+    compact_earlier_expanded: bool,
+    earlier_count: usize,
+    valid: bool,
+    indices: Arc<Vec<usize>>,
+}
+
+#[derive(Default)]
+struct LiveThinkingTickerCache {
+    msg_id: u64,
+    reasoning_len: usize,
+    tail_hash: u64,
+    valid: bool,
+    ticker: Option<Arc<str>>,
+}
+
+#[derive(Default)]
+struct ModelPickerCache {
+    models_ptr: usize,
+    models_len: usize,
+    models_sig: u64,
+    custom_sig: u64,
+    current_model: String,
+    filter: String,
+    valid: bool,
+    items: Arc<Vec<(String, Option<String>)>>,
+}
+
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if nb.len() > hb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+fn reasoning_tail_hash(reasoning: &str) -> u64 {
+    let bytes = reasoning.as_bytes();
+    let tail = if bytes.len() > 64 {
+        &bytes[bytes.len() - 64..]
+    } else {
+        bytes
+    };
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    tail.hash(&mut h);
+    h.finish()
+}
+
 /// Computes `(opacity, translate_y_px)` for a message entrance. Historical messages snap to
 /// `(1.0, 0.0)` with zero repaints; newly appended live messages glide smoothly over 220ms.
 fn message_entrance_motion(
@@ -903,32 +961,39 @@ fn show_ai_surface(
                     });
             }
 
-            // 3) Main scrollable conversation / centered empty state.
-            let (_, chat_scroll) = ui
-                .scroll()
-                .w_fill()
-                .h_fill()
-                .pl(if is_main_tab { 24 } else { 12 })
-                .pr(if is_main_tab { 18 } else { 10 })
-                .py(if is_main_tab { 20 } else { 12 })
-                .stick_to_end()
-                .scrollbar_gutter()
-                .children_with_response(|ui| {
-                ui.column()
-                    .w_fill()
-                    .min_w(0)
-                    .when(is_main_tab, |c| c.items_center())
-                    .children(|ui| {
-                        let col_w = if is_main_tab {
-                            ui.available_width().min(main_col_max_w)
-                        } else {
-                            ui.available_width()
-                        };
-                        ui.column()
-                            .w_fill()
-                            .min_w(0)
-                            .when(is_main_tab, |c| c.max_w(main_col_max_w))
-                            .children(|ui| {
+            // 3) Main scrollable conversation (virtualized via `ui.list`) / centered empty state.
+            let list_pl = if is_main_tab { 24.0 } else { 12.0 };
+            let list_pr = if is_main_tab { 18.0 } else { 10.0 };
+            let list_py = if is_main_tab { 20.0 } else { 12.0 };
+            let msg_gap = if is_main_tab { 22.0 } else { 17.0 };
+
+            let (chat_scroll, vis_msg_len): (cpui::Response, usize) =
+                if !has_workspace || messages.is_empty() {
+                    let (_, resp) = ui
+                        .scroll()
+                        .w_fill()
+                        .h_fill()
+                        .pl(list_pl)
+                        .pr(list_pr)
+                        .py(list_py)
+                        .stick_to_end()
+                        .scrollbar_gutter()
+                        .children_with_response(|ui| {
+                            ui.column()
+                                .w_fill()
+                                .min_w(0)
+                                .when(is_main_tab, |c| c.items_center())
+                                .children(|ui| {
+                                    let col_w = if is_main_tab {
+                                        ui.available_width().min(main_col_max_w)
+                                    } else {
+                                        ui.available_width()
+                                    };
+                                    ui.column()
+                                        .w_fill()
+                                        .min_w(0)
+                                        .when(is_main_tab, |c| c.max_w(main_col_max_w))
+                                        .children(|ui| {
                 if !has_workspace {
                     ui.column().w_fill().py(48).center().children(|ui| {
                         show_quiet_empty(
@@ -937,7 +1002,7 @@ fn show_ai_surface(
                             "打开工作区后即可使用 AI 助手与插件生成",
                         );
                     });
-                } else if messages.is_empty() {
+                } else {
                     let skill_count = loaded_skills.len();
                     let mcp_count = mcp_servers.len();
                     ui.column()
@@ -1203,8 +1268,14 @@ fn show_ai_surface(
                                     }
                                 });
                         });
+                }
+                                        });
+                                });
+                        });
+                    (resp, 0)
                 } else {
                     let msg_count = messages.len();
+                    let first_id = messages.first().map_or(0, |m| m.id);
                     let cur_max_msg_id = messages.last().map_or(0, |m| m.id);
                     let initial_max_id = ui.local_mut(
                         ("ai_seen_msgs", is_main_tab),
@@ -1218,73 +1289,136 @@ fn show_ai_surface(
                             st.initial_max_id
                         },
                     );
+
+                    // Memoized visible message indices (`Arc<Vec<usize>>`) so streaming ticks only
+                    // render rows intersecting the viewport (O(visible) instead of O(total_messages)).
+                    let (vis_indices, earlier_count): (Arc<Vec<usize>>, usize) = ui.local_mut(
+                        ("ai_vis_msg_indices", is_main_tab),
+                        CachedVisibleMsgIndices::default,
+                        |cache| {
+                            if !cache.valid
+                                || cache.session_id != active_session_id
+                                || cache.msg_count != msg_count
+                                || cache.first_id != first_id
+                                || cache.last_id != cur_max_msg_id
+                                || cache.latest_compact_idx != latest_compact_idx
+                                || cache.compact_earlier_expanded != compact_earlier_expanded
+                            {
+                                let start_idx = if compact_earlier_expanded {
+                                    0
+                                } else {
+                                    latest_compact_idx.unwrap_or(0)
+                                };
+                                let indices: Vec<usize> = (start_idx..msg_count).collect();
+                                let earlier = latest_compact_idx
+                                    .filter(|&cidx| cidx > 0)
+                                    .map_or(0, |cidx| {
+                                        messages[..cidx]
+                                            .iter()
+                                            .filter(|m| m.role != AiRole::Compact)
+                                            .count()
+                                    });
+                                cache.session_id = active_session_id;
+                                cache.msg_count = msg_count;
+                                cache.first_id = first_id;
+                                cache.last_id = cur_max_msg_id;
+                                cache.latest_compact_idx = latest_compact_idx;
+                                cache.compact_earlier_expanded = compact_earlier_expanded;
+                                cache.earlier_count = earlier;
+                                cache.valid = true;
+                                cache.indices = Arc::new(indices);
+                            }
+                            (Arc::clone(&cache.indices), cache.earlier_count)
+                        },
+                    );
+
+                    let vis_len = vis_indices.len();
                     let bubble_pad_x = if is_main_tab { 14.0 } else { 12.0 };
-                    let bubble_max_w = if is_main_tab {
-                        (col_w * 0.76)
-                            .min(600.0)
-                            .min((col_w - 8.0).max(120.0))
-                            .max(120.0)
-                    } else {
-                        (col_w * 0.85)
-                            .min(480.0)
-                            .min((col_w - 8.0).max(120.0))
-                            .max(120.0)
-                    };
-                    let bubble_inner_max_w = (bubble_max_w - bubble_pad_x * 2.0).max(72.0);
                     let user_text_size = if is_main_tab { 13.5 } else { 12.5 };
                     let user_line_h = if is_main_tab { 21.0 } else { 19.0 };
                     let now_elapsed = ui.elapsed();
-                    ui.column()
-                        .w_fill()
-                        .min_w(0)
-                        .gap(if is_main_tab { 22 } else { 17 })
-                        .children(|ui| {
-                        for (idx, msg) in messages.iter().enumerate() {
-                            if latest_compact_idx.is_some_and(|cidx| idx < cidx)
-                                && !compact_earlier_expanded
-                            {
-                                continue;
-                            }
-                            if latest_compact_idx == Some(idx) && idx > 0 {
-                                let earlier_count = messages[..idx]
-                                    .iter()
-                                    .filter(|m| m.role != AiRole::Compact)
-                                    .count();
-                                if earlier_count > 0 {
-                                    let (chev, label) = if compact_earlier_expanded {
-                                        (
-                                            IconName::ChevronDown,
-                                            format!("收起较早消息（{earlier_count} 条）"),
-                                        )
+
+                    let list_resp = ui
+                        .list(vis_len)
+                        .estimated_row_height(96.0)
+                        .fill()
+                        .stick_to_end()
+                        .scrollbar_gutter()
+                        .row_key(|vi| messages[vis_indices[vi]].id)
+                        .show(|ui, vi| {
+                            let idx = vis_indices[vi];
+                            let msg = &messages[idx];
+                            let is_last = idx + 1 == msg_count;
+                            let show_compact_divider =
+                                latest_compact_idx == Some(idx) && idx > 0 && earlier_count > 0;
+
+                            ui.column()
+                                .w_fill()
+                                .min_w(0)
+                                .pl(list_pl)
+                                .pr(list_pr)
+                                .pt(if vi == 0 { list_py } else { 0.0 })
+                                .pb(if vi + 1 == vis_len { list_py } else { msg_gap })
+                                .when(is_main_tab, |c| c.items_center())
+                                .children(|ui| {
+                                    let avail_w = ui.available_width();
+                                    let col_w = if is_main_tab {
+                                        avail_w.min(main_col_max_w)
                                     } else {
-                                        (
-                                            IconName::ChevronRight,
-                                            format!("已压缩 {earlier_count} 条较早消息 · 展开查看"),
-                                        )
+                                        avail_w
                                     };
-                                    ui.row()
+                                    let bubble_max_w = if is_main_tab {
+                                        (col_w * 0.76)
+                                            .min(600.0)
+                                            .min((col_w - 8.0).max(120.0))
+                                            .max(120.0)
+                                    } else {
+                                        (col_w * 0.85)
+                                            .min(480.0)
+                                            .min((col_w - 8.0).max(120.0))
+                                            .max(120.0)
+                                    };
+                                    let bubble_inner_max_w =
+                                        (bubble_max_w - bubble_pad_x * 2.0).max(72.0);
+
+                                    ui.column()
                                         .w_fill()
                                         .min_w(0)
-                                        .gap(8)
-                                        .items_center()
+                                        .when(is_main_tab, |c| c.max_w(main_col_max_w))
+                                        .when(show_compact_divider, |c| c.gap(msg_gap))
                                         .children(|ui| {
-                                            ui.row().w_fill().h(1).bg(t.border);
-                                            if ui
-                                                .button(format_args!("{label}"))
-                                                .icon(chev)
-                                                .small()
-                                                .ghost()
-                                                .aria_label("切换已压缩较早消息")
-                                                .clicked()
-                                            {
-                                                action =
-                                                    Some(AiSidebarAction::ToggleCompactEarlier);
-                                            }
-                                            ui.row().w_fill().h(1).bg(t.border);
-                                        });
-                                }
+                            if show_compact_divider {
+                                let (chev, label) = if compact_earlier_expanded {
+                                    (
+                                        IconName::ChevronDown,
+                                        format!("收起较早消息（{earlier_count} 条）"),
+                                    )
+                                } else {
+                                    (
+                                        IconName::ChevronRight,
+                                        format!("已压缩 {earlier_count} 条较早消息 · 展开查看"),
+                                    )
+                                };
+                                ui.row()
+                                    .w_fill()
+                                    .min_w(0)
+                                    .gap(8)
+                                    .items_center()
+                                    .children(|ui| {
+                                        ui.row().w_fill().h(1).bg(t.border);
+                                        if ui
+                                            .button(format_args!("{label}"))
+                                            .icon(chev)
+                                            .small()
+                                            .ghost()
+                                            .aria_label("切换已压缩较早消息")
+                                            .clicked()
+                                        {
+                                            action = Some(AiSidebarAction::ToggleCompactEarlier);
+                                        }
+                                        ui.row().w_fill().h(1).bg(t.border);
+                                    });
                             }
-                            let is_last = idx + 1 == msg_count;
                             ui.key(("ai_msg", msg.id), |ui| match msg.role {
                                 AiRole::Compact => {
                                     let chev = if msg.compact_expanded {
@@ -1608,8 +1742,35 @@ fn show_ai_surface(
                                         if is_streaming_here
                                             && (!msg.content.is_empty() || !trace_has_live_spinner)
                                         {
-                                            let live_think =
-                                                extract_live_thinking_ticker(&msg.reasoning);
+                                            let r_len = msg.reasoning.len();
+                                            let live_think: Option<Arc<str>> = if r_len == 0 {
+                                                None
+                                            } else {
+                                                let r_tail_hash =
+                                                    reasoning_tail_hash(&msg.reasoning);
+                                                ui.local_mut(
+                                                    ("ai_live_think_cache", is_main_tab, msg.id),
+                                                    LiveThinkingTickerCache::default,
+                                                    |cache| {
+                                                        if !cache.valid
+                                                            || cache.msg_id != msg.id
+                                                            || cache.reasoning_len != r_len
+                                                            || cache.tail_hash != r_tail_hash
+                                                        {
+                                                            cache.msg_id = msg.id;
+                                                            cache.reasoning_len = r_len;
+                                                            cache.tail_hash = r_tail_hash;
+                                                            cache.valid = true;
+                                                            cache.ticker =
+                                                                extract_live_thinking_ticker(
+                                                                    &msg.reasoning,
+                                                                )
+                                                                .map(Arc::<str>::from);
+                                                        }
+                                                        cache.ticker.as_ref().map(Arc::clone)
+                                                    },
+                                                )
+                                            };
                                             if show_live_streaming_wave(
                                                 ui,
                                                 msg.id,
@@ -1731,13 +1892,15 @@ fn show_ai_surface(
                                     }
                                 }
                             });
-                        }
-                    });
-                }
-                            });
-                    });
-            });
+                                        });
+                                });
+                        });
+                    (list_resp, vis_len)
+                };
             if *ai_scroll_to_bottom {
+                if vis_msg_len > 0 {
+                    ui.scroll_to_row(&chat_scroll, vis_msg_len - 1);
+                }
                 ui.scroll_to_end(&chat_scroll);
                 *ai_scroll_to_bottom = false;
             }
@@ -1784,6 +1947,9 @@ fn show_ai_surface(
                             })
                             .1;
                         if pill_resp.clicked() {
+                            if vis_msg_len > 0 {
+                                ui.scroll_to_row(&chat_scroll, vis_msg_len - 1);
+                            }
                             ui.scroll_to_end(&chat_scroll);
                         }
                     });
@@ -2561,26 +2727,34 @@ fn show_ai_surface(
                         // Live recognition chips for ALL `/skill:<name>` invocations (single-line
                         // or multi-line, supporting multiple skills simultaneously)
                         let skill_tokens: Vec<(usize, usize, String, bool)> =
-                            detect_skill_tokens(ai_input)
-                                .into_iter()
-                                .map(|(s, e, name, trail)| (s, e, name.to_owned(), trail))
-                                .collect();
+                            if contains_ignore_ascii_case(ai_input, "/skill:") {
+                                detect_skill_tokens(ai_input)
+                                    .into_iter()
+                                    .map(|(s, e, name, trail)| (s, e, name.to_owned(), trail))
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
                         let mut remove_skill_range: Option<(usize, usize)> = None;
-                        let visible_skill_chips: Vec<_> = skill_tokens
-                            .iter()
-                            .filter_map(|(start, end, raw_skill_name, has_trailing)| {
-                                let matched = loaded_skills
-                                    .iter()
-                                    .find(|s| s.name.eq_ignore_ascii_case(raw_skill_name));
-                                if let Some(skill) = matched {
-                                    Some((*start, *end, raw_skill_name.as_str(), Some(skill)))
-                                } else if *has_trailing {
-                                    Some((*start, *end, raw_skill_name.as_str(), None))
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect();
+                        let visible_skill_chips: Vec<_> = if skill_tokens.is_empty() {
+                            Vec::new()
+                        } else {
+                            skill_tokens
+                                .iter()
+                                .filter_map(|(start, end, raw_skill_name, has_trailing)| {
+                                    let matched = loaded_skills
+                                        .iter()
+                                        .find(|s| s.name.eq_ignore_ascii_case(raw_skill_name));
+                                    if let Some(skill) = matched {
+                                        Some((*start, *end, raw_skill_name.as_str(), Some(skill)))
+                                    } else if *has_trailing {
+                                        Some((*start, *end, raw_skill_name.as_str(), None))
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect()
+                        };
                         if !visible_skill_chips.is_empty() {
                             let single_chip = visible_skill_chips.len() == 1;
                             ui.key("ai_active_skill_chips", |ui| {
@@ -2734,27 +2908,36 @@ fn show_ai_surface(
                         // Attached `@file` / `@folder` chips (stored cleanly in `ai.attached_mentions`
                         // without duplicating raw `@path` text inside the composer input, plus any
                         // manually typed inline `@path` tokens).
-                        let mut display_mentions: Vec<String> = ai_attached_mentions.clone();
-                        if has_workspace && ai_input.contains('@') {
+                        let inline_mentions: Vec<String> = if has_workspace && ai_input.contains('@')
+                        {
                             let prefix = match mention_active_info.as_ref() {
                                 Some((at_idx, _)) if mention_popup_open => &ai_input[..*at_idx],
                                 _ => ai_input.as_str(),
                             };
+                            let mut extra = Vec::new();
                             for m in crate::ai_tools::extract_file_mentions(prefix) {
-                                if !display_mentions.iter().any(|e| e == &m) {
-                                    display_mentions.push(m);
+                                if !ai_attached_mentions.iter().any(|e| e == &m)
+                                    && !extra.iter().any(|e| e == &m)
+                                {
+                                    extra.push(m);
                                 }
                             }
-                        }
+                            extra
+                        } else {
+                            Vec::new()
+                        };
                         let mut remove_mention_path: Option<String> = None;
-                        if !display_mentions.is_empty() {
+                        if !ai_attached_mentions.is_empty() || !inline_mentions.is_empty() {
                             ui.key("ai_mention_chips", |ui| {
                                 ui.flow()
                                     .w_fill()
                                     .gap_x(5)
                                     .gap_y(4)
                                     .children(|ui| {
-                                        for mpath in &display_mentions {
+                                        for mpath in ai_attached_mentions
+                                            .iter()
+                                            .chain(inline_mentions.iter())
+                                        {
                                             let is_dir_mention = mpath.ends_with('/');
                                             let trimmed_m = mpath.trim_end_matches('/');
                                             let short_name = if is_dir_mention {
@@ -3817,37 +4000,89 @@ fn show_model_picker_popover(
                 .mx(4);
         }
 
-        let needle = filter.trim().to_ascii_lowercase();
-        let mut items: Vec<(String, Option<String>)> = Vec::new();
-        for prof in custom_profiles {
-            let id = prof.id.trim();
-            if id.is_empty() {
-                continue;
+        let needle = filter.trim();
+        let models_ptr = models.as_ptr() as usize;
+        let models_len = models.len();
+        let models_sig = {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            models_len.hash(&mut h);
+            if let Some(f) = models.first() {
+                f.hash(&mut h);
             }
-            let display = prof.name.trim();
-            let matches_filter = needle.is_empty()
-                || id.to_ascii_lowercase().contains(&needle)
-                || display.to_ascii_lowercase().contains(&needle);
-            if matches_filter && !items.iter().any(|(existing, _)| existing == id) {
-                items.push((
-                    id.to_owned(),
-                    (!display.is_empty()).then(|| display.to_owned()),
-                ));
+            if let Some(l) = models.last() {
+                l.hash(&mut h);
             }
-        }
-        for m in models {
-            if (needle.is_empty() || m.to_ascii_lowercase().contains(&needle))
-                && !items.iter().any(|(existing, _)| existing == m)
-            {
-                items.push((m.clone(), None));
+            h.finish()
+        };
+        let custom_sig = {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            custom_profiles.len().hash(&mut h);
+            for prof in custom_profiles {
+                prof.id.hash(&mut h);
+                prof.name.hash(&mut h);
             }
-        }
-        if !current_model.is_empty()
-            && !items.iter().any(|(m, _)| m == current_model)
-            && (needle.is_empty() || current_model.to_ascii_lowercase().contains(&needle))
-        {
-            items.insert(0, (current_model.to_owned(), None));
-        }
+            h.finish()
+        };
+        let items: Arc<Vec<(String, Option<String>)>> = ui.local_mut(
+            "ai_model_picker_cache",
+            ModelPickerCache::default,
+            |cache| {
+                if !cache.valid
+                    || cache.models_ptr != models_ptr
+                    || cache.models_len != models_len
+                    || cache.models_sig != models_sig
+                    || cache.custom_sig != custom_sig
+                    || cache.current_model != current_model
+                    || cache.filter != needle
+                {
+                    let mut seen: std::collections::HashSet<&str> =
+                        std::collections::HashSet::with_capacity(
+                            custom_profiles.len() + models.len() + 1,
+                        );
+                    let mut built: Vec<(String, Option<String>)> = Vec::new();
+                    for prof in custom_profiles {
+                        let id = prof.id.trim();
+                        if id.is_empty() {
+                            continue;
+                        }
+                        let display = prof.name.trim();
+                        let matches_filter = needle.is_empty()
+                            || contains_ignore_ascii_case(id, needle)
+                            || contains_ignore_ascii_case(display, needle);
+                        if matches_filter && seen.insert(id) {
+                            built.push((
+                                id.to_owned(),
+                                (!display.is_empty()).then(|| display.to_owned()),
+                            ));
+                        }
+                    }
+                    for m in models {
+                        if (needle.is_empty() || contains_ignore_ascii_case(m, needle))
+                            && seen.insert(m.as_str())
+                        {
+                            built.push((m.clone(), None));
+                        }
+                    }
+                    if !current_model.is_empty()
+                        && !seen.contains(current_model)
+                        && (needle.is_empty() || contains_ignore_ascii_case(current_model, needle))
+                    {
+                        built.insert(0, (current_model.to_owned(), None));
+                    }
+                    cache.models_ptr = models_ptr;
+                    cache.models_len = models_len;
+                    cache.models_sig = models_sig;
+                    cache.custom_sig = custom_sig;
+                    cache.current_model.clear();
+                    cache.current_model.push_str(current_model);
+                    cache.filter.clear();
+                    cache.filter.push_str(needle);
+                    cache.valid = true;
+                    cache.items = Arc::new(built);
+                }
+                Arc::clone(&cache.items)
+            },
+        );
 
         if items.is_empty() {
             ui.text("暂无可选模型，请点击刷新或在设置中测试连接")
@@ -3857,13 +4092,17 @@ fn show_model_picker_popover(
                 .my(6);
         } else {
             let is_dark = t.is_dark();
-            ui.scroll().w_fill().max_h(210).pr(8).children(|ui| {
-                ui.column().w_fill().gap(1).children(|ui| {
-                    for (id, custom_name) in &items {
-                        ui.key(("ai_model_opt", id.as_str()), |ui| {
-                            let is_active = id == current_model;
-                            let active_bg =
-                                t.accent.alpha(if is_dark { 0.20 } else { 0.10 });
+            let active_bg = t.accent.alpha(if is_dark { 0.20 } else { 0.10 });
+            let list_h = (items.len() as f32 * 27.0).min(210.0);
+            ui.list(items.len())
+                .row_height(27.0)
+                .w(Sizing::FILL)
+                .h(list_h)
+                .show(|ui, idx| {
+                    let (id, custom_name) = &items[idx];
+                    ui.key(("ai_model_opt", id.as_str()), |ui| {
+                        let is_active = id == current_model;
+                        ui.column().w_fill().h(27).pr(8).pb(1).children(|ui| {
                             let row_resp = ui
                                 .row()
                                 .w_fill()
@@ -3877,13 +4116,12 @@ fn show_model_picker_popover(
                                 .children_with_response(|ui| {
                                     ui.row().w(12).items_center().children(|ui| {
                                         if is_active {
-                                            ui.text("✓")
-                                                .text_size(11.0)
-                                                .text_color(t.accent);
+                                            ui.text("✓").text_size(11.0).text_color(t.accent);
                                         }
                                     });
                                     ui.row().w_fill().min_w(0).children(|ui| {
-                                        let label = custom_name.as_deref().unwrap_or(id.as_str());
+                                        let label =
+                                            custom_name.as_deref().unwrap_or(id.as_str());
                                         ui.text(format_args!("{label}"))
                                             .text_size(12.0)
                                             .when(is_active, |txt| txt.text_color(t.accent))
@@ -3897,9 +4135,8 @@ fn show_model_picker_popover(
                                 ui.close_popover();
                             }
                         });
-                    }
+                    });
                 });
-            });
         }
 
         ui.separator();
@@ -4913,8 +5150,8 @@ fn show_trace_tool_row(
         ""
     };
     let has_detail = tc.done && !detail_text.is_empty();
-    let detail_key = ("ai_tc_detail", msg_id, tc.id.clone());
-    let detail_open = ui.local(detail_key.clone(), || false);
+    let detail_key = ("ai_tc_detail", msg_id, tc.id.as_str());
+    let detail_open = ui.local(detail_key, || false);
     let hover_bg = t.muted.alpha(if is_dark { 0.45 } else { 0.55 });
     let chip_bg = t.muted.alpha(if is_dark { 0.55 } else { 0.65 });
     let line_col = t.border_strong.alpha(0.65);
@@ -5352,120 +5589,143 @@ fn show_sessions_popover(
                 .mx(4)
                 .my(6);
         } else {
-            ui.scroll()
-                .w_fill()
-                .max_h(260)
-                .scrollbar_gutter()
-                .children(|ui| {
-                    ui.column().w_fill().gap(2).children(|ui| {
-                        let active_bg = t.accent.alpha(if is_dark { 0.22 } else { 0.11 });
-                        for sess in sessions {
-                            let is_active = active_session_id == Some(sess.id);
-                            let sid = sess.id;
-                            let confirming_this = confirm_delete_sid == Some(sid);
-                            ui.key(("ai-sess-item", sid), |ui| {
-                                ui.row()
+            let active_bg = t.accent.alpha(if is_dark { 0.22 } else { 0.11 });
+            let render_sess_row =
+                |ui: &mut Ui<'_>,
+                 sess: &floatsuite_core::chat_store::AiSessionSummary,
+                 confirm_delete_sid: &mut Option<i64>,
+                 action: &mut Option<AiSidebarAction>| {
+                    let is_active = active_session_id == Some(sess.id);
+                    let sid = sess.id;
+                    let confirming_this = *confirm_delete_sid == Some(sid);
+                    ui.key(("ai-sess-item", sid), |ui| {
+                        ui.row()
+                            .w_fill()
+                            .h(30)
+                            .px(6)
+                            .gap(4)
+                            .rounded(6)
+                            .items_center()
+                            .when(is_active, |r| r.bg(active_bg))
+                            .when(!is_active, |r| r.hover(|s| s.bg(t.muted)))
+                            .children(|ui| {
+                                let pick = ui
+                                    .row()
                                     .w_fill()
-                                    .h(30)
-                                    .px(6)
-                                    .gap(4)
-                                    .rounded(6)
+                                    .min_w(0)
+                                    .h_fill()
+                                    .gap(5)
                                     .items_center()
-                                    .when(is_active, |r| r.bg(active_bg))
-                                    .when(!is_active, |r| r.hover(|s| s.bg(t.muted)))
-                                    .children(|ui| {
-                                        let pick = ui
-                                            .row()
+                                    .children_with_response(|ui| {
+                                        ui.text(if is_active { "✓" } else { " " })
+                                            .text_size(11.0)
+                                            .text_color(t.accent);
+                                        ui.row()
                                             .w_fill()
                                             .min_w(0)
-                                            .h_fill()
-                                            .gap(5)
-                                            .items_center()
-                                            .children_with_response(|ui| {
-                                                ui.text(if is_active { "✓" } else { " " })
-                                                    .text_size(11.0)
-                                                    .text_color(t.accent);
-                                                ui.row()
-                                                    .w_fill()
-                                                    .min_w(0)
-                                                    .overflow_hidden()
-                                                    .children(|ui| {
-                                                        ui.text(sess.title.as_str())
-                                                            .text_size(11.5)
-                                                            .when(is_active, |tx| {
-                                                                tx.text_color(t.accent)
-                                                            })
-                                                            .truncate();
-                                                    });
-                                                if !confirming_this {
-                                                    ui.text(format_args!(
-                                                        "{} 条",
-                                                        sess.message_count
-                                                    ))
-                                                    .text_size(10.0)
-                                                    .tabular_nums(true)
-                                                    .muted();
-                                                }
-                                            })
-                                            .1;
-                                        if pick.clicked() && !confirming_this {
-                                            *action = Some(AiSidebarAction::SelectSession(sid));
-                                            confirm_delete_sid = None;
-                                            ui.close_popover();
+                                            .overflow_hidden()
+                                            .children(|ui| {
+                                                ui.text(sess.title.as_str())
+                                                    .text_size(11.5)
+                                                    .when(is_active, |tx| {
+                                                        tx.text_color(t.accent)
+                                                    })
+                                                    .truncate();
+                                            });
+                                        if !confirming_this {
+                                            ui.text(format_args!("{} 条", sess.message_count))
+                                                .text_size(10.0)
+                                                .tabular_nums(true)
+                                                .muted();
                                         }
-                                        if confirming_this {
-                                            if ui
-                                                .button("确认删除")
-                                                .small()
-                                                .danger()
-                                                .aria_label(format_args!(
-                                                    "确认删除历史会话 {}",
-                                                    sess.title
-                                                ))
-                                                .clicked()
-                                            {
-                                                confirm_delete_sid = None;
-                                                *action =
-                                                    Some(AiSidebarAction::DeleteSession(sid));
-                                            }
-                                            with_chrome_icons(ui, |ui| {
-                                                if ui
-                                                    .button("取消删除")
-                                                    .icon(IconName::Close)
-                                                    .icon_only()
-                                                    .small()
-                                                    .ghost()
-                                                    .aria_label("取消删除历史会话")
-                                                    .tooltip("取消")
-                                                    .clicked()
-                                                {
-                                                    confirm_delete_sid = None;
-                                                }
-                                            });
-                                        } else {
-                                            with_chrome_icons(ui, |ui| {
-                                                if ui
-                                                    .button("删除会话")
-                                                    .icon(IconName::Close)
-                                                    .icon_only()
-                                                    .small()
-                                                    .ghost()
-                                                    .aria_label(format_args!(
-                                                        "删除历史会话 {}",
-                                                        sess.title
-                                                    ))
-                                                    .tooltip("删除此历史会话")
-                                                    .clicked()
-                                                {
-                                                    confirm_delete_sid = Some(sid);
-                                                }
-                                            });
+                                    })
+                                    .1;
+                                if pick.clicked() && !confirming_this {
+                                    *action = Some(AiSidebarAction::SelectSession(sid));
+                                    *confirm_delete_sid = None;
+                                    ui.close_popover();
+                                }
+                                if confirming_this {
+                                    if ui
+                                        .button("确认删除")
+                                        .small()
+                                        .danger()
+                                        .aria_label(format_args!(
+                                            "确认删除历史会话 {}",
+                                            sess.title
+                                        ))
+                                        .clicked()
+                                    {
+                                        *confirm_delete_sid = None;
+                                        *action = Some(AiSidebarAction::DeleteSession(sid));
+                                    }
+                                    with_chrome_icons(ui, |ui| {
+                                        if ui
+                                            .button("取消删除")
+                                            .icon(IconName::Close)
+                                            .icon_only()
+                                            .small()
+                                            .ghost()
+                                            .aria_label("取消删除历史会话")
+                                            .tooltip("取消")
+                                            .clicked()
+                                        {
+                                            *confirm_delete_sid = None;
                                         }
                                     });
+                                } else {
+                                    with_chrome_icons(ui, |ui| {
+                                        if ui
+                                            .button("删除会话")
+                                            .icon(IconName::Close)
+                                            .icon_only()
+                                            .small()
+                                            .ghost()
+                                            .aria_label(format_args!(
+                                                "删除历史会话 {}",
+                                                sess.title
+                                            ))
+                                            .tooltip("删除此历史会话")
+                                            .clicked()
+                                        {
+                                            *confirm_delete_sid = Some(sid);
+                                        }
+                                    });
+                                }
                             });
-                        }
                     });
-                });
+                };
+
+            if sessions.len() > 20 {
+                let list_h = (sessions.len() as f32 * 32.0).min(260.0);
+                ui.list(sessions.len())
+                    .row_height(32.0)
+                    .w(Sizing::FILL)
+                    .h(list_h)
+                    .scrollbar_gutter()
+                    .show(|ui, idx| {
+                        ui.column().w_fill().h(32).pb(2).children(|ui| {
+                            render_sess_row(
+                                ui,
+                                &sessions[idx],
+                                &mut confirm_delete_sid,
+                                action,
+                            );
+                        });
+                    });
+            } else {
+                ui.scroll()
+                    .w_fill()
+                    .max_h(260)
+                    .scrollbar_gutter()
+                    .children(|ui| {
+                        ui.column().w_fill().gap(2).children(|ui| {
+                            for sess in sessions {
+                                render_sess_row(ui, sess, &mut confirm_delete_sid, action);
+                            }
+                        });
+                    });
+            }
         }
     });
     ui.local_mut(confirm_key, || Option::<i64>::None, |slot| {

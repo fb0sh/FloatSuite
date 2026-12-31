@@ -2,13 +2,43 @@
 //! read-only global plugin catalog (`~/.floatsuite/plugins`) with 1-click symlink opt-in,
 //! workspace trust controls, execution metrics, error diagnostics, and live `fs.log` console.
 
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use cpui::{FileDialog, IconName, Tone, Ui};
 use floatsuite_plugin::{
     PluginLogLevel, PluginOrigin, PluginStatus, RegistryIndexEntry, builtin_templates,
     bundle_dir_for_entry,
 };
+
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if nb.len() > hb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+fn short_commit_slice(commit: &str) -> &str {
+    let mut end = commit.len().min(7);
+    while end > 0 && !commit.is_char_boundary(end) {
+        end -= 1;
+    }
+    &commit[..end]
+}
+
+fn hash_str_u64(s: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
 
 use crate::file_dialog::DialogPurpose;
 use crate::state::{FloatSuiteApp, PluginsTabView, SettingsSection};
@@ -123,21 +153,30 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             action = Some(PluginsUiAction::SetView(PluginsTabView::Installed));
                         }
 
-                        let store_label = if updates_available > 0 {
-                            format!("插件商店 ({updates_available})")
-                        } else {
-                            "插件商店".to_owned()
-                        };
-                        let store_btn = ui
-                            .button(store_label)
-                            .small()
-                            .aria_label("切换到插件商店")
-                            .ghost();
-                        if active_view == PluginsTabView::Store {
-                            if store_btn.primary().clicked() {
-                                action = Some(PluginsUiAction::SetView(PluginsTabView::Store));
+                        let store_clicked = if updates_available > 0 {
+                            let store_btn = ui
+                                .button(format_args!("插件商店 ({updates_available})"))
+                                .small()
+                                .aria_label("切换到插件商店")
+                                .ghost();
+                            if active_view == PluginsTabView::Store {
+                                store_btn.primary().clicked()
+                            } else {
+                                store_btn.clicked()
                             }
-                        } else if store_btn.clicked() {
+                        } else {
+                            let store_btn = ui
+                                .button("插件商店")
+                                .small()
+                                .aria_label("切换到插件商店")
+                                .ghost();
+                            if active_view == PluginsTabView::Store {
+                                store_btn.primary().clicked()
+                            } else {
+                                store_btn.clicked()
+                            }
+                        };
+                        if store_clicked {
                             action = Some(PluginsUiAction::SetView(PluginsTabView::Store));
                         }
                     });
@@ -1021,6 +1060,33 @@ fn capability_badge_label(cap: &str) -> (&'static str, Tone) {
     }
 }
 
+#[derive(Default)]
+struct StoreCategoriesCache {
+    index_ptr: usize,
+    index_len: usize,
+    generated_at: String,
+    categories: Arc<Vec<String>>,
+}
+
+#[derive(Default)]
+struct StoreFilterCache {
+    index_ptr: usize,
+    index_len: usize,
+    generated_at: String,
+    search: String,
+    selected_category: String,
+    valid: bool,
+    filtered_indices: Arc<Vec<usize>>,
+}
+
+#[derive(Default)]
+struct GlobalCatalogMapCache {
+    ptr: usize,
+    len: usize,
+    sig: u64,
+    by_id: Arc<HashMap<String, bool>>,
+}
+
 fn show_plugin_store_body(
     app: &mut FloatSuiteApp,
     ui: &mut Ui<'_>,
@@ -1030,20 +1096,44 @@ fn show_plugin_store_body(
     let is_dark = t.is_dark();
     let has_workspace = app.workspace.is_some();
     let workspace_trusted = app.workspace_trusted;
-    let global_plugins_dir = app.global_dir.plugins_dir();
 
-    // Collect distinct categories from index without allocating per frame unnecessarily
-    let mut categories: Vec<String> = Vec::new();
-    if let Some(ref idx) = app.plugins.store.index {
-        for item in &idx.plugins {
-            for cat in &item.entry.categories {
-                let c = cat.trim();
-                if !c.is_empty() && !categories.iter().any(|x| x.eq_ignore_ascii_case(c)) {
-                    categories.push(c.to_owned());
+    // Memoize distinct store categories in `ui.local_mut` (zero per-pass dedup/String clones).
+    let (index_ptr, index_len, generated_at_str) = match app.plugins.store.index.as_ref() {
+        Some(idx) => (
+            idx.plugins.as_ptr() as usize,
+            idx.plugins.len(),
+            idx.generated_at.as_str(),
+        ),
+        None => (0usize, 0usize, ""),
+    };
+    let categories: Arc<Vec<String>> = ui.local_mut(
+        "plugin_store_categories_cache",
+        StoreCategoriesCache::default,
+        |cache| {
+            if cache.index_ptr != index_ptr
+                || cache.index_len != index_len
+                || cache.generated_at != generated_at_str
+            {
+                let mut cats: Vec<String> = Vec::new();
+                if let Some(ref idx) = app.plugins.store.index {
+                    for item in &idx.plugins {
+                        for cat in &item.entry.categories {
+                            let c = cat.trim();
+                            if !c.is_empty() && !cats.iter().any(|x| x.eq_ignore_ascii_case(c)) {
+                                cats.push(c.to_owned());
+                            }
+                        }
+                    }
                 }
+                cache.index_ptr = index_ptr;
+                cache.index_len = index_len;
+                cache.generated_at.clear();
+                cache.generated_at.push_str(generated_at_str);
+                cache.categories = Arc::new(cats);
             }
-        }
-    }
+            Arc::clone(&cache.categories)
+        },
+    );
 
     ui.column().fill().min_w(0).bg(t.background).children(|ui| {
         // Search & category filter row (Winc no-gray-bar)
@@ -1060,7 +1150,7 @@ fn show_plugin_store_body(
                     .placeholder("搜索插件名称、ID、作者、分类或仓库...")
                     .aria_label("搜索商店插件");
 
-                let sel_cat = app.plugins.store.selected_category.clone();
+                let sel_cat = app.plugins.store.selected_category.as_str();
                 let all_btn = ui.button("全部").small().aria_label("筛选分类 全部").ghost();
                 if sel_cat == "all" {
                     if all_btn.primary().clicked() {
@@ -1070,12 +1160,12 @@ fn show_plugin_store_body(
                     *action = Some(PluginsUiAction::StoreSelectCategory("all".to_owned()));
                 }
 
-                for cat in &categories {
+                for cat in categories.iter() {
                     ui.key(("cat", cat.as_str()), |ui| {
                         let b = ui
                             .button(format_args!("{cat}"))
                             .small()
-                            .aria_label(format!("筛选分类 {cat}"))
+                            .aria_label(format_args!("筛选分类 {cat}"))
                             .ghost();
                         if sel_cat.eq_ignore_ascii_case(cat) {
                             if b.primary().clicked() {
@@ -1160,45 +1250,71 @@ fn show_plugin_store_body(
             return;
         }
 
-        let query = app.plugins.store.search.trim().to_ascii_lowercase();
-        let sel_cat = app.plugins.store.selected_category.clone();
-        let items: Vec<RegistryIndexEntry> = app
-            .plugins
-            .store
-            .index
-            .as_ref()
-            .map(|idx| {
-                idx.plugins
-                    .iter()
-                    .filter(|item| {
-                        let cat_ok = sel_cat == "all"
-                            || item
-                                .entry
-                                .categories
+        let query = app.plugins.store.search.trim();
+        let sel_cat = app.plugins.store.selected_category.as_str();
+        let filtered_indices: Arc<Vec<usize>> = ui.local_mut(
+            "plugin_store_filter_cache",
+            StoreFilterCache::default,
+            |cache| {
+                if !cache.valid
+                    || cache.index_ptr != index_ptr
+                    || cache.index_len != index_len
+                    || cache.generated_at != generated_at_str
+                    || cache.search != query
+                    || cache.selected_category != sel_cat
+                {
+                    let indices: Vec<usize> = app
+                        .plugins
+                        .store
+                        .index
+                        .as_ref()
+                        .map(|idx| {
+                            idx.plugins
                                 .iter()
-                                .any(|c| c.eq_ignore_ascii_case(&sel_cat));
-                        if !cat_ok {
-                            return false;
-                        }
-                        if query.is_empty() {
-                            return true;
-                        }
-                        let e = &item.entry;
-                        e.id.to_ascii_lowercase().contains(&query)
-                            || e.display_name.to_ascii_lowercase().contains(&query)
-                            || e.description.to_ascii_lowercase().contains(&query)
-                            || e.author.to_ascii_lowercase().contains(&query)
-                            || e.repo.to_ascii_lowercase().contains(&query)
-                            || e.categories
-                                .iter()
-                                .any(|c| c.to_ascii_lowercase().contains(&query))
-                    })
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
+                                .enumerate()
+                                .filter(|(_, item)| {
+                                    let cat_ok = sel_cat == "all"
+                                        || item
+                                            .entry
+                                            .categories
+                                            .iter()
+                                            .any(|c| c.eq_ignore_ascii_case(sel_cat));
+                                    if !cat_ok {
+                                        return false;
+                                    }
+                                    if query.is_empty() {
+                                        return true;
+                                    }
+                                    let e = &item.entry;
+                                    contains_ignore_ascii_case(&e.id, query)
+                                        || contains_ignore_ascii_case(&e.display_name, query)
+                                        || contains_ignore_ascii_case(&e.description, query)
+                                        || contains_ignore_ascii_case(&e.author, query)
+                                        || contains_ignore_ascii_case(&e.repo, query)
+                                        || e.categories
+                                            .iter()
+                                            .any(|c| contains_ignore_ascii_case(c, query))
+                                })
+                                .map(|(i, _)| i)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    cache.index_ptr = index_ptr;
+                    cache.index_len = index_len;
+                    cache.generated_at.clear();
+                    cache.generated_at.push_str(generated_at_str);
+                    cache.search.clear();
+                    cache.search.push_str(query);
+                    cache.selected_category.clear();
+                    cache.selected_category.push_str(sel_cat);
+                    cache.valid = true;
+                    cache.filtered_indices = Arc::new(indices);
+                }
+                Arc::clone(&cache.filtered_indices)
+            },
+        );
 
-        if items.is_empty() {
+        if filtered_indices.is_empty() {
             ui.column()
                 .fill()
                 .center()
@@ -1238,159 +1354,229 @@ fn show_plugin_store_body(
             return;
         }
 
+        // O(1) memoized lookup table from plugin id (`dir_name` without `.plugin`) -> `linked_in_workspace`.
+        let cat_ptr = app.plugins.global_catalog.as_ptr() as usize;
+        let cat_len = app.plugins.global_catalog.len();
+        let cat_sig = {
+            let mut h = DefaultHasher::new();
+            for g in &app.plugins.global_catalog {
+                g.dir_name.hash(&mut h);
+                g.linked_in_workspace.hash(&mut h);
+            }
+            h.finish()
+        };
+        let global_cat_by_id: Arc<HashMap<String, bool>> = ui.local_mut(
+            "plugin_store_global_cat_map",
+            GlobalCatalogMapCache::default,
+            |cache| {
+                if cache.ptr != cat_ptr || cache.len != cat_len || cache.sig != cat_sig {
+                    let mut map = HashMap::with_capacity(app.plugins.global_catalog.len());
+                    for g in &app.plugins.global_catalog {
+                        let key = g
+                            .dir_name
+                            .strip_suffix(".plugin")
+                            .unwrap_or(&g.dir_name);
+                        map.insert(key.to_owned(), g.linked_in_workspace);
+                    }
+                    cache.ptr = cat_ptr;
+                    cache.len = cat_len;
+                    cache.sig = cat_sig;
+                    cache.by_id = Arc::new(map);
+                }
+                Arc::clone(&cache.by_id)
+            },
+        );
+
         let busy = app.plugins.store.busy_key.is_some();
-        ui.scroll()
+        let Some(ref store_idx) = app.plugins.store.index else {
+            return;
+        };
+        let store_plugins = &store_idx.plugins;
+        let installed_provenance = &app.plugins.store.installed_provenance;
+        let total_filtered = filtered_indices.len();
+
+        ui.column()
             .fill()
             .min_w(0)
             .min_h(0)
-            .p(14)
             .bg(t.background)
             .children(|ui| {
-                ui.column().w_fill().min_w(0).gap(10).children(|ui| {
-                    for item in &items {
-                        let id = &item.entry.id;
-                        let prov = app.plugins.store.installed_provenance.get(id);
-                        let expected_dir_name = format!("{id}.plugin");
-                        let global_cat_entry = app
-                            .plugins
-                            .global_catalog
-                            .iter()
-                            .find(|g| g.dir_name == expected_dir_name);
-                        let is_installed = prov.is_some() || global_cat_entry.is_some();
+                ui.list(total_filtered)
+                    .estimated_row_height(112.0)
+                    .fill()
+                    .scrollbar_gutter()
+                    .row_key(|vis_idx| {
+                        hash_str_u64(&store_plugins[filtered_indices[vis_idx]].entry.id)
+                    })
+                    .show(|ui, vis_idx| {
+                        let item = &store_plugins[filtered_indices[vis_idx]];
+                        let id = item.entry.id.as_str();
+                        let prov = installed_provenance.get(id);
+                        let global_linked = global_cat_by_id.get(id).copied();
+                        let is_installed = prov.is_some() || global_linked.is_some();
                         let has_update = prov.is_some_and(|p| {
                             p.commit != item.entry.commit || p.version != item.entry.version
                         });
-                        let is_linked = global_cat_entry.is_some_and(|g| g.linked_in_workspace);
-                        let bundle_path = global_plugins_dir.join(format!("{id}.plugin"));
-                        let short_sha: String = item.entry.commit.chars().take(7).collect();
+                        let is_linked = global_linked.unwrap_or(false);
+                        let short_sha = short_commit_slice(&item.entry.commit);
 
-                        ui.key(("store_item", id.as_str()), |ui| {
+                        ui.key(("store_item", id), |ui| {
                             ui.column()
                                 .w_fill()
                                 .min_w(0)
-                                .p(12)
-                                .gap(6)
-                                .rounded(8)
-                                .bg(t.background)
-                                .border(1.0, t.border)
+                                .px(14)
+                                .pt(if vis_idx == 0 { 14 } else { 0 })
+                                .pb(if vis_idx + 1 == total_filtered { 14 } else { 10 })
                                 .children(|ui| {
-                                    ui.row()
+                                    ui.column()
                                         .w_fill()
                                         .min_w(0)
-                                        .gap(8)
-                                        .items_center()
+                                        .p(12)
+                                        .gap(6)
+                                        .rounded(8)
+                                        .bg(t.background)
+                                        .border(1.0, t.border)
                                         .children(|ui| {
-                                            ui.icon(IconName::Plug)
-                                                .size(15)
-                                                .text_color(t.accent);
-                                            ui.text(format_args!("{}", item.entry.display_name))
-                                                .text_size(13.5);
-                                            ui.badge(format!("v{}", item.entry.version))
-                                                .tone(Tone::Neutral);
-                                            if !item.sha256.is_empty() {
-                                                ui.badge("已验证 ✓").tone(Tone::Success);
-                                            }
-                                            if is_installed && !has_update {
-                                                ui.badge("已安装").tone(Tone::Accent);
-                                            }
-                                            ui.spacer();
-
-                                            if has_update {
-                                                if ui
-                                                    .button(format_args!(
-                                                        "更新到 v{}",
+                                            ui.row()
+                                                .w_fill()
+                                                .min_w(0)
+                                                .gap(8)
+                                                .items_center()
+                                                .children(|ui| {
+                                                    ui.icon(IconName::Plug)
+                                                        .size(15)
+                                                        .text_color(t.accent);
+                                                    ui.text(item.entry.display_name.as_str())
+                                                        .text_size(13.5);
+                                                    ui.badge(format_args!(
+                                                        "v{}",
                                                         item.entry.version
                                                     ))
-                                                    .icon(IconName::Download)
-                                                    .small()
-                                                    .primary()
-                                                    .disabled(busy)
-                                                    .aria_label(format!("更新插件 {id}"))
-                                                    .clicked()
-                                                {
-                                                    *action =
-                                                        Some(PluginsUiAction::StoreInstallEntry(
-                                                            Box::new(item.clone()),
-                                                        ));
-                                                }
-                                            } else if !is_installed {
-                                                if ui
-                                                    .button("校验并安装")
-                                                    .icon(IconName::Download)
-                                                    .small()
-                                                    .primary()
-                                                    .disabled(busy)
-                                                    .aria_label(format!("安装插件 {id}"))
-                                                    .clicked()
-                                                {
-                                                    *action =
-                                                        Some(PluginsUiAction::StoreInstallEntry(
-                                                            Box::new(item.clone()),
-                                                        ));
-                                                }
-                                            } else if has_workspace
-                                                && workspace_trusted
-                                                && !is_linked
-                                                && ui
-                                                    .button("启用到工作区")
-                                                    .icon(IconName::Plug)
-                                                    .small()
-                                                    .outline()
-                                                    .aria_label(format!("在当前工作区启用 {id}"))
-                                                    .clicked()
-                                            {
-                                                *action = Some(
-                                                    PluginsUiAction::EnableGlobalPlugin(
-                                                        bundle_path.clone(),
-                                                    ),
-                                                );
-                                            }
+                                                    .tone(Tone::Neutral);
+                                                    if !item.sha256.is_empty() {
+                                                        ui.badge("已验证 ✓").tone(Tone::Success);
+                                                    }
+                                                    if is_installed && !has_update {
+                                                        ui.badge("已安装").tone(Tone::Accent);
+                                                    }
+                                                    ui.spacer();
 
-                                            if prov.is_some()
-                                                && ui
-                                                    .button("卸载")
-                                                    .icon(IconName::Trash)
-                                                    .small()
-                                                    .ghost()
-                                                    .disabled(busy)
-                                                    .aria_label(format!("卸载插件 {id}"))
-                                                    .clicked()
-                                            {
-                                                *action = Some(PluginsUiAction::StoreUninstall(
-                                                    id.clone(),
-                                                ));
-                                            }
-                                        });
+                                                    if has_update {
+                                                        if ui
+                                                            .button(format_args!(
+                                                                "更新到 v{}",
+                                                                item.entry.version
+                                                            ))
+                                                            .icon(IconName::Download)
+                                                            .small()
+                                                            .primary()
+                                                            .disabled(busy)
+                                                            .aria_label(format_args!(
+                                                                "更新插件 {id}"
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            *action = Some(
+                                                                PluginsUiAction::StoreInstallEntry(
+                                                                    Box::new(item.clone()),
+                                                                ),
+                                                            );
+                                                        }
+                                                    } else if !is_installed {
+                                                        if ui
+                                                            .button("校验并安装")
+                                                            .icon(IconName::Download)
+                                                            .small()
+                                                            .primary()
+                                                            .disabled(busy)
+                                                            .aria_label(format_args!(
+                                                                "安装插件 {id}"
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            *action = Some(
+                                                                PluginsUiAction::StoreInstallEntry(
+                                                                    Box::new(item.clone()),
+                                                                ),
+                                                            );
+                                                        }
+                                                    } else if has_workspace
+                                                        && workspace_trusted
+                                                        && !is_linked
+                                                        && ui
+                                                            .button("启用到工作区")
+                                                            .icon(IconName::Plug)
+                                                            .small()
+                                                            .outline()
+                                                            .aria_label(format_args!(
+                                                                "在当前工作区启用 {id}"
+                                                            ))
+                                                            .clicked()
+                                                    {
+                                                        let bundle_path = app
+                                                            .global_dir
+                                                            .plugins_dir()
+                                                            .join(format!("{id}.plugin"));
+                                                        *action = Some(
+                                                            PluginsUiAction::EnableGlobalPlugin(
+                                                                bundle_path,
+                                                            ),
+                                                        );
+                                                    }
 
-                                    ui.text(format_args!("{}", item.entry.description))
-                                        .text_size(12.0)
-                                        .muted();
+                                                    if prov.is_some()
+                                                        && ui
+                                                            .button("卸载")
+                                                            .icon(IconName::Trash)
+                                                            .small()
+                                                            .ghost()
+                                                            .disabled(busy)
+                                                            .aria_label(format_args!(
+                                                                "卸载插件 {id}"
+                                                            ))
+                                                            .clicked()
+                                                    {
+                                                        *action = Some(
+                                                            PluginsUiAction::StoreUninstall(
+                                                                id.to_owned(),
+                                                            ),
+                                                        );
+                                                    }
+                                                });
 
-                                    ui.flow()
-                                        .w_fill()
-                                        .gap(6)
-                                        .items_center()
-                                        .children(|ui| {
-                                            ui.text(format_args!(
-                                                "{} · {}@{}",
-                                                item.entry.author, item.entry.repo, short_sha
-                                            ))
-                                            .text_size(11.0)
-                                            .mono()
-                                            .muted();
+                                            ui.text(item.entry.description.as_str())
+                                                .text_size(12.0)
+                                                .muted();
 
-                                            for cap in &item.capabilities {
-                                                let (lbl, tone) = capability_badge_label(cap);
-                                                ui.badge(lbl).tone(tone);
-                                            }
-                                            for cat in &item.entry.categories {
-                                                ui.badge(format!("#{cat}")).tone(Tone::Neutral);
-                                            }
+                                            ui.flow()
+                                                .w_fill()
+                                                .gap(6)
+                                                .items_center()
+                                                .children(|ui| {
+                                                    ui.text(format_args!(
+                                                        "{} · {}@{}",
+                                                        item.entry.author,
+                                                        item.entry.repo,
+                                                        short_sha
+                                                    ))
+                                                    .text_size(11.0)
+                                                    .mono()
+                                                    .muted();
+
+                                                    for cap in &item.capabilities {
+                                                        let (lbl, tone) =
+                                                            capability_badge_label(cap);
+                                                        ui.badge(lbl).tone(tone);
+                                                    }
+                                                    for cat in &item.entry.categories {
+                                                        ui.badge(format_args!("#{cat}"))
+                                                            .tone(Tone::Neutral);
+                                                    }
+                                                });
                                         });
                                 });
                         });
-                    }
-                });
+                    });
             });
     });
 }
@@ -1482,5 +1668,22 @@ fn show_github_install_dialog(
 
     if !ui.is_dialog_open(MODAL_ID) {
         app.plugins.store.github_dialog_open = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_commit_slice_and_ascii_filter_handle_utf8_safely() {
+        assert_eq!(
+            short_commit_slice("1111111111111111111111111111111111111111"),
+            "1111111"
+        );
+        assert_eq!(short_commit_slice("abc"), "abc");
+        assert_eq!(short_commit_slice("中文提交哈希"), "中文");
+        assert!(contains_ignore_ascii_case("JWT Auditor", "jwt"));
+        assert!(contains_ignore_ascii_case("流量审计插件", "审计"));
     }
 }
