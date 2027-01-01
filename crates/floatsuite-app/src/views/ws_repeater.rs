@@ -1,15 +1,17 @@
 //! File-first WebSocket Repeater view (`requests/*.ws`): editable Upgrade handshake, live
 //! full-duplex RFC 6455 session, Text/Binary/Ping composer, saved message presets, and frame inspector.
 
+use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use cpui::{Align, IconName, TableColumn, Tone, Ui};
 use floatsuite_core::ws_wire::{WsDirection, WsOpcode, parse_close_payload};
 
+use crate::actions::Cmd;
 use crate::state::{
-    FloatSuiteApp, WsComposerKind, WsDirectionFilter, WsFramePayloadMode, format_time_hms_ms,
+    FloatSuiteApp, TimeHmsMs, WsComposerKind, WsDirectionFilter, WsFramePayloadMode,
 };
-use crate::views::{show_quiet_empty, with_toolbar_controls};
+use crate::views::{cmd_shortcut_label, show_quiet_empty, with_toolbar_controls};
 
 const WS_SCHEME_OPTIONS: [(&str, &str); 2] = [("wss", "wss"), ("ws", "ws")];
 
@@ -23,6 +25,7 @@ enum WsRepeaterAction {
     SavePreset,
     RemovePreset(usize),
     FillFromPreset(usize),
+    FillComposerFromFrame(usize),
     ClearFrames,
     CopyText(String, &'static str),
 }
@@ -65,13 +68,14 @@ pub fn format_ws_payload(opcode: WsOpcode, payload: &[u8], mode: WsFramePayloadM
 fn format_hex_dump(bytes: &[u8]) -> String {
     const MAX_HEX_BYTES: usize = 64 * 1024;
     let slice = &bytes[..bytes.len().min(MAX_HEX_BYTES)];
-    let mut out = String::new();
+    let rows = slice.len().div_ceil(16);
+    let mut out = String::with_capacity(rows * 80 + 64);
     for (row_idx, chunk) in slice.chunks(16).enumerate() {
         let offset = row_idx * 16;
-        out.push_str(&format!("{offset:08x}  "));
+        let _ = write!(out, "{offset:08x}  ");
         for i in 0..16 {
             if i < chunk.len() {
-                out.push_str(&format!("{:02x} ", chunk[i]));
+                let _ = write!(out, "{:02x} ", chunk[i]);
             } else {
                 out.push_str("   ");
             }
@@ -91,11 +95,12 @@ fn format_hex_dump(bytes: &[u8]) -> String {
         out.push_str("|\n");
     }
     if bytes.len() > MAX_HEX_BYTES {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "\n… 仅展示前 {} 字节（总长度 {} 字节）",
             MAX_HEX_BYTES,
             bytes.len()
-        ));
+        );
     }
     out
 }
@@ -110,21 +115,22 @@ fn preview_frame_line(opcode: WsOpcode, payload: &[u8]) -> String {
         };
     }
     if opcode == WsOpcode::Binary && std::str::from_utf8(payload).is_err() {
-        let hex_prefix: String = payload
-            .iter()
-            .take(24)
-            .map(|b| format!("{b:02x}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        return if payload.len() > 24 {
-            format!("[Binary {}B] {hex_prefix}…", payload.len())
-        } else {
-            format!("[Binary {}B] {hex_prefix}", payload.len())
-        };
+        let mut out = String::with_capacity(96);
+        let _ = write!(out, "[Binary {}B] ", payload.len());
+        for (idx, &b) in payload.iter().take(24).enumerate() {
+            if idx > 0 {
+                out.push(' ');
+            }
+            let _ = write!(out, "{b:02x}");
+        }
+        if payload.len() > 24 {
+            out.push('…');
+        }
+        return out;
     }
     let sample = &payload[..payload.len().min(384)];
     let text = String::from_utf8_lossy(sample);
-    let mut out = String::new();
+    let mut out = String::with_capacity(144);
     let mut prev_ws = false;
     let mut count = 0usize;
     for ch in text.chars() {
@@ -151,9 +157,34 @@ fn preview_frame_line(opcode: WsOpcode, payload: &[u8]) -> String {
     out
 }
 
+fn format_preset_button_label(is_binary: bool, payload: &str) -> String {
+    let mut out = String::with_capacity(36);
+    if is_binary {
+        out.push_str("HEX: ");
+    }
+    let mut truncated = false;
+    for (count, ch) in payload.chars().enumerate() {
+        if count >= 28 {
+            truncated = true;
+            break;
+        }
+        let mapped = if ch == '\r' || ch == '\n' || ch == '\t' {
+            ' '
+        } else {
+            ch
+        };
+        out.push(mapped);
+    }
+    if truncated {
+        out.push('…');
+    }
+    out
+}
+
 /// Renders a single `.ws` WebSocket Repeater tab.
 pub fn show_ws_repeater_view(app: &mut FloatSuiteApp, ws_id: u64, ui: &mut Ui<'_>) {
     let t = ui.theme();
+    let send_key = cmd_shortcut_label(ui, Cmd::SendRepeater);
     let Some(ws) = app.ws_repeaters.get_mut(&ws_id) else {
         ui.column().fill().center().children(|ui| {
             show_quiet_empty(ui, IconName::Globe, "WebSocket Repeater 标签状态不可用");
@@ -176,144 +207,162 @@ pub fn show_ws_repeater_view(app: &mut FloatSuiteApp, ws_id: u64, ui: &mut Ui<'_
         .bg(t.background)
         .children(|ui| {
             // Top bar: scheme + host:port + Connect/Disconnect/Reconnect + status + Save/Source
+            // Uses `ui.flow()` on narrow panes so Save/Source controls never clip.
             let avail_w = ui.available_width();
-            ui.row()
-                .w_fill()
-                .min_w(0)
-                .h(38)
-                .px(10)
-                .gap(8)
-                .items_center()
-                .overflow_hidden()
-                .bg(t.background)
-                .children(|ui| {
-                    with_toolbar_controls(ui, |ui| {
-                        let mut scheme_val = if ws.scheme.eq_ignore_ascii_case("ws") {
-                            "ws"
-                        } else {
-                            "wss"
-                        };
+            let mut render_top_bar = |ui: &mut Ui<'_>, use_spacer: bool| {
+                with_toolbar_controls(ui, |ui| {
+                    let mut scheme_val = if ws.scheme.eq_ignore_ascii_case("ws") {
+                        "ws"
+                    } else {
+                        "wss"
+                    };
+                    if ui
+                        .select(&mut scheme_val, &WS_SCHEME_OPTIONS)
+                        .small()
+                        .w(76)
+                        .disabled(connecting)
+                        .aria_label("WebSocket Scheme")
+                        .changed()
+                    {
+                        ws.scheme = scheme_val.to_owned();
+                        edited = true;
+                    }
+
+                    let host_w = if avail_w >= 860.0 { 190.0 } else { 130.0 };
+                    ui.row()
+                        .h(28)
+                        .px(8)
+                        .gap(2)
+                        .items_center()
+                        .rounded(7)
+                        .bg(t.background)
+                        .border(1.0, t.border)
+                        .children(|ui| {
+                            if ui
+                                .text_input(&mut ws.host)
+                                .placeholder("ws.example.com")
+                                .unframed()
+                                .mono()
+                                .small()
+                                .w(host_w)
+                                .aria_label("WebSocket 目标 Host")
+                                .changed()
+                            {
+                                edited = true;
+                            }
+                            ui.text(":")
+                                .mono()
+                                .text_size(12.0)
+                                .text_color(t.muted_foreground.alpha(0.75));
+                            let port_ph = if scheme_val == "ws" { "80" } else { "443" };
+                            if ui
+                                .text_input(&mut ws.port)
+                                .placeholder(port_ph)
+                                .unframed()
+                                .mono()
+                                .small()
+                                .w(46)
+                                .aria_label("WebSocket 目标 Port")
+                                .changed()
+                            {
+                                edited = true;
+                            }
+                        });
+
+                    if connected {
                         if ui
-                            .select(&mut scheme_val, &WS_SCHEME_OPTIONS)
+                            .button("断开")
+                            .icon(IconName::Close)
                             .small()
-                            .w(68)
-                            .disabled(connecting)
-                            .aria_label("WebSocket Scheme")
-                            .changed()
+                            .danger()
+                            .clicked()
                         {
-                            ws.scheme = scheme_val.to_owned();
-                            edited = true;
+                            action = Some(WsRepeaterAction::Disconnect);
                         }
-
-                        let host_w = if avail_w >= 860.0 { 190.0 } else { 130.0 };
-                        ui.row()
-                            .h(28)
-                            .px(8)
-                            .gap(2)
-                            .items_center()
-                            .rounded(7)
-                            .bg(t.background)
-                            .border(1.0, t.border)
-                            .children(|ui| {
-                                if ui
-                                    .text_input(&mut ws.host)
-                                    .placeholder("ws.example.com")
-                                    .unframed()
-                                    .mono()
-                                    .small()
-                                    .w(host_w)
-                                    .aria_label("WebSocket 目标 Host")
-                                    .changed()
-                                {
-                                    edited = true;
-                                }
-                                ui.text(":")
-                                    .mono()
-                                    .text_size(12.0)
-                                    .text_color(t.muted_foreground.alpha(0.75));
-                                let port_ph = if scheme_val == "ws" { "80" } else { "443" };
-                                if ui
-                                    .text_input(&mut ws.port)
-                                    .placeholder(port_ph)
-                                    .unframed()
-                                    .mono()
-                                    .small()
-                                    .w(46)
-                                    .aria_label("WebSocket 目标 Port")
-                                    .changed()
-                                {
-                                    edited = true;
-                                }
-                            });
-
-                        if connected {
-                            if ui
-                                .button("断开")
-                                .icon(IconName::Close)
-                                .small()
-                                .danger()
-                                .clicked()
-                            {
-                                action = Some(WsRepeaterAction::Disconnect);
-                            }
-                            if ui
-                                .button("重连")
-                                .icon(IconName::Refresh)
-                                .small()
-                                .outline()
-                                .clicked()
-                            {
-                                action = Some(WsRepeaterAction::Reconnect);
-                            }
-                            ui.badge("已连接").tone(Tone::Success);
-                        } else if connecting {
-                            if ui
-                                .button("取消连接")
-                                .icon(IconName::Close)
-                                .small()
-                                .danger()
-                                .clicked()
-                            {
-                                action = Some(WsRepeaterAction::Disconnect);
-                            }
-                            ui.badge("连接中…").tone(Tone::Accent);
-                        } else {
-                            if ui
-                                .button("连接")
-                                .icon(IconName::Send)
-                                .small()
-                                .primary()
-                                .clicked()
-                            {
-                                action = Some(WsRepeaterAction::Connect);
-                            }
-                            ui.text("未连接").text_size(11.5).muted();
+                        if ui
+                            .button("重连")
+                            .icon(IconName::Refresh)
+                            .small()
+                            .outline()
+                            .clicked()
+                        {
+                            action = Some(WsRepeaterAction::Reconnect);
                         }
+                        ui.badge("已连接").tone(Tone::Success);
+                    } else if connecting {
+                        if ui
+                            .button("取消连接")
+                            .icon(IconName::Close)
+                            .small()
+                            .danger()
+                            .clicked()
+                        {
+                            action = Some(WsRepeaterAction::Disconnect);
+                        }
+                        ui.badge("连接中…").tone(Tone::Accent);
+                    } else {
+                        if ui
+                            .button("连接")
+                            .icon(IconName::Send)
+                            .small()
+                            .primary()
+                            .clicked()
+                        {
+                            action = Some(WsRepeaterAction::Connect);
+                        }
+                        ui.text("未连接").text_size(11.5).muted();
+                    }
 
+                    if use_spacer {
                         ui.spacer();
+                    }
 
-                        if dirty
-                            && ui
-                                .button("保存")
-                                .icon(IconName::Save)
-                                .small()
-                                .outline()
-                                .clicked()
-                        {
-                            action = Some(WsRepeaterAction::Save);
-                        }
-                        if let Some(p) = &source_path
-                            && ui
-                                .button("源码")
-                                .icon(IconName::FileCode)
-                                .small()
-                                .ghost()
-                                .clicked()
-                        {
-                            action = Some(WsRepeaterAction::OpenAsSource(p.clone()));
-                        }
-                    });
+                    if dirty
+                        && ui
+                            .button("保存")
+                            .icon(IconName::Save)
+                            .small()
+                            .outline()
+                            .clicked()
+                    {
+                        action = Some(WsRepeaterAction::Save);
+                    }
+                    if let Some(p) = &source_path
+                        && ui
+                            .button("源码")
+                            .icon(IconName::FileCode)
+                            .small()
+                            .ghost()
+                            .clicked()
+                    {
+                        action = Some(WsRepeaterAction::OpenAsSource(p.clone()));
+                    }
                 });
+            };
+            if avail_w >= 640.0 {
+                ui.row()
+                    .w_fill()
+                    .min_w(0)
+                    .h(38)
+                    .px(10)
+                    .gap(8)
+                    .items_center()
+                    .overflow_hidden()
+                    .bg(t.background)
+                    .children(|ui| render_top_bar(ui, true));
+            } else {
+                ui.flow()
+                    .w_fill()
+                    .min_w(0)
+                    .min_h(38)
+                    .px(10)
+                    .py(5)
+                    .gap_x(8)
+                    .gap_y(6)
+                    .items_center()
+                    .bg(t.background)
+                    .children(|ui| render_top_bar(ui, false));
+            }
             ui.separator();
 
             if let Some(err) = &ws.error {
@@ -349,18 +398,29 @@ pub fn show_ws_repeater_view(app: &mut FloatSuiteApp, ws_id: u64, ui: &mut Ui<'_
                                 .children(|ui| {
                                     ui.row()
                                         .w_fill()
+                                        .min_w(0)
                                         .h(30)
                                         .px(10)
                                         .gap(6)
                                         .items_center()
+                                        .overflow_hidden()
                                         .bg(t.background)
                                         .children(|ui| {
-                                            ui.text("Handshake (HTTP/1.1 Upgrade)").text_size(12.0);
-                                            if let Some(code) = ws.handshake_status {
-                                                ui.badge(format_args!("{code}"))
-                                                    .tone(Tone::Success);
-                                            }
-                                            ui.spacer();
+                                            ui.row()
+                                                .w_fill()
+                                                .min_w(0)
+                                                .gap(6)
+                                                .items_center()
+                                                .overflow_hidden()
+                                                .children(|ui| {
+                                                    ui.text("Handshake (HTTP/1.1 Upgrade)")
+                                                        .text_size(12.0)
+                                                        .truncate();
+                                                    if let Some(code) = ws.handshake_status {
+                                                        ui.badge(format_args!("{code}"))
+                                                            .tone(Tone::Success);
+                                                    }
+                                                });
                                             ui.text("重连后生效").text_size(11.0).muted();
                                         });
                                     ui.separator();
@@ -380,62 +440,74 @@ pub fn show_ws_repeater_view(app: &mut FloatSuiteApp, ws_id: u64, ui: &mut Ui<'_
                         })
                         .second(|ui| {
                             // Bottom-left: Message Composer + Saved Presets
+                            let comp_w = ui.available_width();
                             ui.column()
                                 .fill()
                                 .min_w(0)
                                 .min_h(0)
                                 .bg(t.background)
                                 .children(|ui| {
-                                    ui.row()
-                                        .w_fill()
-                                        .h(32)
-                                        .px(10)
-                                        .gap(6)
-                                        .items_center()
-                                        .bg(t.background)
-                                        .children(|ui| {
-                                            ui.text("发送帧").text_size(12.0);
-                                            ui.segmented(&mut ws.composer_kind)
-                                                .small()
-                                                .aria_label("WebSocket 发送帧类型")
-                                                .children(|g| {
-                                                    g.item(WsComposerKind::Text, "Text");
-                                                    g.item(WsComposerKind::BinaryHex, "Binary Hex");
-                                                    g.item(WsComposerKind::Ping, "Ping");
-                                                });
+                                    let mut render_comp_bar = |ui: &mut Ui<'_>, use_spacer: bool| {
+                                        ui.text("发送帧").text_size(12.0);
+                                        ui.segmented(&mut ws.composer_kind)
+                                            .small()
+                                            .aria_label("WebSocket 发送帧类型")
+                                            .children(|g| {
+                                                g.item(WsComposerKind::Text, "Text");
+                                                g.item(WsComposerKind::BinaryHex, "Binary Hex");
+                                                g.item(WsComposerKind::Ping, "Ping");
+                                            });
+                                        if use_spacer {
                                             ui.spacer();
-                                            if ui
-                                                .button("存为预设")
-                                                .small()
-                                                .ghost()
-                                                .disabled(ws.composer_text.trim().is_empty())
-                                                .clicked()
-                                            {
-                                                action = Some(WsRepeaterAction::SavePreset);
-                                            }
-                                            if ui
-                                                .button("发送")
-                                                .icon(IconName::Send)
-                                                .small()
-                                                .primary()
-                                                .disabled(!connected)
-                                                .clicked()
-                                            {
-                                                action = Some(WsRepeaterAction::SendMessage);
-                                            }
-                                        });
+                                        }
+                                        if ui
+                                            .button("存为预设")
+                                            .small()
+                                            .ghost()
+                                            .disabled(ws.composer_text.trim().is_empty())
+                                            .clicked()
+                                        {
+                                            action = Some(WsRepeaterAction::SavePreset);
+                                        }
+                                        if ui
+                                            .button("发送")
+                                            .icon(IconName::Send)
+                                            .small()
+                                            .primary()
+                                            .disabled(!connected)
+                                            .tooltip(format_args!("发送消息 ({send_key})"))
+                                            .clicked()
+                                        {
+                                            action = Some(WsRepeaterAction::SendMessage);
+                                        }
+                                    };
+                                    if comp_w >= 410.0 {
+                                        ui.row()
+                                            .w_fill()
+                                            .min_w(0)
+                                            .h(32)
+                                            .px(10)
+                                            .gap(6)
+                                            .items_center()
+                                            .overflow_hidden()
+                                            .bg(t.background)
+                                            .children(|ui| render_comp_bar(ui, true));
+                                    } else {
+                                        ui.flow()
+                                            .w_fill()
+                                            .min_w(0)
+                                            .min_h(32)
+                                            .px(10)
+                                            .py(4)
+                                            .gap_x(6)
+                                            .gap_y(4)
+                                            .items_center()
+                                            .bg(t.background)
+                                            .children(|ui| render_comp_bar(ui, false));
+                                    }
                                     ui.separator();
 
                                     if !ws.saved_messages.is_empty() {
-                                        let preset_labels: Vec<(String, bool)> = ws
-                                            .saved_messages
-                                            .iter()
-                                            .map(|m| {
-                                                let s = m.payload.replace('\n', " ");
-                                                let short: String = s.chars().take(28).collect();
-                                                (short, m.is_binary)
-                                            })
-                                            .collect();
                                         ui.flow()
                                             .w_fill()
                                             .px(8)
@@ -444,24 +516,24 @@ pub fn show_ws_repeater_view(app: &mut FloatSuiteApp, ws_id: u64, ui: &mut Ui<'_
                                             .gap_y(4)
                                             .items_center()
                                             .children(|ui| {
-                                                for (i, (label, is_bin)) in
-                                                    preset_labels.iter().enumerate()
+                                                for (i, msg) in
+                                                    ws.saved_messages.iter().enumerate()
                                                 {
-                                                    let is_bin = *is_bin;
-                                                    ui.key(i, |ui| {
+                                                    let stable_key = ws.preset_ui_id(i);
+                                                    let label = format_preset_button_label(
+                                                        msg.is_binary,
+                                                        &msg.payload,
+                                                    );
+                                                    ui.key(("ws_preset", stable_key), |ui| {
                                                         ui.row()
                                                             .gap(2)
                                                             .items_center()
                                                             .children(|ui| {
-                                                                let tag = if is_bin {
-                                                                    format!("HEX: {label}")
-                                                                } else {
-                                                                    label.clone()
-                                                                };
                                                                 if ui
-                                                                    .button(tag.as_str())
+                                                                    .button(label.as_str())
                                                                     .small()
                                                                     .outline()
+                                                                    .tooltip(msg.payload.as_str())
                                                                     .clicked()
                                                                 {
                                                                     action = Some(
@@ -513,80 +585,70 @@ pub fn show_ws_repeater_view(app: &mut FloatSuiteApp, ws_id: u64, ui: &mut Ui<'_
                 })
                 .second(|ui| {
                     // Right pane: Live bidirectional frame timeline + selected frame inspector
-                    let needle = ws.filter.trim().to_ascii_lowercase();
-                    let dir_filter = ws.dir_filter;
-                    let filtered_indices: Vec<usize> = ws
-                        .frames
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, f)| {
-                            let dir_ok = match dir_filter {
-                                WsDirectionFilter::All => true,
-                                WsDirectionFilter::ClientToServer => {
-                                    f.direction == WsDirection::ClientToServer
-                                }
-                                WsDirectionFilter::ServerToClient => {
-                                    f.direction == WsDirection::ServerToClient
-                                }
-                            };
-                            if !dir_ok {
-                                return false;
-                            }
-                            if needle.is_empty() {
-                                return true;
-                            }
-                            f.preview.to_ascii_lowercase().contains(&needle)
-                                || f.opcode.label().to_ascii_lowercase().contains(&needle)
-                        })
-                        .map(|(i, _)| i)
-                        .collect();
-
+                    let right_w = ui.available_width();
                     ui.column()
                         .fill()
                         .min_w(0)
                         .min_h(0)
                         .bg(t.background)
                         .children(|ui| {
-                            // Timeline toolbar
-                            ui.row()
-                                .w_fill()
-                                .h(32)
-                                .px(10)
-                                .gap(6)
-                                .items_center()
-                                .overflow_hidden()
-                                .bg(t.background)
-                                .children(|ui| {
-                                    with_toolbar_controls(ui, |ui| {
-                                        ui.text(format_args!("帧记录 ({})", ws.frames.len()))
-                                            .text_size(12.0)
-                                            .tabular_nums(true);
-                                        ui.segmented(&mut ws.dir_filter)
-                                            .small()
-                                            .aria_label("WebSocket 帧方向筛选")
-                                            .children(|g| {
-                                                g.item(WsDirectionFilter::All, "全部");
-                                                g.item(WsDirectionFilter::ClientToServer, "↑ C→S");
-                                                g.item(WsDirectionFilter::ServerToClient, "↓ S→C");
-                                            });
-                                        ui.text_input(&mut ws.filter)
-                                            .placeholder("过滤帧载荷…")
-                                            .small()
-                                            .w(140)
-                                            .aria_label("过滤 WebSocket 帧");
+                            // Timeline toolbar (responsive `ui.flow()` on narrow panes)
+                            let mut render_timeline_bar = |ui: &mut Ui<'_>, use_spacer: bool| {
+                                with_toolbar_controls(ui, |ui| {
+                                    ui.text(format_args!("帧记录 ({})", ws.frames.len()))
+                                        .text_size(12.0)
+                                        .tabular_nums(true);
+                                    ui.segmented(&mut ws.dir_filter)
+                                        .small()
+                                        .aria_label("WebSocket 帧方向筛选")
+                                        .children(|g| {
+                                            g.item(WsDirectionFilter::All, "全部");
+                                            g.item(WsDirectionFilter::ClientToServer, "↑ C→S");
+                                            g.item(WsDirectionFilter::ServerToClient, "↓ S→C");
+                                        });
+                                    ui.text_input(&mut ws.filter)
+                                        .placeholder("过滤帧载荷…")
+                                        .small()
+                                        .w(140)
+                                        .aria_label("过滤 WebSocket 帧");
+                                    if use_spacer {
                                         ui.spacer();
-                                        if !ws.frames.is_empty()
-                                            && ui
-                                                .button("清空")
-                                                .small()
-                                                .ghost()
-                                                .clicked()
-                                        {
-                                            action = Some(WsRepeaterAction::ClearFrames);
-                                        }
-                                    });
+                                    }
+                                    if !ws.frames.is_empty()
+                                        && ui.button("清空").small().ghost().clicked()
+                                    {
+                                        action = Some(WsRepeaterAction::ClearFrames);
+                                    }
                                 });
+                            };
+                            if right_w >= 500.0 {
+                                ui.row()
+                                    .w_fill()
+                                    .min_w(0)
+                                    .h(32)
+                                    .px(10)
+                                    .gap(6)
+                                    .items_center()
+                                    .overflow_hidden()
+                                    .bg(t.background)
+                                    .children(|ui| render_timeline_bar(ui, true));
+                            } else {
+                                ui.flow()
+                                    .w_fill()
+                                    .min_w(0)
+                                    .min_h(32)
+                                    .px(10)
+                                    .py(4)
+                                    .gap_x(6)
+                                    .gap_y(4)
+                                    .items_center()
+                                    .bg(t.background)
+                                    .children(|ui| render_timeline_bar(ui, false));
+                            }
                             ui.separator();
+
+                            // Refresh cached filtered_indices after toolbar may have edited filter/dir_filter.
+                            ws.ensure_filtered_indices();
 
                             let mut detail_h = ws.detail_height;
                             ui.resizable(&mut detail_h)
@@ -596,7 +658,8 @@ pub fn show_ws_repeater_view(app: &mut FloatSuiteApp, ws_id: u64, ui: &mut Ui<'_
                                 .max(420)
                                 .min_rest(110)
                                 .first(|ui| {
-                                    if filtered_indices.is_empty() {
+                                    let filtered_len = ws.filtered_indices().len();
+                                    if filtered_len == 0 {
                                         ui.column().fill().center().children(|ui| {
                                             let msg = if connected {
                                                 "已连接，发送消息或等待服务端推送 WebSocket 帧…"
@@ -616,25 +679,25 @@ pub fn show_ws_repeater_view(app: &mut FloatSuiteApp, ws_id: u64, ui: &mut Ui<'_
                                         TableColumn::new("长度").w(64).align(Align::End),
                                         TableColumn::new("载荷预览").w_fill(),
                                     ];
-                                    let mut sel_row = ws.selected_seq.and_then(|seq| {
-                                        filtered_indices
-                                            .iter()
-                                            .position(|&idx| ws.frames[idx].seq == seq)
-                                    });
                                     let frames_ref = &ws.frames;
+                                    let filtered_ref = ws.filtered_indices();
+                                    let mut sel_row = ws.selected_seq.and_then(|seq| {
+                                        filtered_ref
+                                            .binary_search_by_key(&seq, |&idx| frames_ref[idx].seq)
+                                            .ok()
+                                    });
                                     let tbl_resp = ui
-                                        .table(&cols, filtered_indices.len())
+                                        .table(&cols, filtered_len)
                                         .row_height(26.0)
                                         .selected(&mut sel_row)
                                         .h_fill()
                                         .show(|row, i| {
-                                            let f = &frames_ref[filtered_indices[i]];
+                                            let f = &frames_ref[filtered_ref[i]];
                                             row.text(format_args!("{}", f.seq))
                                                 .mono()
                                                 .muted()
                                                 .tabular_nums(true);
-                                            let ts = format_time_hms_ms(f.timestamp_ms);
-                                            row.text(ts.as_str())
+                                            row.text(TimeHmsMs(f.timestamp_ms))
                                                 .mono()
                                                 .muted()
                                                 .tabular_nums(true);
@@ -653,28 +716,43 @@ pub fn show_ws_repeater_view(app: &mut FloatSuiteApp, ws_id: u64, ui: &mut Ui<'_
                                                 .mono()
                                                 .muted()
                                                 .tabular_nums(true);
-                                            row.text(f.preview.as_str()).mono().truncate();
+                                            row.cell(|ui| {
+                                                ui.row()
+                                                    .w_fill()
+                                                    .h_fill()
+                                                    .min_w(0)
+                                                    .items_center()
+                                                    .overflow_hidden()
+                                                    .children(|ui| {
+                                                        ui.text(f.preview.as_str())
+                                                            .mono()
+                                                            .truncate();
+                                                    });
+                                            });
                                         });
                                     if tbl_resp.changed()
                                         && let Some(r) = sel_row
-                                        && let Some(&idx) = filtered_indices.get(r)
+                                        && let Some(&idx) = filtered_ref.get(r)
                                     {
-                                        ws.selected_seq = Some(ws.frames[idx].seq);
+                                        ws.selected_seq = Some(frames_ref[idx].seq);
                                     }
                                 })
                                 .second(|ui| {
-                                    let selected = ws
+                                    // Copy lightweight metadata only — zero `WsSessionFrame` clone!
+                                    let selected_meta = ws
                                         .selected_seq
-                                        .and_then(|seq| ws.frames.iter().find(|f| f.seq == seq))
+                                        .and_then(|seq| ws.frame_by_seq(seq))
                                         .or_else(|| ws.frames.last())
-                                        .cloned();
+                                        .map(|f| (f.seq, f.direction, f.opcode, f.payload.len()));
                                     ui.column()
                                         .fill()
                                         .min_w(0)
                                         .min_h(0)
                                         .bg(t.background)
                                         .children(|ui| {
-                                            let Some(frame) = selected else {
+                                            let Some((seq, direction, opcode, payload_len)) =
+                                                selected_meta
+                                            else {
                                                 ui.column().fill().center().children(|ui| {
                                                     show_quiet_empty(
                                                         ui,
@@ -684,29 +762,27 @@ pub fn show_ws_repeater_view(app: &mut FloatSuiteApp, ws_id: u64, ui: &mut Ui<'_
                                                 });
                                                 return;
                                             };
-                                            let formatted = format_ws_payload(
-                                                frame.opcode,
-                                                &frame.payload,
-                                                ws.inspector_mode,
-                                            );
-                                            ui.row()
-                                                .w_fill()
-                                                .h(30)
-                                                .px(10)
-                                                .gap(8)
-                                                .items_center()
-                                                .bg(t.background)
-                                                .children(|ui| {
-                                                    ui.text(format_args!(
-                                                        "#{} · {} · {} · {}B",
-                                                        frame.seq,
-                                                        frame.direction.short_label(),
-                                                        frame.opcode.label(),
-                                                        frame.payload.len()
-                                                    ))
-                                                    .mono()
-                                                    .text_size(11.5);
-                                                    ui.spacer();
+
+                                            let mut copy_clicked = false;
+                                            let mut fill_clicked = false;
+                                            let insp_w = ui.available_width();
+                                            let mut render_insp_bar =
+                                                |ui: &mut Ui<'_>, use_spacer: bool| {
+                                                    ui.row()
+                                                        .when(use_spacer, |r| r.w_fill())
+                                                        .min_w(0)
+                                                        .items_center()
+                                                        .overflow_hidden()
+                                                        .children(|ui| {
+                                                            ui.text(format_args!(
+                                                                "#{seq} · {} · {} · {payload_len}B",
+                                                                direction.short_label(),
+                                                                opcode.label(),
+                                                            ))
+                                                            .mono()
+                                                            .text_size(11.5)
+                                                            .truncate();
+                                                        });
                                                     ui.segmented(&mut ws.inspector_mode)
                                                         .small()
                                                         .aria_label("WS 帧载荷视图")
@@ -727,23 +803,7 @@ pub fn show_ws_repeater_view(app: &mut FloatSuiteApp, ws_id: u64, ui: &mut Ui<'_
                                                         .ghost()
                                                         .clicked()
                                                     {
-                                                        if frame.opcode == WsOpcode::Binary {
-                                                            ws.composer_kind =
-                                                                WsComposerKind::BinaryHex;
-                                                            ws.composer_text = frame
-                                                                .payload
-                                                                .iter()
-                                                                .map(|b| format!("{b:02x}"))
-                                                                .collect::<Vec<_>>()
-                                                                .join(" ");
-                                                        } else {
-                                                            ws.composer_kind = WsComposerKind::Text;
-                                                            ws.composer_text =
-                                                                String::from_utf8_lossy(
-                                                                    &frame.payload,
-                                                                )
-                                                                .into_owned();
-                                                        }
+                                                        fill_clicked = true;
                                                     }
                                                     if ui
                                                         .button("复制")
@@ -752,18 +812,50 @@ pub fn show_ws_repeater_view(app: &mut FloatSuiteApp, ws_id: u64, ui: &mut Ui<'_
                                                         .ghost()
                                                         .clicked()
                                                     {
-                                                        action = Some(WsRepeaterAction::CopyText(
-                                                            formatted.clone(),
-                                                            "已复制 WebSocket 帧载荷",
-                                                        ));
+                                                        copy_clicked = true;
                                                     }
-                                                });
+                                                };
+                                            if insp_w >= 470.0 {
+                                                ui.row()
+                                                    .w_fill()
+                                                    .min_w(0)
+                                                    .h(30)
+                                                    .px(10)
+                                                    .gap(8)
+                                                    .items_center()
+                                                    .overflow_hidden()
+                                                    .bg(t.background)
+                                                    .children(|ui| render_insp_bar(ui, true));
+                                            } else {
+                                                ui.flow()
+                                                    .w_fill()
+                                                    .min_w(0)
+                                                    .min_h(30)
+                                                    .px(10)
+                                                    .py(4)
+                                                    .gap_x(6)
+                                                    .gap_y(4)
+                                                    .items_center()
+                                                    .bg(t.background)
+                                                    .children(|ui| render_insp_bar(ui, false));
+                                            }
                                             ui.separator();
+
+                                            let mode = ws.inspector_mode;
+                                            let formatted = ws.ensure_inspector_text(seq, mode);
+                                            if copy_clicked {
+                                                action = Some(WsRepeaterAction::CopyText(
+                                                    formatted.to_owned(),
+                                                    "已复制 WebSocket 帧载荷",
+                                                ));
+                                            }
+                                            if fill_clicked {
+                                                action =
+                                                    Some(WsRepeaterAction::FillComposerFromFrame(seq));
+                                            }
                                             ui.scroll().fill().children(|ui| {
                                                 ui.column().w_fill().p(10).children(|ui| {
-                                                    ui.text(formatted.as_str())
-                                                        .mono()
-                                                        .text_size(12.0);
+                                                    ui.text(formatted).mono().text_size(12.0);
                                                 });
                                             });
                                         });
@@ -777,8 +869,11 @@ pub fn show_ws_repeater_view(app: &mut FloatSuiteApp, ws_id: u64, ui: &mut Ui<'_
             }
         });
 
-    if edited && let Some(ws) = app.ws_repeaters.get_mut(&ws_id) {
-        ws.dirty = true;
+    if edited {
+        if let Some(ws) = app.ws_repeaters.get_mut(&ws_id) {
+            ws.dirty = true;
+        }
+        app.set_tab_dirty(ws_id, true);
     }
 
     if let Some(act) = action {
@@ -799,24 +894,28 @@ pub fn show_ws_repeater_view(app: &mut FloatSuiteApp, ws_id: u64, ui: &mut Ui<'_
                 app.open_file_tab(path);
             }
             WsRepeaterAction::SavePreset => {
+                let mut marked = false;
                 if let Some(ws) = app.ws_repeaters.get_mut(&ws_id) {
                     let payload = ws.composer_text.trim().to_owned();
                     if !payload.is_empty() {
-                        ws.saved_messages
-                            .push(floatsuite_core::ws_file::WsSavedMessage {
-                                is_binary: ws.composer_kind == WsComposerKind::BinaryHex,
-                                payload,
-                            });
-                        ws.dirty = true;
+                        let is_binary = ws.composer_kind == WsComposerKind::BinaryHex;
+                        ws.add_saved_preset(is_binary, payload);
+                        marked = true;
                     }
+                }
+                if marked {
+                    app.set_tab_dirty(ws_id, true);
                 }
             }
             WsRepeaterAction::RemovePreset(idx) => {
+                let mut marked = false;
                 if let Some(ws) = app.ws_repeaters.get_mut(&ws_id)
-                    && idx < ws.saved_messages.len()
+                    && ws.remove_saved_preset(idx)
                 {
-                    ws.saved_messages.remove(idx);
-                    ws.dirty = true;
+                    marked = true;
+                }
+                if marked {
+                    app.set_tab_dirty(ws_id, true);
                 }
             }
             WsRepeaterAction::FillFromPreset(idx) => {
@@ -831,10 +930,35 @@ pub fn show_ws_repeater_view(app: &mut FloatSuiteApp, ws_id: u64, ui: &mut Ui<'_
                     ws.composer_text = msg.payload;
                 }
             }
+            WsRepeaterAction::FillComposerFromFrame(seq) => {
+                if let Some(ws) = app.ws_repeaters.get_mut(&ws_id) {
+                    let filled = ws.frame_by_seq(seq).map(|frame| {
+                        if frame.opcode == WsOpcode::Binary {
+                            let mut hex =
+                                String::with_capacity(frame.payload.len().saturating_mul(3));
+                            for (i, &b) in frame.payload.iter().enumerate() {
+                                if i > 0 {
+                                    hex.push(' ');
+                                }
+                                let _ = write!(hex, "{b:02x}");
+                            }
+                            (WsComposerKind::BinaryHex, hex)
+                        } else {
+                            (
+                                WsComposerKind::Text,
+                                String::from_utf8_lossy(&frame.payload).into_owned(),
+                            )
+                        }
+                    });
+                    if let Some((kind, text)) = filled {
+                        ws.composer_kind = kind;
+                        ws.composer_text = text;
+                    }
+                }
+            }
             WsRepeaterAction::ClearFrames => {
                 if let Some(ws) = app.ws_repeaters.get_mut(&ws_id) {
-                    ws.frames.clear();
-                    ws.selected_seq = None;
+                    ws.clear_frames();
                 }
             }
             WsRepeaterAction::CopyText(text, msg) => {

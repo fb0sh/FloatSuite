@@ -49,8 +49,8 @@ use floatsuite_core::storage::{
     WsMessageFilter, WsMessageSummary,
 };
 use floatsuite_core::ws_wire::{
-    MAX_WS_CAPTURE_BYTES, WsDirection, WsOpcode, connect_ws_raw, parse_close_payload,
-    read_ws_frame, write_ws_frame,
+    MAX_WS_CAPTURE_BYTES, WsDirection, WsOpcode, connect_ws_raw, inflate_permessage_deflate,
+    parse_close_payload, read_ws_frame, write_ws_frame,
 };
 use floatsuite_core::workspace::{FileTreeNode, GlobalConfigDir, Workspace};
 use floatsuite_plugin::{
@@ -520,6 +520,10 @@ pub enum BackendEvent {
         rows: Vec<HistorySummary>,
     },
     HistoryCount {
+        workspace_gen: u64,
+        count: usize,
+    },
+    WsHistoryCount {
         workspace_gen: u64,
         count: usize,
     },
@@ -1255,12 +1259,18 @@ impl SseLineDecoder {
     fn push_bytes(&mut self, bytes: &[u8]) -> Vec<String> {
         self.buf.extend_from_slice(bytes);
         let mut lines = Vec::new();
-        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-            let mut line = self.buf.drain(..=pos).collect::<Vec<u8>>();
-            while matches!(line.last(), Some(b'\n' | b'\r')) {
-                line.pop();
+        let mut start = 0usize;
+        while let Some(rel) = self.buf[start..].iter().position(|&b| b == b'\n') {
+            let end = start + rel;
+            let mut trim_end = end;
+            while trim_end > start && matches!(self.buf[trim_end - 1], b'\n' | b'\r') {
+                trim_end -= 1;
             }
-            lines.push(String::from_utf8_lossy(&line).into_owned());
+            lines.push(String::from_utf8_lossy(&self.buf[start..trim_end]).into_owned());
+            start = end + 1;
+        }
+        if start > 0 {
+            self.buf.drain(..start);
         }
         lines
     }
@@ -1276,6 +1286,87 @@ impl SseLineDecoder {
         self.buf.clear();
         Some(line)
     }
+}
+
+fn has_compressed_content_encoding(content_encoding: Option<&str>) -> bool {
+    let Some(raw) = content_encoding else {
+        return false;
+    };
+    raw.split(',').any(|part| {
+        let tok = part.trim();
+        !tok.is_empty() && !tok.eq_ignore_ascii_case("identity")
+    })
+}
+
+/// Strips an RFC 1952 gzip header and returns the raw DEFLATE stream slice.
+fn strip_gzip_header(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.len() < 10 || bytes[0] != 0x1f || bytes[1] != 0x8b || bytes[2] != 0x08 {
+        return None;
+    }
+    let flg = bytes[3];
+    let mut pos = 10usize;
+    if flg & 0x04 != 0 {
+        let xlen = u16::from_le_bytes([*bytes.get(pos)?, *bytes.get(pos + 1)?]) as usize;
+        pos = pos.checked_add(2)?.checked_add(xlen)?;
+        if pos > bytes.len() {
+            return None;
+        }
+    }
+    if flg & 0x08 != 0 {
+        let nul = bytes.get(pos..)?.iter().position(|&b| b == 0)?;
+        pos = pos.checked_add(nul)?.checked_add(1)?;
+    }
+    if flg & 0x10 != 0 {
+        let nul = bytes.get(pos..)?.iter().position(|&b| b == 0)?;
+        pos = pos.checked_add(nul)?.checked_add(1)?;
+    }
+    if flg & 0x02 != 0 {
+        pos = pos.checked_add(2)?;
+        if pos > bytes.len() {
+            return None;
+        }
+    }
+    bytes.get(pos..)
+}
+
+/// Best-effort streaming prefix decompression for compressed SSE responses (`gzip`, `deflate`, `br`).
+///
+/// For live `gzip`/`deflate` SSE streams flushed per event (`Z_SYNC_FLUSH`), stripping the container
+/// header and running raw-DEFLATE inflate decodes all flushed events incrementally before EOF.
+fn try_decompress_sse_stream_prefix(
+    captured: &[u8],
+    content_encoding: Option<&str>,
+) -> Option<Vec<u8>> {
+    if captured.is_empty() {
+        return None;
+    }
+    let enc = content_encoding?.trim();
+    if enc.is_empty() {
+        return None;
+    }
+    if let Some(full) = decompress_body(captured, Some(enc)) {
+        return Some(full);
+    }
+    if enc.eq_ignore_ascii_case("gzip") || enc.eq_ignore_ascii_case("x-gzip") {
+        let deflate_payload = strip_gzip_header(captured)?;
+        return inflate_permessage_deflate(deflate_payload, MAX_CAPTURE_BODY_BYTES);
+    }
+    if enc.eq_ignore_ascii_case("deflate") {
+        if captured.len() >= 2
+            && (captured[0] & 0x0f) == 8
+            && (((captured[0] as u16) << 8) | captured[1] as u16).is_multiple_of(31)
+        {
+            let hdr_len = if captured[1] & 0x20 != 0 { 6 } else { 2 };
+            if let Some(deflate_payload) = captured.get(hdr_len..)
+                && let Some(out) =
+                    inflate_permessage_deflate(deflate_payload, MAX_CAPTURE_BODY_BYTES)
+            {
+                return Some(out);
+            }
+        }
+        return inflate_permessage_deflate(captured, MAX_CAPTURE_BODY_BYTES);
+    }
+    None
 }
 
 fn extract_text_from_value(val: &serde_json::Value) -> String {
@@ -4542,6 +4633,7 @@ pub struct BackendBridge {
     workspace_gen: Arc<AtomicU64>,
     ai_sessions_load_seq: AtomicU64,
     history_cancel: Arc<AtomicBool>,
+    ws_history_cancel: Arc<AtomicBool>,
     history_req_id: u64,
     ws_history_req_id: u64,
     repeater_cancels: HashMap<u64, (u64, watch::Sender<bool>)>,
@@ -4679,6 +4771,7 @@ impl BackendBridge {
             workspace_gen,
             ai_sessions_load_seq: AtomicU64::new(0),
             history_cancel: Arc::new(AtomicBool::new(false)),
+            ws_history_cancel: Arc::new(AtomicBool::new(false)),
             history_req_id: 0,
             ws_history_req_id: 0,
             repeater_cancels: HashMap::new(),
@@ -7179,8 +7272,12 @@ impl BackendBridge {
         self.stop_browser_tunnel();
         self.desired_intercept = false;
         self.history_cancel.store(true, Ordering::Release);
+        self.ws_history_cancel.store(true, Ordering::Release);
         for (_, (_, cancel_tx)) in self.repeater_cancels.drain() {
             let _ = cancel_tx.send(true);
+        }
+        for (_, (_, cmd_tx)) in self.ws_sessions.drain() {
+            let _ = cmd_tx.send(WsRepeaterCmd::Disconnect);
         }
         for (_, (_, ctrl_tx)) in self.fuzz_controls.drain() {
             let _ = ctrl_tx.send(FuzzControl::Stopped);
@@ -7357,7 +7454,7 @@ impl BackendBridge {
         request_id
     }
 
-    /// Fetches the total number of stored History rows asynchronously.
+    /// Fetches the total number of stored HTTP and WebSocket History rows asynchronously.
     pub fn refresh_history_count(&self) {
         let Some(store) = self.history_store.as_ref().map(Arc::clone) else {
             return;
@@ -7366,11 +7463,22 @@ impl BackendBridge {
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
         self.runtime.spawn_blocking(move || {
+            let mut sent = false;
             if let Ok(count) = store.count() {
                 let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryCount {
                     workspace_gen,
                     count,
                 }));
+                sent = true;
+            }
+            if let Ok(ws_count) = store.ws_message_count() {
+                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::WsHistoryCount {
+                    workspace_gen,
+                    count: ws_count,
+                }));
+                sent = true;
+            }
+            if sent {
                 wake();
             }
         });
@@ -7802,8 +7910,11 @@ impl BackendBridge {
         });
     }
 
-    /// Queries WebSocket History messages asynchronously in `history.flow`.
+    /// Queries WebSocket History messages asynchronously in `history.flow` with cancellation.
     pub fn query_ws_history(&mut self, filter: WsMessageFilter) -> u64 {
+        self.ws_history_cancel.store(true, Ordering::Release);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.ws_history_cancel = Arc::clone(&cancel);
         self.ws_history_req_id = self.ws_history_req_id.saturating_add(1);
         let request_id = self.ws_history_req_id;
         let Some(store) = self.history_store.as_ref().map(Arc::clone) else {
@@ -7813,23 +7924,35 @@ impl BackendBridge {
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
         self.runtime.spawn_blocking(move || {
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
             let total_count = store.ws_message_count().unwrap_or(0);
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
             match store.query_ws_messages(&filter) {
                 Ok(rows) => {
-                    let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::WsHistoryLoaded {
-                        workspace_gen,
-                        request_id,
-                        rows,
-                        total_count,
-                    }));
-                    wake();
+                    if !cancel.load(Ordering::Acquire) {
+                        let _ = event_tx.send(RawBackendEvent::Other(
+                            BackendEvent::WsHistoryLoaded {
+                                workspace_gen,
+                                request_id,
+                                rows,
+                                total_count,
+                            },
+                        ));
+                        wake();
+                    }
                 }
                 Err(err) => {
-                    let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryError {
-                        workspace_gen,
-                        error: err.to_string(),
-                    }));
-                    wake();
+                    if !cancel.load(Ordering::Acquire) {
+                        let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryError {
+                            workspace_gen,
+                            error: err.to_string(),
+                        }));
+                        wake();
+                    }
                 }
             }
         });
@@ -7868,8 +7991,17 @@ impl BackendBridge {
         let workspace_gen = self.workspace_gen();
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
-        self.runtime.spawn_blocking(move || {
-            if let Err(err) = store.delete_ws_messages(&ids) {
+        self.runtime.spawn_blocking(move || match store.delete_ws_messages(&ids) {
+            Ok(_) => {
+                if let Ok(ws_count) = store.ws_message_count() {
+                    let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::WsHistoryCount {
+                        workspace_gen,
+                        count: ws_count,
+                    }));
+                    wake();
+                }
+            }
+            Err(err) => {
                 let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryError {
                     workspace_gen,
                     error: err.to_string(),
@@ -7924,22 +8056,51 @@ impl BackendBridge {
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
         self.runtime.spawn(async move {
-            let (ws_stream, handshake_resp) =
-                match connect_ws_raw(&target, &raw_upgrade_head, opts).await {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        let _ = event_tx.send(RawBackendEvent::Other(
-                            BackendEvent::WsSessionClosed {
-                                tab_id,
-                                session_id,
-                                reason: None,
-                                error: Some(err.to_string()),
-                            },
-                        ));
-                        wake();
-                        return;
+            let connect_res = {
+                let connect_fut = connect_ws_raw(&target, &raw_upgrade_head, opts);
+                tokio::pin!(connect_fut);
+                loop {
+                    tokio::select! {
+                        biased;
+                        cmd = cmd_rx.recv() => {
+                            match cmd {
+                                Some(WsRepeaterCmd::Disconnect) | None => {
+                                    let _ = event_tx.send(RawBackendEvent::Other(
+                                        BackendEvent::WsSessionClosed {
+                                            tab_id,
+                                            session_id,
+                                            reason: Some("已取消连接".to_owned()),
+                                            error: None,
+                                        },
+                                    ));
+                                    wake();
+                                    return;
+                                }
+                                Some(WsRepeaterCmd::Send { .. }) => {
+                                    // Ignore send commands while handshake is still in progress.
+                                }
+                            }
+                        }
+                        res = &mut connect_fut => break res,
                     }
-                };
+                }
+            };
+
+            let (ws_stream, handshake_resp) = match connect_res {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let _ = event_tx.send(RawBackendEvent::Other(
+                        BackendEvent::WsSessionClosed {
+                            tab_id,
+                            session_id,
+                            reason: None,
+                            error: Some(err.to_string()),
+                        },
+                    ));
+                    wake();
+                    return;
+                }
+            };
 
             let handshake_head = String::from_utf8_lossy(&handshake_resp.raw_head).into_owned();
             let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::WsSessionConnected {
@@ -7954,14 +8115,22 @@ impl BackendBridge {
             let pre_bytes = buf_reader.buffer().to_vec();
             let inner = buf_reader.into_inner();
             let (r_half, mut w_half) = tokio::io::split(inner);
-            let mut reader = tokio::io::AsyncReadExt::chain(std::io::Cursor::new(pre_bytes), r_half);
+            let mut reader = tokio::io::BufReader::with_capacity(
+                32 * 1024,
+                tokio::io::AsyncReadExt::chain(std::io::Cursor::new(pre_bytes), r_half),
+            );
 
             let mut close_reason: Option<String> = None;
             let mut close_error: Option<String> = None;
             let mut frag_opcode: Option<WsOpcode> = None;
+            let mut frag_rsv1 = false;
             let mut frag_buf: Vec<u8> = Vec::new();
+            let mut last_msg_wake = Instant::now() - Duration::from_secs(1);
+            let mut pending_msg_wake = false;
 
             loop {
+                let wake_deadline =
+                    tokio::time::Instant::from_std(last_msg_wake + Duration::from_millis(16));
                 tokio::select! {
                     biased;
                     cmd = cmd_rx.recv() => {
@@ -7985,7 +8154,13 @@ impl BackendBridge {
                                         timestamp_ms: ts,
                                     },
                                 ));
-                                wake();
+                                if last_msg_wake.elapsed() >= Duration::from_millis(16) {
+                                    last_msg_wake = Instant::now();
+                                    pending_msg_wake = false;
+                                    wake();
+                                } else {
+                                    pending_msg_wake = true;
+                                }
                             }
                             Some(WsRepeaterCmd::Disconnect) | None => {
                                 let _ = write_ws_frame(&mut w_half, WsOpcode::Close, &[], true, true, false).await;
@@ -7993,6 +8168,11 @@ impl BackendBridge {
                                 break;
                             }
                         }
+                    }
+                    _ = tokio::time::sleep_until(wake_deadline), if pending_msg_wake => {
+                        pending_msg_wake = false;
+                        last_msg_wake = Instant::now();
+                        wake();
                     }
                     frame_res = read_ws_frame(&mut reader, MAX_WS_CAPTURE_BYTES) => {
                         match frame_res {
@@ -8016,7 +8196,13 @@ impl BackendBridge {
                                             timestamp_ms: ts,
                                         },
                                     ));
-                                    wake();
+                                    if last_msg_wake.elapsed() >= Duration::from_millis(16) {
+                                        last_msg_wake = Instant::now();
+                                        pending_msg_wake = false;
+                                        wake();
+                                    } else {
+                                        pending_msg_wake = true;
+                                    }
                                     continue;
                                 }
                                 if frame.opcode == WsOpcode::Close {
@@ -8044,7 +8230,7 @@ impl BackendBridge {
                                     break;
                                 }
 
-                                let (op, payload) = if frame.opcode == WsOpcode::Continuation {
+                                let (op, raw_payload, msg_rsv1) = if frame.opcode == WsOpcode::Continuation {
                                     let Some(op) = frag_opcode else {
                                         continue;
                                     };
@@ -8056,14 +8242,23 @@ impl BackendBridge {
                                         continue;
                                     }
                                     frag_opcode = None;
-                                    (op, std::mem::take(&mut frag_buf))
+                                    let rsv1 = std::mem::take(&mut frag_rsv1);
+                                    (op, std::mem::take(&mut frag_buf), rsv1)
                                 } else if !frame.fin {
                                     frag_opcode = Some(frame.opcode);
+                                    frag_rsv1 = frame.rsv1;
                                     frag_buf.clear();
                                     frag_buf.extend_from_slice(&frame.payload[..frame.payload.len().min(MAX_WS_CAPTURE_BYTES)]);
                                     continue;
                                 } else {
-                                    (frame.opcode, frame.payload)
+                                    (frame.opcode, frame.payload, frame.rsv1)
+                                };
+
+                                let payload = if msg_rsv1 {
+                                    inflate_permessage_deflate(&raw_payload, MAX_WS_CAPTURE_BYTES)
+                                        .unwrap_or(raw_payload)
+                                } else {
+                                    raw_payload
                                 };
 
                                 let ts = std::time::SystemTime::now()
@@ -8080,7 +8275,13 @@ impl BackendBridge {
                                         timestamp_ms: ts,
                                     },
                                 ));
-                                wake();
+                                if last_msg_wake.elapsed() >= Duration::from_millis(16) {
+                                    last_msg_wake = Instant::now();
+                                    pending_msg_wake = false;
+                                    wake();
+                                } else {
+                                    pending_msg_wake = true;
+                                }
                             }
                             Ok(None) => {
                                 close_reason = Some("连接已关闭 (EOF)".to_owned());
@@ -8152,6 +8353,7 @@ impl BackendBridge {
             let mut captured_body = Vec::new();
             let mut truncated = false;
             let mut sse_parser = SseParser::new();
+            let mut sse_decompressed_offset = 0usize;
             let mut last_wake = Instant::now() - Duration::from_secs(1);
 
             let stream_res = send_raw_request_streaming_with_head(
@@ -8187,7 +8389,23 @@ impl BackendBridge {
                     if hdr.is_sse {
                         let elapsed_ms =
                             u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                        let events = sse_parser.push_bytes(chunk, elapsed_ms);
+                        let events = if has_compressed_content_encoding(
+                            hdr.content_encoding.as_deref(),
+                        ) {
+                            if let Some(decoded) = try_decompress_sse_stream_prefix(
+                                &captured_body,
+                                hdr.content_encoding.as_deref(),
+                            ) && decoded.len() > sse_decompressed_offset
+                            {
+                                let delta = &decoded[sse_decompressed_offset..];
+                                sse_decompressed_offset = decoded.len();
+                                sse_parser.push_bytes(delta, elapsed_ms)
+                            } else {
+                                Vec::new()
+                            }
+                        } else {
+                            sse_parser.push_bytes(chunk, elapsed_ms)
+                        };
                         let _ = event_tx.send(RawBackendEvent::Other(
                             BackendEvent::RepeaterStreamChunk {
                                 tab_id,
@@ -8230,10 +8448,40 @@ impl BackendBridge {
                 }
             };
 
+            let flush_compressed_sse_tail = |hdr: &StreamingResponseHeader,
+                                             captured: &[u8],
+                                             decompressed_offset: &mut usize,
+                                             parser: &mut SseParser|
+             -> Vec<SseEvent> {
+                let mut out = Vec::new();
+                if has_compressed_content_encoding(hdr.content_encoding.as_deref()) {
+                    let decoded = decompress_body(captured, hdr.content_encoding.as_deref())
+                        .or_else(|| {
+                            try_decompress_sse_stream_prefix(
+                                captured,
+                                hdr.content_encoding.as_deref(),
+                            )
+                        });
+                    if let Some(decoded) = decoded
+                        && decoded.len() > *decompressed_offset
+                    {
+                        out.extend(parser.push_bytes(&decoded[*decompressed_offset..], duration_ms));
+                        *decompressed_offset = decoded.len();
+                    }
+                }
+                out.extend(parser.finish(duration_ms));
+                out
+            };
+
             let result = match stream_res {
                 Ok(hdr) => {
                     if hdr.is_sse {
-                        let tail_events = sse_parser.finish(duration_ms);
+                        let tail_events = flush_compressed_sse_tail(
+                            &hdr,
+                            &captured_body,
+                            &mut sse_decompressed_offset,
+                            &mut sse_parser,
+                        );
                         if !tail_events.is_empty() {
                             let _ = event_tx.send(RawBackendEvent::Other(
                                 BackendEvent::RepeaterStreamChunk {
@@ -8254,7 +8502,12 @@ impl BackendBridge {
                 Err(err) => {
                     if let Some(hdr) = captured_head.as_ref().filter(|h| h.is_sse) {
                         // Preserve received SSE events on user stop / idle timeout / server EOF.
-                        let tail_events = sse_parser.finish(duration_ms);
+                        let tail_events = flush_compressed_sse_tail(
+                            hdr,
+                            &captured_body,
+                            &mut sse_decompressed_offset,
+                            &mut sse_parser,
+                        );
                         if !tail_events.is_empty() {
                             let _ = event_tx.send(RawBackendEvent::Other(
                                 BackendEvent::RepeaterStreamChunk {
@@ -8266,8 +8519,10 @@ impl BackendBridge {
                                 },
                             ));
                         }
+                        let stream_truncated =
+                            truncated || !matches!(err, RepeaterError::Cancelled);
                         Ok(RepeaterOutcome {
-                            response: build_raw_resp(hdr, captured_body, truncated),
+                            response: build_raw_resp(hdr, captured_body, stream_truncated),
                             duration_ms,
                         })
                     } else {
@@ -9216,6 +9471,16 @@ impl BackendBridge {
                     {
                         self.repeater_cancels.remove(tab_id);
                     }
+                    if let BackendEvent::WsSessionClosed {
+                        tab_id, session_id, ..
+                    } = &ev
+                        && self
+                            .ws_sessions
+                            .get(tab_id)
+                            .is_some_and(|(active, _)| active == session_id)
+                    {
+                        self.ws_sessions.remove(tab_id);
+                    }
                     if let BackendEvent::FuzzBatch {
                         rep_id,
                         run_id,
@@ -9644,8 +9909,12 @@ impl Drop for BackendBridge {
         }
         self.cancel_ai_chat();
         self.history_cancel.store(true, Ordering::Release);
+        self.ws_history_cancel.store(true, Ordering::Release);
         for (_, (_, cancel_tx)) in self.repeater_cancels.drain() {
             let _ = cancel_tx.send(true);
+        }
+        for (_, (_, cmd_tx)) in self.ws_sessions.drain() {
+            let _ = cmd_tx.send(WsRepeaterCmd::Disconnect);
         }
         for (_, (_, ctrl_tx)) in self.fuzz_controls.drain() {
             let _ = ctrl_tx.send(FuzzControl::Stopped);

@@ -328,6 +328,7 @@ enum SidebarAction {
     OpenWorkspace(PathBuf),
     OpenFolderDialog,
     NewChat,
+    NewWsRepeater,
     OpenPathAsSource(PathBuf),
     SendHttpFileToRepeater(PathBuf),
     ToggleDir(PathBuf),
@@ -1718,6 +1719,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                 );
             }
             SidebarAction::NewChat => app.new_chat_file_in_workspace(),
+            SidebarAction::NewWsRepeater => app.new_ws_repeater_tab(),
             SidebarAction::OpenPathAsSource(path) => app.open_file_tab(path),
             SidebarAction::ToggleDir(dir_path) => {
                 if !app.tree_expanded.remove(&dir_path) {
@@ -3479,17 +3481,25 @@ fn render_dir_context_menu(
         {
             *action = Some(SidebarAction::NewChat);
         }
-        if ctx.is_in_repeater_dir(dir_path)
-            && ui
+        if ctx.is_in_repeater_dir(dir_path) {
+            if ui
                 .menu_item("新建 Request (.http)")
                 .icon(IconName::Send)
                 .clicked()
-        {
-            *action = Some(SidebarAction::PromptNewFile {
-                parent_dir: dir_buf.clone(),
-                is_http: true,
-                in_pinned: ctx.in_pinned_section,
-            });
+            {
+                *action = Some(SidebarAction::PromptNewFile {
+                    parent_dir: dir_buf.clone(),
+                    is_http: true,
+                    in_pinned: ctx.in_pinned_section,
+                });
+            }
+            if ui
+                .menu_item("新建 WebSocket (.ws)")
+                .icon(IconName::Globe)
+                .clicked()
+            {
+                *action = Some(SidebarAction::NewWsRepeater);
+            }
         }
         if ui.menu_item("新建文件").icon(IconName::FilePlus).clicked() {
             *action = Some(SidebarAction::PromptNewFile {
@@ -3800,17 +3810,25 @@ fn render_file_context_menu(
             }
         }
         if let Some(parent) = parent_dir {
-            if ctx.is_in_repeater_dir(parent)
-                && ui
+            if ctx.is_in_repeater_dir(parent) {
+                if ui
                     .menu_item("在此目录新建 Request (.http)")
                     .icon(IconName::Send)
                     .clicked()
-            {
-                *action = Some(SidebarAction::PromptNewFile {
-                    parent_dir: parent.to_path_buf(),
-                    is_http: true,
-                    in_pinned: ctx.in_pinned_section,
-                });
+                {
+                    *action = Some(SidebarAction::PromptNewFile {
+                        parent_dir: parent.to_path_buf(),
+                        is_http: true,
+                        in_pinned: ctx.in_pinned_section,
+                    });
+                }
+                if ui
+                    .menu_item("新建 WebSocket (.ws)")
+                    .icon(IconName::Globe)
+                    .clicked()
+                {
+                    *action = Some(SidebarAction::NewWsRepeater);
+                }
             }
             if ui
                 .menu_item("在此目录新建文件")

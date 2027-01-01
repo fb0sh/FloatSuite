@@ -1682,15 +1682,12 @@ fn show_tab_bar(
                                 TabKind::SiteNode(_) => IconName::Globe,
                                 TabKind::AiChat(_) => IconName::MessageSquare,
                             };
+                            let ws_connected = matches!(kind, TabKind::WsRepeater(wid) if app.ws_repeaters.get(&wid).is_some_and(|w| w.connected));
                             let label_text: Cow<'_, str> =
                                 if matches!(kind, TabKind::Proxy) && queue_len > 0 {
                                     Cow::Owned(format!("{title} •{queue_len}"))
                                 } else if matches!(kind, TabKind::BrowserConsole)
                                     && app.browser_console.connected
-                                {
-                                    Cow::Owned(format!("{title} ●"))
-                                } else if let TabKind::WsRepeater(wid) = kind
-                                    && app.ws_repeaters.get(&wid).is_some_and(|w| w.connected)
                                 {
                                     Cow::Owned(format!("{title} ●"))
                                 } else if let TabKind::AiChat(cid) = kind
@@ -1739,8 +1736,9 @@ fn show_tab_bar(
                                             .min_w(0)
                                             .overflow_hidden()
                                             .items_center()
+                                            .gap(4)
                                             .children(|ui| {
-                                                ui.with_theme(label_theme, |ui| {
+                                                let btn_resp = ui.with_theme(label_theme, |ui| {
                                                     let mut btn = ui
                                                         .button(display_label.as_ref())
                                                         .icon(tab_icon)
@@ -1750,7 +1748,19 @@ fn show_tab_bar(
                                                         btn = btn.tooltip(label_text.as_ref());
                                                     }
                                                     btn.response()
-                                                })
+                                                });
+                                                if ws_connected {
+                                                    ui.canvas(6, 6)
+                                                        .pointer_events_none()
+                                                        .paint(|p| {
+                                                            p.rounded(
+                                                                Rect::new(0.0, 0.0, 6.0, 6.0),
+                                                                3.0,
+                                                                t.success,
+                                                            );
+                                                        });
+                                                }
+                                                btn_resp
                                             });
                                         label_hovered = tab_resp.hovered();
                                         if tab_resp.pressed()

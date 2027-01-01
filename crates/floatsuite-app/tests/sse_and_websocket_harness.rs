@@ -868,3 +868,509 @@ fn capture_sse_and_ws_screenshots() {
     h.frame();
     save_png(&h, &out_dir.join("05-proxy-ws-intercept.png"));
 }
+
+#[test]
+fn workspace_switch_clears_ws_repeaters_restores_ws_tabs_and_hot_reloads() {
+    use floatsuite_core::ws_file::{WsFileDoc, WsSavedMessage, serialize_ws_file};
+
+    let ws1 = tempfile::tempdir().expect("temp ws1");
+    let ws2 = tempfile::tempdir().expect("temp ws2");
+    let req_dir = ws1.path().join(".floatsuite/requests");
+    fs::create_dir_all(&req_dir).unwrap();
+
+    fs::write(
+        req_dir.join("001-demo.http"),
+        "# @target https://api.example.com:443\nGET /health HTTP/1.1\nHost: api.example.com\n",
+    )
+    .unwrap();
+    let ws_file = req_dir.join("orders.ws");
+    let doc_v1 = WsFileDoc {
+        target: TargetEndpoint {
+            scheme: "wss".to_owned(),
+            host: "ws-v1.example.com".to_owned(),
+            port: 443,
+        },
+        head_text: "GET /v1 HTTP/1.1\nHost: ws-v1.example.com\nUpgrade: websocket\nConnection: Upgrade\nSec-WebSocket-Version: 13".to_owned(),
+        saved_messages: vec![WsSavedMessage {
+            is_binary: false,
+            payload: r#"{"v":1}"#.to_owned(),
+        }],
+    };
+    fs::write(&ws_file, serialize_ws_file(&doc_v1)).unwrap();
+
+    let mut h = new_harness(ws1.path().to_path_buf());
+    // Badge count for `.floatsuite/requests/` must include both `.http` and `.ws` files.
+    assert_eq!(
+        h.app.cached_repeater_http_count, 2,
+        "requests badge count must include both .http and .ws files"
+    );
+
+    h.app.open_ws_repeater_file(ws_file.clone());
+    h.frame();
+    let ws_id = match h
+        .app
+        .active_tab_id
+        .and_then(|aid| h.app.tabs.iter().find(|t| t.id == aid))
+        .map(|t| t.kind)
+    {
+        Some(TabKind::WsRepeater(id)) => id,
+        other => panic!("expected WsRepeater tab, got {other:?}"),
+    };
+    assert_eq!(h.app.ws_repeaters.get(&ws_id).unwrap().host, "ws-v1.example.com");
+
+    // External disk edit must hot-reload clean disconnected `.ws` tab.
+    let doc_v2 = WsFileDoc {
+        target: TargetEndpoint {
+            scheme: "wss".to_owned(),
+            host: "ws-v2.example.com".to_owned(),
+            port: 8443,
+        },
+        head_text: doc_v1.head_text.clone(),
+        saved_messages: vec![WsSavedMessage {
+            is_binary: false,
+            payload: r#"{"v":2}"#.to_owned(),
+        }],
+    };
+    fs::write(&ws_file, serialize_ws_file(&doc_v2)).unwrap();
+    h.app.sync_workspace_files_changed(std::slice::from_ref(&ws_file));
+    assert_eq!(
+        h.app.ws_repeaters.get(&ws_id).unwrap().host,
+        "ws-v2.example.com",
+        "clean disconnected .ws tab must hot-reload on disk change"
+    );
+    assert_eq!(h.app.ws_repeaters.get(&ws_id).unwrap().port, "8443");
+
+    // Dirty `.ws` tab must NOT be overwritten by external reload.
+    h.app.ws_repeaters.get_mut(&ws_id).unwrap().dirty = true;
+    h.app.ws_repeaters.get_mut(&ws_id).unwrap().host = "local-unsaved.example.com".to_owned();
+    fs::write(&ws_file, serialize_ws_file(&doc_v1)).unwrap();
+    h.app.sync_workspace_files_changed(std::slice::from_ref(&ws_file));
+    assert_eq!(
+        h.app.ws_repeaters.get(&ws_id).unwrap().host,
+        "local-unsaved.example.com"
+    );
+    // Restore clean file for session persistence check.
+    h.app.ws_repeaters.get_mut(&ws_id).unwrap().dirty = false;
+    h.app.save_workspace_session_sync();
+
+    // Switching to ws2 must clear `ws_repeaters` and reset WS history state.
+    h.app
+        .open_workspace(ws2.path().to_path_buf())
+        .expect("open ws2");
+    h.frame();
+    assert!(
+        h.app.ws_repeaters.is_empty(),
+        "open_workspace must disconnect and clear ws_repeaters"
+    );
+    assert_eq!(h.app.history.ws_total_count, 0);
+
+    // Switching back to ws1 must restore `.ws` tab as `TabKind::WsRepeater` (not `TabKind::File`).
+    h.app
+        .open_workspace(ws1.path().to_path_buf())
+        .expect("reopen ws1");
+    h.frame();
+    assert!(
+        h.app
+            .tabs
+            .iter()
+            .any(|t| matches!(t.kind, TabKind::WsRepeater(_))),
+        "restore_workspace_session must restore .ws paths as TabKind::WsRepeater, tabs={:?}",
+        h.app.tabs.iter().map(|t| (t.title.as_str(), t.kind)).collect::<Vec<_>>()
+    );
+    assert!(
+        !h.app.files.values().any(|f| f.path == ws_file),
+        ".ws session tab must not be downgraded to a plain File tab"
+    );
+}
+
+#[test]
+fn ws_history_count_loads_on_workspace_open_and_clear_requires_confirmation() {
+    let ws_dir = tempfile::tempdir().expect("temp ws");
+    let db_path = ws_dir.path().join(".floatsuite/history.flow");
+    fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    {
+        let store = HistoryStore::open(&db_path).expect("open store");
+        let cid = store
+            .insert_ws_connection(NewWsConnection {
+                history_id: None,
+                timestamp_ms: 1_700_000_000_000,
+                scheme: "wss".to_owned(),
+                host: "ws.badge.test".to_owned(),
+                port: 443,
+                path: "/feed".to_owned(),
+                query: String::new(),
+                tls: true,
+                request_head: b"GET /feed HTTP/1.1\r\nHost: ws.badge.test".to_vec(),
+                response_head: b"HTTP/1.1 101 Switching Protocols".to_vec(),
+            })
+            .unwrap();
+        for idx in 0..2 {
+            store
+                .insert_ws_message(NewWsMessage {
+                    connection_id: cid,
+                    timestamp_ms: 1_700_000_000_100 + idx * 50,
+                    direction: WsDirection::ServerToClient,
+                    opcode: WsOpcode::Text,
+                    payload: format!(r#"{{"seq":{idx}}}"#).into_bytes(),
+                    edited: false,
+                    dropped: false,
+                    truncated: false,
+                    note: String::new(),
+                })
+                .unwrap();
+        }
+    }
+
+    let mut h = new_harness(ws_dir.path().to_path_buf());
+    // Without ever switching to WS History, `refresh_history_count()` on open_workspace
+    // must populate `ws_total_count == 2` so the `WebSocket (2)` badge is immediately accurate.
+    pump_until(&mut h, Duration::from_secs(3), |app| {
+        app.history.ws_total_count == 2
+    });
+    assert_eq!(h.app.history.ws_total_count, 2);
+
+    // Switch to WS History and click "清空 WS" -> must open confirmation dialog, NOT clear immediately.
+    h.app.open_history_tab();
+    h.app.history.mode = HistoryMode::WebSocket;
+    h.app.refresh_ws_history();
+    pump_until(&mut h, Duration::from_secs(3), |app| {
+        app.history.ws_rows.len() == 2
+    });
+
+    h.click(Role::Button, "清空 WS");
+    h.frame();
+    assert_eq!(
+        h.app.history.ws_rows.len(),
+        2,
+        "clicking 清空 WS must require confirmation before deleting"
+    );
+    assert!(
+        h.find(Role::Button, "确认清空").is_some(),
+        "clear_ws_history alert dialog must show 确认清空 button"
+    );
+
+    h.click(Role::Button, "确认清空");
+    pump_until(&mut h, Duration::from_secs(3), |app| {
+        app.history.ws_rows.is_empty() && app.history.ws_total_count == 0
+    });
+    assert!(h.app.history.ws_rows.is_empty());
+    assert_eq!(h.app.history.ws_total_count, 0);
+}
+
+#[test]
+fn ws_repeater_syncs_tab_dirty_supports_mod_enter_send_and_cancels_hanging_handshake() {
+    let ws_dir = tempfile::tempdir().expect("temp ws");
+
+    // Server 1: echo server for Mod+Enter (`send_active_repeater`) test
+    let echo_listener = TcpListener::bind("127.0.0.1:0").expect("bind echo ws");
+    let echo_port = echo_listener.local_addr().unwrap().port();
+    let echo_server = thread::spawn(move || {
+        let (mut sock, _) = echo_listener.accept().expect("accept echo");
+        let mut req_buf = [0u8; 2048];
+        let n = sock.read(&mut req_buf).unwrap();
+        let head = String::from_utf8_lossy(&req_buf[..n]);
+        let key = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| v.trim().to_owned())
+            })
+            .expect("ws key");
+        let accept = compute_ws_accept_key(&key);
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        sock.write_all(resp.as_bytes()).unwrap();
+        sock.flush().unwrap();
+
+        let mut hdr = [0u8; 2];
+        sock.read_exact(&mut hdr).unwrap();
+        let len = (hdr[1] & 0x7F) as usize;
+        let mut mask = [0u8; 4];
+        sock.read_exact(&mut mask).unwrap();
+        let mut payload = vec![0u8; len];
+        sock.read_exact(&mut payload).unwrap();
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i & 3];
+        }
+        assert_eq!(payload, b"via-mod-enter");
+        let reply = encode_ws_frame(WsOpcode::Text, b"echo-mod-enter", false, true, false);
+        sock.write_all(&reply).unwrap();
+        sock.flush().unwrap();
+        let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut drain = [0u8; 32];
+        let _ = sock.read(&mut drain);
+    });
+
+    // Server 2: blackhole listener that accepts TCP but never replies to HTTP 101
+    let hang_listener = TcpListener::bind("127.0.0.1:0").expect("bind hang ws");
+    let hang_port = hang_listener.local_addr().unwrap().port();
+    let (stop_hang_tx, stop_hang_rx) = mpsc::channel::<()>();
+    let hang_server = thread::spawn(move || {
+        let (_sock, _) = hang_listener.accept().expect("accept hang");
+        let _ = stop_hang_rx.recv_timeout(Duration::from_secs(5));
+    });
+
+    let mut h = new_harness(ws_dir.path().to_path_buf());
+    h.app.new_ws_repeater_tab();
+    let ws_id = match h
+        .app
+        .active_tab_id
+        .and_then(|aid| h.app.tabs.iter().find(|t| t.id == aid))
+        .map(|t| t.kind)
+    {
+        Some(TabKind::WsRepeater(id)) => id,
+        other => panic!("expected WsRepeater, got {other:?}"),
+    };
+    {
+        let ws = h.app.ws_repeaters.get_mut(&ws_id).unwrap();
+        ws.scheme = "ws".to_owned();
+        ws.host = "127.0.0.1".to_owned();
+        ws.port = echo_port.to_string();
+        ws.head_text = format!(
+            "GET /echo HTTP/1.1\nHost: 127.0.0.1:{echo_port}\nUpgrade: websocket\nConnection: Upgrade\nSec-WebSocket-Version: 13"
+        );
+        ws.composer_kind = WsComposerKind::Text;
+        ws.composer_text = "via-mod-enter".to_owned();
+    }
+    h.frame();
+
+    // Save preset via UI -> must sync `TabEntry::dirty == true`, then Save -> `dirty == false`.
+    h.click(Role::Button, "存为预设");
+    h.frame();
+    assert!(
+        h.app.tabs.iter().find(|t| t.id == ws_id).unwrap().dirty,
+        "mutating .ws presets must sync TabEntry::dirty = true"
+    );
+    h.click(Role::Button, "保存");
+    h.frame();
+    assert!(
+        !h.app.tabs.iter().find(|t| t.id == ws_id).unwrap().dirty,
+        "saving .ws tab must sync TabEntry::dirty = false"
+    );
+
+    // Connect and send via `send_active_repeater()` (Mod+Enter).
+    h.click(Role::Button, "连接");
+    pump_until(&mut h, Duration::from_secs(4), |app| {
+        app.ws_repeaters.get(&ws_id).is_some_and(|w| w.connected)
+    });
+    h.app.send_active_repeater();
+    pump_until(&mut h, Duration::from_secs(4), |app| {
+        app.ws_repeaters
+            .get(&ws_id)
+            .is_some_and(|w| w.frames.len() >= 2)
+    });
+    assert_eq!(
+        h.app.ws_repeaters.get(&ws_id).unwrap().frames[1].payload,
+        b"echo-mod-enter"
+    );
+    h.app.disconnect_ws_repeater_tab(ws_id);
+    let _ = echo_server.join();
+
+    // Hanging handshake must cancel promptly when disconnected instead of blocking for 15s.
+    {
+        let ws = h.app.ws_repeaters.get_mut(&ws_id).unwrap();
+        ws.port = hang_port.to_string();
+        ws.head_text = format!(
+            "GET /hang HTTP/1.1\nHost: 127.0.0.1:{hang_port}\nUpgrade: websocket\nConnection: Upgrade\nSec-WebSocket-Version: 13"
+        );
+    }
+    let t0 = Instant::now();
+    h.app.connect_ws_repeater_tab(ws_id);
+    thread::sleep(Duration::from_millis(50));
+    h.app.disconnect_ws_repeater_tab(ws_id);
+    pump_until(&mut h, Duration::from_secs(2), |app| {
+        app.ws_repeaters
+            .get(&ws_id)
+            .is_some_and(|w| !w.connecting && !w.connected)
+    });
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "disconnecting during WS handshake must cancel promptly"
+    );
+    let _ = stop_hang_tx.send(());
+    let _ = hang_server.join();
+}
+
+#[test]
+fn repeater_history_step_during_sse_stream_does_not_wipe_prior_response_and_forwards_copy_toast() {
+    use floatsuite_app::RepeaterHistoryItem;
+    use floatsuite_core::http_wire::RawHttpResponse;
+    use floatsuite_core::sse::SseEvent;
+
+    let ws_dir = tempfile::tempdir().expect("temp ws");
+    let mut h = new_harness(ws_dir.path().to_path_buf());
+    h.app.new_repeater_tab();
+    let rep_id = match h
+        .app
+        .active_tab_id
+        .and_then(|aid| h.app.tabs.iter().find(|t| t.id == aid))
+        .map(|t| t.kind)
+    {
+        Some(TabKind::Repeater(id)) => id,
+        other => panic!("expected Repeater, got {other:?}"),
+    };
+
+    {
+        let rep = h.app.repeaters.get_mut(&rep_id).unwrap();
+        // Item 0: prior completed JSON response
+        rep.push_history_item(RepeaterHistoryItem {
+            status_code: 200,
+            duration_ms: 42,
+            response_len: 48,
+            raw_response: Some(RawHttpResponse {
+                raw_head: b"HTTP/1.1 200 OK\r\nContent-Type: application/json".to_vec(),
+                body: br#"{"prior":true}"#.to_vec(),
+                status_code: 200,
+                reason: "OK".to_owned(),
+                content_type: Some("application/json".to_owned()),
+                content_encoding: None,
+                is_chunked: false,
+                keep_alive: false,
+                is_upgrade_101: false,
+                truncated: false,
+            }),
+            error: None,
+        });
+        // Item 1: active live SSE stream
+        rep.push_history_item(RepeaterHistoryItem {
+            status_code: 200,
+            duration_ms: 120,
+            response_len: 96,
+            raw_response: Some(RawHttpResponse {
+                raw_head: b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream".to_vec(),
+                body: b"event: token\ndata: {\"ok\":1}\n\n".to_vec(),
+                status_code: 200,
+                reason: "OK".to_owned(),
+                content_type: Some("text/event-stream".to_owned()),
+                content_encoding: None,
+                is_chunked: true,
+                keep_alive: false,
+                is_upgrade_101: false,
+                truncated: false,
+            }),
+            error: None,
+        });
+        let live_id = rep.active_history_item_id().unwrap();
+        rep.sending = true;
+        rep.live_stream_item_id = Some(live_id);
+        rep.view_mode = PayloadViewMode::Sse;
+        rep.sse_events_by_item.insert(
+            live_id,
+            vec![SseEvent {
+                seq: 1,
+                elapsed_ms: 120,
+                event_type: "token".to_owned(),
+                id: Some("e1".to_owned()),
+                retry_ms: None,
+                data: r#"{"ok":1}"#.to_owned(),
+                raw_frame: "event: token\nid: e1\ndata: {\"ok\":1}\n\n".to_owned(),
+            }],
+        );
+    }
+    h.frame();
+
+    // Clicking "复制 Data" must forward the specific SSE copy toast message.
+    h.click(Role::Button, "复制 Data");
+    h.frame();
+    assert_eq!(
+        h.app.status_message.as_deref(),
+        Some("已复制 SSE 事件 #1 的 Data")
+    );
+
+    // Step back to prior non-SSE item while SSE is still streaming:
+    // view_mode must exit Sse -> Pretty, and spinner must NOT overwrite the prior response!
+    h.app.repeaters.get_mut(&rep_id).unwrap().step_history(-1);
+    h.frame();
+    let rep = h.app.repeaters.get(&rep_id).unwrap();
+    assert_eq!(rep.view_mode, PayloadViewMode::Pretty);
+    assert!(
+        h.find(Role::Label, "正在发送请求…").is_none(),
+        "stepping to prior response while SSE is streaming must not show sending spinner"
+    );
+}
+
+#[test]
+fn proxy_ws_action_menu_hides_http_only_actions_and_caches_binary_hex() {
+    let ws_dir = tempfile::tempdir().expect("temp ws");
+    let mut h = new_harness(ws_dir.path().to_path_buf());
+    h.app.open_proxy_tab();
+
+    h.app.proxy.queue.push(InterceptedRequest {
+        id: 201,
+        direction: InterceptDirection::WsClientToServer,
+        received_at_ms: 1_700_000_000_000,
+        target: TargetEndpoint {
+            scheme: "https".to_owned(),
+            host: "ws.secure.test".to_owned(),
+            port: 443,
+        },
+        head_text: "WS C→S Text · wss://ws.secure.test:443/chat · Conn #5".to_owned(),
+        body: RequestBody::Utf8(r#"{"msg":"hello"}"#.to_owned()),
+        original_wire: br#"{"msg":"hello"}"#.to_vec(),
+        was_chunked: false,
+        request_summary: Some("WS Text /chat".to_owned()),
+        associated_request: None,
+        status_code: None,
+        body_decompressed: false,
+        ws_connection_id: Some(5),
+        ws_opcode: Some(WsOpcode::Text),
+        ws_path: Some("/chat".to_owned()),
+    });
+    h.app.proxy.queue.push(InterceptedRequest {
+        id: 202,
+        direction: InterceptDirection::WsServerToClient,
+        received_at_ms: 1_700_000_000_500,
+        target: TargetEndpoint {
+            scheme: "https".to_owned(),
+            host: "ws.secure.test".to_owned(),
+            port: 443,
+        },
+        head_text: "WS S→C Binary · wss://ws.secure.test:443/chat · Conn #5".to_owned(),
+        body: RequestBody::RawBytes(vec![0xde, 0xad, 0xbe, 0xef]),
+        original_wire: vec![0xde, 0xad, 0xbe, 0xef],
+        was_chunked: false,
+        request_summary: Some("WS Binary /chat".to_owned()),
+        associated_request: None,
+        status_code: None,
+        body_decompressed: false,
+        ws_connection_id: Some(5),
+        ws_opcode: Some(WsOpcode::Binary),
+        ws_path: Some("/chat".to_owned()),
+    });
+    h.app.sync_proxy_editor();
+    h.frame();
+
+    // Open Action menu while WS frame is selected -> HTTP-only items must be hidden.
+    h.click(Role::Button, "Proxy Action 菜单");
+    h.frame();
+    assert!(
+        h.find(Role::MenuItem, "复制载荷").is_some(),
+        "WS Action menu must expose 复制载荷"
+    );
+    assert!(
+        h.find(Role::MenuItem, "复制为 cURL").is_none(),
+        "WS Action menu must hide HTTP-only 复制为 cURL"
+    );
+    assert!(
+        h.find(Role::MenuItem, "保存为 Request").is_none(),
+        "WS Action menu must hide HTTP-only 保存为 Request"
+    );
+    assert!(
+        h.find(Role::MenuItem, "切换请求方法 (GET ↔ POST)").is_none(),
+        "WS Action menu must hide HTTP-only 切换请求方法"
+    );
+
+    // Close menu and select binary WS frame -> hex dump must populate and cache in `proxy.hex_text`.
+    h.app.select_intercept(202);
+    assert!(h.app.proxy.hex_dirty);
+    h.frame();
+    assert!(
+        !h.app.proxy.hex_dirty,
+        "binary WS frame hex dump must be cached in proxy.hex_text"
+    );
+    assert!(h.app.proxy.hex_text.contains("de ad be ef"));
+}
+

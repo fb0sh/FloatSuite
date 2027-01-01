@@ -59,7 +59,7 @@ pub(crate) fn show_target_address_group(
         if ui
             .select(&mut scheme_val, &SCHEME_OPTIONS)
             .small()
-            .w(70)
+            .w(84)
             .disabled(read_only)
             .aria_label("目标 Scheme")
             .changed()
@@ -345,7 +345,7 @@ enum RepeaterAction {
     StepNext,
     OpenInBrowser,
     ToggleExternalResources(bool),
-    CopyText(String, &'static str),
+    CopyText(String, std::borrow::Cow<'static, str>),
     AiAction(AiContextAction),
     RunPluginAction {
         target: ActionTarget,
@@ -1014,7 +1014,7 @@ pub fn show_repeater_view(
                     }
                     ui.separator();
 
-                    if sending && !active_is_streaming {
+                    if sending && rep.live_stream_item_id.is_none() {
                         ui.column().fill().center().gap(8).children(|ui| {
                             ui.spinner();
                             ui.text("正在发送请求…").text_sm().muted();
@@ -1096,6 +1096,15 @@ pub fn show_repeater_view(
                         });
                     } else if active_meta.is_some_and(|m| m.3) {
                         if rep.view_mode == PayloadViewMode::Sse {
+                            if !rep.error_is_send
+                                && !parse_failed
+                                && let Some(err) = &rep.error
+                            {
+                                ui.row().w_fill().px(10).py(6).children(|ui| {
+                                    ui.alert(format_args!("SSE 流已中断（已保留已接收事件）：{err}"))
+                                        .warning();
+                                });
+                            }
                             let sse_status = if active_is_streaming {
                                 SseStreamStatus::Streaming
                             } else if active_stopped_by_user {
@@ -1103,25 +1112,25 @@ pub fn show_repeater_view(
                             } else {
                                 SseStreamStatus::Completed
                             };
-                            let events_snapshot: Vec<_> = rep.active_sse_events().to_vec();
                             let sse_salt =
                                 0x5353_4552_u64 ^ rep_id ^ ((hist_idx.unwrap_or(0) as u64) << 32);
+                            let (events_slice, sse_ui) = rep.active_sse_events_and_ui();
                             if let Some(ev) = show_sse_inspector(
                                 sse_salt,
-                                &events_snapshot,
+                                events_slice,
                                 sse_status,
                                 true,
-                                &mut rep.sse_ui,
+                                sse_ui,
                                 ui,
                             ) {
                                 match ev {
                                     SseViewAction::StopStream => {
                                         action = Some(RepeaterAction::Cancel);
                                     }
-                                    SseViewAction::CopyText(text, _msg) => {
+                                    SseViewAction::CopyText(text, msg) => {
                                         action = Some(RepeaterAction::CopyText(
                                             text,
-                                            "已复制 SSE 内容",
+                                            std::borrow::Cow::Owned(msg),
                                         ));
                                     }
                                 }
@@ -1155,7 +1164,10 @@ pub fn show_repeater_view(
                                             action = Some(RepeaterAction::OpenInBrowser);
                                         }
                                         RenderViewAction::CopyText(text, msg) => {
-                                            action = Some(RepeaterAction::CopyText(text, msg));
+                                            action = Some(RepeaterAction::CopyText(
+                                                text,
+                                                std::borrow::Cow::Borrowed(msg),
+                                            ));
                                         }
                                         RenderViewAction::ToggleExternalResources(allow) => {
                                             action =
@@ -1329,7 +1341,7 @@ pub fn show_repeater_view(
             }
             RepeaterAction::CopyText(text, msg) => {
                 app.clipboard.write_text(ui, &text);
-                app.status_message = Some(msg.to_owned());
+                app.status_message = Some(msg.into_owned());
             }
             RepeaterAction::AiAction(ai) => app.trigger_repeater_ai_action(rep_id, ai),
             RepeaterAction::RunPluginAction {

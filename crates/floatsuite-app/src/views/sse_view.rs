@@ -3,10 +3,16 @@
 //! Used in both `requests/*.http` Repeater (live incremental streaming + history replay)
 //! and `history.flow` (historical inspection of captured `text/event-stream` responses).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use cpui::{Align, IconName, TableColumn, Tone, Ui};
 use floatsuite_core::sse::{SseAggregatedText, SseEvent, aggregate_sse_text};
 
+use crate::state::contains_ignore_ascii_case;
 use crate::views::{show_quiet_empty, with_toolbar_controls};
+
+const MAX_PREVIEW_CACHE_ENTRIES: usize = 512;
 
 /// Sub-view inside the SSE inspector panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -23,11 +29,16 @@ pub struct SseViewState {
     pub filter: String,
     pub selected_seq: Option<usize>,
     pub detail_height: f32,
-    /// Cached aggregated text keyed by `(event_count, last_seq, last_data_len)`.
-    agg_cache_key: Option<(usize, usize, usize)>,
+    /// Cached filtered indices keyed by `(id_salt, event_count, last_seq, trimmed_filter)`.
+    filter_cache_key: Option<(u64, usize, usize, String)>,
+    filtered_indices: Vec<usize>,
+    /// Cached single-line previews keyed by `(id_salt, seq)` (bounded to visible/recent rows).
+    preview_cache: RefCell<(u64, HashMap<usize, String>)>,
+    /// Cached aggregated text keyed by `(id_salt, event_count, last_seq, last_data_len)`.
+    agg_cache_key: Option<(u64, usize, usize, usize)>,
     agg_cache: SseAggregatedText,
-    /// Cached formatted detail string keyed by `(selected_seq, data_len)`.
-    detail_cache_key: Option<(usize, usize)>,
+    /// Cached formatted detail string keyed by `(id_salt, selected_seq, data_len)`.
+    detail_cache_key: Option<(u64, usize, usize)>,
     detail_cache_pretty: String,
     detail_cache_is_json: bool,
 }
@@ -39,6 +50,9 @@ impl Default for SseViewState {
             filter: String::new(),
             selected_seq: None,
             detail_height: 180.0,
+            filter_cache_key: None,
+            filtered_indices: Vec::new(),
+            preview_cache: RefCell::new((0, HashMap::new())),
             agg_cache_key: None,
             agg_cache: SseAggregatedText::default(),
             detail_cache_key: None,
@@ -51,12 +65,49 @@ impl Default for SseViewState {
 impl SseViewState {
     pub fn reset_selection(&mut self) {
         self.selected_seq = None;
+        self.filter_cache_key = None;
+        self.filtered_indices.clear();
+        self.preview_cache.borrow_mut().1.clear();
         self.agg_cache_key = None;
         self.detail_cache_key = None;
     }
 
-    fn ensure_aggregated(&mut self, events: &[SseEvent]) -> &SseAggregatedText {
+    fn ensure_filtered(&mut self, id_salt: u64, events: &[SseEvent]) -> bool {
+        let trimmed = self.filter.trim();
+        if trimmed.is_empty() {
+            // Fast path: empty filter needs zero Vec allocation; callers index `events[i]` directly.
+            self.filter_cache_key = None;
+            self.filtered_indices.clear();
+            return false;
+        }
+        let last_seq = events.last().map(|e| e.seq).unwrap_or(0);
+        let needs_rebuild = match &self.filter_cache_key {
+            Some((salt, len, lseq, q)) => {
+                *salt != id_salt || *len != events.len() || *lseq != last_seq || q.as_str() != trimmed
+            }
+            None => true,
+        };
+        if needs_rebuild {
+            self.filtered_indices.clear();
+            for (idx, ev) in events.iter().enumerate() {
+                if contains_ignore_ascii_case(&ev.event_type, trimmed)
+                    || contains_ignore_ascii_case(&ev.data, trimmed)
+                    || ev
+                        .id
+                        .as_deref()
+                        .is_some_and(|id| contains_ignore_ascii_case(id, trimmed))
+                {
+                    self.filtered_indices.push(idx);
+                }
+            }
+            self.filter_cache_key = Some((id_salt, events.len(), last_seq, trimmed.to_owned()));
+        }
+        true
+    }
+
+    fn ensure_aggregated(&mut self, id_salt: u64, events: &[SseEvent]) {
         let key = (
+            id_salt,
             events.len(),
             events.last().map(|e| e.seq).unwrap_or(0),
             events.last().map(|e| e.data.len()).unwrap_or(0),
@@ -65,11 +116,10 @@ impl SseViewState {
             self.agg_cache = aggregate_sse_text(events);
             self.agg_cache_key = Some(key);
         }
-        &self.agg_cache
     }
 
-    fn ensure_detail(&mut self, ev: &SseEvent) -> (&str, bool) {
-        let key = (ev.seq, ev.data.len());
+    fn ensure_detail(&mut self, id_salt: u64, ev: &SseEvent) {
+        let key = (id_salt, ev.seq, ev.data.len());
         if self.detail_cache_key != Some(key) {
             let trimmed = ev.data.trim();
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
@@ -83,7 +133,6 @@ impl SseViewState {
             }
             self.detail_cache_key = Some(key);
         }
-        (&self.detail_cache_pretty, self.detail_cache_is_json)
     }
 }
 
@@ -105,6 +154,11 @@ pub enum SseViewAction {
     CopyText(String, String),
 }
 
+#[inline]
+fn find_event_index_by_seq(events: &[SseEvent], seq: usize) -> Option<usize> {
+    events.binary_search_by_key(&seq, |e| e.seq).ok()
+}
+
 /// Renders the reusable Winc-style SSE event timeline and aggregated text inspector.
 pub fn show_sse_inspector(
     id_salt: u64,
@@ -117,29 +171,31 @@ pub fn show_sse_inspector(
     let t = ui.theme();
     let mut action: Option<SseViewAction> = None;
 
-    // Filter events without mutating the source slice.
-    let needle = state.filter.trim().to_ascii_lowercase();
-    let filtered_indices: Vec<usize> = if needle.is_empty() {
-        (0..events.len()).collect()
+    // Ensure cached filtered indices are up to date (zero-alloc fast path when filter is empty).
+    let filter_active = state.ensure_filtered(id_salt, events);
+    let visible_len = if filter_active {
+        state.filtered_indices.len()
     } else {
-        events
-            .iter()
-            .enumerate()
-            .filter(|(_, ev)| {
-                ev.event_type.to_ascii_lowercase().contains(&needle)
-                    || ev.data.to_ascii_lowercase().contains(&needle)
-                    || ev
-                        .id
-                        .as_deref()
-                        .is_some_and(|id| id.to_ascii_lowercase().contains(&needle))
-            })
-            .map(|(idx, _)| idx)
-            .collect()
+        events.len()
     };
 
-    // Keep selection pointing to a valid event (defaulting to the first or latest event).
-    if let Some(sel_seq) = state.selected_seq {
-        if !events.iter().any(|e| e.seq == sel_seq) {
+    // Keep selection pointing to a valid event within the currently visible set.
+    if filter_active {
+        let sel_visible = state.selected_seq.is_some_and(|sel_seq| {
+            state
+                .filtered_indices
+                .binary_search_by_key(&sel_seq, |&idx| events[idx].seq)
+                .is_ok()
+        });
+        if !sel_visible {
+            state.selected_seq = state
+                .filtered_indices
+                .last()
+                .and_then(|&idx| events.get(idx))
+                .map(|e| e.seq);
+        }
+    } else if let Some(sel_seq) = state.selected_seq {
+        if find_event_index_by_seq(events, sel_seq).is_none() {
             state.selected_seq = events.last().map(|e| e.seq);
         }
     } else if !events.is_empty() {
@@ -153,76 +209,91 @@ pub fn show_sse_inspector(
         .bg(t.background)
         .children(|ui| {
             // Compact Winc toolbar directly on card background (no gray bar).
+            // Switches cleanly to `ui.flow()` on narrow panes so filter input and controls never clip.
             let avail_w = ui.available_width();
-            ui.row()
-                .w_fill()
-                .min_w(0)
-                .h(34)
-                .px(10)
-                .gap(8)
-                .items_center()
-                .overflow_hidden()
-                .bg(t.background)
-                .children(|ui| {
-                    with_toolbar_controls(ui, |ui| {
-                        match status {
-                            SseStreamStatus::Streaming => {
-                                ui.badge("流式接收中").tone(Tone::Accent);
-                            }
-                            SseStreamStatus::StoppedByUser => {
-                                ui.badge("已断开").tone(Tone::Warning);
-                            }
-                            SseStreamStatus::Completed => {
-                                ui.badge("已完成").tone(Tone::Success);
-                            }
+            let mut render_toolbar = |ui: &mut Ui<'_>, use_spacer: bool| {
+                with_toolbar_controls(ui, |ui| {
+                    match status {
+                        SseStreamStatus::Streaming => {
+                            ui.badge("流式接收中").tone(Tone::Accent);
                         }
+                        SseStreamStatus::StoppedByUser => {
+                            ui.badge("已断开").tone(Tone::Warning);
+                        }
+                        SseStreamStatus::Completed => {
+                            ui.badge("已完成").tone(Tone::Success);
+                        }
+                    }
 
-                        if needle.is_empty() {
-                            ui.text(format_args!("{} 条事件", events.len()))
-                                .text_size(11.5)
-                                .muted()
-                                .tabular_nums(true);
-                        } else {
-                            ui.text(format_args!(
-                                "{}/{} 条",
-                                filtered_indices.len(),
-                                events.len()
-                            ))
+                    if !filter_active {
+                        ui.text(format_args!("{} 条事件", events.len()))
                             .text_size(11.5)
                             .muted()
                             .tabular_nums(true);
-                        }
+                    } else {
+                        ui.text(format_args!("{visible_len}/{} 条", events.len()))
+                            .text_size(11.5)
+                            .muted()
+                            .tabular_nums(true);
+                    }
 
-                        ui.segmented(&mut state.sub_mode)
+                    ui.segmented(&mut state.sub_mode)
+                        .small()
+                        .aria_label("SSE 视图切换")
+                        .children(|g| {
+                            g.item(SseSubMode::Events, "事件流");
+                            g.item(SseSubMode::Aggregated, "拼接正文");
+                        });
+
+                    if state.sub_mode == SseSubMode::Events {
+                        let input_w = if avail_w >= 460.0 { 150.0 } else { 120.0 };
+                        ui.text_input(&mut state.filter)
+                            .placeholder("过滤 event / data…")
                             .small()
-                            .aria_label("SSE 视图切换")
-                            .children(|g| {
-                                g.item(SseSubMode::Events, "事件流");
-                                g.item(SseSubMode::Aggregated, "拼接正文");
-                            });
+                            .w(input_w)
+                            .aria_label("过滤 SSE 事件");
+                    }
 
-                        if avail_w >= 430.0 && state.sub_mode == SseSubMode::Events {
-                            ui.text_input(&mut state.filter)
-                                .placeholder("过滤 event / data…")
-                                .small()
-                                .w(150)
-                                .aria_label("过滤 SSE 事件");
-                        }
-
+                    if use_spacer {
                         ui.spacer();
+                    }
 
-                        if status == SseStreamStatus::Streaming
-                            && ui
-                                .button("断开流")
-                                .icon(IconName::Close)
-                                .small()
-                                .danger()
-                                .clicked()
-                        {
-                            action = Some(SseViewAction::StopStream);
-                        }
-                    });
+                    if status == SseStreamStatus::Streaming
+                        && ui
+                            .button("断开流")
+                            .icon(IconName::Close)
+                            .small()
+                            .danger()
+                            .clicked()
+                    {
+                        action = Some(SseViewAction::StopStream);
+                    }
                 });
+            };
+            if avail_w >= 460.0 {
+                ui.row()
+                    .w_fill()
+                    .min_w(0)
+                    .h(34)
+                    .px(10)
+                    .gap(8)
+                    .items_center()
+                    .overflow_hidden()
+                    .bg(t.background)
+                    .children(|ui| render_toolbar(ui, true));
+            } else {
+                ui.flow()
+                    .w_fill()
+                    .min_w(0)
+                    .min_h(34)
+                    .px(10)
+                    .py(4)
+                    .gap_x(6)
+                    .gap_y(4)
+                    .items_center()
+                    .bg(t.background)
+                    .children(|ui| render_toolbar(ui, false));
+            }
             ui.separator();
 
             if events.is_empty() {
@@ -243,12 +314,25 @@ pub fn show_sse_inspector(
                 return;
             }
 
+            // Re-sync filter cache in case the user typed into `state.filter` this frame.
+            let filter_active = state.ensure_filtered(id_salt, events);
+            let visible_len = if filter_active {
+                state.filtered_indices.len()
+            } else {
+                events.len()
+            };
+
             match state.sub_mode {
                 SseSubMode::Events => {
                     let selected_table_row = state.selected_seq.and_then(|seq| {
-                        filtered_indices
-                            .iter()
-                            .position(|&idx| events.get(idx).is_some_and(|e| e.seq == seq))
+                        if filter_active {
+                            state
+                                .filtered_indices
+                                .binary_search_by_key(&seq, |&idx| events[idx].seq)
+                                .ok()
+                        } else {
+                            find_event_index_by_seq(events, seq)
+                        }
                     });
                     let mut clicked_seq: Option<usize> = None;
 
@@ -266,7 +350,7 @@ pub fn show_sse_inspector(
                                 .min_h(0)
                                 .bg(t.background)
                                 .children(|ui| {
-                                    if filtered_indices.is_empty() {
+                                    if visible_len == 0 {
                                         ui.column().fill().center().children(|ui| {
                                             show_quiet_empty(
                                                 ui,
@@ -277,26 +361,42 @@ pub fn show_sse_inspector(
                                         return;
                                     }
 
-                                    let mut cols = Vec::with_capacity(5);
-                                    cols.push(TableColumn::new("#").w(46).align(Align::End));
-                                    if show_timing {
-                                        cols.push(TableColumn::new("耗时").w(68).align(Align::End));
-                                    }
-                                    cols.push(TableColumn::new("Event").w(96));
-                                    cols.push(TableColumn::new("ID").w(72));
-                                    cols.push(TableColumn::new("Data 预览").w_fill());
+                                    let cols_with_timing = [
+                                        TableColumn::new("#").w(46).align(Align::End),
+                                        TableColumn::new("耗时").w(68).align(Align::End),
+                                        TableColumn::new("Event").w(96),
+                                        TableColumn::new("ID").w(72),
+                                        TableColumn::new("Data 预览").w_fill(),
+                                    ];
+                                    let cols_no_timing = [
+                                        TableColumn::new("#").w(46).align(Align::End),
+                                        TableColumn::new("Event").w(96),
+                                        TableColumn::new("ID").w(72),
+                                        TableColumn::new("Data 预览").w_fill(),
+                                    ];
+                                    let cols: &[TableColumn] = if show_timing {
+                                        &cols_with_timing
+                                    } else {
+                                        &cols_no_timing
+                                    };
 
-                                    let row_count = filtered_indices.len();
+                                    let filtered_ref = &state.filtered_indices;
+                                    let preview_cache = &state.preview_cache;
                                     ui.key(id_salt, |ui| {
                                         let mut sel_row = selected_table_row;
                                         let tbl_resp = ui
-                                            .table(&cols, row_count)
+                                            .table(cols, visible_len)
                                             .row_height(26.0)
                                             .selected(&mut sel_row)
                                             .h_fill()
                                             .show(|row, i| {
-                                                let Some(&ev_idx) = filtered_indices.get(i) else {
-                                                    return;
+                                                let ev_idx = if filter_active {
+                                                    let Some(&idx) = filtered_ref.get(i) else {
+                                                        return;
+                                                    };
+                                                    idx
+                                                } else {
+                                                    i
                                                 };
                                                 let Some(ev) = events.get(ev_idx) else {
                                                     return;
@@ -329,15 +429,35 @@ pub fn show_sse_inspector(
                                                 row.text(ev.id.as_deref().unwrap_or("—"))
                                                     .mono()
                                                     .muted();
-                                                let preview = ev.single_line_preview(180);
-                                                row.text(preview.as_str()).mono().truncate();
+                                                {
+                                                    let mut cache = preview_cache.borrow_mut();
+                                                    if cache.0 != id_salt
+                                                        || cache.1.len() > MAX_PREVIEW_CACHE_ENTRIES
+                                                    {
+                                                        cache.0 = id_salt;
+                                                        cache.1.clear();
+                                                    }
+                                                    let preview = cache
+                                                        .1
+                                                        .entry(ev.seq)
+                                                        .or_insert_with(|| {
+                                                            ev.single_line_preview(180)
+                                                        });
+                                                    row.text(preview.as_str()).mono().truncate();
+                                                }
                                             });
                                         if tbl_resp.changed()
                                             && let Some(row) = sel_row
-                                            && let Some(&ev_idx) = filtered_indices.get(row)
-                                            && let Some(ev) = events.get(ev_idx)
                                         {
-                                            clicked_seq = Some(ev.seq);
+                                            let ev_idx = if filter_active {
+                                                filtered_ref.get(row).copied()
+                                            } else {
+                                                Some(row)
+                                            };
+                                            if let Some(ev) = ev_idx.and_then(|idx| events.get(idx))
+                                            {
+                                                clicked_seq = Some(ev.seq);
+                                            }
                                         }
                                     });
                                 });
@@ -346,10 +466,33 @@ pub fn show_sse_inspector(
                             if let Some(seq) = clicked_seq {
                                 state.selected_seq = Some(seq);
                             }
-                            let selected_ev = state
-                                .selected_seq
-                                .and_then(|seq| events.iter().find(|e| e.seq == seq))
-                                .or_else(|| events.last());
+                            let selected_ev = if filter_active {
+                                state
+                                    .selected_seq
+                                    .and_then(|seq| {
+                                        state
+                                            .filtered_indices
+                                            .binary_search_by_key(&seq, |&idx| events[idx].seq)
+                                            .ok()
+                                            .and_then(|pos| {
+                                                events.get(state.filtered_indices[pos])
+                                            })
+                                    })
+                                    .or_else(|| {
+                                        state
+                                            .filtered_indices
+                                            .last()
+                                            .and_then(|&idx| events.get(idx))
+                                    })
+                            } else {
+                                state
+                                    .selected_seq
+                                    .and_then(|seq| {
+                                        find_event_index_by_seq(events, seq)
+                                            .and_then(|idx| events.get(idx))
+                                    })
+                                    .or_else(|| events.last())
+                            };
 
                             ui.column()
                                 .fill()
@@ -362,14 +505,19 @@ pub fn show_sse_inspector(
                                             show_quiet_empty(
                                                 ui,
                                                 IconName::Eye,
-                                                "点击上方任意 SSE 事件查看详情",
+                                                if filter_active {
+                                                    "当前筛选条件无匹配 SSE 事件"
+                                                } else {
+                                                    "点击上方任意 SSE 事件查看详情"
+                                                },
                                             );
                                         });
                                         return;
                                     };
 
-                                    let (detail_text, is_json) = state.ensure_detail(ev);
-                                    let detail_owned = detail_text.to_owned();
+                                    state.ensure_detail(id_salt, ev);
+                                    let detail_text = state.detail_cache_pretty.as_str();
+                                    let is_json = state.detail_cache_is_json;
 
                                     ui.row()
                                         .w_fill()
@@ -378,24 +526,34 @@ pub fn show_sse_inspector(
                                         .px(10)
                                         .gap(8)
                                         .items_center()
+                                        .overflow_hidden()
                                         .bg(t.background)
                                         .children(|ui| {
-                                            ui.text(format_args!(
-                                                "#{} · event: {}",
-                                                ev.seq, ev.event_type
-                                            ))
-                                            .mono()
-                                            .text_size(11.5);
-                                            if let Some(id) = &ev.id {
-                                                ui.text(format_args!("id: {id}"))
+                                            ui.row()
+                                                .w_fill()
+                                                .min_w(0)
+                                                .gap(6)
+                                                .items_center()
+                                                .overflow_hidden()
+                                                .children(|ui| {
+                                                    ui.text(format_args!(
+                                                        "#{} · event: {}",
+                                                        ev.seq, ev.event_type
+                                                    ))
                                                     .mono()
-                                                    .text_size(11.0)
-                                                    .muted();
-                                            }
-                                            if is_json {
-                                                ui.badge("JSON").tone(Tone::Accent);
-                                            }
-                                            ui.spacer();
+                                                    .text_size(11.5)
+                                                    .truncate();
+                                                    if let Some(id) = &ev.id {
+                                                        ui.text(format_args!("id: {id}"))
+                                                            .mono()
+                                                            .text_size(11.0)
+                                                            .muted()
+                                                            .truncate();
+                                                    }
+                                                    if is_json {
+                                                        ui.badge("JSON").tone(Tone::Accent);
+                                                    }
+                                                });
                                             if ui
                                                 .button("复制 Data")
                                                 .icon(IconName::Copy)
@@ -404,7 +562,7 @@ pub fn show_sse_inspector(
                                                 .clicked()
                                             {
                                                 action = Some(SseViewAction::CopyText(
-                                                    detail_owned.clone(),
+                                                    detail_text.to_owned(),
                                                     format!("已复制 SSE 事件 #{} 的 Data", ev.seq),
                                                 ));
                                             }
@@ -423,9 +581,7 @@ pub fn show_sse_inspector(
                                     ui.separator();
                                     ui.scroll().fill().children(|ui| {
                                         ui.column().w_fill().p(10).children(|ui| {
-                                            ui.text(detail_owned.as_str())
-                                                .mono()
-                                                .text_size(12.0);
+                                            ui.text(detail_text).mono().text_size(12.0);
                                         });
                                     });
                                 });
@@ -433,7 +589,8 @@ pub fn show_sse_inspector(
                     state.detail_height = detail_h;
                 }
                 SseSubMode::Aggregated => {
-                    let agg = state.ensure_aggregated(events).clone();
+                    state.ensure_aggregated(id_salt, events);
+                    let agg = &state.agg_cache;
                     ui.column()
                         .fill()
                         .min_w(0)
@@ -447,21 +604,30 @@ pub fn show_sse_inspector(
                                 .px(10)
                                 .gap(8)
                                 .items_center()
+                                .overflow_hidden()
                                 .bg(t.background)
                                 .children(|ui| {
-                                    if agg.delta_events > 0 {
-                                        ui.text(format_args!(
-                                            "已自动提取 {} 条流式增量",
-                                            agg.delta_events
-                                        ))
-                                        .text_size(11.5)
-                                        .muted();
-                                    } else {
-                                        ui.text("按顺序拼接所有 SSE data:")
-                                            .text_size(11.5)
-                                            .muted();
-                                    }
-                                    ui.spacer();
+                                    ui.row()
+                                        .w_fill()
+                                        .min_w(0)
+                                        .items_center()
+                                        .overflow_hidden()
+                                        .children(|ui| {
+                                            if agg.delta_events > 0 {
+                                                ui.text(format_args!(
+                                                    "已自动提取 {} 条流式增量",
+                                                    agg.delta_events
+                                                ))
+                                                .text_size(11.5)
+                                                .muted()
+                                                .truncate();
+                                            } else {
+                                                ui.text("按顺序拼接所有 SSE data:")
+                                                    .text_size(11.5)
+                                                    .muted()
+                                                    .truncate();
+                                            }
+                                        });
                                     if !agg.content.is_empty()
                                         && ui
                                             .button("复制正文")
