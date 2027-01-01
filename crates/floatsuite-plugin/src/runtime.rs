@@ -9,7 +9,8 @@ use thiserror::Error;
 use crate::types::{
     ActionContext, ActionEffects, PluginEventOutcome, PluginInfo, PluginLogEntry, PluginManifest,
     PluginOrigin, PluginSearchQuery, PluginUiContext, PluginUiPage, RawPluginSearchHit,
-    RequestHookInput, RequestPatch, ResponseHookInput, ResponsePatch,
+    RequestHookInput, RequestPatch, ResponseHookInput, ResponsePatch, WsMessageHookInput,
+    WsMessagePatch,
 };
 
 /// Errors returned while loading, compiling, or executing plugins.
@@ -43,11 +44,15 @@ pub struct CompiledPlugin {
     pub source: String,
     pub has_request_hook: bool,
     pub has_response_hook: bool,
+    pub has_ws_message_hook: bool,
     pub has_action_hook: bool,
     pub has_render_hook: bool,
     pub has_event_hook: bool,
     pub has_task_hook: bool,
     pub has_search_hook: bool,
+    pub has_workspace_open_hook: bool,
+    pub has_proxy_state_hook: bool,
+    pub has_tick_hook: bool,
 }
 
 /// Callback sink invoked when a plugin calls `fs.log.{info,warn,error}`.
@@ -202,6 +207,28 @@ pub trait PluginRuntime: Send + Sync {
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<RawPluginSearchHit>, PluginError> {
         self.invoke_search_cancellable(generation, plugin, query, cancel)
+    }
+
+    /// Executes optional `onWsMessage(conn, msg)` proxy WebSocket frame hook on the fast lane.
+    fn invoke_ws_message_shared(
+        &self,
+        _generation: u64,
+        _plugin: &Arc<CompiledPlugin>,
+        _input: Arc<WsMessageHookInput>,
+    ) -> Result<WsMessagePatch, PluginError> {
+        Ok(WsMessagePatch::default())
+    }
+
+    /// Executes an optional plugin lifecycle hook (`onWorkspaceOpen`, `onProxyState`, `onTick`)
+    /// with a JSON payload on the interactive lane.
+    fn invoke_lifecycle_shared(
+        &self,
+        _generation: u64,
+        _plugin: &Arc<CompiledPlugin>,
+        _hook_name: &str,
+        _payload: serde_json::Value,
+    ) -> Result<(), PluginError> {
+        Ok(())
     }
 
     /// Applies updated runtime pool/timeout/memory configuration dynamically without restart.

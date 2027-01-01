@@ -21,16 +21,18 @@ pub enum DialogPurpose {
     AttachAiImage,
     SaveScratchFile,
     PickFuzzWordlist,
+    PluginPick,
 }
 
 impl DialogPurpose {
-    pub const ALL: [DialogPurpose; 6] = [
+    pub const ALL: [DialogPurpose; 7] = [
         DialogPurpose::OpenFolder,
         DialogPurpose::ExportCa,
         DialogPurpose::ImportPlugin,
         DialogPurpose::AttachAiImage,
         DialogPurpose::SaveScratchFile,
         DialogPurpose::PickFuzzWordlist,
+        DialogPurpose::PluginPick,
     ];
 
     /// Stable key passed to `Ui::show_file_dialog` / `Ui::file_dialog_outcome`.
@@ -42,6 +44,7 @@ impl DialogPurpose {
             DialogPurpose::AttachAiImage => "attach_ai_image",
             DialogPurpose::SaveScratchFile => "save_scratch_file",
             DialogPurpose::PickFuzzWordlist => "pick_fuzz_wordlist",
+            DialogPurpose::PluginPick => "plugin_pick",
         }
     }
 }
@@ -51,6 +54,8 @@ impl DialogPurpose {
 pub struct DialogResult {
     pub purpose: DialogPurpose,
     pub path: Option<PathBuf>,
+    pub paths: Vec<PathBuf>,
+    pub cancelled: bool,
     pub unavailable: bool,
 }
 
@@ -105,6 +110,8 @@ pub fn poll_results(ui: &Ui<'_>, channel: &FileDialogChannel) -> Vec<DialogResul
                 results.push(DialogResult {
                     purpose,
                     path: paths.first().cloned(),
+                    paths: paths.to_vec(),
+                    cancelled: false,
                     unavailable: false,
                 });
             }
@@ -112,10 +119,23 @@ pub fn poll_results(ui: &Ui<'_>, channel: &FileDialogChannel) -> Vec<DialogResul
                 results.push(DialogResult {
                     purpose,
                     path: None,
+                    paths: Vec::new(),
+                    cancelled: false,
                     unavailable: true,
                 });
             }
-            Some(FileDialogOutcome::Cancelled) | None => {}
+            Some(FileDialogOutcome::Cancelled) => {
+                if purpose == DialogPurpose::PluginPick {
+                    results.push(DialogResult {
+                        purpose,
+                        path: None,
+                        paths: Vec::new(),
+                        cancelled: true,
+                        unavailable: false,
+                    });
+                }
+            }
+            None => {}
             Some(_) => {}
         }
     }
@@ -375,23 +395,27 @@ mod win32 {
                 rfd = rfd.set_parent(owner);
             }
 
-            let path = match kind {
-                FileDialogKind::OpenFolder => rfd.pick_folder(),
-                FileDialogKind::OpenFile | FileDialogKind::OpenFiles => rfd.pick_file(),
+            let paths = match kind {
+                FileDialogKind::OpenFolder => rfd.pick_folder().into_iter().collect::<Vec<_>>(),
+                FileDialogKind::OpenFile => rfd.pick_file().into_iter().collect::<Vec<_>>(),
+                FileDialogKind::OpenFiles => rfd.pick_files().unwrap_or_default(),
                 FileDialogKind::SaveFile => {
                     if let Some(name) = &file_name {
                         rfd = rfd.set_file_name(name);
                     }
-                    rfd.save_file()
+                    rfd.save_file().into_iter().collect::<Vec<_>>()
                 }
-                _ => None,
+                _ => Vec::new(),
             };
 
             drop(owner);
             drop(restore_guard);
+            let cancelled = paths.is_empty();
             let _ = tx_worker.send(DialogResult {
                 purpose,
-                path,
+                path: paths.first().cloned(),
+                paths,
+                cancelled,
                 unavailable: false,
             });
             waker_worker.wake();
@@ -402,6 +426,8 @@ mod win32 {
             let _ = tx.send(DialogResult {
                 purpose,
                 path: None,
+                paths: Vec::new(),
+                cancelled: false,
                 unavailable: true,
             });
             waker.wake();

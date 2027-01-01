@@ -308,6 +308,9 @@ pub struct PluginManifest {
     /// mutations or copying modified request/response bodies.
     #[serde(default, rename = "observeOnly")]
     pub observe_only: bool,
+    /// Optional periodic lifecycle tick interval in seconds (`onTick(tick)` hook; clamped >= 5s).
+    #[serde(default, rename = "tickIntervalSecs")]
+    pub tick_interval_secs: Option<u64>,
 }
 
 fn default_priority() -> i32 {
@@ -631,6 +634,98 @@ pub struct NewRepeaterSpec {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub name: Option<String>,
+}
+
+/// Spec for opening a new `.ws` WebSocket Repeater tab from a plugin (`floatsuite.repeater.openWs`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NewWsRepeaterSpec {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub subprotocols: Vec<String>,
+    pub name: Option<String>,
+}
+
+/// Spec for opening FloatSuite's side-by-side / unified text Diff viewer (`floatsuite.diff.open`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OpenDiffSpec {
+    pub title: Option<String>,
+    pub left_title: Option<String>,
+    pub right_title: Option<String>,
+    pub left: String,
+    pub right: String,
+}
+
+/// Kind of native OS file/folder dialog requested via `floatsuite.dialog.*`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PluginDialogKind {
+    OpenFile,
+    OpenFiles,
+    OpenFolder,
+    SaveFile,
+}
+
+/// File extension filter group for `floatsuite.dialog.*`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginDialogFilter {
+    pub name: String,
+    pub extensions: Vec<String>,
+}
+
+/// Parameters passed to [`crate::DialogProvider::pick`] when a plugin opens a native file dialog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginDialogRequest {
+    pub kind: PluginDialogKind,
+    pub title: Option<String>,
+    pub default_dir: Option<PathBuf>,
+    pub default_name: Option<String>,
+    pub filters: Vec<PluginDialogFilter>,
+}
+
+/// Metadata passed to `onWsMessage(conn, msg)` describing the WebSocket connection & frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WsMessageHookInput {
+    pub connection_id: i64,
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+    pub query: String,
+    pub direction: floatsuite_core::ws_wire::WsDirection,
+    pub opcode: floatsuite_core::ws_wire::WsOpcode,
+    pub payload: Vec<u8>,
+    pub truncated: bool,
+}
+
+/// Optional mutations returned by `onWsMessage(conn, msg)`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WsMessagePatch {
+    pub drop: bool,
+    pub payload: Option<Vec<u8>>,
+    pub opcode: Option<floatsuite_core::ws_wire::WsOpcode>,
+    pub note: Option<String>,
+}
+
+/// Payload passed to `onWorkspaceOpen(info)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LifecycleWorkspaceInfo {
+    pub root: String,
+    pub name: String,
+}
+
+/// Payload passed to `onProxyState(state)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LifecycleProxyState {
+    pub running: bool,
+    pub listen_addr: String,
+    pub intercept_enabled: bool,
+}
+
+/// Payload passed to `onTick(tick)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LifecycleTickInfo {
+    pub count: u64,
+    pub now_ms: i64,
+    pub interval_secs: u64,
 }
 
 /// Spec for saving a workspace-relative file from a plugin action.

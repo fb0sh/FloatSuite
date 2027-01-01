@@ -52,13 +52,17 @@ impl ScopeRule {
                 path_glob: None,
             });
         }
-        // Preserve optional http:// or https:// scheme filter when specified.
+        // Preserve optional http://, https://, ws://, or wss:// scheme filter when specified.
         let (scheme, without_scheme) = if trimmed.len() >= 8
             && trimmed[..8].eq_ignore_ascii_case("https://")
         {
             (Some("https".to_string()), &trimmed[8..])
         } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
             (Some("http".to_string()), &trimmed[7..])
+        } else if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("wss://") {
+            (Some("wss".to_string()), &trimmed[6..])
+        } else if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("ws://") {
+            (Some("ws".to_string()), &trimmed[5..])
         } else {
             (None, trimmed)
         };
@@ -110,10 +114,15 @@ impl ScopeRule {
 
     #[inline]
     fn matches(&self, scheme: &str, host: &str, port: u16, path: &str) -> bool {
-        if let Some(expected_scheme) = &self.scheme
-            && !expected_scheme.eq_ignore_ascii_case(scheme)
-        {
-            return false;
+        if let Some(expected_scheme) = &self.scheme {
+            let exact = expected_scheme.eq_ignore_ascii_case(scheme);
+            let ws_upgrade_equiv = (expected_scheme.eq_ignore_ascii_case("https")
+                && scheme.eq_ignore_ascii_case("wss"))
+                || (expected_scheme.eq_ignore_ascii_case("http")
+                    && scheme.eq_ignore_ascii_case("ws"));
+            if !exact && !ws_upgrade_equiv {
+                return false;
+            }
         }
         if !self.host.matches(host) {
             return false;
@@ -330,6 +339,7 @@ mod tests {
             actions: Vec::new(),
             ignore_self_proxy: true,
             observe_only: false,
+            tick_interval_secs: None,
         }
     }
 

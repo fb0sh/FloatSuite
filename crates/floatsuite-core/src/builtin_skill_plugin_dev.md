@@ -40,6 +40,11 @@ description: Build, architect, debug, and verify production-grade FloatSuite Qui
   - 在设置页用 `ui.select("ai_model", floatsuite.ai.modelOptions(), { stateKey: "ai_model" })` 与 `floatsuite.ai.reasoningOptions(selectedModel)` 让用户选择已有模型与思考档位（默认值 `""` 表示跟随 FloatSuite 全局默认）；
   - 单次结构化提取优先 `floatsuite.ai.json(...)`（自动解析 JSON 并带自修复重试），复杂多步探索/测绘使用 `floatsuite.ai.agent({ tools, maxSteps, outputFormat, onDelta, onStep })`；实时展示 Agent 思考/流式正文与工具轨迹时，把流式状态写入零磁盘 IO 的 `floatsuite.cache` 并节流调用 `floatsuite.ui.refresh()`（≥120ms），最终结构化成果再落盘 SQLite；
   - 永远先检查 `floatsuite.ai.isConfigured()`，未配置时用清晰 `ui.alert` 引导用户在「设置 → AI」配置。
+- **高价值原生能力速查**：
+  - **WebSocket & SSE**：代理 WS 帧拦截用 `onWsMessage(conn, msg)`，主动 WS 用 `floatsuite.ws.connect(url, opts?)`，消费 SSE 流用 `floatsuite.http.stream(url, { onSseEvent })`，历史查询与重放用 `floatsuite.history.{wsList, wsGet}` / `floatsuite.repeater.openWs(...)`；
+  - **密码学与安全工具**：`floatsuite.crypto` 原生提供 RSA（PKCS#1/OAEP/验签）、国密 SM2/SM3/SM4、DES/3DES、TOTP/HOTP；同时内置 `globalThis.Buffer` 及虚拟 `"node:buffer"` / `"node:path"` / `"node:url"` 兼容垫片；
+  - **交互与归档**：选择本机文件/目录优先用 `floatsuite.dialog.{openFile, openFiles, openFolder, saveFile}`（勿让用户手输路径）；解压/打包用 `floatsuite.archive.{unzip, untarGz, zip, listZip}`；文本对比用 `floatsuite.diff.open(left, right, opts?)`；
+  - **生命周期钩子**：按需导出 `onWorkspaceOpen(info)`、`onProxyState(state)` 与 `onTick(tick)`（需在清单声明 `tickIntervalSecs >= 5`）。
 - **高价值结果主动推送可点击通知**：调用 `floatsuite.notice.push({ title, message, tone, onClick: { type: "plugin", event: "inspect", payload: { id } } })`，让用户点通知即可直达目标条目。
 - **无缝衔接工作台流转**：表格行与 `ui.httpView` 附带 `context: ui.requestContext(...)`，自动获得右键「保存为 Request / 发送到下游 / AI 分析 / 复制 cURL / 交给其他插件」。
 
@@ -53,5 +58,5 @@ description: Build, architect, debug, and verify production-grade FloatSuite Qui
 1. 有 `onRequest` / `onResponse`：传入贴近真实场景的 `test_request` / `test_response`，检查写入数据后的 `post_hook_render_check`；
 2. 有 `onAction` 或主动 HTTP 探测（`floatsuite.http.*` / `onTask`）：传入 `test_action` 与 `test_http` 模拟响应桩，一次验证右键触发 → 后台发包命中 → 写库 → 重渲染全链路；
 3. 有 `onEvent` / `ui.drawer` / `ui.dialog`：传入多步 `test_events`（例如 打开 → 关闭 → 同 `id` 再打开）并设置 **`test_page_mount: true`**，核对每步 `render_summary`（`node_count` / `table_count` / `open_overlays`）及重挂后 `open_overlays_after_remount` 为空；
-4. 有 `onTask`：传入 `test_task`（可配合 `test_http`、`test_ai`、`test_browser` 与 `test_exec` 模拟网络/AI/浏览器/本机命令返回）覆盖任务路径；
+4. 有 `onTask` / `onWsMessage`：传入 `test_task` / `test_ws_message`（可配合 `test_http`、`test_ai`、`test_browser`、`test_exec`、`test_ws` 与 `test_dialog` 模拟全套宿主返回）覆盖所有路径；
 5. 确认 `ok: true`、`logs` 中无被 `try/catch` 吞掉的 `error`、清理合理的 UI 布局/设计警告后再回复用户。

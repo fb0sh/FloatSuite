@@ -975,6 +975,36 @@ impl ProxyPluginHook for ProxyPluginAdapter {
         self.0.has_response_hooks()
     }
 
+    fn has_ws_message_hooks(&self) -> bool {
+        self.0.has_ws_message_hooks()
+    }
+
+    fn on_ws_message(
+        &self,
+        input: floatsuite_proxy::ProxyWsMessageHookInput,
+    ) -> floatsuite_proxy::ProxyWsMessageDecision {
+        let patch = self
+            .0
+            .run_ws_message_hooks(floatsuite_plugin::WsMessageHookInput {
+                connection_id: input.connection_id,
+                scheme: input.scheme,
+                host: input.host,
+                port: input.port,
+                path: input.path,
+                query: input.query,
+                direction: input.direction,
+                opcode: input.opcode,
+                payload: input.payload,
+                truncated: input.truncated,
+            });
+        floatsuite_proxy::ProxyWsMessageDecision {
+            drop: patch.drop,
+            payload: patch.payload,
+            opcode: patch.opcode,
+            note: patch.note,
+        }
+    }
+
     fn matches_request(&self, meta: &ProxyRequestMeta) -> bool {
         self.0.matches_request(&to_plugin_req_meta(meta))
     }
@@ -4611,6 +4641,42 @@ fn load_site_scope_cached(
     loaded
 }
 
+/// Pending native file/folder dialog requested by a plugin on a worker thread.
+pub struct PendingPluginDialog {
+    pub request: floatsuite_plugin::PluginDialogRequest,
+    pub reply_tx: Sender<Option<Vec<PathBuf>>>,
+}
+
+/// Bridges synchronous `floatsuite.dialog.*` calls on QuickJS worker threads to the workbench's
+/// native `file_dialog` dispatcher on the UI thread without blocking UI responsiveness.
+struct WorkbenchDialogProvider {
+    req_tx: Sender<PendingPluginDialog>,
+    waker: Arc<Mutex<Option<Waker>>>,
+}
+
+impl floatsuite_plugin::DialogProvider for WorkbenchDialogProvider {
+    fn pick(
+        &self,
+        req: &floatsuite_plugin::PluginDialogRequest,
+    ) -> Result<Option<Vec<PathBuf>>, String> {
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        self.req_tx
+            .send(PendingPluginDialog {
+                request: req.clone(),
+                reply_tx,
+            })
+            .map_err(|_| "workbench dialog channel closed".to_owned())?;
+        if let Ok(guard) = self.waker.lock()
+            && let Some(w) = guard.as_ref()
+        {
+            w.wake();
+        }
+        reply_rx
+            .recv_timeout(std::time::Duration::from_secs(300))
+            .map_err(|_| "dialog timed out or cancelled".to_owned())
+    }
+}
+
 /// Owns background IO resources so `cpui` UI passes never block.
 pub struct BackendBridge {
     runtime: Runtime,
@@ -4618,6 +4684,8 @@ pub struct BackendBridge {
     event_tx: Sender<RawBackendEvent>,
     event_rx: Receiver<RawBackendEvent>,
     proxy_ctl_rx: Receiver<ProxyControlMsg>,
+    plugin_dialog_tx: Sender<PendingPluginDialog>,
+    plugin_dialog_rx: Receiver<PendingPluginDialog>,
     waker: Arc<Mutex<Option<Waker>>>,
     ca: Option<Arc<CaAuthority>>,
     history_store: Option<Arc<HistoryStore>>,
@@ -4750,12 +4818,15 @@ impl BackendBridge {
                 }
             })));
         }
+        let (plugin_dialog_tx, plugin_dialog_rx) = unbounded();
         let mut bridge = Self {
             runtime,
             config_dir,
             event_tx,
             event_rx,
             proxy_ctl_rx,
+            plugin_dialog_tx,
+            plugin_dialog_rx,
             waker,
             ca: None,
             history_store: None,
@@ -5104,6 +5175,45 @@ impl BackendBridge {
     /// to plugins via `floatsuite.home.*`.
     pub fn set_plugin_home_dir(&self, root: Option<PathBuf>) {
         self.plugin_manager.set_plugin_home_dir(root);
+    }
+
+    /// Installs the live workbench native dialog provider on `PluginManager` so
+    /// `floatsuite.dialog.*` opens real OS file/folder pickers via the UI thread.
+    pub fn enable_live_plugin_dialog_provider(&self) {
+        self.plugin_manager
+            .set_dialog_provider(Arc::new(WorkbenchDialogProvider {
+                req_tx: self.plugin_dialog_tx.clone(),
+                waker: Arc::clone(&self.waker),
+            }));
+    }
+
+    /// Pops the next pending plugin file dialog request (if any) for the UI thread to display.
+    pub fn try_recv_plugin_dialog(&self) -> Option<PendingPluginDialog> {
+        self.plugin_dialog_rx.try_recv().ok()
+    }
+
+    /// Dispatches `onWorkspaceOpen(info)` asynchronously off the UI thread.
+    pub fn dispatch_plugin_workspace_open(&self, info: floatsuite_plugin::LifecycleWorkspaceInfo) {
+        let mgr = Arc::clone(&self.plugin_manager);
+        self.runtime.spawn_blocking(move || {
+            mgr.dispatch_workspace_open(info);
+        });
+    }
+
+    /// Dispatches `onProxyState(state)` asynchronously off the UI thread.
+    pub fn dispatch_plugin_proxy_state(&self, state: floatsuite_plugin::LifecycleProxyState) {
+        let mgr = Arc::clone(&self.plugin_manager);
+        self.runtime.spawn_blocking(move || {
+            mgr.dispatch_proxy_state(state);
+        });
+    }
+
+    /// Polls due periodic `onTick` lifecycle hooks asynchronously off the UI thread.
+    pub fn dispatch_plugin_due_ticks(&self) {
+        let mgr = Arc::clone(&self.plugin_manager);
+        self.runtime.spawn_blocking(move || {
+            let _ = mgr.dispatch_due_ticks();
+        });
     }
 
     /// Syncs the current user AI settings snapshot into `PluginManager` so plugins can borrow

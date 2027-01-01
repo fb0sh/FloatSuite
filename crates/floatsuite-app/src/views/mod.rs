@@ -404,6 +404,11 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             ui.close_dialog("ai_global_write_approval_modal");
             app.resolve_ai_write_approval(crate::ai_tools::AiWriteApprovalDecision::Deny);
         }
+    } else if ui.is_dialog_open("plugin_diff_modal") {
+        if ui.take_key(Key::Escape) {
+            ui.close_dialog("plugin_diff_modal");
+            app.plugin_diff_modal = None;
+        }
     } else if ui.is_dialog_open("workspace_trust_modal") {
         if ui.take_key(Key::Escape) {
             ui.close_dialog("workspace_trust_modal");
@@ -741,6 +746,7 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     });
 
     show_workspace_trust_modal(app, ui);
+    show_plugin_diff_modal(app, ui);
     show_ai_write_approval_modal(app, ui);
     show_close_running_tab_modal(app, ui);
 
@@ -918,7 +924,45 @@ fn handle_file_dialogs(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             .file_name(&suggested_name);
         app.show_file_dialog(ui, DialogPurpose::SaveScratchFile, dialog);
     }
+    if app.pending_plugin_dialog.is_none()
+        && let Some(req_item) = app.backend.try_recv_plugin_dialog()
+    {
+        let mut dialog = match req_item.request.kind {
+            floatsuite_plugin::PluginDialogKind::OpenFile => FileDialog::open_file(),
+            floatsuite_plugin::PluginDialogKind::OpenFiles => FileDialog::open_files(),
+            floatsuite_plugin::PluginDialogKind::OpenFolder => FileDialog::open_folder(),
+            floatsuite_plugin::PluginDialogKind::SaveFile => FileDialog::save_file(),
+        };
+        if let Some(title) = req_item.request.title.as_deref() {
+            dialog = dialog.title(title);
+        }
+        if let Some(dir) = req_item.request.default_dir.as_ref() {
+            dialog = dialog.directory(dir);
+        }
+        if let Some(name) = req_item.request.default_name.as_deref() {
+            dialog = dialog.file_name(name);
+        }
+        for flt in &req_item.request.filters {
+            let exts: Vec<&str> = flt.extensions.iter().map(String::as_str).collect();
+            dialog = dialog.filter(&flt.name, &exts);
+        }
+        app.pending_plugin_dialog = Some(req_item);
+        app.show_file_dialog(ui, DialogPurpose::PluginPick, dialog);
+    }
     for result in file_dialog::poll_results(ui, &app.file_dialogs) {
+        if result.purpose == DialogPurpose::PluginPick {
+            if let Some(pending) = app.pending_plugin_dialog.take() {
+                let answer = if result.unavailable || result.cancelled {
+                    None
+                } else if !result.paths.is_empty() {
+                    Some(result.paths)
+                } else {
+                    result.path.map(|p| vec![p])
+                };
+                let _ = pending.reply_tx.send(answer);
+            }
+            continue;
+        }
         if result.unavailable {
             app.status_message = Some("无法打开系统文件对话框，可直接将文件夹拖入窗口".to_owned());
             continue;
@@ -927,6 +971,7 @@ fn handle_file_dialogs(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             continue;
         };
         match result.purpose {
+            DialogPurpose::PluginPick => {}
             DialogPurpose::OpenFolder => {
                 if let Err(err) = app.open_workspace(path) {
                     app.status_message = Some(err);
@@ -1241,6 +1286,68 @@ fn show_workspace_trust_modal(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         app.trust_current_workspace();
     } else if stay_restricted {
         ui.close_dialog("workspace_trust_modal");
+    }
+}
+
+fn show_plugin_diff_modal(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
+    const MODAL_ID: &str = "plugin_diff_modal";
+    let Some(spec) = app.plugin_diff_modal.as_ref() else {
+        app.plugin_diff_modal_open_pending = false;
+        if ui.is_dialog_open(MODAL_ID) {
+            ui.close_dialog(MODAL_ID);
+        }
+        return;
+    };
+    if app.plugin_diff_modal_open_pending {
+        app.plugin_diff_modal_open_pending = false;
+        ui.open_dialog(MODAL_ID);
+    }
+    let is_dark = ui.theme().is_dark();
+    let title = spec
+        .title
+        .as_deref()
+        .unwrap_or("差异对比")
+        .to_owned();
+    let left_title = spec.left_title.clone();
+    let right_title = spec.right_title.clone();
+    let left = spec.left.clone();
+    let right = spec.right.clone();
+    let seq = app.plugin_diff_modal_seq;
+    let mut close_now = false;
+
+    ui.dialog(MODAL_ID).title(&title).children(|ui| {
+        ui.column().w(760).gap(10).children(|ui| {
+            plugin_page::render_plugin_diff_node(
+                "__workbench_diff__",
+                seq,
+                seq,
+                None,
+                left_title.as_deref(),
+                right_title.as_deref(),
+                &left,
+                &right,
+                Some(460.0),
+                is_dark,
+                ui,
+            );
+            ui.row().w_fill().items_center().children(|ui| {
+                ui.spacer();
+                if ui
+                    .button("关闭")
+                    .small()
+                    .primary()
+                    .aria_label("关闭差异对比弹窗")
+                    .clicked()
+                {
+                    close_now = true;
+                }
+            });
+        });
+    });
+
+    if close_now || !ui.is_dialog_open(MODAL_ID) {
+        ui.close_dialog(MODAL_ID);
+        app.plugin_diff_modal = None;
     }
 }
 

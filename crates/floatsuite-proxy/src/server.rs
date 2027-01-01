@@ -4003,17 +4003,93 @@ where
             };
 
         let (rules, _) = ctx.rules_snapshot();
+        let mut msg_opcode = msg_opcode;
+        let mut msg_rsv1 = msg_rsv1;
+        let mut msg_payload = msg_payload;
+        let mut plugin_edited = false;
+        let mut plugin_note = String::new();
+
+        // Run optional `onWsMessage(conn, msg)` plugin hooks before interactive WS Intercept.
+        if let Some(hook) = ctx.plugin_hook.as_ref()
+            && hook.has_ws_message_hooks()
+        {
+            let plain_payload = if msg_rsv1 {
+                inflate_permessage_deflate(&msg_payload, MAX_WS_CAPTURE_BYTES)
+                    .unwrap_or_else(|| msg_payload.clone())
+            } else {
+                msg_payload.clone()
+            };
+            let (path_only, query_only) = match ws_path.split_once('?') {
+                Some((p, q)) => (p.to_owned(), q.to_owned()),
+                None => (ws_path.to_owned(), String::new()),
+            };
+            let ws_scheme = if target.scheme.eq_ignore_ascii_case("https")
+                || target.scheme.eq_ignore_ascii_case("wss")
+            {
+                "wss".to_owned()
+            } else {
+                "ws".to_owned()
+            };
+            let hook_input = crate::plugin_hook::ProxyWsMessageHookInput {
+                connection_id,
+                scheme: ws_scheme,
+                host: target.host.clone(),
+                port: target.port,
+                path: path_only,
+                query: query_only,
+                direction,
+                opcode: msg_opcode,
+                payload: plain_payload.clone(),
+                truncated: false,
+            };
+            let hook_arc = Arc::clone(hook);
+            let decision = tokio::task::spawn_blocking(move || hook_arc.on_ws_message(hook_input))
+                .await
+                .unwrap_or_default();
+            if let Some(n) = decision.note {
+                plugin_note = n;
+            }
+            if decision.drop {
+                ctx.record_ws_message(NewWsMessage {
+                    connection_id,
+                    timestamp_ms: now_unix_ms(),
+                    direction,
+                    opcode: msg_opcode,
+                    payload: plain_payload,
+                    edited: false,
+                    dropped: true,
+                    truncated: false,
+                    note: plugin_note,
+                });
+                continue;
+            }
+            if let Some(new_payload) = decision.payload {
+                msg_payload = new_payload;
+                msg_rsv1 = false;
+                plugin_edited = true;
+            }
+            if let Some(new_op) = decision.opcode {
+                msg_opcode = new_op;
+                plugin_edited = true;
+            }
+        }
+
         let should_intercept = ctx.intercept.is_enabled()
             && rules
                 .intercept
                 .should_intercept_ws_frame(&target.host, ws_path, direction);
 
         if !should_intercept {
+            let out_masked = if plugin_edited {
+                direction == WsDirection::ClientToServer
+            } else {
+                msg_masked
+            };
             if write_ws_frame(
                 writer,
                 msg_opcode,
                 &msg_payload,
-                msg_masked,
+                out_masked,
                 true,
                 msg_rsv1,
             )
@@ -4035,10 +4111,10 @@ where
                 direction,
                 opcode: msg_opcode,
                 payload: recorded_payload,
-                edited: false,
+                edited: plugin_edited,
                 dropped: false,
                 truncated: false,
-                note: String::new(),
+                note: plugin_note,
             });
             continue;
         }

@@ -181,6 +181,248 @@ impl BundleModuleResolver {
     }
 }
 
+const VIRTUAL_SHIM_PREFIX: &str = "@floatsuite-shim/";
+
+fn virtual_shim_id(spec: &str) -> Option<&'static str> {
+    let bare = spec.trim().strip_prefix("node:").unwrap_or(spec.trim());
+    match bare {
+        "buffer" => Some("@floatsuite-shim/buffer"),
+        "path" | "path/posix" => Some("@floatsuite-shim/path"),
+        "url" => Some("@floatsuite-shim/url"),
+        _ => None,
+    }
+}
+
+fn virtual_shim_esm_source(id: &str) -> Option<&'static str> {
+    match id {
+        "@floatsuite-shim/buffer" => Some(
+            r#"
+export const Buffer = globalThis.Buffer;
+export const kMaxLength = 0x7fffffff;
+export const constants = { MAX_LENGTH: kMaxLength, MAX_STRING_LENGTH: 0x1fffffe8 };
+export default { Buffer, kMaxLength, constants };
+"#,
+        ),
+        "@floatsuite-shim/path" => Some(
+            r#"
+function normalizeArray(parts, allowAboveRoot) {
+  const res = [];
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (!p || p === ".") continue;
+    if (p === "..") {
+      if (res.length && res[res.length - 1] !== "..") res.pop();
+      else if (allowAboveRoot) res.push("..");
+    } else {
+      res.push(p);
+    }
+  }
+  return res;
+}
+export const sep = "/";
+export const delimiter = ":";
+export function isAbsolute(p) { return typeof p === "string" && p.startsWith("/"); }
+export function normalize(p) {
+  if (!p) return ".";
+  const s = String(p).replace(/\\/g, "/");
+  const isAbs = s.startsWith("/");
+  const trailing = s.endsWith("/") && s.length > 1;
+  let out = normalizeArray(s.split("/"), !isAbs).join("/");
+  if (!out && !isAbs) out = ".";
+  if (out && trailing) out += "/";
+  return (isAbs ? "/" : "") + out;
+}
+export function join(...segments) {
+  const filtered = segments.filter((s) => typeof s === "string" && s.length > 0);
+  if (!filtered.length) return ".";
+  return normalize(filtered.join("/"));
+}
+export function resolve(...segments) {
+  let resolved = "";
+  let resolvedAbs = false;
+  for (let i = segments.length - 1; i >= 0 && !resolvedAbs; i--) {
+    const p = segments[i];
+    if (typeof p !== "string" || !p) continue;
+    resolved = p.replace(/\\/g, "/") + (resolved ? "/" + resolved : "");
+    resolvedAbs = resolved.startsWith("/");
+  }
+  const out = normalizeArray(resolved.split("/"), !resolvedAbs).join("/");
+  return (resolvedAbs ? "/" : "") + out || (resolvedAbs ? "/" : ".");
+}
+export function dirname(p) {
+  const s = String(p || "").replace(/\\/g, "/");
+  if (!s) return ".";
+  let end = s.length;
+  while (end > 1 && s[end - 1] === "/") end--;
+  const idx = s.lastIndexOf("/", end - 1);
+  if (idx < 0) return ".";
+  if (idx === 0) return "/";
+  return s.slice(0, idx);
+}
+export function basename(p, ext) {
+  const s = String(p || "").replace(/\\/g, "/");
+  let end = s.length;
+  while (end > 1 && s[end - 1] === "/") end--;
+  const idx = s.lastIndexOf("/", end - 1);
+  let base = s.slice(idx + 1, end);
+  if (ext && base.endsWith(ext)) base = base.slice(0, base.length - ext.length);
+  return base;
+}
+export function extname(p) {
+  const b = basename(p);
+  const idx = b.lastIndexOf(".");
+  if (idx <= 0) return "";
+  return b.slice(idx);
+}
+export function parse(p) {
+  const s = String(p || "").replace(/\\/g, "/");
+  const root = s.startsWith("/") ? "/" : "";
+  const dir = dirname(s);
+  const base = basename(s);
+  const ext = extname(base);
+  const name = ext ? base.slice(0, base.length - ext.length) : base;
+  return { root, dir: dir === "." && !s.includes("/") ? "" : dir, base, ext, name };
+}
+export function format(obj) {
+  if (!obj || typeof obj !== "object") return "";
+  const dir = obj.dir || obj.root || "";
+  const base = obj.base || ((obj.name || "") + (obj.ext || ""));
+  if (!dir) return base;
+  return dir === obj.root ? dir + base : dir + "/" + base;
+}
+export function relative(from, to) {
+  const a = resolve(from).split("/").filter(Boolean);
+  const b = resolve(to).split("/").filter(Boolean);
+  let i = 0;
+  while (i < a.length && i < b.length && a[i] === b[i]) i++;
+  const up = Array(a.length - i).fill("..");
+  return up.concat(b.slice(i)).join("/") || ".";
+}
+export const posix = { sep, delimiter, isAbsolute, normalize, join, resolve, dirname, basename, extname, parse, format, relative };
+export default { sep, delimiter, isAbsolute, normalize, join, resolve, dirname, basename, extname, parse, format, relative, posix };
+"#,
+        ),
+        "@floatsuite-shim/url" => Some(
+            r#"
+export const URL = globalThis.URL;
+export const URLSearchParams = globalThis.URLSearchParams;
+export function parse(raw) {
+  const u = new URL(String(raw));
+  return { href: u.href, origin: u.origin, protocol: u.protocol, host: u.host, hostname: u.hostname, port: u.port, pathname: u.pathname, search: u.search, hash: u.hash };
+}
+export function format(u) {
+  return typeof u === "string" ? u : (u && u.href ? String(u.href) : "");
+}
+export default { URL, URLSearchParams, parse, format };
+"#,
+        ),
+        _ => None,
+    }
+}
+
+fn virtual_shim_cjs_source(id: &str) -> Option<&'static str> {
+    match id {
+        "@floatsuite-shim/buffer" => Some(
+            r#"module.exports = { Buffer: globalThis.Buffer, kMaxLength: 0x7fffffff, constants: { MAX_LENGTH: 0x7fffffff, MAX_STRING_LENGTH: 0x1fffffe8 } };"#,
+        ),
+        "@floatsuite-shim/path" => Some(
+            r#"
+function normalizeArray(parts, allowAboveRoot) {
+  const res = [];
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (!p || p === ".") continue;
+    if (p === "..") {
+      if (res.length && res[res.length - 1] !== "..") res.pop();
+      else if (allowAboveRoot) res.push("..");
+    } else res.push(p);
+  }
+  return res;
+}
+function isAbsolute(p) { return typeof p === "string" && p.startsWith("/"); }
+function normalize(p) {
+  if (!p) return ".";
+  const s = String(p).replace(/\\/g, "/");
+  const isAbs = s.startsWith("/");
+  const trailing = s.endsWith("/") && s.length > 1;
+  let out = normalizeArray(s.split("/"), !isAbs).join("/");
+  if (!out && !isAbs) out = ".";
+  if (out && trailing) out += "/";
+  return (isAbs ? "/" : "") + out;
+}
+function join() {
+  const segs = [];
+  for (let i = 0; i < arguments.length; i++) if (typeof arguments[i] === "string" && arguments[i]) segs.push(arguments[i]);
+  return segs.length ? normalize(segs.join("/")) : ".";
+}
+function resolve() {
+  let resolved = "", resolvedAbs = false;
+  for (let i = arguments.length - 1; i >= 0 && !resolvedAbs; i--) {
+    const p = arguments[i];
+    if (typeof p !== "string" || !p) continue;
+    resolved = p.replace(/\\/g, "/") + (resolved ? "/" + resolved : "");
+    resolvedAbs = resolved.startsWith("/");
+  }
+  const out = normalizeArray(resolved.split("/"), !resolvedAbs).join("/");
+  return (resolvedAbs ? "/" : "") + out || (resolvedAbs ? "/" : ".");
+}
+function dirname(p) {
+  const s = String(p || "").replace(/\\/g, "/");
+  if (!s) return ".";
+  let end = s.length;
+  while (end > 1 && s[end - 1] === "/") end--;
+  const idx = s.lastIndexOf("/", end - 1);
+  if (idx < 0) return ".";
+  return idx === 0 ? "/" : s.slice(0, idx);
+}
+function basename(p, ext) {
+  const s = String(p || "").replace(/\\/g, "/");
+  let end = s.length;
+  while (end > 1 && s[end - 1] === "/") end--;
+  const idx = s.lastIndexOf("/", end - 1);
+  let base = s.slice(idx + 1, end);
+  if (ext && base.endsWith(ext)) base = base.slice(0, base.length - ext.length);
+  return base;
+}
+function extname(p) {
+  const b = basename(p);
+  const idx = b.lastIndexOf(".");
+  return idx <= 0 ? "" : b.slice(idx);
+}
+function parse(p) {
+  const s = String(p || "").replace(/\\/g, "/");
+  const root = s.startsWith("/") ? "/" : "";
+  const dir = dirname(s);
+  const base = basename(s);
+  const ext = extname(base);
+  return { root, dir: dir === "." && !s.includes("/") ? "" : dir, base, ext, name: ext ? base.slice(0, base.length - ext.length) : base };
+}
+function format(obj) {
+  if (!obj || typeof obj !== "object") return "";
+  const dir = obj.dir || obj.root || "";
+  const base = obj.base || ((obj.name || "") + (obj.ext || ""));
+  if (!dir) return base;
+  return dir === obj.root ? dir + base : dir + "/" + base;
+}
+function relative(from, to) {
+  const a = resolve(from).split("/").filter(Boolean);
+  const b = resolve(to).split("/").filter(Boolean);
+  let i = 0;
+  while (i < a.length && i < b.length && a[i] === b[i]) i++;
+  return Array(a.length - i).fill("..").concat(b.slice(i)).join("/") || ".";
+}
+const api = { sep: "/", delimiter: ":", isAbsolute, normalize, join, resolve, dirname, basename, extname, parse, format, relative };
+api.posix = api;
+module.exports = api;
+"#,
+        ),
+        "@floatsuite-shim/url" => Some(
+            r#"module.exports = { URL: globalThis.URL, URLSearchParams: globalThis.URLSearchParams, parse(raw){ const u = new URL(String(raw)); return { href: u.href, origin: u.origin, protocol: u.protocol, host: u.host, hostname: u.hostname, port: u.port, pathname: u.pathname, search: u.search, hash: u.hash }; }, format(u){ return typeof u === "string" ? u : (u && u.href ? String(u.href) : ""); } };"#,
+        ),
+        _ => None,
+    }
+}
+
 impl Resolver for BundleModuleResolver {
     fn resolve<'js>(
         &mut self,
@@ -189,6 +431,9 @@ impl Resolver for BundleModuleResolver {
         name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> Result<String> {
+        if let Some(shim) = virtual_shim_id(name) {
+            return Ok(shim.to_owned());
+        }
         let Some(bundle_root) = self.state.bundle_root_for_base(base) else {
             return Err(throw_module_error(
                 ctx,
@@ -227,6 +472,11 @@ impl Loader for BundleModuleLoader {
         name: &str,
         attributes: Option<ImportAttributes<'js>>,
     ) -> Result<Module<'js, Declared>> {
+        if name.starts_with(VIRTUAL_SHIM_PREFIX)
+            && let Some(src) = virtual_shim_esm_source(name)
+        {
+            return Module::declare(ctx.clone(), name, src);
+        }
         let path = Path::new(name);
         let Some(bundle_root) = self.state.bundle_root_for_base(name) else {
             return Err(throw_module_error(
@@ -290,6 +540,9 @@ pub(crate) fn install_cjs_bridge<'js>(ctx: &Ctx<'js>, state: BundleModuleState) 
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, from_path: String, spec: String| -> Result<String> {
+                if let Some(shim) = virtual_shim_id(&spec) {
+                    return Ok(shim.to_owned());
+                }
                 let Some(bundle_root) = st_resolve.bundle_root_for_base(&from_path) else {
                     return Err(throw_module_error(
                         &ctx,
@@ -314,6 +567,16 @@ pub(crate) fn install_cjs_bridge<'js>(ctx: &Ctx<'js>, state: BundleModuleState) 
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, target_path: String| -> Result<Object<'js>> {
+                if target_path.starts_with(VIRTUAL_SHIM_PREFIX)
+                    && let Some(src) = virtual_shim_cjs_source(&target_path)
+                {
+                    let out = Object::new(ctx.clone())?;
+                    out.set("path", target_path.as_str())?;
+                    out.set("dir", "")?;
+                    out.set("kind", "cjs")?;
+                    out.set("source", src)?;
+                    return Ok(out);
+                }
                 let path = Path::new(&target_path);
                 let Some(bundle_root) = st_load.bundle_root_for_base(&target_path) else {
                     return Err(throw_module_error(

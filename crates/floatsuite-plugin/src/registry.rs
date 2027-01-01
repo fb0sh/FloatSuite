@@ -808,8 +808,11 @@ pub fn detect_plugin_capabilities(dir: &Path, report: &PluginCheckReport) -> Vec
     if report.hooks.render {
         caps.insert("ui".to_owned());
     }
-    if report.hooks.on_request || report.hooks.on_response {
+    if report.hooks.on_request || report.hooks.on_response || report.hooks.on_ws_message {
         caps.insert("proxy".to_owned());
+    }
+    if report.hooks.on_ws_message {
+        caps.insert("ws".to_owned());
     }
     if report.hooks.on_action {
         caps.insert("actions".to_owned());
@@ -829,6 +832,9 @@ pub fn detect_plugin_capabilities(dir: &Path, report: &PluginCheckReport) -> Vec
             };
             if src.contains("floatsuite.http") || src.contains("fs.http") {
                 caps.insert("http".to_owned());
+            }
+            if src.contains("floatsuite.ws") || src.contains("fs.ws") {
+                caps.insert("ws".to_owned());
             }
             if src.contains("floatsuite.ai") || src.contains("fs.ai") {
                 caps.insert("ai".to_owned());

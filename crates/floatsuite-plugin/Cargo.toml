@@ -12,6 +12,7 @@ base64.workspace = true
 brotli.workspace = true
 cbc.workspace = true
 crossbeam-channel.workspace = true
+des.workspace = true
 ecb.workspace = true
 flate2.workspace = true
 floatsuite-core = { path = "../floatsuite-core" }
@@ -21,15 +22,20 @@ httparse.workspace = true
 md-5.workspace = true
 rand.workspace = true
 rquickjs.workspace = true
+rsa.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
 sha2.workspace = true
+sm2.workspace = true
+sm3.workspace = true
+sm4.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "io-util", "sync"] }
 tokio-rustls.workspace = true
+zip.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 arboard = { workspace = true, features = ["wayland-data-control"] }

@@ -7,7 +7,9 @@
 //! - Rust-native `fs.crypto`, `fs.encoding`, `fs.compress`, and `fs.log` acceleration APIs
 
 pub mod ai_api;
+pub mod archive_api;
 pub mod browser_api;
+pub mod crypto_ext;
 pub mod host_api;
 pub mod manager;
 pub(crate) mod module_loader;
@@ -24,10 +26,12 @@ pub mod templates;
 pub mod types;
 pub mod util_api;
 pub mod verify;
+pub mod ws_sse_api;
 
 pub use host_api::{
-    ClipboardProvider, DryRunAiMock, DryRunAiToolCall, DryRunBrowserMock, DryRunExecMock,
-    DryRunHttpMock, HostEventSink, MAX_PLUGIN_BUNDLE_FILE_BYTES, MemoryClipboardProvider,
+    ClipboardProvider, DialogProvider, DryRunAiMock, DryRunAiToolCall, DryRunBrowserMock,
+    DryRunDialogMock, DryRunExecMock, DryRunHttpMock, DryRunWsMock, HostEventSink,
+    MAX_PLUGIN_BUNDLE_FILE_BYTES, MemoryClipboardProvider, MemoryDialogProvider,
     PluginAiHostConfig, PluginBrowserHostConfig, PluginHostEvent, PluginHostMode, PluginStateStore,
     StateChangeSink, SystemClipboardProvider,
 };
@@ -53,10 +57,11 @@ pub use templates::{
 pub use verify::{
     ActionCheckSummary, EventCheckSummary, HookCheckSummary, PageMountCheckSummary,
     PluginCheckAction, PluginCheckAiMock, PluginCheckAiToolCall, PluginCheckBrowserMock,
-    PluginCheckEvent, PluginCheckExecMock, PluginCheckHttpMock, PluginCheckHttpRequest,
-    PluginCheckHttpResponse, PluginCheckLogEntry, PluginCheckOptions, PluginCheckReport,
-    PluginCheckTask, PluginHooksSummary, PluginManifestSummary, RenderCheckSummary,
-    SearchCheckSummary, TaskCheckSummary, check_plugin_source,
+    PluginCheckDialogMock, PluginCheckEvent, PluginCheckExecMock, PluginCheckHttpMock,
+    PluginCheckHttpRequest, PluginCheckHttpResponse, PluginCheckLogEntry, PluginCheckOptions,
+    PluginCheckReport, PluginCheckTask, PluginCheckWsMessage, PluginCheckWsMock,
+    PluginHooksSummary, PluginManifestSummary, RenderCheckSummary, SearchCheckSummary,
+    TaskCheckSummary, check_plugin_source,
 };
 pub use types::{
     ActionContext, ActionEffects, ActionFileData, ActionFolderData, ActionHistoryData,
@@ -64,25 +69,26 @@ pub use types::{
     ActionRequestData, ActionResponseData, ActionTarget, ActionTargetBinding,
     DEFAULT_ACTION_ORDER, DEFAULT_MAX_BODY_BYTES, DEFAULT_PRIORITY, GlobalPluginCatalogItem,
     HARD_MAX_BODY_BYTES,
-    HeaderEdit, MAX_ACTION_GROUP_DEPTH, MAX_PLUGIN_TABLE_ROWS, MAX_PLUGIN_UI_DEPTH,
-    MAX_PLUGIN_UI_MENU_DEPTH, MAX_PLUGIN_UI_NODES, NewRepeaterSpec, OpenDatabaseSpec,
-    OpenFileSpec, OpenHistorySpec, OpenPluginSpec, PLUGIN_BUNDLE_ENTRY_FILES, PluginActionSpec,
-    PluginEventOutcome, PluginInfo, PluginLogEntry, PluginLogLevel, PluginManifest,
-    PluginBadgeSpec, PluginNoticeAction, PluginNoticePatch, PluginNoticeSpec, PluginNoticeTarget,
-    PluginOrigin,
-    PluginSearchHit, PluginSearchQuery, PluginStatus, PluginTaskStatus, PluginTaskSummary,
-    PluginUiAccordionItem, PluginUiAlign, PluginUiBarChartItem, PluginUiBoxDirection,
-    PluginUiBreadcrumbItem, PluginUiButtonVariant,
+    HeaderEdit, LifecycleProxyState, LifecycleTickInfo, LifecycleWorkspaceInfo,
+    MAX_ACTION_GROUP_DEPTH, MAX_PLUGIN_TABLE_ROWS, MAX_PLUGIN_UI_DEPTH,
+    MAX_PLUGIN_UI_MENU_DEPTH, MAX_PLUGIN_UI_NODES, NewRepeaterSpec, NewWsRepeaterSpec,
+    OpenDatabaseSpec, OpenDiffSpec, OpenFileSpec, OpenHistorySpec, OpenPluginSpec,
+    PLUGIN_BUNDLE_ENTRY_FILES, PluginActionSpec, PluginBadgeSpec, PluginDialogFilter,
+    PluginDialogKind, PluginDialogRequest, PluginEventOutcome, PluginInfo, PluginLogEntry,
+    PluginLogLevel, PluginManifest, PluginNoticeAction, PluginNoticePatch, PluginNoticeSpec,
+    PluginNoticeTarget, PluginOrigin, PluginSearchHit, PluginSearchQuery, PluginStatus,
+    PluginTaskStatus, PluginTaskSummary, PluginUiAccordionItem, PluginUiAlign,
+    PluginUiBarChartItem, PluginUiBoxDirection, PluginUiBreadcrumbItem, PluginUiButtonVariant,
     PluginUiCellValue, PluginUiContext, PluginUiDrawerAttach, PluginUiHttpMode, PluginUiInset,
-    PluginUiPageMeta, RawPluginSearchHit,
     PluginUiItemContext, PluginUiJustify, PluginUiKvItem, PluginUiMenuItem, PluginUiNode,
-    PluginUiOption, PluginUiOverlaySide, PluginUiPage, PluginUiPageLayout, PluginUiReorderItem,
-    PluginUiRequestRef, PluginUiResponseRef,
-    PluginUiRowAction, PluginUiSplitDirection, PluginUiStepItem, PluginUiTabItem,
-    PluginUiTableColumn, PluginUiTableRow, PluginUiTableSelectionMode, PluginUiTagItem,
-    PluginUiToggleOption, PluginUiTone, PluginUiTreeItem, ReloadReport, RepeaterMutation,
+    PluginUiOption, PluginUiOverlaySide, PluginUiPage, PluginUiPageLayout, PluginUiPageMeta,
+    PluginUiReorderItem, PluginUiRequestRef, PluginUiResponseRef, PluginUiRowAction,
+    PluginUiSplitDirection, PluginUiStepItem, PluginUiTabItem, PluginUiTableColumn,
+    PluginUiTableRow, PluginUiTableSelectionMode, PluginUiTagItem, PluginUiToggleOption,
+    PluginUiTone, PluginUiTreeItem, RawPluginSearchHit, ReloadReport, RepeaterMutation,
     RequestHookInput, RequestHookMeta, RequestMutation, RequestPatch, ResolvedPluginMenuAction,
     ResponseHookInput, ResponseHookMeta, ResponsePatch, SaveFileSpec, SendToAiSpec,
-    SendToTerminalSpec, bundle_dir_for_entry, bundle_dir_for_path, combine_path_and_query,
-    format_request_url, is_plugin_bundle_dir, resolve_plugin_bundle_entry, resolve_updated_target,
+    SendToTerminalSpec, WsMessageHookInput, WsMessagePatch, bundle_dir_for_entry,
+    bundle_dir_for_path, combine_path_and_query, format_request_url, is_plugin_bundle_dir,
+    resolve_plugin_bundle_entry, resolve_updated_target,
 };

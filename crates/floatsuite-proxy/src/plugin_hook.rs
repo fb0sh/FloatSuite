@@ -95,13 +95,43 @@ impl ProxyResponseDecision {
 }
 
 /// Trait implemented by the plugin host (`floatsuite-plugin::PluginManager` adapter in `floatsuite-app`).
+/// Input passed to [`ProxyPluginHook::on_ws_message`] for each reassembled WebSocket data frame.
+#[derive(Debug, Clone)]
+pub struct ProxyWsMessageHookInput {
+    pub connection_id: i64,
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+    pub query: String,
+    pub direction: floatsuite_core::ws_wire::WsDirection,
+    pub opcode: floatsuite_core::ws_wire::WsOpcode,
+    pub payload: Vec<u8>,
+    pub truncated: bool,
+}
+
+/// Decision returned by [`ProxyPluginHook::on_ws_message`].
+#[derive(Debug, Clone, Default)]
+pub struct ProxyWsMessageDecision {
+    pub drop: bool,
+    pub payload: Option<Vec<u8>>,
+    pub opcode: Option<floatsuite_core::ws_wire::WsOpcode>,
+    pub note: Option<String>,
+}
+
 pub trait ProxyPluginHook: Send + Sync + 'static {
     fn has_request_hooks(&self) -> bool;
     fn has_response_hooks(&self) -> bool;
+    fn has_ws_message_hooks(&self) -> bool {
+        false
+    }
     fn matches_request(&self, meta: &ProxyRequestMeta) -> bool;
     fn matches_response(&self, meta: &ProxyResponseMeta) -> bool;
     fn on_request(&self, input: ProxyRequestHookInput) -> ProxyRequestDecision;
     fn on_response(&self, input: ProxyResponseHookInput) -> ProxyResponseDecision;
+    fn on_ws_message(&self, _input: ProxyWsMessageHookInput) -> ProxyWsMessageDecision {
+        ProxyWsMessageDecision::default()
+    }
 }
 
 /// Parses raw HTTP/1.1 header lines (excluding the start-line) into `(name, value)` pairs

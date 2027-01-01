@@ -856,12 +856,12 @@ fn execute_ai_chat_raw<'js>(
                 "floatsuite.ai.chat/json/agent cannot be called during plugin load; call inside onTask()".to_owned(),
             );
         }
-        HookKind::Request | HookKind::Response => {
+        HookKind::Request | HookKind::Response | HookKind::WsMessage => {
             return Err(
                 "floatsuite.ai.chat/json/agent cannot be called inside onRequest/onResponse (would stall proxy forwarding); use floatsuite.task.spawn()".to_owned(),
             );
         }
-        HookKind::Task | HookKind::Event | HookKind::Action => {}
+        HookKind::Task | HookKind::Event | HookKind::Action | HookKind::Lifecycle => {}
     }
 
     let started = Instant::now();

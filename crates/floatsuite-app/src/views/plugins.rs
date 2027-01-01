@@ -1091,6 +1091,7 @@ fn capability_badge_label(cap: &str) -> (&'static str, Tone) {
         "proxy" => ("流量钩子", Tone::Warning),
         "actions" => ("右键动作", Tone::Neutral),
         "http" => ("HTTP 发包", Tone::Warning),
+        "ws" => ("WebSocket", Tone::Accent),
         "ai" => ("AI 能力", Tone::Accent),
         "browser" => ("浏览器联动", Tone::Accent),
         "sqlite" => ("SQLite", Tone::Neutral),

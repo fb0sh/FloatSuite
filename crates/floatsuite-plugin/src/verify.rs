@@ -13,8 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::host_api::{
-    DryRunAiMock, DryRunAiToolCall, DryRunBrowserMock, DryRunExecMock, DryRunHttpMock,
-    MemoryClipboardProvider, PluginHostMode, PluginStateStore,
+    DryRunAiMock, DryRunAiToolCall, DryRunBrowserMock, DryRunDialogMock, DryRunExecMock,
+    DryRunHttpMock, DryRunWsMock, MemoryClipboardProvider, PluginHostMode, PluginStateStore,
 };
 use crate::quickjs::{WorkerVm, inspect_esm_plugin};
 use crate::runtime::{LogSink, PluginError};
@@ -125,11 +125,57 @@ pub struct PluginCheckOptions {
     pub test_ai: Vec<PluginCheckAiMock>,
     pub test_browser: Vec<PluginCheckBrowserMock>,
     pub test_exec: Vec<PluginCheckExecMock>,
+    pub test_ws: Vec<PluginCheckWsMock>,
+    pub test_dialog: Vec<PluginCheckDialogMock>,
+    pub test_ws_message: Option<PluginCheckWsMessage>,
     pub test_event: Option<PluginCheckEvent>,
     pub test_events: Vec<PluginCheckEvent>,
     pub test_page_mount: bool,
     pub test_task: Option<PluginCheckTask>,
     pub initial_values: HashMap<String, serde_json::Value>,
+}
+
+/// Synthetic WebSocket server script injected into `floatsuite.ws.connect(...)` during
+/// `check_plugin` dry-runs (`test_ws`), consumed in FIFO order.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PluginCheckWsMock {
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default, alias = "recvMessages")]
+    pub recv_messages: Vec<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// Synthetic native dialog response injected into `floatsuite.dialog.*` during `check_plugin`
+/// dry-runs (`test_dialog`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PluginCheckDialogMock {
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+}
+
+/// Optional synthetic WebSocket frame used to dry-run `onWsMessage(conn, msg)`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PluginCheckWsMessage {
+    #[serde(default)]
+    pub scheme: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub direction: Option<String>,
+    #[serde(default)]
+    pub opcode: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
 }
 
 /// Synthetic local command execution stub injected into `floatsuite.exec` / `floatsuite.shell`
@@ -224,11 +270,15 @@ pub struct PluginManifestSummary {
 pub struct PluginHooksSummary {
     pub on_request: bool,
     pub on_response: bool,
+    pub on_ws_message: bool,
     pub on_action: bool,
     pub render: bool,
     pub on_event: bool,
     pub on_task: bool,
     pub on_search: bool,
+    pub on_workspace_open: bool,
+    pub on_proxy_state: bool,
+    pub on_tick: bool,
 }
 
 /// Summary of dry-running `onSearch(query, ctx)` during verification.
@@ -467,6 +517,38 @@ pub fn check_plugin_source(
             .collect();
         state_store.set_dry_run_exec_mocks(e_mocks);
     }
+    if !opts.test_ws.is_empty() {
+        let ws_mocks = opts
+            .test_ws
+            .iter()
+            .map(|m| DryRunWsMock {
+                url_pattern: m.url.clone(),
+                recv_messages: m.recv_messages.clone(),
+                error: m.error.clone(),
+            })
+            .collect();
+        state_store.set_dry_run_ws_mocks(ws_mocks);
+    }
+    if !opts.test_dialog.is_empty() {
+        let d_mocks = opts
+            .test_dialog
+            .iter()
+            .map(|m| {
+                let kind = m.kind.as_deref().and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                    "openfile" | "open_file" => Some(crate::types::PluginDialogKind::OpenFile),
+                    "openfiles" | "open_files" => Some(crate::types::PluginDialogKind::OpenFiles),
+                    "openfolder" | "open_folder" => Some(crate::types::PluginDialogKind::OpenFolder),
+                    "savefile" | "save_file" => Some(crate::types::PluginDialogKind::SaveFile),
+                    _ => None,
+                });
+                DryRunDialogMock {
+                    kind,
+                    paths: m.paths.iter().map(PathBuf::from).collect(),
+                }
+            })
+            .collect();
+        state_store.set_dry_run_dialog_mocks(d_mocks);
+    }
     state_store.set_clipboard_provider(Arc::new(MemoryClipboardProvider::default()));
     state_store.enable_sandbox_bundle_overlay();
     let dry_tasks = PluginTaskManager::new_dry_run(state_store.clone());
@@ -544,11 +626,15 @@ pub fn check_plugin_source(
     report.hooks = PluginHooksSummary {
         on_request: compiled.has_request_hook,
         on_response: compiled.has_response_hook,
+        on_ws_message: compiled.has_ws_message_hook,
         on_action: compiled.has_action_hook,
         render: compiled.has_render_hook,
         on_event: compiled.has_event_hook,
         on_task: compiled.has_task_hook,
         on_search: compiled.has_search_hook,
+        on_workspace_open: compiled.has_workspace_open_hook,
+        on_proxy_state: compiled.has_proxy_state_hook,
+        on_tick: compiled.has_tick_hook,
     };
 
     let matcher = ScopeMatcher::from_manifest(&compiled.manifest);
@@ -785,6 +871,63 @@ pub fn check_plugin_source(
                         });
                     }
                 }
+            }
+        }
+    }
+
+    // 4.4 Optional onWsMessage(conn, msg) dry-run.
+    if let Some(ws_msg) = opts.test_ws_message {
+        if !compiled.has_ws_message_hook {
+            report.warnings.push(
+                "提供了 test_ws_message，但插件未导出 onWsMessage(conn, msg)".to_owned(),
+            );
+        } else {
+            let scheme = ws_msg.scheme.unwrap_or_else(|| "wss".to_owned());
+            let default_port = if scheme.eq_ignore_ascii_case("ws") { 80 } else { 443 };
+            let direction = match ws_msg
+                .direction
+                .as_deref()
+                .unwrap_or("c2s")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "s2c" | "in" | "server" => floatsuite_core::ws_wire::WsDirection::ServerToClient,
+                _ => floatsuite_core::ws_wire::WsDirection::ClientToServer,
+            };
+            let opcode = match ws_msg
+                .opcode
+                .as_deref()
+                .unwrap_or("text")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "binary" => floatsuite_core::ws_wire::WsOpcode::Binary,
+                _ => floatsuite_core::ws_wire::WsOpcode::Text,
+            };
+            let input = crate::types::WsMessageHookInput {
+                connection_id: 1,
+                scheme,
+                host: ws_msg.host.unwrap_or_else(|| "ws.example.test".to_owned()),
+                port: ws_msg.port.unwrap_or(default_port),
+                path: ws_msg.path.unwrap_or_else(|| "/ws".to_owned()),
+                query: ws_msg.query.unwrap_or_default(),
+                direction,
+                opcode,
+                payload: ws_msg.text.unwrap_or_default().into_bytes(),
+                truncated: false,
+            };
+            ran_traffic_hook = true;
+            info.hits += 1;
+            if let Err(err) = vm.invoke_ws_message(1, &compiled, &input, &log_sink, &state_store) {
+                report.ok = false;
+                report
+                    .stage_failed
+                    .get_or_insert_with(|| "onWsMessage".to_owned());
+                report
+                    .errors
+                    .push(format!("onWsMessage(conn, msg) 执行失败: {err}"));
             }
         }
     }
@@ -4484,5 +4627,250 @@ export function render() {
         assert!(rep.ok, "test_exec + isolated home dry-run must pass: {rep:?}");
         assert_eq!(rep.task_checks.len(), 1);
         assert!(rep.task_checks[0].ok);
+    }
+
+    #[test]
+    fn check_plugin_supports_ws_dialog_diff_ws_message_and_node_shims() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bundle = tmp.path().join("sdk-ext-probe.plugin");
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::write(
+            bundle.join("cjs_helper.cjs"),
+            r#"
+const path = require("node:path");
+const { Buffer } = require("buffer");
+const { URL } = require("url");
+exports.summarize = function() {
+  const joined = path.join("/a/b", "../c/file.txt");
+  const b64 = Buffer.from("hello-cjs", "utf8").toString("base64");
+  const u = new URL("https://example.test:8443/v1?a=1");
+  return joined + "|" + b64 + "|" + u.hostname + ":" + u.port;
+};
+"#,
+        )
+        .unwrap();
+
+        let src = r#"
+import path from "node:path";
+import { Buffer } from "node:buffer";
+import { URL } from "node:url";
+import cjsHelper from "./cjs_helper.cjs";
+
+const ui = floatsuite.ui;
+export const manifest = {
+  id: "sdk-ext-probe",
+  name: "SDK Ext Probe",
+  tickIntervalSecs: 5,
+};
+
+export function onWsMessage(conn, msg) {
+  if (msg.text === "ping") {
+    return { text: "pong", note: "ws-rewritten" };
+  }
+  return {};
+}
+
+export function onWorkspaceOpen(info) {
+  floatsuite.cache.set("ws_name", info.name);
+}
+
+export function onProxyState(state) {
+  floatsuite.cache.set("proxy_running", state.running);
+}
+
+export function onTick(tick) {
+  floatsuite.cache.set("last_tick", tick.seq);
+}
+
+export function onTask(name, payload, task) {
+  const b = Buffer.from("abc", "utf8");
+  const b2 = Buffer.from(b.toString("hex"), "hex");
+  if (b2.toString("utf8") !== "abc" || !Buffer.isBuffer(b2)) {
+    throw new Error("global Buffer roundtrip failed");
+  }
+  const p = path.basename(path.join("dir/sub", "../demo.txt"));
+  const u = new URL("wss://echo.test/ws?k=1");
+  const cjsOut = cjsHelper.summarize();
+  if (p !== "demo.txt" || u.pathname !== "/ws" || !cjsOut.includes("/a/c/file.txt")) {
+    throw new Error("node shims failed: " + p + " / " + cjsOut);
+  }
+
+  const picked = floatsuite.dialog.openFile({ title: "Pick dict" });
+  if (picked !== "/tmp/dict.txt") {
+    throw new Error("expected mocked dialog path, got " + JSON.stringify(picked));
+  }
+  const ws = floatsuite.ws.connect("wss://echo.test/ws");
+  ws.send("hi");
+  const msg = ws.recv();
+  if (!msg || msg.text !== "mock-echo") {
+    throw new Error("expected mocked ws recv, got " + JSON.stringify(msg));
+  }
+  ws.close();
+
+  floatsuite.diff.open("old\n", "new\n", { title: "Check Diff" });
+  floatsuite.repeater.openWs("wss://echo.test/ws", { name: "probe-ws" });
+  const wsHist = floatsuite.history.wsList({ limit: 5 });
+  if (!Array.isArray(wsHist)) throw new Error("history.wsList must return array");
+
+  return { picked, msg: msg.text, cjsOut };
+}
+
+export function render() {
+  return ui.page({
+    title: "SDK Ext Probe",
+    body: [ui.text("ok")],
+  });
+}
+"#;
+        let entry = bundle.join("index.js");
+        std::fs::write(&entry, src).unwrap();
+
+        let rep = check_plugin_source(
+            entry,
+            src.to_owned(),
+            PluginCheckOptions {
+                test_task: Some(PluginCheckTask {
+                    name: "run".to_owned(),
+                    payload: serde_json::json!({}),
+                    title: None,
+                    task_ref: None,
+                }),
+                test_ws: vec![PluginCheckWsMock {
+                    url: Some("echo.test".to_owned()),
+                    recv_messages: vec!["mock-echo".to_owned()],
+                    error: None,
+                }],
+                test_dialog: vec![PluginCheckDialogMock {
+                    kind: Some("openFile".to_owned()),
+                    paths: vec!["/tmp/dict.txt".to_owned()],
+                }],
+                test_ws_message: Some(PluginCheckWsMessage {
+                    direction: Some("c2s".to_owned()),
+                    text: Some("ping".to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        assert!(rep.ok, "extended SDK check_plugin must pass: {rep:?}");
+        assert!(rep.hooks.on_ws_message);
+        assert!(rep.hooks.on_workspace_open);
+        assert!(rep.hooks.on_proxy_state);
+        assert!(rep.hooks.on_tick);
+        assert_eq!(rep.task_checks.len(), 1);
+        assert!(rep.task_checks[0].ok);
+        assert!(
+            rep.post_hook_render_check.is_some(),
+            "test_ws_message must run onWsMessage and post-hook render"
+        );
+    }
+
+    #[test]
+    fn plugin_manager_dispatches_ws_message_and_lifecycle_hooks() {
+        use crate::manager::PluginManager;
+        use crate::types::{
+            LifecycleProxyState, LifecycleWorkspaceInfo, PluginUiContext, WsMessageHookInput,
+        };
+        use floatsuite_core::ws_wire::{WsDirection, WsOpcode};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let global_dir = tmp.path().join("global");
+        let ws_dir = tmp.path().join("ws_plugins");
+        let pdir = ws_dir.join("ws-life.plugin");
+        std::fs::create_dir_all(&global_dir).unwrap();
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(
+            pdir.join("index.js"),
+            r#"
+export const manifest = {
+  id: "ws-life",
+  name: "WS & Lifecycle",
+  scopes: ["wss://*.example.test/*"],
+  tickIntervalSecs: 5,
+};
+export function onWsMessage(conn, msg) {
+  if (msg.text === "DROP_ME") return { drop: true, note: "dropped" };
+  if (msg.text === "hello") return { text: "hello-edited", note: "edited" };
+  return {};
+}
+export function onWorkspaceOpen(info) {
+  floatsuite.cache.set("open", info.name);
+}
+export function onProxyState(st) {
+  floatsuite.cache.set("proxy", st.running ? st.listenAddr : "off");
+}
+export function onTick(t) {
+  floatsuite.cache.set("tick", t.count);
+}
+export function onEvent(id) {
+  if (id === "inspect") {
+    return {
+      notify: [
+        floatsuite.cache.get("open", ""),
+        floatsuite.cache.get("proxy", ""),
+        String(floatsuite.cache.get("tick", 0)),
+      ].join("|"),
+    };
+  }
+  return {};
+}
+"#,
+        )
+        .unwrap();
+
+        let mgr = PluginManager::new(global_dir);
+        let rep = mgr.reload(Some(&ws_dir), &[]);
+        assert_eq!(rep.errors, 0, "reload errors: {rep:?}");
+        assert!(mgr.has_ws_message_hooks());
+
+        let base_input = WsMessageHookInput {
+            connection_id: 7,
+            scheme: "wss".to_owned(),
+            host: "ws.example.test".to_owned(),
+            port: 443,
+            path: "/chat".to_owned(),
+            query: String::new(),
+            direction: WsDirection::ClientToServer,
+            opcode: WsOpcode::Text,
+            payload: b"hello".to_vec(),
+            truncated: false,
+        };
+        let patch_edit = mgr.run_ws_message_hooks(base_input.clone());
+        assert!(!patch_edit.drop);
+        assert_eq!(patch_edit.payload.as_deref(), Some(b"hello-edited".as_slice()));
+        assert_eq!(patch_edit.note.as_deref(), Some("edited"));
+
+        let mut drop_input = base_input;
+        drop_input.payload = b"DROP_ME".to_vec();
+        let patch_drop = mgr.run_ws_message_hooks(drop_input);
+        assert!(patch_drop.drop);
+        assert_eq!(patch_drop.note.as_deref(), Some("dropped"));
+
+        mgr.dispatch_workspace_open(LifecycleWorkspaceInfo {
+            root: "/tmp/demo-ws".to_owned(),
+            name: "demo-ws".to_owned(),
+        });
+        mgr.dispatch_proxy_state(LifecycleProxyState {
+            running: true,
+            listen_addr: "127.0.0.1:8080".to_owned(),
+            intercept_enabled: false,
+        });
+        let fired = mgr.dispatch_due_ticks();
+        assert_eq!(fired, 1, "first dispatch_due_ticks must fire tick #1 immediately");
+        assert_eq!(
+            mgr.dispatch_due_ticks(),
+            0,
+            "second dispatch_due_ticks within 5s must be throttled"
+        );
+
+        let eff = mgr
+            .dispatch_plugin_event(
+                "ws-life",
+                "inspect",
+                serde_json::json!({}),
+                PluginUiContext::default(),
+            )
+            .expect("inspect event");
+        assert_eq!(eff.effects.notify.as_deref(), Some("demo-ws|127.0.0.1:8080|1"));
     }
 }

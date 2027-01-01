@@ -99,10 +99,10 @@ fn ensure_browser_session_allowed(
         HookKind::Load => Err(format!(
             "{api} cannot be called during plugin load; call inside onTask()"
         )),
-        HookKind::Request | HookKind::Response => Err(format!(
-            "{api} cannot be called inside onRequest/onResponse; use floatsuite.task.spawn()"
+        HookKind::Request | HookKind::Response | HookKind::WsMessage => Err(format!(
+            "{api} cannot be called inside onRequest/onResponse/onWsMessage; use floatsuite.task.spawn()"
         )),
-        HookKind::Task | HookKind::Event | HookKind::Action => Ok(()),
+        HookKind::Task | HookKind::Event | HookKind::Action | HookKind::Lifecycle => Ok(()),
     }
 }
 
@@ -764,13 +764,13 @@ fn execute_browser_fetch(
                     .to_owned(),
             );
         }
-        HookKind::Request | HookKind::Response => {
+        HookKind::Request | HookKind::Response | HookKind::WsMessage => {
             return Err(
-                "floatsuite.browser.fetch cannot be called inside onRequest/onResponse; use floatsuite.task.spawn()"
+                "floatsuite.browser.fetch cannot be called inside onRequest/onResponse/onWsMessage; use floatsuite.task.spawn()"
                     .to_owned(),
             );
         }
-        HookKind::Task | HookKind::Event | HookKind::Action => {}
+        HookKind::Task | HookKind::Event | HookKind::Action | HookKind::Lifecycle => {}
     }
 
     let started = Instant::now();

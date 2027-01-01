@@ -17,6 +17,7 @@ pub use intercept::{
 pub use plugin_hook::{
     ProxyPluginHook, ProxyRequestDecision, ProxyRequestHookInput, ProxyRequestMeta,
     ProxyRequestMutation, ProxyResponseDecision, ProxyResponseHookInput, ProxyResponseMeta,
+    ProxyWsMessageDecision, ProxyWsMessageHookInput,
 };
 pub use server::{
     ProxyConfig, ProxyError, ProxyEvent, ProxyHandle, start_browser_tunnel_proxy, start_proxy,

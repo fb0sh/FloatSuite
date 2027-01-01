@@ -176,7 +176,7 @@ export function render(ctx) {
 }
 ```
 
-- **原生宿主能力**：支持 `onRequest` / `onResponse` / `onAction`（右键菜单）/ `onTask`（后台任务）/ `onEvent` / `render(ctx)`（声明式原生 Winc 组件），开箱提供 `floatsuite.data`（项目级数据与 SQLite）、`floatsuite.home`（跨工作区持久化插件家目录 `~/.floatsuite/plugin-home/<id>/`）、`floatsuite.http`、`floatsuite.browser`（CDP 联动）、`floatsuite.ai`、`floatsuite.crypto`、`floatsuite.workspace`，以及**故意开放且标记「慎用」**的 `floatsuite.exec` / `floatsuite.shell`（可在设置页 `runtime.allow_exec` 一键开关，商店自动标注红色风险徽章）。完整文档会在首次启动时自动同步至 `~/.floatsuite/docs/PLUGIN_SDK.md` 与 `PLUGIN_UI_DESIGN.md`。
+- **原生宿主能力**：支持 `onRequest` / `onResponse` / `onWsMessage` / `onAction`（右键菜单）/ `onTask`（后台任务）/ `onEvent` / `render(ctx)`（声明式原生 Winc 组件）及 `onWorkspaceOpen` / `onProxyState` / `onTick` 生命周期钩子；开箱提供 `floatsuite.data`（项目级数据与 SQLite）、`floatsuite.home`（跨工作区持久化插件家目录 `~/.floatsuite/plugin-home/<id>/`）、`floatsuite.http`（含 SSE `stream`）、`floatsuite.ws`、`floatsuite.browser`（CDP 联动）、`floatsuite.ai`、`floatsuite.crypto`（含 AES/RSA/国密 SM2·SM3·SM4/DES·3DES/TOTP）、`floatsuite.archive`、`floatsuite.dialog`、`floatsuite.diff`、`floatsuite.workspace`、`globalThis.Buffer` 垫片，以及**故意开放且标记「慎用」**的 `floatsuite.exec` / `floatsuite.shell`（可在设置页 `runtime.allow_exec` 一键开关，商店自动标注红色风险徽章）。完整文档会在首次启动时自动同步至 `~/.floatsuite/docs/PLUGIN_SDK.md` 与 `PLUGIN_UI_DESIGN.md`。
 - **插件商店（1 Repo = 1 插件 · 独立 [`registry`](https://github.com/fb0sh/FloatSuite/tree/registry) 分支）**：
   - 在应用内打开 `Plugins` → **`插件商店`** 即可浏览、搜索、一键安装/更新/卸载社区插件，或点击 **「从 GitHub 安装」** 直接填入 `owner/repo[@ref]`。
   - 商店 PR 与桌面端安装共用同一套 **5 层有效性验真器**（锁定 40 位 commit SHA、归档安全边界、manifest 一致性、确定性内容 `sha256`、QuickJS-NG 真实沙箱编译与 `render(ctx)` 实测）。

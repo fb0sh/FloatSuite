@@ -4640,3 +4640,165 @@ async fn mitm_proxy_ws_batched_burst_persists_all_frames() {
     .await
     .expect("WS batched burst test timed out");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ws_proxy_plugin_hook_modifies_and_drops_live_frames() {
+    use floatsuite_core::storage::WsMessageFilter;
+    use floatsuite_core::ws_wire::{
+        MAX_WS_CAPTURE_BYTES, WsDirection, WsOpcode, compute_ws_accept_key, read_ws_frame,
+        write_ws_frame,
+    };
+    use floatsuite_proxy::{
+        ProxyRequestDecision, ProxyRequestHookInput, ProxyRequestMeta, ProxyResponseDecision,
+        ProxyResponseHookInput, ProxyResponseMeta, ProxyWsMessageDecision, ProxyWsMessageHookInput,
+    };
+
+    struct TestWsPluginHook;
+    impl ProxyPluginHook for TestWsPluginHook {
+        fn has_request_hooks(&self) -> bool {
+            false
+        }
+        fn has_response_hooks(&self) -> bool {
+            false
+        }
+        fn matches_request(&self, _: &ProxyRequestMeta) -> bool {
+            false
+        }
+        fn matches_response(&self, _: &ProxyResponseMeta) -> bool {
+            false
+        }
+        fn on_request(&self, _: ProxyRequestHookInput) -> ProxyRequestDecision {
+            ProxyRequestDecision::Pass
+        }
+        fn on_response(&self, _: ProxyResponseHookInput) -> ProxyResponseDecision {
+            ProxyResponseDecision::default()
+        }
+        fn has_ws_message_hooks(&self) -> bool {
+            true
+        }
+
+        fn on_ws_message(&self, input: ProxyWsMessageHookInput) -> ProxyWsMessageDecision {
+            if input.direction == WsDirection::ClientToServer {
+                if input.payload == b"secret-drop" {
+                    return ProxyWsMessageDecision {
+                        drop: true,
+                        note: Some("dropped-by-plugin".to_owned()),
+                        ..Default::default()
+                    };
+                }
+                if input.payload == b"ping" {
+                    return ProxyWsMessageDecision {
+                        payload: Some(b"pong-by-plugin".to_vec()),
+                        note: Some("rewritten-by-plugin".to_owned()),
+                        ..Default::default()
+                    };
+                }
+            }
+            ProxyWsMessageDecision::default()
+        }
+    }
+
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut sock);
+            let req_head = floatsuite_core::http_wire::read_head_bytes(&mut reader)
+                .await
+                .unwrap()
+                .unwrap();
+            let key = String::from_utf8_lossy(&req_head)
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_owned())
+                })
+                .unwrap();
+            let accept = compute_ws_accept_key(&key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            reader.get_mut().write_all(resp.as_bytes()).await.unwrap();
+            reader.get_mut().flush().await.unwrap();
+
+            let f1 = read_ws_frame(&mut reader, MAX_WS_CAPTURE_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                f1.payload, b"pong-by-plugin",
+                "plugin onWsMessage must rewrite 'ping' before reaching upstream"
+            );
+            let f2 = read_ws_frame(&mut reader, MAX_WS_CAPTURE_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                f2.payload, b"final",
+                "plugin onWsMessage must drop 'secret-drop' so upstream sees 'final' next"
+            );
+            write_ws_frame(reader.get_mut(), WsOpcode::Text, b"ack", false, true, false)
+                .await
+                .unwrap();
+            let _ = read_ws_frame(&mut reader, MAX_WS_CAPTURE_BYTES).await;
+        });
+
+        let env = setup_proxy_with_hook(Some(Arc::new(TestWsPluginHook))).await;
+        let sock = TcpStream::connect(env.proxy.listen_addr).await.unwrap();
+        let mut client = BufReader::new(sock);
+        let upgrade_req = format!(
+            "GET http://127.0.0.1:{}/ws/plugin HTTP/1.1\r\n\
+             Host: 127.0.0.1:{}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            up_addr.port(),
+            up_addr.port()
+        );
+        client
+            .get_mut()
+            .write_all(upgrade_req.as_bytes())
+            .await
+            .unwrap();
+        client.get_mut().flush().await.unwrap();
+        let up_resp = read_raw_response(&mut client, "GET", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(up_resp.status_code, 101);
+
+        for msg in [&b"ping"[..], &b"secret-drop"[..], &b"final"[..]] {
+            write_ws_frame(client.get_mut(), WsOpcode::Text, msg, true, true, false)
+                .await
+                .unwrap();
+        }
+        let ack = read_ws_frame(&mut client, MAX_WS_CAPTURE_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ack.payload, b"ack");
+
+        let _ = write_ws_frame(client.get_mut(), WsOpcode::Close, &[], true, true, false).await;
+        drop(client);
+        server.await.unwrap();
+        env.proxy.stop().await;
+
+        let msgs = env
+            .store
+            .query_ws_messages(&WsMessageFilter::default())
+            .unwrap();
+        assert!(
+            msgs.iter().any(|m| m.edited && m.note.contains("rewritten-by-plugin")),
+            "edited WS frame and plugin note must be persisted in history: {msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| m.dropped && m.note.contains("dropped-by-plugin")),
+            "dropped WS frame and plugin note must be persisted in history: {msgs:?}"
+        );
+    })
+    .await
+    .expect("WS plugin hook test timed out");
+}

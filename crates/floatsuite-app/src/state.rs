@@ -5278,6 +5278,11 @@ pub struct FloatSuiteApp {
     pub pending_ca_export_format: Option<CaExportFormat>,
     pub pending_save_scratch_tab_id: Option<u64>,
     pub pending_save_scratch_dialog: Option<(u64, String)>,
+    pub pending_plugin_dialog: Option<crate::backend::PendingPluginDialog>,
+    pub plugin_diff_modal: Option<floatsuite_plugin::OpenDiffSpec>,
+    pub plugin_diff_modal_seq: u64,
+    pub plugin_diff_modal_open_pending: bool,
+    last_plugin_tick_poll: Instant,
     pub pending_fuzz_wordlist_target: Option<(u64, usize)>,
     last_session_fingerprint: u64,
     session_dirty_since: Option<Instant>,
@@ -5449,6 +5454,7 @@ impl FloatSuiteApp {
             backend
                 .plugin_manager()
                 .set_clipboard_provider(Arc::new(SystemClipboardProvider::default()));
+            backend.enable_live_plugin_dialog_provider();
         }
         let global_tree = global_dir.scan_tree().unwrap_or_default();
         let global_config_fingerprint = global_dir.config_mtime_fingerprint();
@@ -5583,6 +5589,11 @@ impl FloatSuiteApp {
             pending_ca_export_format: None,
             pending_save_scratch_tab_id: None,
             pending_save_scratch_dialog: None,
+            pending_plugin_dialog: None,
+            plugin_diff_modal: None,
+            plugin_diff_modal_seq: 0,
+            plugin_diff_modal_open_pending: false,
+            last_plugin_tick_poll: Instant::now(),
             pending_fuzz_wordlist_target: None,
             last_session_fingerprint: 0,
             session_dirty_since: None,
@@ -15905,6 +15916,14 @@ impl FloatSuiteApp {
                     },
                 );
             }
+            PluginHostEvent::OpenWsRepeater(spec) => {
+                self.open_ws_repeater_from_plugin(spec);
+            }
+            PluginHostEvent::OpenDiff(spec) => {
+                self.plugin_diff_modal_seq = self.plugin_diff_modal_seq.wrapping_add(1);
+                self.plugin_diff_modal = Some(spec);
+                self.plugin_diff_modal_open_pending = true;
+            }
             PluginHostEvent::RunTerminal(spec) => {
                 self.apply_plugin_action_effects(
                     "插件",
@@ -15985,6 +16004,166 @@ impl FloatSuiteApp {
                 self.refresh_history_query();
             }
         }
+    }
+
+    /// Creates a `.ws` WebSocket Repeater file from a plugin `floatsuite.repeater.openWs` call
+    /// and activates it in the workbench tab bar.
+    pub fn open_ws_repeater_from_plugin(&mut self, spec: floatsuite_plugin::NewWsRepeaterSpec) {
+        let Some(ws) = self.workspace.as_ref() else {
+            self.set_status_message("请先打开一个工作区后再打开 WS Repeater");
+            return;
+        };
+        let raw_url = if spec.url.trim().is_empty() {
+            "wss://echo.websocket.events/".to_owned()
+        } else {
+            spec.url.trim().to_owned()
+        };
+        let (ws_scheme, rest) = if let Some((s, r)) = raw_url.split_once("://") {
+            let normalized = match s.to_ascii_lowercase().as_str() {
+                "wss" | "https" => "wss".to_owned(),
+                _ => "ws".to_owned(),
+            };
+            (normalized, r)
+        } else {
+            ("wss".to_owned(), raw_url.as_str())
+        };
+        let default_port = if ws_scheme == "wss" { 443 } else { 80 };
+        let (authority, path_and_query) = match rest.find(['/', '?']) {
+            Some(idx) => {
+                let tail = &rest[idx..];
+                let pq = if tail.starts_with('/') {
+                    tail.to_owned()
+                } else {
+                    format!("/{tail}")
+                };
+                (&rest[..idx], pq)
+            }
+            None => (rest, "/".to_owned()),
+        };
+        let authority = authority.trim();
+        let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+            if let Some((h, tail)) = after_open.split_once(']') {
+                let p = tail
+                    .strip_prefix(':')
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .filter(|&p| p > 0)
+                    .unwrap_or(default_port);
+                (h.to_owned(), p)
+            } else {
+                ("echo.websocket.events".to_owned(), default_port)
+            }
+        } else if let Some((h, p_str)) = authority.rsplit_once(':')
+            && let Ok(p) = p_str.parse::<u16>()
+            && p > 0
+        {
+            (h.to_owned(), p)
+        } else if authority.is_empty() {
+            ("echo.websocket.events".to_owned(), default_port)
+        } else {
+            (authority.to_owned(), default_port)
+        };
+        let host_header = if port == default_port {
+            host.clone()
+        } else if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        let mut lines = vec![format!("GET {path_and_query} HTTP/1.1")];
+        let has_host = spec
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("host"));
+        if !has_host {
+            lines.push(format!("Host: {host_header}"));
+        }
+        let has_upgrade = spec
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("upgrade"));
+        if !has_upgrade {
+            lines.push("Upgrade: websocket".to_owned());
+        }
+        let has_conn = spec
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("connection"));
+        if !has_conn {
+            lines.push("Connection: Upgrade".to_owned());
+        }
+        let has_ver = spec
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("sec-websocket-version"));
+        if !has_ver {
+            lines.push("Sec-WebSocket-Version: 13".to_owned());
+        }
+        for (k, v) in &spec.headers {
+            let k = k.trim();
+            if !k.is_empty() && !k.contains(['\r', '\n']) && !v.contains(['\r', '\n']) {
+                lines.push(format!("{k}: {}", v.trim()));
+            }
+        }
+        if !spec.subprotocols.is_empty()
+            && !spec
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("sec-websocket-protocol"))
+        {
+            lines.push(format!(
+                "Sec-WebSocket-Protocol: {}",
+                spec.subprotocols.join(", ")
+            ));
+        }
+        let doc = floatsuite_core::ws_file::WsFileDoc {
+            target: floatsuite_core::http_wire::TargetEndpoint {
+                scheme: ws_scheme,
+                host,
+                port,
+            },
+            head_text: lines.join("\n"),
+            saved_messages: Vec::new(),
+        };
+        let slug = spec
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("plugin-ws");
+        let safe_slug: String = slug
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .take(40)
+            .collect();
+        let dir = ws.repeater_dir();
+        if let Err(err) = fs::create_dir_all(&dir) {
+            self.set_status_message(format!("创建 requests 目录失败: {err}"));
+            return;
+        }
+        let mut seq = 1u32;
+        let target_path = loop {
+            let cand = dir.join(format!(
+                "{seq:03}-{}.ws",
+                if safe_slug.is_empty() { "ws" } else { &safe_slug }
+            ));
+            if !cand.exists() {
+                break cand;
+            }
+            seq = seq.saturating_add(1);
+        };
+        let raw = floatsuite_core::ws_file::serialize_ws_file(&doc);
+        if let Err(err) = fs::write(&target_path, raw) {
+            self.set_status_message(format!("写入 .ws 文件失败: {err}"));
+            return;
+        }
+        self.refresh_file_tree();
+        self.open_ws_repeater_file(target_path);
     }
 
     /// Applies structured [`ActionEffects`] returned by a plugin action on the UI thread.
@@ -23499,6 +23678,21 @@ impl FloatSuiteApp {
                         self.dismiss_system_notice("sys:plugin-reload-errors");
                     }
                     self.ensure_active_plugin_page_fresh();
+                    if self.workspace_trusted
+                        && let Some(ws) = self.workspace.as_ref()
+                    {
+                        let name = ws
+                            .root
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        self.backend.dispatch_plugin_workspace_open(
+                            floatsuite_plugin::LifecycleWorkspaceInfo {
+                                root: ws.root.display().to_string(),
+                                name,
+                            },
+                        );
+                    }
                 }
                 BackendEvent::AiChatDelta {
                     request_id,
@@ -25225,6 +25419,21 @@ impl FloatSuiteApp {
                         entry.prune_and_cap_maps();
                     }
                     self.ensure_active_plugin_page_fresh();
+                    if self.workspace_trusted
+                        && let Some(ws) = self.workspace.as_ref()
+                    {
+                        let name = ws
+                            .root
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        self.backend.dispatch_plugin_workspace_open(
+                            floatsuite_plugin::LifecycleWorkspaceInfo {
+                                root: ws.root.display().to_string(),
+                                name,
+                            },
+                        );
+                    }
                 }
                 BackendEvent::PluginPageEventFinished {
                     workspace_gen,
@@ -25287,6 +25496,21 @@ impl FloatSuiteApp {
                         );
                     }
                     self.ensure_active_plugin_page_fresh();
+                    if self.workspace_trusted
+                        && let Some(ws) = self.workspace.as_ref()
+                    {
+                        let name = ws
+                            .root
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        self.backend.dispatch_plugin_workspace_open(
+                            floatsuite_plugin::LifecycleWorkspaceInfo {
+                                root: ws.root.display().to_string(),
+                                name,
+                            },
+                        );
+                    }
                 }
                 BackendEvent::PluginStateChanged {
                     workspace_gen,
@@ -25299,6 +25523,21 @@ impl FloatSuiteApp {
                     let entry = self.plugin_pages.entry(plugin_id).or_default();
                     entry.latest_state_rev = entry.latest_state_rev.max(revision);
                     self.ensure_active_plugin_page_fresh();
+                    if self.workspace_trusted
+                        && let Some(ws) = self.workspace.as_ref()
+                    {
+                        let name = ws
+                            .root
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        self.backend.dispatch_plugin_workspace_open(
+                            floatsuite_plugin::LifecycleWorkspaceInfo {
+                                root: ws.root.display().to_string(),
+                                name,
+                            },
+                        );
+                    }
                 }
                 BackendEvent::PluginHost {
                     workspace_gen,
@@ -25526,6 +25765,12 @@ impl FloatSuiteApp {
         }
 
         self.tick_status_message_timeout();
+        if self.workspace_trusted
+            && self.last_plugin_tick_poll.elapsed() >= std::time::Duration::from_secs(5)
+        {
+            self.last_plugin_tick_poll = Instant::now();
+            self.backend.dispatch_plugin_due_ticks();
+        }
     }
 
     fn apply_proxy_event(&mut self, ev: ProxyEvent) {
@@ -25537,6 +25782,15 @@ impl FloatSuiteApp {
                 self.backend
                     .set_intercept_enabled(self.proxy.intercept_enabled);
                 self.status_message = Some(format!("代理已启动: {addr}"));
+                if self.workspace_trusted {
+                    self.backend.dispatch_plugin_proxy_state(
+                        floatsuite_plugin::LifecycleProxyState {
+                            running: true,
+                            listen_addr: addr.to_string(),
+                            intercept_enabled: self.proxy.intercept_enabled,
+                        },
+                    );
+                }
             }
             ProxyEvent::Stopped => {
                 self.proxy.running = false;
@@ -25544,6 +25798,15 @@ impl FloatSuiteApp {
                 self.proxy.queue.clear();
                 self.proxy.clear_editor();
                 self.status_message = Some("代理已停止".to_owned());
+                if self.workspace_trusted {
+                    self.backend.dispatch_plugin_proxy_state(
+                        floatsuite_plugin::LifecycleProxyState {
+                            running: false,
+                            listen_addr: self.proxy.listen_addr_input.clone(),
+                            intercept_enabled: self.proxy.intercept_enabled,
+                        },
+                    );
+                }
             }
             ProxyEvent::Error(err) => {
                 self.proxy.last_error = Some(err.clone());
@@ -27508,6 +27771,8 @@ mod tests {
             "floatsuite.cache",
             "floatsuite.task.spawn",
             "floatsuite.data",
+            "floatsuite.home",
+            "请用用户的常用语言简洁、直接地回答并解决用户的任何问题",
             "read_file",
         ] {
             assert!(
@@ -27638,6 +27903,30 @@ mod tests {
             "ui.diff",
             "ui.tree",
             "ui.barChart",
+            // Extended crypto / archive / dialog / diff / Node shims / WS & SSE / Lifecycle
+            "rsaEncrypt",
+            "sm2Encrypt",
+            "sm3",
+            "sm4CbcEncrypt",
+            "desCbcEncrypt",
+            "tripleDesCbcEncrypt",
+            "totp",
+            "hotp",
+            "floatsuite.archive",
+            "floatsuite.dialog",
+            "floatsuite.diff.open",
+            "floatsuite.ws.connect",
+            "floatsuite.http.stream",
+            "floatsuite.history.wsList",
+            "floatsuite.repeater.openWs",
+            "onWsMessage",
+            "onWorkspaceOpen",
+            "onProxyState",
+            "onTick",
+            "Buffer",
+            "node:buffer",
+            "node:path",
+            "node:url",
             // Visual TOML metadata spec
             "[layout.groups.",
             "[layout.fields.",

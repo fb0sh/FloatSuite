@@ -516,7 +516,15 @@ export function onSearch(query, ctx) {
   - `floatsuite.env.{get, all, workspaceDir, pluginDir, pluginHomeDir, proxyAddr, os, arch}`
   - `floatsuite.bundle.{readText, readBytes, readJson, exists, list, writeText, writeBytes}`（沙箱限当前 `.plugin/` 内，单文件上限 `16 MiB`，禁止覆写入口 `index.js`）
 - **加解密、编解码、压缩、HTTP 工具与日志**（输入均支持 `string | Uint8Array | ArrayBuffer`）：
-  - `floatsuite.crypto`：`md5` / `sha1` / `sha256` / `sha512`（hex）、`md5Bytes` / `sha1Bytes` / `sha256Bytes` / `sha512Bytes`（`Uint8Array`）、`murmur3(data, seed?)`、`hmacSha1` / `hmacSha256` / `hmacSha512(key, data)`、`pbkdf2Sha256(password, salt, iterations, keyLen)`、`aesCbcEncrypt` / `aesCbcDecrypt`、`aesEcbEncrypt` / `aesEcbDecrypt`、`aesGcmEncrypt` / `aesGcmDecrypt`、`randomBytes(n)`、`uuid()`、`randomString(len, charset?)`
+  - `floatsuite.crypto`：
+    - 哈希/HMAC/KDF：`md5` / `sha1` / `sha256` / `sha512` / **`sm3`**（hex）及对应字节版 `md5Bytes` / `sha1Bytes` / `sha256Bytes` / `sha512Bytes` / **`sm3Bytes`**（`Uint8Array`）、`murmur3(data, seed?)`、`hmacSha1` / `hmacSha256` / `hmacSha512(key, data)`、`pbkdf2Sha256(password, salt, iterations, keyLen)`、`randomBytes(n)`、`uuid()`、`randomString(len, charset?)`
+    - 对称加密：`aesCbcEncrypt` / `aesCbcDecrypt`、`aesEcbEncrypt` / `aesEcbDecrypt`、`aesGcmEncrypt` / `aesGcmDecrypt`、**`sm4EcbEncrypt` / `sm4EcbDecrypt`**、**`sm4CbcEncrypt` / `sm4CbcDecrypt`**、**`desEcbEncrypt` / `desEcbDecrypt`**、**`desCbcEncrypt` / `desCbcDecrypt`**、**`tripleDesEcbEncrypt` / `tripleDesEcbDecrypt`**、**`tripleDesCbcEncrypt` / `tripleDesCbcDecrypt`**（3DES 兼容 16B 双钥与 24B 三钥）
+    - 非对称与国密 SM2：**`rsaGenerateKeyPair(bits = 2048)`**、`rsaEncrypt(pubPem, data, { padding?: "pkcs1" | "oaep-sha256" | "oaep-sha1" }?)`、`rsaDecrypt(privPem, cipher, opts?)`、`rsaSign(privPem, data, { hash?: "sha256" | "sha1" | "sha512" }?)`、`rsaVerify(pubPem, data, sig, opts?)`（同时兼容 SPKI/PKCS#1 公钥与 PKCS#8/PKCS#1 私钥 PEM）；**`sm2GenerateKeyPair()`**、`sm2Encrypt(pubHexOrPem, data, { mode?: "c1c3c2" | "c1c2c3", der?: false }?)`、`sm2Decrypt(privHexOrPem, cipher, opts?)`、`sm2Sign(privHexOrPem, data, { userId?, der? }?)`、`sm2Verify(pubHexOrPem, data, sig, opts?)`
+    - 动态口令：**`hotp(secretBase32, counter, { digits?: 6, algorithm?: "sha1" | "sha256" | "sha512" }?)`** → `{ code, counter }`、**`totp(secretBase32, { digits?: 6, period?: 30, algorithm?, timestampMs? }?)`** → `{ code, remainingSecs, period, step }`
+  - `floatsuite.archive`（跨平台安全归档工具，严格防 Zip-Slip / 路径穿越 / 符号链接逃逸，默认上限 `2000` 文件 / `128 MiB`）：`listZip(zipPath)`、`unzip(zipPath, destDir, { stripComponents?, maxFiles?, maxBytes? }?)`、`untarGz(tarGzPath, destDir, opts?)`、`zip(srcPath, destZipPath, opts?)`
+  - `floatsuite.dialog`（原生系统文件/目录选择对话框，仅允许在 `onEvent` / `onAction` / `onTask` 中调用；`check_plugin` 可用 `test_dialog` 模拟）：`openFile({ title?, defaultDir?, filters?: [{ name, extensions }] }?)` → `string | null`、`openFiles(opts?)` → `string[]`、`openFolder(opts?)` → `string | null`、`saveFile({ title?, defaultDir?, defaultName?, filters? }?)` → `string | null`
+  - `floatsuite.diff.open(left, right, { title?, leftTitle?, rightTitle? }?)`：打开工作台原生虚拟化差异对比弹窗
+  - **Node 轻量纯 JS 兼容垫片**：内置全局 **`globalThis.Buffer`**（基于 `Uint8Array` + 原生 `floatsuite.encoding` 实现 `from`/`alloc`/`concat`/`toString("utf8"|"hex"|"base64"|"base64url"|"latin1"|"ascii")`/`readUInt*`/`writeUInt*` 等），并允许直接 `import` / `require` 虚拟纯 JS 模块 `"node:buffer"`/`"buffer"`、`"node:path"`/`"path"`、`"node:url"`/`"url"`。
   - `floatsuite.encoding`：`base64Encode` / `base64UrlEncode` / `hexEncode`、`base64Decode` / `base64UrlDecode` / `hexDecode`、`utf8Encode` / `utf8Decode`、`urlEncode` / `urlDecode`、`htmlEncode` / `htmlDecode`、`unicodeEncode` / `unicodeDecode`、`jwtDecode(token)`
   - `floatsuite.compress`：`gzipCompress` / `gzipDecompress`、`deflate` / `inflate`、`brotliCompress` / `brotliDecompress`（解压上限 `32 MiB`）
   - `floatsuite.httpUtil`：`parseUrl`、`parseQuery`、`buildQuery`、`parseCookies`、`parseSetCookie`、`parseRawHttp`、`buildRawHttp`、**`faviconHash(bytes)`**（SDK v2.6，Shodan / FOFA 标准有符号 MurmurHash3 图标指纹）
@@ -694,3 +702,41 @@ export function onSearch(query, ctx) {
   - `readText(relPath)`（别名 `read`）/ `readBytes(relPath)` / `writeText(relPath, text)`（别名 `write`）/ `writeBytes(relPath, bytes)` / `appendText(relPath, text)`（别名 `append`）
   - `readJson(relPath, defaultValue?)` / `writeJson(relPath, value, { pretty?, space? }?)` / `appendJsonl(relPath, value)` / `readJsonl(relPath, { limit?, offset?, reverse? }?)`
   - `floatsuite.home.sqlite(relPath = "home.db")` → 在插件家目录内打开 WAL 模式跨工作区 SQLite 数据库，返回 `{ path, exec(sql, params?), query(sql, params?), queryOne(sql, params?), tables(), transaction(fn) }`。
+
+### 6.9 WebSocket & SSE 流式能力（钩子、主动客户端与历史/Repeater 联动）
+
+- **代理 WebSocket 帧被动钩子（`export function onWsMessage(conn, msg)`）**：
+  - 在 `Fast` 池中执行（受 `proxy_hook_timeout_ms` 约束，需配置 `manifest.scopes`），在交互式 WS Intercept 之前触发：
+  - `conn`：`{ id, scheme, host, port, path, query, url }`；
+  - `msg`：`{ direction: "c2s" | "s2c", opcode: "text" | "binary", text, bytes, size, truncated }`；
+  - 返回值（可选）：`{ text?, bytes?, opcode?, drop?: boolean, note?: string }`（`observeOnly: true` 时仅保留 `note` 不改写线缆）；离线验证支持 `check_plugin` 的 `test_ws_message`。
+- **主动 WebSocket 客户端（`floatsuite.ws.connect(url, opts?)`，禁止在 `render` / `onRequest` / `onResponse` / `onWsMessage` 调用，推荐在 `onTask` 中使用）**：
+  - `opts`：`{ headers?, subprotocols?, insecure?: true, timeoutMs?: 15000 }`
+  - 返回连接句柄：`{ url, status, headers, isOpen(), send(textOrBytes), sendBinary(bytes), ping(data?), recv(timeoutMs = 10000), close(code = 1000, reason = "") }`（`recv` 返回 `{ opcode: "text"|"binary"|"close", text, bytes, size } | null`，自动响应 Ping 帧；`check_plugin` 可通过 `test_ws: [{ url?, recvMessages?, error? }]` 离线测试）。
+- **流式 HTTP / SSE 客户端（`floatsuite.http.stream(urlOrOpts, opts?)`）**：
+  - 实时流式接收响应分块与增量解析后的 W3C SSE 事件，回调返回 `false` 可立即优雅中断流：
+    ```js
+    floatsuite.http.stream("https://api.example.com/v1/stream", {
+      method: "POST",
+      json: { stream: true, prompt: "hi" },
+      timeoutMs: 60_000,
+      onHead(h) { /* { status, statusText, headers } */ },
+      onChunk(c) { /* { text, bytes, totalBytes } */ },
+      onSseEvent(ev) {
+        // ev = { seq, event, data, id, retry, elapsedMs }
+        if (ev.data === "[DONE]") return false;
+      },
+    });
+    ```
+  - 返回 `{ ok, status, statusText, headers, eventCount, totalBytes, elapsedMs, aborted, error }`。
+- **WebSocket 历史查询与 `.ws` Repeater 联动**：
+  - `floatsuite.history.wsList({ search?, direction?: "c2s" | "s2c", connectionId?, limit? }?)` → `Array<{ id, connectionId, timestampMs, scheme, host, port, path, direction, opcode, payloadLen, preview, edited, dropped, truncated, note }>`
+  - `floatsuite.history.wsGet(messageId)` → 含完整 `text` / `bytes` 及父连接 `connection` 握手头对象
+  - `floatsuite.repeater.openWs(urlOrSpec)`：`url` 字符串或 `{ url, headers?, subprotocols?, name? }`，在 `.floatsuite/requests/` 新建 `.ws` 文件并打开 WS Repeater 标签页。
+
+### 6.10 插件生命周期钩子（`onWorkspaceOpen` / `onProxyState` / `onTick`）
+
+除流量与 UI 钩子外，插件还可按需导出以下生命周期钩子（运行在 Interactive 池，仅受信任工作区启用插件生效）：
+- `export function onWorkspaceOpen(info)`：受信任工作区打开或插件重载完成后触发，`info = { root, name }`；
+- `export function onProxyState(state)`：代理启动、停止时触发，`state = { running, listenAddr, interceptEnabled }`；
+- `export function onTick(tick)`：在 `package.json` 的 `"floatsuite"`（或 `manifest`）声明 `"tickIntervalSecs": 60`（最小 `5` 秒）后按周期触发，`tick = { count, nowMs, intervalSecs }`（插件禁用或切入受限工作区自动暂停）。

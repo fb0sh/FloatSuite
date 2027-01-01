@@ -16,7 +16,7 @@ use crate::runtime::{CompiledPlugin, LogSink, PluginError, PluginRuntime};
 use crate::types::{
     ActionContext, ActionEffects, PluginEventOutcome, PluginInfo, PluginLogEntry, PluginOrigin,
     PluginUiContext, PluginUiPage, RequestHookInput, RequestPatch, ResponseHookInput,
-    ResponsePatch,
+    ResponsePatch, WsMessageHookInput, WsMessagePatch,
 };
 
 enum WorkItem {
@@ -63,6 +63,19 @@ enum WorkItem {
         query: crate::types::PluginSearchQuery,
         cancel: Option<Arc<AtomicBool>>,
         reply: Sender<Result<Vec<crate::types::RawPluginSearchHit>, PluginError>>,
+    },
+    WsMessage {
+        generation: u64,
+        plugin: Arc<CompiledPlugin>,
+        input: Arc<WsMessageHookInput>,
+        reply: Sender<Result<WsMessagePatch, PluginError>>,
+    },
+    Lifecycle {
+        generation: u64,
+        plugin: Arc<CompiledPlugin>,
+        hook_name: String,
+        payload: serde_json::Value,
+        reply: Sender<Result<(), PluginError>>,
     },
 }
 
@@ -496,6 +509,52 @@ impl PluginRuntime for QuickJsWorkerPool {
             .map_err(|_| PluginError::Runtime("plugin worker crashed".to_string()))?
     }
 
+    fn invoke_ws_message_shared(
+        &self,
+        generation: u64,
+        plugin: &Arc<CompiledPlugin>,
+        input: Arc<WsMessageHookInput>,
+    ) -> Result<WsMessagePatch, PluginError> {
+        let Some(tx) = &self.fast_tx else {
+            return Err(PluginError::Runtime("plugin pool shut down".to_string()));
+        };
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        tx.send(WorkItem::WsMessage {
+            generation,
+            plugin: Arc::clone(plugin),
+            input,
+            reply: reply_tx,
+        })
+        .map_err(|_| PluginError::Runtime("plugin pool disconnected".to_string()))?;
+        reply_rx
+            .recv()
+            .map_err(|_| PluginError::Runtime("plugin worker crashed".to_string()))?
+    }
+
+    fn invoke_lifecycle_shared(
+        &self,
+        generation: u64,
+        plugin: &Arc<CompiledPlugin>,
+        hook_name: &str,
+        payload: serde_json::Value,
+    ) -> Result<(), PluginError> {
+        let Some(tx) = &self.interactive_tx else {
+            return Err(PluginError::Runtime("plugin pool shut down".to_string()));
+        };
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        tx.send(WorkItem::Lifecycle {
+            generation,
+            plugin: Arc::clone(plugin),
+            hook_name: hook_name.to_owned(),
+            payload,
+            reply: reply_tx,
+        })
+        .map_err(|_| PluginError::Runtime("plugin pool disconnected".to_string()))?;
+        reply_rx
+            .recv()
+            .map_err(|_| PluginError::Runtime("plugin worker crashed".to_string()))?
+    }
+
     fn apply_runtime_config(&self, config: &PluginRuntimeConfig) {
         let norm = config.normalized();
         self.fast_lane.resize(
@@ -727,6 +786,44 @@ fn worker_loop(
                 let _ = reply.send(res);
                 reset
             }
+            WorkItem::WsMessage {
+                generation,
+                plugin,
+                input,
+                reply,
+            } => {
+                let res = active_vm.invoke_ws_message(
+                    generation,
+                    &plugin,
+                    &input,
+                    &log_sink,
+                    &state_store,
+                );
+                drop(input);
+                drop(plugin);
+                let reset = should_reset_worker_vm(&res);
+                let _ = reply.send(res);
+                reset
+            }
+            WorkItem::Lifecycle {
+                generation,
+                plugin,
+                hook_name,
+                payload,
+                reply,
+            } => {
+                let res = active_vm.invoke_lifecycle(
+                    generation,
+                    &plugin,
+                    &hook_name,
+                    &payload,
+                    &log_sink,
+                    &state_store,
+                );
+                let reset = should_reset_worker_vm(&res);
+                let _ = reply.send(res);
+                reset
+            }
         };
         if needs_reset {
             vm = None;
@@ -775,6 +872,12 @@ fn reply_error(item: WorkItem, err: PluginError) {
             let _ = reply.send(Err(err));
         }
         WorkItem::Event { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WorkItem::WsMessage { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WorkItem::Lifecycle { reply, .. } => {
             let _ = reply.send(Err(err));
         }
     }

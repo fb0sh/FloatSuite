@@ -608,6 +608,202 @@ impl WorkerVm {
         }
     }
 
+    pub(crate) fn invoke_ws_message(
+        &mut self,
+        generation: u64,
+        plugin: &CompiledPlugin,
+        input: &crate::types::WsMessageHookInput,
+        log_sink: &LogSink,
+        state_store: &PluginStateStore,
+    ) -> Result<crate::types::WsMessagePatch, PluginError> {
+        self.sync_generation(generation, log_sink, state_store)?;
+        self.ensure_module_loaded(plugin)?;
+        let Some(ns_handle) = self.modules.get(&plugin.manifest.id) else {
+            return Err(PluginError::NotFound(plugin.manifest.id.clone()));
+        };
+
+        let timeout_ms = state_store.runtime_config().proxy_hook_timeout_ms;
+        self.active_plugin.begin(
+            &plugin.manifest.id,
+            HookKind::WsMessage,
+            timeout_ms,
+            self.pool_cancel.clone(),
+        );
+        self.arm_timeout(timeout_ms);
+        let res = self.context().with(|ctx| {
+            let ns = ns_handle
+                .clone()
+                .restore(&ctx)
+                .map_err(|e| e.to_string())?;
+            let func: Function = ns
+                .get("onWsMessage")
+                .catch(&ctx)
+                .map_err(|e| format_caught(&e))?;
+
+            let conn = Object::new(ctx.clone()).catch(&ctx).map_err(|e| format_caught(&e))?;
+            conn.set("id", input.connection_id as f64).ok();
+            conn.set("scheme", input.scheme.as_str()).ok();
+            conn.set("host", input.host.as_str()).ok();
+            conn.set("port", i32::from(input.port)).ok();
+            conn.set("path", input.path.as_str()).ok();
+            conn.set("query", input.query.as_str()).ok();
+            let url = format_request_url(
+                &input.scheme,
+                &input.host,
+                input.port,
+                &input.path,
+                &input.query,
+            );
+            conn.set("url", url.as_str()).ok();
+
+            let msg = Object::new(ctx.clone()).catch(&ctx).map_err(|e| format_caught(&e))?;
+            msg.set(
+                "direction",
+                match input.direction {
+                    floatsuite_core::ws_wire::WsDirection::ClientToServer => "c2s",
+                    floatsuite_core::ws_wire::WsDirection::ServerToClient => "s2c",
+                },
+            )
+            .ok();
+            msg.set(
+                "opcode",
+                match input.opcode {
+                    floatsuite_core::ws_wire::WsOpcode::Text => "text",
+                    floatsuite_core::ws_wire::WsOpcode::Binary => "binary",
+                    other => other.label(),
+                },
+            )
+            .ok();
+            msg.set("size", input.payload.len() as f64).ok();
+            msg.set("truncated", input.truncated).ok();
+            msg.set("text", String::from_utf8_lossy(&input.payload).as_ref())
+                .ok();
+            if let Ok(js_bytes) = crate::host_api::bytes_to_js(&ctx, &input.payload) {
+                let _ = msg.set("bytes", js_bytes);
+            }
+
+            let ret: Value = func
+                .call((conn, msg))
+                .catch(&ctx)
+                .map_err(|e| format_caught(&e))?;
+            let ret = resolve_value_and_drain_jobs(&ctx, ret)?;
+            if ret.is_undefined() || ret.is_null() {
+                return Ok(crate::types::WsMessagePatch::default());
+            }
+            let Some(obj) = ret.as_object() else {
+                return Ok(crate::types::WsMessagePatch::default());
+            };
+            let mut patch = crate::types::WsMessagePatch::default();
+            if let Ok(v) = obj.get::<_, Value>("note")
+                && let Some(s) = v.as_string()
+            {
+                let note = s.to_string().unwrap_or_default();
+                if !note.trim().is_empty() {
+                    patch.note = Some(note);
+                }
+            }
+            if !plugin.manifest.observe_only {
+                if let Ok(v) = obj.get::<_, Value>("drop")
+                    && v.as_bool() == Some(true)
+                {
+                    patch.drop = true;
+                }
+                if let Ok(v) = obj.get::<_, Value>("bytes")
+                    && !v.is_undefined()
+                    && !v.is_null()
+                    && let Ok(raw) = crate::host_api::value_to_bytes(&ctx, v)
+                {
+                    patch.payload = Some(raw);
+                    patch.opcode = Some(floatsuite_core::ws_wire::WsOpcode::Binary);
+                } else if let Ok(v) = obj.get::<_, Value>("text")
+                    && let Some(s) = v.as_string()
+                    && let Ok(txt) = s.to_string()
+                {
+                    patch.payload = Some(txt.into_bytes());
+                    patch.opcode = Some(floatsuite_core::ws_wire::WsOpcode::Text);
+                }
+                if let Ok(v) = obj.get::<_, Value>("opcode")
+                    && let Some(s) = v.as_string()
+                    && let Ok(op_s) = s.to_string()
+                {
+                    match op_s.trim().to_ascii_lowercase().as_str() {
+                        "text" => patch.opcode = Some(floatsuite_core::ws_wire::WsOpcode::Text),
+                        "binary" => patch.opcode = Some(floatsuite_core::ws_wire::WsOpcode::Binary),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(patch)
+        });
+        let hit_timeout = self.timed_out.load(Ordering::Acquire);
+        self.clear_timeout();
+        self.active_plugin.end();
+
+        match res {
+            Ok(patch) => Ok(patch),
+            Err(_) if hit_timeout => Err(PluginError::Timeout(timeout_ms)),
+            Err(err) => Err(PluginError::Runtime(err)),
+        }
+    }
+
+    pub(crate) fn invoke_lifecycle(
+        &mut self,
+        generation: u64,
+        plugin: &CompiledPlugin,
+        hook_name: &str,
+        payload: &serde_json::Value,
+        log_sink: &LogSink,
+        state_store: &PluginStateStore,
+    ) -> Result<(), PluginError> {
+        self.sync_generation(generation, log_sink, state_store)?;
+        self.ensure_module_loaded(plugin)?;
+        let Some(ns_handle) = self.modules.get(&plugin.manifest.id) else {
+            return Err(PluginError::NotFound(plugin.manifest.id.clone()));
+        };
+
+        let timeout_ms = state_store.runtime_config().interactive_timeout_ms;
+        self.active_plugin.begin(
+            &plugin.manifest.id,
+            HookKind::Lifecycle,
+            timeout_ms,
+            self.pool_cancel.clone(),
+        );
+        self.arm_timeout(timeout_ms);
+        let res = self.context().with(|ctx| {
+            let ns = ns_handle
+                .clone()
+                .restore(&ctx)
+                .map_err(|e| e.to_string())?;
+            let val: Value = ns
+                .get(hook_name)
+                .catch(&ctx)
+                .map_err(|e| format_caught(&e))?;
+            let Some(func) = val.as_function() else {
+                return Ok(());
+            };
+            let arg_json = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_owned());
+            let arg = ctx
+                .json_parse(arg_json)
+                .catch(&ctx)
+                .map_err(|e| format_caught(&e))?;
+            let ret: Value = func
+                .call((arg,))
+                .catch(&ctx)
+                .map_err(|e| format_caught(&e))?;
+            let _ = resolve_value_and_drain_jobs(&ctx, ret)?;
+            Ok(())
+        });
+        let hit_timeout = self.timed_out.load(Ordering::Acquire);
+        self.clear_timeout();
+        self.active_plugin.end();
+
+        match res {
+            Ok(()) => Ok(()),
+            Err(_) if hit_timeout => Err(PluginError::Timeout(timeout_ms)),
+            Err(err) => Err(PluginError::Runtime(err)),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn invoke_event(
         &mut self,
@@ -1562,21 +1758,31 @@ pub(crate) fn inspect_esm_plugin(
 
         let has_request_hook = is_exported_function(&ns, "onRequest");
         let has_response_hook = is_exported_function(&ns, "onResponse");
+        let has_ws_message_hook = is_exported_function(&ns, "onWsMessage");
         let has_action_hook = is_exported_function(&ns, "onAction");
         let has_render_hook = is_exported_function(&ns, "render");
         let has_event_hook = is_exported_function(&ns, "onEvent");
         let has_task_hook = is_exported_function(&ns, "onTask");
         let has_search_hook = is_exported_function(&ns, "onSearch");
+        let has_workspace_open_hook = is_exported_function(&ns, "onWorkspaceOpen");
+        let has_proxy_state_hook = is_exported_function(&ns, "onProxyState");
+        let has_tick_hook = is_exported_function(&ns, "onTick");
 
-        Ok::<(PluginManifest, bool, bool, bool, bool, bool, bool, bool), PluginError>((
+        Ok::<(PluginManifest, [bool; 11]), PluginError>((
             manifest,
-            has_request_hook,
-            has_response_hook,
-            has_action_hook,
-            has_render_hook,
-            has_event_hook,
-            has_task_hook,
-            has_search_hook,
+            [
+                has_request_hook,
+                has_response_hook,
+                has_ws_message_hook,
+                has_action_hook,
+                has_render_hook,
+                has_event_hook,
+                has_task_hook,
+                has_search_hook,
+                has_workspace_open_hook,
+                has_proxy_state_hook,
+                has_tick_hook,
+            ],
         ))
     });
     active_tag.end();
@@ -1587,13 +1793,19 @@ pub(crate) fn inspect_esm_plugin(
 
     let (
         manifest,
-        has_request_hook,
-        has_response_hook,
-        has_action_hook,
-        has_render_hook,
-        has_event_hook,
-        has_task_hook,
-        has_search_hook,
+        [
+            has_request_hook,
+            has_response_hook,
+            has_ws_message_hook,
+            has_action_hook,
+            has_render_hook,
+            has_event_hook,
+            has_task_hook,
+            has_search_hook,
+            has_workspace_open_hook,
+            has_proxy_state_hook,
+            has_tick_hook,
+        ],
     ) = inspect_res?;
     Ok(CompiledPlugin {
         manifest,
@@ -1603,11 +1815,15 @@ pub(crate) fn inspect_esm_plugin(
         source,
         has_request_hook,
         has_response_hook,
+        has_ws_message_hook,
         has_action_hook,
         has_render_hook,
         has_event_hook,
         has_task_hook,
         has_search_hook,
+        has_workspace_open_hook,
+        has_proxy_state_hook,
+        has_tick_hook,
     })
 }
 
@@ -1869,6 +2085,11 @@ pub(crate) fn parse_package_json_manifest(
         .and_then(|o| o.get("observeOnly"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let tick_interval_secs = fs_obj
+        .and_then(|o| o.get("tickIntervalSecs"))
+        .and_then(|v| v.as_u64())
+        .filter(|&s| s > 0)
+        .map(|s| s.clamp(5, 86_400));
     let actions = parse_json_actions(fs_obj.and_then(|o| o.get("actions")));
 
     Ok(Some(PluginManifest {
@@ -1884,6 +2105,7 @@ pub(crate) fn parse_package_json_manifest(
         actions,
         ignore_self_proxy,
         observe_only,
+        tick_interval_secs,
     }))
 }
 
@@ -2061,6 +2283,19 @@ fn parse_manifest<'js>(
         }
     }
 
+    let tick_interval_secs = {
+        let base_tick = base.as_ref().and_then(|b| b.tick_interval_secs);
+        match obj.get::<_, Value>("tickIntervalSecs") {
+            Ok(v) if !v.is_undefined() && !v.is_null() => v
+                .as_int()
+                .map(|i| i.max(0) as u64)
+                .or_else(|| v.as_float().filter(|f| f.is_finite() && *f > 0.0).map(|f| f as u64))
+                .filter(|&s| s > 0)
+                .map(|s| s.clamp(5, 86_400)),
+            _ => base_tick,
+        }
+    };
+
     Ok(PluginManifest {
         id,
         name,
@@ -2074,6 +2309,7 @@ fn parse_manifest<'js>(
         actions,
         ignore_self_proxy,
         observe_only,
+        tick_interval_secs,
     })
 }
 

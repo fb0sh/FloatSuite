@@ -3460,8 +3460,12 @@ fn format_http_timeout_error(
 ) -> String {
     if clamped_by_hook && raw_err.contains("timed out") {
         let hook_label = match hook_kind {
-            HookKind::Request | HookKind::Response => "onRequest/onResponse 200ms",
-            HookKind::Action | HookKind::Event => "onAction/onEvent 30s",
+            HookKind::Request | HookKind::Response | HookKind::WsMessage => {
+                "onRequest/onResponse/onWsMessage 200ms"
+            }
+            HookKind::Action | HookKind::Event | HookKind::Lifecycle => {
+                "onAction/onEvent/lifecycle 30s"
+            }
             HookKind::Task => "onTask",
             HookKind::Render => "render 500ms",
             HookKind::Search => "onSearch 250ms",

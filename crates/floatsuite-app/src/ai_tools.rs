@@ -14,11 +14,11 @@ static ATOMIC_WRITE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 use base64::Engine as _;
 use floatsuite_plugin::{
-    PluginCheckAction, PluginCheckAiMock, PluginCheckBrowserMock, PluginCheckEvent,
-    PluginCheckExecMock, PluginCheckHttpMock, PluginCheckHttpRequest, PluginCheckHttpResponse,
-    PluginCheckOptions, PluginCheckTask, PluginLogLevel, PluginManager, PluginStatus,
-    bundle_dir_for_entry, bundle_dir_for_path, check_plugin_source, is_plugin_bundle_dir,
-    resolve_plugin_bundle_entry,
+    PluginCheckAction, PluginCheckAiMock, PluginCheckBrowserMock, PluginCheckDialogMock,
+    PluginCheckEvent, PluginCheckExecMock, PluginCheckHttpMock, PluginCheckHttpRequest,
+    PluginCheckHttpResponse, PluginCheckOptions, PluginCheckTask, PluginCheckWsMessage,
+    PluginCheckWsMock, PluginLogLevel, PluginManager, PluginStatus, bundle_dir_for_entry,
+    bundle_dir_for_path, check_plugin_source, is_plugin_bundle_dir, resolve_plugin_bundle_entry,
 };
 
 /// User decision returned by the global-plugin write confirmation dialog.
@@ -582,6 +582,43 @@ pub fn tool_definitions_json() -> serde_json::Value {
                                     "timedOut": { "type": "boolean" },
                                     "error": { "type": "string" }
                                 }
+                            }
+                        },
+                        "test_ws": {
+                            "type": "array",
+                            "description": "可选，为沙箱内 floatsuite.ws.connect(...) 注入按 FIFO 顺序消费的模拟 WebSocket 服务响应（recvMessages 按序返回）",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "url": { "type": "string" },
+                                    "recvMessages": { "type": "array", "items": { "type": "string" } },
+                                    "error": { "type": "string" }
+                                }
+                            }
+                        },
+                        "test_dialog": {
+                            "type": "array",
+                            "description": "可选，为沙箱内 floatsuite.dialog.* 注入按 FIFO 顺序消费的模拟用户选择路径",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "kind": { "type": "string" },
+                                    "paths": { "type": "array", "items": { "type": "string" } }
+                                }
+                            }
+                        },
+                        "test_ws_message": {
+                            "type": "object",
+                            "description": "可选，模拟一条代理 WebSocket 数据帧以测试 onWsMessage(conn, msg)",
+                            "properties": {
+                                "scheme": { "type": "string" },
+                                "host": { "type": "string" },
+                                "port": { "type": "integer" },
+                                "path": { "type": "string" },
+                                "query": { "type": "string" },
+                                "direction": { "type": "string" },
+                                "opcode": { "type": "string" },
+                                "text": { "type": "string" }
                             }
                         },
                         "test_event": {
@@ -4297,6 +4334,54 @@ fn tool_check_plugin(
         },
         _ => Vec::new(),
     };
+    let test_ws: Vec<PluginCheckWsMock> = match args.get("test_ws") {
+        Some(v) if !v.is_null() => match serde_json::from_value(v.clone()) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                let err = format!("invalid test_ws parameter: {e}");
+                return AiToolOutcome {
+                    ok: false,
+                    summary,
+                    output_preview: err.clone(),
+                    tool_result: format!("Error: {err}"),
+                    mutated_path: None,
+                };
+            }
+        },
+        _ => Vec::new(),
+    };
+    let test_dialog: Vec<PluginCheckDialogMock> = match args.get("test_dialog") {
+        Some(v) if !v.is_null() => match serde_json::from_value(v.clone()) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                let err = format!("invalid test_dialog parameter: {e}");
+                return AiToolOutcome {
+                    ok: false,
+                    summary,
+                    output_preview: err.clone(),
+                    tool_result: format!("Error: {err}"),
+                    mutated_path: None,
+                };
+            }
+        },
+        _ => Vec::new(),
+    };
+    let test_ws_message: Option<PluginCheckWsMessage> = match args.get("test_ws_message") {
+        Some(v) if !v.is_null() => match serde_json::from_value(v.clone()) {
+            Ok(parsed) => Some(parsed),
+            Err(e) => {
+                let err = format!("invalid test_ws_message parameter: {e}");
+                return AiToolOutcome {
+                    ok: false,
+                    summary,
+                    output_preview: err.clone(),
+                    tool_result: format!("Error: {err}"),
+                    mutated_path: None,
+                };
+            }
+        },
+        _ => None,
+    };
     let test_event: Option<PluginCheckEvent> = match args.get("test_event") {
         Some(v) if !v.is_null() => match serde_json::from_value(v.clone()) {
             Ok(parsed) => Some(parsed),
@@ -4367,6 +4452,9 @@ fn tool_check_plugin(
             test_ai,
             test_browser,
             test_exec,
+            test_ws,
+            test_dialog,
+            test_ws_message,
             test_event,
             test_events,
             test_page_mount,

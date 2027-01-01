@@ -7662,7 +7662,7 @@ fn compute_line_diff<'a>(left: &'a str, right: &'a str) -> Vec<(DiffKind, &'a st
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_plugin_diff_node(
+pub(crate) fn render_plugin_diff_node(
     plugin_id: &str,
     path_hash: u64,
     page_render_seq: u64,

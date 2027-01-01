@@ -34,9 +34,9 @@ use sha2::{Digest, Sha256, Sha512};
 
 use crate::runtime::LogSink;
 use crate::types::{
-    NewRepeaterSpec, PLUGIN_BUNDLE_ENTRY_FILES, PluginBadgeSpec, PluginLogLevel,
-    PluginNoticeAction, PluginNoticePatch, PluginNoticeSpec, PluginNoticeTarget,
-    PluginUiButtonVariant, PluginUiTone,
+    NewRepeaterSpec, NewWsRepeaterSpec, OpenDiffSpec, PLUGIN_BUNDLE_ENTRY_FILES, PluginBadgeSpec,
+    PluginDialogFilter, PluginDialogKind, PluginDialogRequest, PluginLogLevel, PluginNoticeAction,
+    PluginNoticePatch, PluginNoticeSpec, PluginNoticeTarget, PluginUiButtonVariant, PluginUiTone,
     SendToTerminalSpec,
 };
 
@@ -112,6 +112,8 @@ pub enum PluginHostEvent {
         text: String,
     },
     OpenRepeater(NewRepeaterSpec),
+    OpenWsRepeater(NewWsRepeaterSpec),
+    OpenDiff(OpenDiffSpec),
     RunTerminal(SendToTerminalSpec),
     OpenWorkspaceFile {
         relative_path: String,
@@ -220,6 +222,67 @@ impl ClipboardProvider for MemoryClipboardProvider {
     }
 }
 
+/// Cross-platform native file/folder dialog abstraction for `floatsuite.dialog.*`.
+pub trait DialogProvider: Send + Sync {
+    /// Opens an interactive file/folder picker and returns the chosen paths (or `Ok(None)` when
+    /// the user cancels).
+    fn pick(
+        &self,
+        req: &PluginDialogRequest,
+    ) -> std::result::Result<Option<Vec<PathBuf>>, String>;
+}
+
+/// Pure in-memory dialog provider for headless tests and `DryRun` verification.
+#[derive(Default)]
+pub struct MemoryDialogProvider {
+    queue: Mutex<std::collections::VecDeque<Option<Vec<PathBuf>>>>,
+}
+
+impl MemoryDialogProvider {
+    pub fn new(responses: Vec<Option<Vec<PathBuf>>>) -> Self {
+        Self {
+            queue: Mutex::new(responses.into_iter().collect()),
+        }
+    }
+
+    pub fn push(&self, resp: Option<Vec<PathBuf>>) {
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(resp);
+    }
+}
+
+impl DialogProvider for MemoryDialogProvider {
+    fn pick(
+        &self,
+        _req: &PluginDialogRequest,
+    ) -> std::result::Result<Option<Vec<PathBuf>>, String> {
+        Ok(self
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+            .flatten())
+    }
+}
+
+/// Synthetic WebSocket server script injected during `check_plugin` dry-runs (`test_ws`) so
+/// plugins using `floatsuite.ws.connect(...)` can be verified offline without real sockets.
+#[derive(Debug, Clone, Default)]
+pub struct DryRunWsMock {
+    pub url_pattern: Option<String>,
+    pub recv_messages: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// Synthetic native dialog response injected during `check_plugin` dry-runs (`test_dialog`).
+#[derive(Debug, Clone, Default)]
+pub struct DryRunDialogMock {
+    pub kind: Option<PluginDialogKind>,
+    pub paths: Vec<PathBuf>,
+}
+
 /// Which plugin hook is currently executing on a QuickJS worker thread.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum HookKind {
@@ -227,11 +290,13 @@ pub enum HookKind {
     Load,
     Request,
     Response,
+    WsMessage,
     Render,
     Search,
     Event,
     Action,
     Task,
+    Lifecycle,
 }
 
 type SandboxBundleOverlay = HashMap<(String, PathBuf), Vec<u8>>;
@@ -381,6 +446,7 @@ pub struct PluginStateStore {
     runtime_config: Arc<RwLock<floatsuite_core::workspace::PluginRuntimeConfig>>,
     host_event_sink: Arc<RwLock<Option<HostEventSink>>>,
     clipboard: Arc<RwLock<Arc<dyn ClipboardProvider>>>,
+    dialog: Arc<RwLock<Arc<dyn DialogProvider>>>,
     dry_run_file_overlay: Arc<RwLock<DryRunFileOverlay>>,
     dry_run_http_mocks: Arc<RwLock<Vec<DryRunHttpMock>>>,
     ai_config: Arc<RwLock<PluginAiHostConfig>>,
@@ -388,6 +454,8 @@ pub struct PluginStateStore {
     browser_config: Arc<RwLock<PluginBrowserHostConfig>>,
     dry_run_browser_mocks: Arc<Mutex<std::collections::VecDeque<DryRunBrowserMock>>>,
     dry_run_exec_mocks: Arc<Mutex<std::collections::VecDeque<DryRunExecMock>>>,
+    dry_run_ws_mocks: Arc<Mutex<std::collections::VecDeque<DryRunWsMock>>>,
+    dry_run_dialog_mocks: Arc<Mutex<std::collections::VecDeque<DryRunDialogMock>>>,
     task_manager: Arc<RwLock<Weak<crate::tasks::PluginTaskManager>>>,
 }
 
@@ -415,6 +483,7 @@ impl Default for PluginStateStore {
             )),
             host_event_sink: Arc::new(RwLock::new(None)),
             clipboard: Arc::new(RwLock::new(Arc::new(MemoryClipboardProvider::default()))),
+            dialog: Arc::new(RwLock::new(Arc::new(MemoryDialogProvider::default()))),
             dry_run_file_overlay: Arc::new(RwLock::new(HashMap::new())),
             dry_run_http_mocks: Arc::new(RwLock::new(Vec::new())),
             ai_config: Arc::new(RwLock::new(PluginAiHostConfig::default())),
@@ -422,6 +491,8 @@ impl Default for PluginStateStore {
             browser_config: Arc::new(RwLock::new(PluginBrowserHostConfig::default())),
             dry_run_browser_mocks: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             dry_run_exec_mocks: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            dry_run_ws_mocks: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            dry_run_dialog_mocks: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             task_manager: Arc::new(RwLock::new(Weak::new())),
         }
     }
@@ -749,6 +820,63 @@ impl PluginStateStore {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    pub fn set_dialog_provider(&self, provider: Arc<dyn DialogProvider>) {
+        *self.dialog.write().unwrap_or_else(|e| e.into_inner()) = provider;
+    }
+
+    pub fn dialog_provider(&self) -> Arc<dyn DialogProvider> {
+        self.dialog
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_dry_run_ws_mocks(&self, mocks: Vec<DryRunWsMock>) {
+        *self
+            .dry_run_ws_mocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = mocks.into_iter().collect();
+    }
+
+    pub fn pop_dry_run_ws_mock(&self, url: &str) -> Option<DryRunWsMock> {
+        let mut queue = self
+            .dry_run_ws_mocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let url_low = url.to_ascii_lowercase();
+        let idx = queue.iter().position(|mock| {
+            if let Some(pat) = mock
+                .url_pattern
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "*")
+                && !url_low.contains(&pat.to_ascii_lowercase())
+            {
+                return false;
+            }
+            true
+        })?;
+        queue.remove(idx)
+    }
+
+    pub fn set_dry_run_dialog_mocks(&self, mocks: Vec<DryRunDialogMock>) {
+        *self
+            .dry_run_dialog_mocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = mocks.into_iter().collect();
+    }
+
+    pub fn pop_dry_run_dialog_mock(&self, kind: PluginDialogKind) -> Option<DryRunDialogMock> {
+        let mut queue = self
+            .dry_run_dialog_mocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let idx = queue
+            .iter()
+            .position(|mock| mock.kind.is_none_or(|k| k == kind))?;
+        queue.remove(idx)
     }
 
     pub(crate) fn dry_run_file_overlay(&self) -> &Arc<RwLock<DryRunFileOverlay>> {
@@ -1874,8 +2002,8 @@ impl ActiveInvocationContext {
     pub(crate) fn ensure_exec_hook_allowed(&self, api: &str) -> std::result::Result<(), String> {
         self.ensure_not_render(api)?;
         match self.hook_kind() {
-            HookKind::Request | HookKind::Response => Err(format!(
-                "{api} cannot be called inside onRequest()/onResponse() proxy hot-path; spawn a background task via floatsuite.task.spawn() instead"
+            HookKind::Request | HookKind::Response | HookKind::WsMessage => Err(format!(
+                "{api} cannot be called inside onRequest()/onResponse()/onWsMessage() proxy hot-path; spawn a background task via floatsuite.task.spawn() instead"
             )),
             _ => Ok(()),
         }
@@ -1902,11 +2030,11 @@ impl ActiveInvocationContext {
             let now = Instant::now();
             if now >= dl {
                 let msg = match hook_kind {
-                    HookKind::Request | HookKind::Response => {
-                        "hook deadline exceeded (200ms limit in onRequest/onResponse; use floatsuite.task.spawn() for active network requests)"
+                    HookKind::Request | HookKind::Response | HookKind::WsMessage => {
+                        "hook deadline exceeded (200ms limit in onRequest/onResponse/onWsMessage; use floatsuite.task.spawn() for active network requests)"
                     }
-                    HookKind::Action | HookKind::Event => {
-                        "hook deadline exceeded (30s limit in onAction/onEvent; use floatsuite.task.spawn() for long-running operations)"
+                    HookKind::Action | HookKind::Event | HookKind::Lifecycle => {
+                        "hook deadline exceeded (30s limit in onAction/onEvent/lifecycle; use floatsuite.task.spawn() for long-running operations)"
                     }
                     HookKind::Task => "task deadline exceeded",
                     HookKind::Render => "render() deadline exceeded (500ms limit)",
@@ -1998,6 +2126,14 @@ pub(crate) fn install_host_api<'js>(
     api_obj.set(
         "clipboard",
         build_clipboard_obj(ctx, active_plugin.clone(), state_store.clone())?,
+    )?;
+    api_obj.set(
+        "dialog",
+        build_dialog_obj(ctx, active_plugin.clone(), state_store.clone())?,
+    )?;
+    api_obj.set(
+        "diff",
+        build_diff_obj(ctx, active_plugin.clone(), state_store.clone())?,
     )?;
     api_obj.set(
         "repeater",
@@ -2203,10 +2339,15 @@ pub(crate) fn install_host_api<'js>(
         api_obj.set("ui", ui_obj)?;
     }
     crate::net_api::install_net_api(ctx, &api_obj, active_plugin.clone(), state_store.clone())?;
+    crate::ws_sse_api::install_ws_sse_api(ctx, &api_obj, active_plugin.clone(), state_store.clone())?;
     crate::sys_api::install_sys_api(ctx, &api_obj, active_plugin.clone(), state_store.clone())?;
+    crate::archive_api::install_archive_api(ctx, &api_obj, active_plugin.clone(), state_store.clone())?;
     crate::ai_api::install_ai_api(ctx, &api_obj, active_plugin.clone(), state_store.clone())?;
     crate::browser_api::install_browser_api(ctx, &api_obj, active_plugin.clone(), state_store)?;
     crate::util_api::install_util_api(ctx, &api_obj, active_plugin)?;
+    if let Ok(crypto_obj) = api_obj.get::<_, Object>("crypto") {
+        crate::crypto_ext::install_crypto_ext(ctx, &crypto_obj)?;
+    }
     ctx.globals().set("floatsuite", api_obj.clone())?;
     // Temporary compatibility alias for existing `.plugin` bundles written against `fs.*`.
     ctx.globals().set("fs", api_obj)?;
@@ -3319,6 +3460,157 @@ fn build_history_obj<'js>(
         )?;
     }
 
+    // fs.history.wsList(filter?) — query captured WebSocket frames from `history.flow`
+    {
+        let state = state.clone();
+        history.set(
+            "wsList",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, filter_val: Opt<Value<'js>>| -> Result<Value<'js>> {
+                    let Some(store) = state.history_store() else {
+                        return Ok(Array::new(ctx)?.into_value());
+                    };
+                    let mut filter = floatsuite_core::storage::WsMessageFilter::default();
+                    if let Some(v) = filter_val.0
+                        && let Some(obj) = v.as_object()
+                    {
+                        if let Ok(sv) = obj.get::<_, Value>("search")
+                            && let Some(s) = sv.as_string()
+                        {
+                            filter.search = s.to_string()?;
+                        }
+                        if let Ok(dv) = obj.get::<_, Value>("direction")
+                            && let Some(s) = dv.as_string()
+                        {
+                            let d = s.to_string()?.trim().to_ascii_lowercase();
+                            filter.direction = match d.as_str() {
+                                "c2s" | "out" | "client" | "client_to_server" => {
+                                    Some(floatsuite_core::ws_wire::WsDirection::ClientToServer)
+                                }
+                                "s2c" | "in" | "server" | "server_to_client" => {
+                                    Some(floatsuite_core::ws_wire::WsDirection::ServerToClient)
+                                }
+                                _ => None,
+                            };
+                        }
+                        if let Ok(cv) = obj.get::<_, Value>("connectionId") {
+                            if let Some(i) = cv.as_int() {
+                                filter.connection_id = Some(i64::from(i));
+                            } else if let Some(f) = cv.as_float()
+                                && f.is_finite()
+                                && f > 0.0
+                            {
+                                filter.connection_id = Some(f as i64);
+                            }
+                        }
+                        if let Ok(lv) = obj.get::<_, Value>("limit")
+                            && let Some(i) = lv.as_int()
+                            && i > 0
+                        {
+                            filter.limit = Some((i as usize).min(2_000));
+                        }
+                    }
+                    let rows = store
+                        .query_ws_messages(&filter)
+                        .map_err(|e| throw_err(&ctx, format!("fs.history.wsList failed: {e}")))?;
+                    let arr = Array::new(ctx.clone())?;
+                    for (idx, row) in rows.into_iter().enumerate() {
+                        let o = Object::new(ctx.clone())?;
+                        o.set("id", row.id as f64)?;
+                        o.set("connectionId", row.connection_id as f64)?;
+                        o.set("timestampMs", row.timestamp_ms as f64)?;
+                        o.set("scheme", row.scheme.as_str())?;
+                        o.set("host", row.host.as_str())?;
+                        o.set("port", i32::from(row.port))?;
+                        o.set("path", row.path.as_str())?;
+                        o.set(
+                            "direction",
+                            match row.direction {
+                                floatsuite_core::ws_wire::WsDirection::ClientToServer => "c2s",
+                                floatsuite_core::ws_wire::WsDirection::ServerToClient => "s2c",
+                            },
+                        )?;
+                        o.set("opcode", row.opcode.label())?;
+                        o.set("payloadLen", row.payload_len as f64)?;
+                        o.set("preview", row.preview.as_str())?;
+                        o.set("edited", row.edited)?;
+                        o.set("dropped", row.dropped)?;
+                        o.set("truncated", row.truncated)?;
+                        o.set("note", row.note.as_str())?;
+                        arr.set(idx, o)?;
+                    }
+                    Ok(arr.into_value())
+                },
+            )?,
+        )?;
+    }
+
+    // fs.history.wsGet(id) — load full captured WebSocket message detail & handshake
+    {
+        let state = state.clone();
+        history.set(
+            "wsGet",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: f64| -> Result<Value<'js>> {
+                let Some(store) = state.history_store() else {
+                    return Ok(Value::new_null(ctx));
+                };
+                let Some(detail) = store
+                    .load_ws_message_detail(id as i64)
+                    .map_err(|e| throw_err(&ctx, format!("fs.history.wsGet failed: {e}")))?
+                else {
+                    return Ok(Value::new_null(ctx));
+                };
+                let s = &detail.summary;
+                let o = Object::new(ctx.clone())?;
+                o.set("id", s.id as f64)?;
+                o.set("connectionId", s.connection_id as f64)?;
+                o.set("timestampMs", s.timestamp_ms as f64)?;
+                o.set("scheme", s.scheme.as_str())?;
+                o.set("host", s.host.as_str())?;
+                o.set("port", i32::from(s.port))?;
+                o.set("path", s.path.as_str())?;
+                o.set(
+                    "direction",
+                    match s.direction {
+                        floatsuite_core::ws_wire::WsDirection::ClientToServer => "c2s",
+                        floatsuite_core::ws_wire::WsDirection::ServerToClient => "s2c",
+                    },
+                )?;
+                o.set("opcode", s.opcode.label())?;
+                o.set("payloadLen", s.payload_len as f64)?;
+                o.set("text", String::from_utf8_lossy(&detail.payload).as_ref())?;
+                o.set("bytes", bytes_to_js(&ctx, &detail.payload)?)?;
+                o.set("edited", s.edited)?;
+                o.set("dropped", s.dropped)?;
+                o.set("truncated", s.truncated)?;
+                o.set("note", s.note.as_str())?;
+                let conn = Object::new(ctx.clone())?;
+                conn.set("id", detail.connection.id as f64)?;
+                match detail.connection.history_id {
+                    Some(hid) => conn.set("historyId", hid as f64)?,
+                    None => conn.set("historyId", Value::new_null(ctx.clone()))?,
+                }
+                conn.set("scheme", detail.connection.scheme.as_str())?;
+                conn.set("host", detail.connection.host.as_str())?;
+                conn.set("port", i32::from(detail.connection.port))?;
+                conn.set("path", detail.connection.path.as_str())?;
+                conn.set("query", detail.connection.query.as_str())?;
+                conn.set("tls", detail.connection.tls)?;
+                conn.set(
+                    "requestHead",
+                    String::from_utf8_lossy(&detail.connection.request_head).as_ref(),
+                )?;
+                conn.set(
+                    "responseHead",
+                    String::from_utf8_lossy(&detail.connection.response_head).as_ref(),
+                )?;
+                o.set("connection", conn)?;
+                Ok(o.into_value())
+            })?,
+        )?;
+    }
+
     Ok(history)
 }
 
@@ -3546,9 +3838,13 @@ fn build_repeater_obj<'js>(
     state: PluginStateStore,
 ) -> Result<Object<'js>> {
     let rep = Object::new(ctx.clone())?;
+    let inv_open = inv.clone();
+    let state_open = state.clone();
     rep.set(
         "open",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, val: Value<'js>| -> Result<bool> {
+            let inv = &inv_open;
+            let state = &state_open;
             inv.ensure_not_render("fs.repeater.open")
                 .map_err(|e| throw_err(&ctx, e))?;
 
@@ -3870,7 +4166,360 @@ fn build_repeater_obj<'js>(
             Ok(true)
         })?,
     )?;
+
+    // fs.repeater.openWs(urlOrSpec)
+    {
+        let inv_ws = inv.clone();
+        let state_ws = state.clone();
+        rep.set(
+            "openWs",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, val: Value<'js>| -> Result<bool> {
+                inv_ws
+                    .ensure_not_render("floatsuite.repeater.openWs")
+                    .map_err(|e| throw_err(&ctx, e))?;
+                let mut spec = NewWsRepeaterSpec::default();
+                if let Some(s) = val.as_string() {
+                    spec.url = s.to_string()?.trim().to_owned();
+                } else if let Some(obj) = val.as_object() {
+                    if let Ok(uv) = obj.get::<_, Value>("url")
+                        && let Some(s) = uv.as_string()
+                    {
+                        spec.url = s.to_string()?.trim().to_owned();
+                    }
+                    if let Ok(nv) = obj.get::<_, Value>("name").or_else(|_| obj.get::<_, Value>("title"))
+                        && let Some(s) = nv.as_string()
+                    {
+                        let t = s.to_string()?.trim().to_owned();
+                        if !t.is_empty() {
+                            spec.name = Some(t);
+                        }
+                    }
+                    if let Ok(hv) = obj.get::<_, Value>("headers") {
+                        if let Some(arr) = hv.as_array() {
+                            for idx in 0..arr.len() {
+                                if let Ok(pair) = arr.get::<Value>(idx)
+                                    && let Some(pa) = pair.as_array()
+                                    && pa.len() >= 2
+                                {
+                                    let k = js_scalar_to_string(&ctx, pa.get(0)?)?;
+                                    let v = js_scalar_to_string(&ctx, pa.get(1)?)?;
+                                    spec.headers.push((k, v));
+                                }
+                            }
+                        } else if let Some(hobj) = hv.as_object() {
+                            for prop in hobj.props::<String, Value>() {
+                                let (k, v) = prop?;
+                                if !v.is_undefined() && !v.is_null() {
+                                    spec.headers.push((k, js_scalar_to_string(&ctx, v)?));
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(sv) = obj.get::<_, Value>("subprotocols")
+                        && let Some(arr) = sv.as_array()
+                    {
+                        for idx in 0..arr.len() {
+                            if let Ok(el) = arr.get::<Value>(idx)
+                                && let Some(s) = el.as_string()
+                            {
+                                let proto = s.to_string()?.trim().to_owned();
+                                if !proto.is_empty() {
+                                    spec.subprotocols.push(proto);
+                                }
+                            }
+                        }
+                    }
+                }
+                if spec.url.is_empty() {
+                    return Err(throw_err(
+                        &ctx,
+                        "floatsuite.repeater.openWs requires a ws:// or wss:// url",
+                    ));
+                }
+                state_ws.emit_host_event(PluginHostEvent::OpenWsRepeater(spec));
+                Ok(true)
+            })?,
+        )?;
+    }
     Ok(rep)
+}
+
+fn parse_dialog_request<'js>(
+    kind: PluginDialogKind,
+    opts_val: Option<Value<'js>>,
+) -> Result<PluginDialogRequest> {
+    let mut req = PluginDialogRequest {
+        kind,
+        title: None,
+        default_dir: None,
+        default_name: None,
+        filters: Vec::new(),
+    };
+    let Some(v) = opts_val else {
+        return Ok(req);
+    };
+    let Some(obj) = v.as_object() else {
+        return Ok(req);
+    };
+    if let Ok(tv) = obj.get::<_, Value>("title")
+        && let Some(s) = tv.as_string()
+    {
+        let t = s.to_string()?.trim().to_owned();
+        if !t.is_empty() {
+            req.title = Some(t);
+        }
+    }
+    if let Ok(dv) = obj.get::<_, Value>("defaultDir")
+        && let Some(s) = dv.as_string()
+    {
+        let d = s.to_string()?.trim().to_owned();
+        if !d.is_empty() {
+            req.default_dir = Some(PathBuf::from(d));
+        }
+    }
+    if let Ok(nv) = obj.get::<_, Value>("defaultName")
+        && let Some(s) = nv.as_string()
+    {
+        let n = s.to_string()?.trim().to_owned();
+        if !n.is_empty() {
+            req.default_name = Some(n);
+        }
+    }
+    if let Ok(fv) = obj.get::<_, Value>("filters")
+        && let Some(arr) = fv.as_array()
+    {
+        for i in 0..arr.len() {
+            if let Ok(el) = arr.get::<Value>(i)
+                && let Some(fo) = el.as_object()
+            {
+                let name = fo
+                    .get::<_, Value>("name")
+                    .ok()
+                    .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()))
+                    .unwrap_or_else(|| "Files".to_owned());
+                let mut exts = Vec::new();
+                if let Ok(ev) = fo.get::<_, Value>("extensions")
+                    && let Some(earr) = ev.as_array()
+                {
+                    for j in 0..earr.len() {
+                        if let Ok(x) = earr.get::<Value>(j)
+                            && let Some(xs) = x.as_string()
+                        {
+                            let cleaned = xs.to_string()?.trim().trim_start_matches('.').to_owned();
+                            if !cleaned.is_empty() {
+                                exts.push(cleaned);
+                            }
+                        }
+                    }
+                }
+                if !exts.is_empty() {
+                    req.filters.push(PluginDialogFilter {
+                        name,
+                        extensions: exts,
+                    });
+                }
+            }
+        }
+    }
+    Ok(req)
+}
+
+fn run_dialog_pick<'js>(
+    ctx: &Ctx<'js>,
+    inv: &ActiveInvocationContext,
+    state: &PluginStateStore,
+    api_name: &str,
+    kind: PluginDialogKind,
+    opts_val: Option<Value<'js>>,
+) -> Result<Option<Vec<PathBuf>>> {
+    inv.ensure_exec_hook_allowed(api_name)
+        .map_err(|e| throw_err(ctx, e))?;
+    let req = parse_dialog_request(kind, opts_val)?;
+    if state.is_dry_run() {
+        if let Some(mock) = state.pop_dry_run_dialog_mock(kind) {
+            return Ok(if mock.paths.is_empty() {
+                None
+            } else {
+                Some(mock.paths)
+            });
+        }
+        return Ok(None);
+    }
+    state
+        .dialog_provider()
+        .pick(&req)
+        .map_err(|e| throw_err(ctx, format!("{api_name} failed: {e}")))
+}
+
+fn build_dialog_obj<'js>(
+    ctx: &Ctx<'js>,
+    inv: ActiveInvocationContext,
+    state: PluginStateStore,
+) -> Result<Object<'js>> {
+    let dlg = Object::new(ctx.clone())?;
+    {
+        let inv = inv.clone();
+        let state = state.clone();
+        dlg.set(
+            "openFile",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, opts: Opt<Value<'js>>| -> Result<Value<'js>> {
+                    match run_dialog_pick(
+                        &ctx,
+                        &inv,
+                        &state,
+                        "floatsuite.dialog.openFile",
+                        PluginDialogKind::OpenFile,
+                        opts.0,
+                    )? {
+                        Some(mut paths) if !paths.is_empty() => {
+                            let p = paths.remove(0).display().to_string();
+                            Ok(rquickjs::String::from_str(ctx, &p)?.into_value())
+                        }
+                        _ => Ok(Value::new_null(ctx)),
+                    }
+                },
+            )?,
+        )?;
+    }
+    {
+        let inv = inv.clone();
+        let state = state.clone();
+        dlg.set(
+            "openFiles",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, opts: Opt<Value<'js>>| -> Result<Value<'js>> {
+                    let arr = Array::new(ctx.clone())?;
+                    if let Some(paths) = run_dialog_pick(
+                        &ctx,
+                        &inv,
+                        &state,
+                        "floatsuite.dialog.openFiles",
+                        PluginDialogKind::OpenFiles,
+                        opts.0,
+                    )? {
+                        for (i, p) in paths.into_iter().enumerate() {
+                            arr.set(i, p.display().to_string())?;
+                        }
+                    }
+                    Ok(arr.into_value())
+                },
+            )?,
+        )?;
+    }
+    {
+        let inv = inv.clone();
+        let state = state.clone();
+        dlg.set(
+            "openFolder",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, opts: Opt<Value<'js>>| -> Result<Value<'js>> {
+                    match run_dialog_pick(
+                        &ctx,
+                        &inv,
+                        &state,
+                        "floatsuite.dialog.openFolder",
+                        PluginDialogKind::OpenFolder,
+                        opts.0,
+                    )? {
+                        Some(mut paths) if !paths.is_empty() => {
+                            let p = paths.remove(0).display().to_string();
+                            Ok(rquickjs::String::from_str(ctx, &p)?.into_value())
+                        }
+                        _ => Ok(Value::new_null(ctx)),
+                    }
+                },
+            )?,
+        )?;
+    }
+    {
+        let inv = inv.clone();
+        let state = state.clone();
+        dlg.set(
+            "saveFile",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, opts: Opt<Value<'js>>| -> Result<Value<'js>> {
+                    match run_dialog_pick(
+                        &ctx,
+                        &inv,
+                        &state,
+                        "floatsuite.dialog.saveFile",
+                        PluginDialogKind::SaveFile,
+                        opts.0,
+                    )? {
+                        Some(mut paths) if !paths.is_empty() => {
+                            let p = paths.remove(0).display().to_string();
+                            Ok(rquickjs::String::from_str(ctx, &p)?.into_value())
+                        }
+                        _ => Ok(Value::new_null(ctx)),
+                    }
+                },
+            )?,
+        )?;
+    }
+    Ok(dlg)
+}
+
+fn build_diff_obj<'js>(
+    ctx: &Ctx<'js>,
+    inv: ActiveInvocationContext,
+    state: PluginStateStore,
+) -> Result<Object<'js>> {
+    let diff = Object::new(ctx.clone())?;
+    diff.set(
+        "open",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  left: String,
+                  right: String,
+                  opts: Opt<Value<'js>>|
+                  -> Result<bool> {
+                inv.ensure_not_render("floatsuite.diff.open")
+                    .map_err(|e| throw_err(&ctx, e))?;
+                let mut spec = OpenDiffSpec {
+                    left,
+                    right,
+                    ..Default::default()
+                };
+                if let Some(v) = opts.0
+                    && let Some(obj) = v.as_object()
+                {
+                    if let Ok(tv) = obj.get::<_, Value>("title")
+                        && let Some(s) = tv.as_string()
+                    {
+                        let t = s.to_string()?.trim().to_owned();
+                        if !t.is_empty() {
+                            spec.title = Some(t);
+                        }
+                    }
+                    if let Ok(lv) = obj.get::<_, Value>("leftTitle")
+                        && let Some(s) = lv.as_string()
+                    {
+                        let t = s.to_string()?.trim().to_owned();
+                        if !t.is_empty() {
+                            spec.left_title = Some(t);
+                        }
+                    }
+                    if let Ok(rv) = obj.get::<_, Value>("rightTitle")
+                        && let Some(s) = rv.as_string()
+                    {
+                        let t = s.to_string()?.trim().to_owned();
+                        if !t.is_empty() {
+                            spec.right_title = Some(t);
+                        }
+                    }
+                }
+                state.emit_host_event(PluginHostEvent::OpenDiff(spec));
+                Ok(true)
+            },
+        )?,
+    )?;
+    Ok(diff)
 }
 
 fn build_terminal_obj<'js>(

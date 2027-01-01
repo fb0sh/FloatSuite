@@ -2103,3 +2103,107 @@ fn settings_allow_exec_toggle_and_plugins_home_dir_and_exec_store_badge() {
         "Plugin Store card must render '插件家目录' badge for home capability"
     );
 }
+
+#[test]
+fn plugin_diff_modal_ws_repeater_handoff_and_ws_store_badge() {
+    use floatsuite_app::state::PluginsTabView;
+    use floatsuite_plugin::{
+        NewWsRepeaterSpec, OpenDiffSpec, PluginHostEvent, RegistryIndex, RegistryIndexEntry,
+        RegistryPluginEntry,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("ws");
+    fs::create_dir_all(&root).expect("mkdir ws");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 900),
+        FloatSuiteApp::new_headless_for_test(Some(root.clone())),
+    );
+    h.app.trust_current_workspace();
+    h.frame();
+
+    // 1) PluginHostEvent::OpenDiff opens the reusable workbench Diff modal and closes cleanly via button
+    h.app.apply_plugin_host_event(PluginHostEvent::OpenDiff(OpenDiffSpec {
+        title: Some("响应差异对比".to_owned()),
+        left_title: Some("Baseline".to_owned()),
+        right_title: Some("Mutated".to_owned()),
+        left: "HTTP/1.1 200 OK\nrole=guest\n".to_owned(),
+        right: "HTTP/1.1 200 OK\nrole=admin\n".to_owned(),
+    }));
+    h.frame();
+
+    assert!(
+        h.app.plugin_diff_modal.is_some(),
+        "OpenDiff host event must populate plugin_diff_modal"
+    );
+    assert!(
+        h.find(Role::Button, "关闭差异对比弹窗").is_some(),
+        "plugin_diff_modal must render '关闭差异对比弹窗' button"
+    );
+    h.click(Role::Button, "关闭差异对比弹窗");
+    h.frame();
+    assert!(
+        h.app.plugin_diff_modal.is_none(),
+        "clicking 关闭差异对比弹窗 must dismiss plugin_diff_modal"
+    );
+
+    // 2) PluginHostEvent::OpenWsRepeater creates a .ws file on disk and opens it in a WS Repeater tab
+    h.app
+        .apply_plugin_host_event(PluginHostEvent::OpenWsRepeater(NewWsRepeaterSpec {
+            url: "wss://api.example.test:8443/live?token=1".to_owned(),
+            headers: vec![("Origin".to_owned(), "https://api.example.test".to_owned())],
+            subprotocols: vec!["v1".to_owned()],
+            name: Some("live-feed".to_owned()),
+        }));
+    h.frame();
+
+    let ws_path = root.join(".floatsuite/requests/001-live-feed.ws");
+    assert!(
+        ws_path.is_file(),
+        "OpenWsRepeater must persist .ws file at {}",
+        ws_path.display()
+    );
+    let raw_ws = fs::read_to_string(&ws_path).expect("read .ws");
+    let parsed_ws = floatsuite_core::ws_file::parse_ws_file(&raw_ws).expect("parse .ws");
+    assert_eq!(parsed_ws.target.scheme, "wss");
+    assert_eq!(parsed_ws.target.host, "api.example.test");
+    assert_eq!(parsed_ws.target.port, 8443);
+    assert!(parsed_ws.head_text.contains("GET /live?token=1 HTTP/1.1"));
+    assert!(parsed_ws.head_text.contains("Origin: https://api.example.test"));
+    assert!(parsed_ws.head_text.contains("Sec-WebSocket-Protocol: v1"));
+    let active_tab_id = h.app.active_tab_id.expect("active ws tab");
+    assert!(
+        h.app.ws_repeaters.contains_key(&active_tab_id),
+        "OpenWsRepeater must activate the newly created WS Repeater tab"
+    );
+
+    // 3) Plugin Store renders "WebSocket" badge for plugins declaring/using WS hooks/APIs
+    h.app.open_plugins_tab();
+    h.app.plugins.store.view = PluginsTabView::Store;
+    h.app.plugins.store.index = Some(RegistryIndex {
+        schema_version: 1,
+        generated_at: "2027-01-01T00:00:00Z".to_owned(),
+        plugins: vec![RegistryIndexEntry {
+            entry: RegistryPluginEntry {
+                id: "ws-inspector".to_owned(),
+                repo: "fb0sh/floatsuite-ws-inspector".to_owned(),
+                commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                version: "1.0.0".to_owned(),
+                display_name: "WS Inspector".to_owned(),
+                description: "Inspects WebSocket frames".to_owned(),
+                author: "fb0sh".to_owned(),
+                ..Default::default()
+            },
+            sha256: "deadbeef".to_owned(),
+            capabilities: vec!["ui".to_owned(), "ws".to_owned()],
+            verified_at: "2027-01-01T00:00:00Z".to_owned(),
+        }],
+    });
+    h.frame();
+
+    assert!(
+        h.find(Role::Label, "WebSocket").is_some(),
+        "Plugin Store card must render 'WebSocket' badge for ws capability"
+    );
+}

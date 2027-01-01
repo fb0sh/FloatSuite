@@ -140,6 +140,7 @@ pub struct PluginManager {
     disabled_ids: Mutex<HashSet<String>>,
     has_request_hooks: AtomicBool,
     has_response_hooks: AtomicBool,
+    has_ws_message_hooks: AtomicBool,
     generation_seq: AtomicU64,
     registry_rev: AtomicU64,
     latest_reload_seq: AtomicU64,
@@ -150,6 +151,7 @@ pub struct PluginManager {
     state_store: PluginStateStore,
     task_manager: Arc<PluginTaskManager>,
     last_fingerprint: Mutex<Vec<(PathBuf, u64, u64)>>,
+    tick_state: Mutex<HashMap<String, (Instant, u64)>>,
 }
 
 impl PluginManager {
@@ -257,6 +259,7 @@ impl PluginManager {
             disabled_ids: Mutex::new(HashSet::new()),
             has_request_hooks: AtomicBool::new(false),
             has_response_hooks: AtomicBool::new(false),
+            has_ws_message_hooks: AtomicBool::new(false),
             generation_seq: AtomicU64::new(0),
             registry_rev: AtomicU64::new(0),
             latest_reload_seq: AtomicU64::new(0),
@@ -267,6 +270,7 @@ impl PluginManager {
             state_store,
             task_manager,
             last_fingerprint: Mutex::new(Vec::new()),
+            tick_state: Mutex::new(HashMap::new()),
         }
     }
 
@@ -324,6 +328,11 @@ impl PluginManager {
     /// exposed to plugins via `floatsuite.home.*` and `floatsuite.env.pluginHomeDir()`.
     pub fn set_plugin_home_dir(&self, root: Option<PathBuf>) {
         self.state_store.attach_plugin_home_dir(root);
+    }
+
+    /// Installs the cross-platform native dialog provider used by `floatsuite.dialog.*`.
+    pub fn set_dialog_provider(&self, provider: Arc<dyn crate::host_api::DialogProvider>) {
+        self.state_store.set_dialog_provider(provider);
     }
 
     /// Sets (or clears) the active local proxy listen address (e.g. `"http://127.0.0.1:8080"`).
@@ -760,6 +769,7 @@ impl PluginManager {
                         actions: Vec::new(),
                         ignore_self_proxy: true,
                         observe_only: false,
+                        tick_interval_secs: None,
                     };
                     let enabled = !disabled.contains(manifest.id.as_str());
                     let metrics = Arc::new(PluginMetrics::default());
@@ -788,6 +798,7 @@ impl PluginManager {
                             actions: Vec::new(),
                             ignore_self_proxy: true,
                             observe_only: false,
+                            tick_interval_secs: None,
                         }),
                         metrics,
                     }
@@ -1239,6 +1250,222 @@ impl PluginManager {
         }
     }
 
+    /// Returns `true` when at least one enabled scoped plugin exports `onWsMessage`.
+    #[inline]
+    pub fn has_ws_message_hooks(&self) -> bool {
+        self.has_ws_message_hooks.load(Ordering::Acquire)
+    }
+
+    /// Executes matching enabled plugins' `onWsMessage(conn, msg)` hooks in priority order.
+    pub fn run_ws_message_hooks(
+        &self,
+        input: crate::types::WsMessageHookInput,
+    ) -> crate::types::WsMessagePatch {
+        if !self.has_ws_message_hooks() {
+            return crate::types::WsMessagePatch::default();
+        }
+        let reg = self.snapshot();
+        let mut current = input;
+        let mut any_payload_edit = false;
+        let mut final_opcode: Option<floatsuite_core::ws_wire::WsOpcode> = None;
+        let mut notes: Vec<String> = Vec::new();
+
+        for p in &reg.plugins {
+            if !p.enabled {
+                continue;
+            }
+            let Some(compiled) = &p.compiled else {
+                continue;
+            };
+            if !compiled.has_ws_message_hook {
+                continue;
+            }
+            let req_meta = RequestHookMeta {
+                scheme: current.scheme.clone(),
+                host: current.host.clone(),
+                port: current.port,
+                method: "GET".to_owned(),
+                path: current.path.clone(),
+                query: current.query.clone(),
+                content_type: None,
+                body_len: current.payload.len(),
+            };
+            if !p.matcher.matches_request(&req_meta) {
+                continue;
+            }
+            let started = Instant::now();
+            let res = self.runtime.invoke_ws_message_shared(
+                reg.generation,
+                compiled,
+                Arc::new(current.clone()),
+            );
+            let elapsed_us = started.elapsed().as_micros() as u64;
+            p.metrics.hits.fetch_add(1, Ordering::Relaxed);
+            p.metrics.total_us.fetch_add(elapsed_us, Ordering::Relaxed);
+
+            match res {
+                Ok(patch) => {
+                    if let Some(n) = patch.note
+                        && !n.trim().is_empty()
+                    {
+                        notes.push(n.trim().to_owned());
+                    }
+                    if !p.manifest.observe_only {
+                        if patch.drop {
+                            return crate::types::WsMessagePatch {
+                                drop: true,
+                                payload: None,
+                                opcode: None,
+                                note: (!notes.is_empty()).then(|| notes.join("; ")),
+                            };
+                        }
+                        if let Some(new_payload) = patch.payload {
+                            current.payload = new_payload;
+                            any_payload_edit = true;
+                        }
+                        if let Some(new_op) = patch.opcode {
+                            current.opcode = new_op;
+                            final_opcode = Some(new_op);
+                        }
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("onWsMessage error: {err}");
+                    if let Ok(mut g) = p.metrics.last_error.lock() {
+                        *g = Some(msg.clone());
+                    }
+                    push_log(
+                        &self.logs,
+                        &self.logs_rev,
+                        &self.log_seq,
+                        &p.manifest.id,
+                        PluginLogLevel::Error,
+                        msg,
+                    );
+                }
+            }
+        }
+
+        crate::types::WsMessagePatch {
+            drop: false,
+            payload: any_payload_edit.then_some(current.payload),
+            opcode: final_opcode,
+            note: (!notes.is_empty()).then(|| notes.join("; ")),
+        }
+    }
+
+    /// Dispatches `onWorkspaceOpen(info)` to all enabled plugins that export it.
+    pub fn dispatch_workspace_open(&self, info: crate::types::LifecycleWorkspaceInfo) {
+        let payload = serde_json::json!({ "root": info.root, "name": info.name });
+        self.dispatch_lifecycle_hook("onWorkspaceOpen", payload, |c| c.has_workspace_open_hook);
+    }
+
+    /// Dispatches `onProxyState(state)` to all enabled plugins that export it.
+    pub fn dispatch_proxy_state(&self, state: crate::types::LifecycleProxyState) {
+        let payload = serde_json::json!({
+            "running": state.running,
+            "listenAddr": state.listen_addr,
+            "interceptEnabled": state.intercept_enabled,
+        });
+        self.dispatch_lifecycle_hook("onProxyState", payload, |c| c.has_proxy_state_hook);
+    }
+
+    /// Polls enabled plugins declaring `manifest.tickIntervalSecs` + `export function onTick(tick)`
+    /// and invokes any whose interval has elapsed. Returns how many ticks fired.
+    pub fn dispatch_due_ticks(&self) -> usize {
+        let reg = self.snapshot();
+        let now = Instant::now();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let mut due: Vec<(Arc<CompiledPlugin>, u64, u64)> = Vec::new();
+        {
+            let mut guard = self.tick_state.lock().unwrap_or_else(|e| e.into_inner());
+            for p in &reg.plugins {
+                if !p.enabled {
+                    continue;
+                }
+                let Some(compiled) = &p.compiled else {
+                    continue;
+                };
+                if !compiled.has_tick_hook {
+                    continue;
+                }
+                let Some(interval_secs) = p.manifest.tick_interval_secs.filter(|&s| s >= 5) else {
+                    continue;
+                };
+                let entry = guard
+                    .entry(p.manifest.id.clone())
+                    .or_insert_with(|| (now - std::time::Duration::from_secs(interval_secs), 0));
+                if now.duration_since(entry.0) >= std::time::Duration::from_secs(interval_secs) {
+                    entry.0 = now;
+                    entry.1 = entry.1.saturating_add(1);
+                    due.push((Arc::clone(compiled), entry.1, interval_secs));
+                }
+            }
+        }
+        let fired = due.len();
+        for (compiled, count, interval_secs) in due {
+            let payload = serde_json::json!({
+                "count": count,
+                "nowMs": now_ms,
+                "intervalSecs": interval_secs,
+            });
+            if let Err(err) = self.runtime.invoke_lifecycle_shared(
+                reg.generation,
+                &compiled,
+                "onTick",
+                payload,
+            ) {
+                push_log(
+                    &self.logs,
+                    &self.logs_rev,
+                    &self.log_seq,
+                    &compiled.manifest.id,
+                    PluginLogLevel::Error,
+                    format!("onTick error: {err}"),
+                );
+            }
+        }
+        fired
+    }
+
+    fn dispatch_lifecycle_hook(
+        &self,
+        hook_name: &str,
+        payload: serde_json::Value,
+        predicate: impl Fn(&CompiledPlugin) -> bool,
+    ) {
+        let reg = self.snapshot();
+        for p in &reg.plugins {
+            if !p.enabled {
+                continue;
+            }
+            let Some(compiled) = &p.compiled else {
+                continue;
+            };
+            if !predicate(compiled) {
+                continue;
+            }
+            if let Err(err) = self.runtime.invoke_lifecycle_shared(
+                reg.generation,
+                compiled,
+                hook_name,
+                payload.clone(),
+            ) {
+                push_log(
+                    &self.logs,
+                    &self.logs_rev,
+                    &self.log_seq,
+                    &p.manifest.id,
+                    PluginLogLevel::Error,
+                    format!("{hook_name} error: {err}"),
+                );
+            }
+        }
+    }
+
     /// Executes a right-click `onAction(actionId, ctx)` on a specific enabled plugin.
     pub fn run_action(
         &self,
@@ -1461,11 +1688,17 @@ impl PluginManager {
                 && p.matcher.has_any_scope()
                 && p.compiled.as_ref().is_some_and(|c| c.has_response_hook)
         });
+        let any_ws = snapshot.plugins.iter().any(|p| {
+            p.enabled
+                && p.matcher.has_any_scope()
+                && p.compiled.as_ref().is_some_and(|c| c.has_ws_message_hook)
+        });
         if let Ok(mut guard) = self.registry.write() {
             *guard = snapshot;
         }
         self.has_request_hooks.store(any_req, Ordering::Release);
         self.has_response_hooks.store(any_resp, Ordering::Release);
+        self.has_ws_message_hooks.store(any_ws, Ordering::Release);
         self.registry_rev.fetch_add(1, Ordering::AcqRel);
     }
 
