@@ -7931,7 +7931,7 @@ impl BackendBridge {
             if cancel.load(Ordering::Acquire) {
                 return;
             }
-            match store.query_ws_messages(&filter) {
+            match store.query_ws_messages_cancellable(&filter, Some(&cancel)) {
                 Ok(rows) => {
                     if !cancel.load(Ordering::Acquire) {
                         let _ = event_tx.send(RawBackendEvent::Other(
@@ -7945,6 +7945,7 @@ impl BackendBridge {
                         wake();
                     }
                 }
+                Err(floatsuite_core::storage::StorageError::Cancelled) => {}
                 Err(err) => {
                     if !cancel.load(Ordering::Acquire) {
                         let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryError {
