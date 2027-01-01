@@ -1863,19 +1863,21 @@ impl GlobalConfigDir {
             fs::create_dir_all(parent)?;
             self.ensure_dir_within_global(parent)?;
         }
-        let initial: &[u8] = if dest
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("http"))
-        {
-            b"# @target https://example.com:443\n# @auto-content-length true\nGET / HTTP/1.1\nHost: example.com\n\n"
-        } else {
-            b""
-        };
+        let initial: std::borrow::Cow<'static, [u8]> =
+            match dest.extension().and_then(|e| e.to_str()) {
+                Some(e) if e.eq_ignore_ascii_case("http") => std::borrow::Cow::Borrowed(
+                    b"# @target https://example.com:443\n# @auto-content-length true\nGET / HTTP/1.1\nHost: example.com\n\n",
+                ),
+                Some(e) if e.eq_ignore_ascii_case("ws") => std::borrow::Cow::Owned(
+                    crate::ws_file::serialize_ws_file(&crate::ws_file::default_ws_file_doc())
+                        .into_bytes(),
+                ),
+                _ => std::borrow::Cow::Borrowed(b""),
+            };
         match OpenOptions::new().write(true).create_new(true).open(&dest) {
             Ok(mut f) => {
                 if !initial.is_empty() {
-                    f.write_all(initial)?;
+                    f.write_all(&initial)?;
                 }
                 Ok(dest)
             }
@@ -2617,19 +2619,21 @@ impl Workspace {
             fs::create_dir_all(parent)?;
             self.ensure_dir_within_workspace(parent)?;
         }
-        let initial: &[u8] = if dest
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("http"))
-        {
-            b"# @target https://example.com:443\n# @auto-content-length true\nGET / HTTP/1.1\nHost: example.com\n\n"
-        } else {
-            b""
-        };
+        let initial: std::borrow::Cow<'static, [u8]> =
+            match dest.extension().and_then(|e| e.to_str()) {
+                Some(e) if e.eq_ignore_ascii_case("http") => std::borrow::Cow::Borrowed(
+                    b"# @target https://example.com:443\n# @auto-content-length true\nGET / HTTP/1.1\nHost: example.com\n\n",
+                ),
+                Some(e) if e.eq_ignore_ascii_case("ws") => std::borrow::Cow::Owned(
+                    crate::ws_file::serialize_ws_file(&crate::ws_file::default_ws_file_doc())
+                        .into_bytes(),
+                ),
+                _ => std::borrow::Cow::Borrowed(b""),
+            };
         match OpenOptions::new().write(true).create_new(true).open(&dest) {
             Ok(mut f) => {
                 if !initial.is_empty() {
-                    f.write_all(initial)?;
+                    f.write_all(&initial)?;
                 }
                 Ok(dest)
             }
@@ -5583,5 +5587,17 @@ columns = 1
                 .unwrap_or(0)
         }
         assert_eq!(max_depth(&ws_tree), MAX_WORKSPACE_SCAN_DEPTH + 1);
+    }
+
+    #[test]
+    fn create_file_in_seeds_valid_parseable_ws_template() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = Workspace::open(dir.path().to_path_buf()).expect("open workspace");
+        let created = ws
+            .create_file_in(&ws.root, "demo.ws")
+            .expect("create demo.ws");
+        let content = fs::read_to_string(&created).expect("read demo.ws");
+        let parsed = crate::ws_file::parse_ws_file(&content).expect("seeded .ws must parse");
+        assert_eq!(parsed, crate::ws_file::default_ws_file_doc());
     }
 }

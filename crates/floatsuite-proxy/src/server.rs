@@ -56,6 +56,9 @@ const IO_BUF_BYTES: usize = 32 * 1024;
 const INITIAL_BODY_CAP_BYTES: usize = 64 * 1024;
 const HISTORY_WRITER_QUEUE_CAP: usize = 4096;
 const HISTORY_WRITER_MAX_BATCH: usize = 128;
+const WS_WRITER_QUEUE_CAP: usize = 4096;
+const WS_WRITER_MAX_BATCH: usize = 128;
+const WS_CLOSE_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_CONCURRENT_CONNECTIONS: usize = 512;
 const CLIENT_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 const CLIENT_IDLE_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -213,6 +216,7 @@ struct ProxyContext {
     browser_relay: Option<Arc<dyn ProxyBrowserRelay>>,
     browser_relay_mode: BrowserRelayMode,
     history_tx: Mutex<Option<mpsc::Sender<NewHistoryEntry>>>,
+    ws_msg_tx: Mutex<Option<mpsc::Sender<NewWsMessage>>>,
     history_store: Option<Arc<HistoryStore>>,
     events: Sender<ProxyEvent>,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -243,6 +247,12 @@ impl ProxyContext {
 
     fn close_history_writer(&self) {
         if let Ok(mut slot) = self.history_tx.lock() {
+            slot.take();
+        }
+    }
+
+    fn close_ws_writer(&self) {
+        if let Ok(mut slot) = self.ws_msg_tx.lock() {
             slot.take();
         }
     }
@@ -288,28 +298,18 @@ impl ProxyContext {
         .await;
     }
 
-    async fn record_ws_message(&self, entry: NewWsMessage) {
+    fn record_ws_message(&self, entry: NewWsMessage) {
         if entry.connection_id <= 0 {
             return;
         }
-        let Some(store) = self.history_store.as_ref().map(Arc::clone) else {
-            return;
-        };
-        let events = self.events.clone();
-        let wake = Arc::clone(&self.wake);
-        let _ = tokio::task::spawn_blocking(move || match store.insert_ws_message(entry) {
-            Ok(summary) => {
-                let _ = events.send(ProxyEvent::WsMessageAdded(summary));
-                (wake)();
-            }
-            Err(err) => {
-                let _ = events.send(ProxyEvent::Error(format!(
-                    "ws message insert failed: {err}"
-                )));
-                (wake)();
-            }
-        })
-        .await;
+        let tx = self
+            .ws_msg_tx
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().cloned());
+        if let Some(tx) = tx {
+            let _ = tx.try_send(entry);
+        }
     }
 }
 
@@ -680,7 +680,8 @@ async fn start_proxy_inner(
     let enforce_plugin_internal_token = Arc::new(AtomicBool::new(false));
 
     let history_store_for_ctx = store.clone();
-    let (history_tx, writer_task) = if let Some(writer_store) = store {
+    let (history_tx, writer_task, ws_msg_tx, ws_writer_task) = if let Some(writer_store) = store {
+        let ws_store = Arc::clone(&writer_store);
         let (history_tx, mut history_rx) =
             mpsc::channel::<NewHistoryEntry>(HISTORY_WRITER_QUEUE_CAP);
         let writer_events = events.clone();
@@ -714,9 +715,43 @@ async fn start_proxy_inner(
                 }
             }
         });
-        (Some(history_tx), Some(task))
+
+        let (ws_tx, mut ws_rx) = mpsc::channel::<NewWsMessage>(WS_WRITER_QUEUE_CAP);
+        let ws_events = events.clone();
+        let ws_wake = Arc::clone(&wake);
+        let ws_task = tokio::task::spawn_blocking(move || {
+            let mut batch = Vec::with_capacity(WS_WRITER_MAX_BATCH);
+            while let Some(first) = ws_rx.blocking_recv() {
+                batch.clear();
+                batch.push(first);
+                while batch.len() < WS_WRITER_MAX_BATCH {
+                    match ws_rx.try_recv() {
+                        Ok(item) => batch.push(item),
+                        Err(_) => break,
+                    }
+                }
+                let entries =
+                    std::mem::replace(&mut batch, Vec::with_capacity(WS_WRITER_MAX_BATCH));
+                match ws_store.insert_ws_message_batch(entries) {
+                    Ok(summaries) => {
+                        for summary in summaries {
+                            let _ = ws_events.send(ProxyEvent::WsMessageAdded(summary));
+                        }
+                        (ws_wake)();
+                    }
+                    Err(err) => {
+                        let _ = ws_events.send(ProxyEvent::Error(format!(
+                            "ws message batch insert failed: {err}"
+                        )));
+                        (ws_wake)();
+                    }
+                }
+            }
+        });
+
+        (Some(history_tx), Some(task), Some(ws_tx), Some(ws_task))
     } else {
-        (None, None)
+        (None, None, None, None)
     };
 
     let upstream_pool = Arc::new(UpstreamPool::new());
@@ -732,6 +767,7 @@ async fn start_proxy_inner(
         browser_relay: cfg.browser_relay,
         browser_relay_mode: cfg.browser_relay_mode,
         history_tx: Mutex::new(history_tx),
+        ws_msg_tx: Mutex::new(ws_msg_tx),
         history_store: history_store_for_ctx,
         events,
         wake,
@@ -780,7 +816,11 @@ async fn start_proxy_inner(
 
         tasks.shutdown().await;
         task_ctx.close_history_writer();
+        task_ctx.close_ws_writer();
         if let Some(task) = writer_task {
+            let _ = task.await;
+        }
+        if let Some(task) = ws_writer_task {
             let _ = task.await;
         }
         task_ctx.emit(ProxyEvent::Stopped);
@@ -3703,6 +3743,14 @@ impl<R: AsyncRead + Unpin> AsyncRead for PrefixedRead<R> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WsHalfExit {
+    /// Clean RFC 6455 Close frame was forwarded; allow brief grace drain for peer's Close reply.
+    CloseFrame,
+    /// EOF, protocol violation, or I/O error; abort the opposite half immediately.
+    Aborted,
+}
+
 async fn relay_websocket_session<S, U>(
     client: &mut BufReader<S>,
     mut upstream: BufReader<U>,
@@ -3719,17 +3767,17 @@ async fn relay_websocket_session<S, U>(
     let upstream_prefix = upstream.buffer().to_vec();
     upstream.consume(upstream_prefix.len());
 
-    let (client_r, client_w) = tokio::io::split(client.get_mut());
-    let (upstream_r, upstream_w) = tokio::io::split(upstream.into_inner());
+    let (client_r, mut client_w) = tokio::io::split(client.get_mut());
+    let (upstream_r, mut upstream_w) = tokio::io::split(upstream.into_inner());
 
-    let mut client_reader = PrefixedRead::new(client_prefix, client_r);
-    let mut upstream_reader = PrefixedRead::new(upstream_prefix, upstream_r);
-    let client_writer = Arc::new(tokio::sync::Mutex::new(client_w));
-    let upstream_writer = Arc::new(tokio::sync::Mutex::new(upstream_w));
+    let mut client_reader =
+        BufReader::with_capacity(IO_BUF_BYTES, PrefixedRead::new(client_prefix, client_r));
+    let mut upstream_reader =
+        BufReader::with_capacity(IO_BUF_BYTES, PrefixedRead::new(upstream_prefix, upstream_r));
 
     let c2s = relay_ws_half(
         &mut client_reader,
-        Arc::clone(&upstream_writer),
+        &mut upstream_w,
         WsDirection::ClientToServer,
         connection_id,
         &target,
@@ -3738,123 +3786,221 @@ async fn relay_websocket_session<S, U>(
     );
     let s2c = relay_ws_half(
         &mut upstream_reader,
-        Arc::clone(&client_writer),
+        &mut client_w,
         WsDirection::ServerToClient,
         connection_id,
         &target,
         &ws_path,
         &ctx,
     );
+    tokio::pin!(c2s);
+    tokio::pin!(s2c);
 
-    let _ = tokio::join!(c2s, s2c);
+    tokio::select! {
+        exit = &mut c2s => {
+            if exit == WsHalfExit::CloseFrame {
+                let _ = tokio::time::timeout(WS_CLOSE_GRACE_TIMEOUT, &mut s2c).await;
+            }
+        }
+        exit = &mut s2c => {
+            if exit == WsHalfExit::CloseFrame {
+                let _ = tokio::time::timeout(WS_CLOSE_GRACE_TIMEOUT, &mut c2s).await;
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn relay_ws_half<R, W>(
     reader: &mut R,
-    writer: Arc<tokio::sync::Mutex<W>>,
+    writer: &mut W,
     direction: WsDirection,
     connection_id: i64,
     target: &TargetEndpoint,
     ws_path: &str,
     ctx: &Arc<ProxyContext>,
-) where
+) -> WsHalfExit
+where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
     let mut frag_opcode: Option<WsOpcode> = None;
     let mut frag_rsv1 = false;
     let mut frag_masked = direction == WsDirection::ClientToServer;
+    let mut frag_streaming = false;
     let mut frag_buf: Vec<u8> = Vec::new();
 
     loop {
         let frame = match read_ws_frame(reader, MAX_WS_CAPTURE_BYTES).await {
             Ok(Some(f)) => f,
             Ok(None) | Err(_) => {
-                let mut w = writer.lock().await;
-                let _ = w.shutdown().await;
-                break;
+                let _ = writer.shutdown().await;
+                return WsHalfExit::Aborted;
             }
         };
 
         // Control frames (Ping / Pong / Close) may be interleaved between fragmented data frames.
         if frame.opcode.is_control() {
+            let write_res = write_ws_frame(
+                writer,
+                frame.opcode,
+                &frame.payload,
+                frame.masked,
+                true,
+                false,
+            )
+            .await;
             if frame.opcode == WsOpcode::Close {
                 ctx.record_ws_message(NewWsMessage {
                     connection_id,
                     timestamp_ms: now_unix_ms(),
                     direction,
                     opcode: WsOpcode::Close,
-                    payload: frame.payload.clone(),
+                    payload: frame.payload,
                     edited: false,
                     dropped: false,
                     truncated: false,
                     note: String::new(),
-                })
-                .await;
+                });
             }
-            let write_res = {
-                let mut w = writer.lock().await;
-                write_ws_frame(
-                    &mut *w,
-                    frame.opcode,
-                    &frame.payload,
-                    frame.masked,
-                    true,
-                    false,
-                )
-                .await
-            };
-            if write_res.is_err() || frame.opcode == WsOpcode::Close {
-                if frame.opcode == WsOpcode::Close {
-                    let mut w = writer.lock().await;
-                    let _ = w.shutdown().await;
-                }
-                break;
+            if write_res.is_err() {
+                let _ = writer.shutdown().await;
+                return WsHalfExit::Aborted;
+            }
+            if frame.opcode == WsOpcode::Close {
+                let _ = writer.shutdown().await;
+                return WsHalfExit::CloseFrame;
             }
             continue;
         }
 
         // Reassemble fragmented data messages (FIN=0 followed by Continuation frames).
-        let (msg_opcode, msg_rsv1, msg_masked, msg_payload) = if frame.opcode
-            == WsOpcode::Continuation
-        {
-            let Some(op) = frag_opcode else {
-                continue;
-            };
-            let room = MAX_WS_CAPTURE_BYTES.saturating_sub(frag_buf.len());
-            if room > 0 {
-                let take = frame.payload.len().min(room);
-                frag_buf.extend_from_slice(&frame.payload[..take]);
-            }
-            if !frame.fin {
-                continue;
-            }
-            frag_opcode = None;
-            let rsv1 = frag_rsv1;
-            let masked = frag_masked;
-            frag_rsv1 = false;
-            (op, rsv1, masked, std::mem::take(&mut frag_buf))
-        } else if !frame.fin {
-            frag_opcode = Some(frame.opcode);
-            frag_rsv1 = frame.rsv1;
-            frag_masked = frame.masked;
-            frag_buf.clear();
-            let take = frame.payload.len().min(MAX_WS_CAPTURE_BYTES);
-            frag_buf.extend_from_slice(&frame.payload[..take]);
-            continue;
-        } else {
-            (frame.opcode, frame.rsv1, frame.masked, frame.payload)
-        };
+        // If cumulative size exceeds MAX_WS_CAPTURE_BYTES, transition to streaming bypass so the
+        // peer receives every byte verbatim without corruption while History keeps a 10 MiB prefix.
+        let (msg_opcode, msg_rsv1, msg_masked, msg_payload) =
+            if frame.opcode == WsOpcode::Continuation {
+                let Some(op) = frag_opcode else {
+                    continue;
+                };
+                if frag_streaming {
+                    if write_ws_frame(
+                        writer,
+                        WsOpcode::Continuation,
+                        &frame.payload,
+                        frame.masked,
+                        frame.fin,
+                        false,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        let _ = writer.shutdown().await;
+                        return WsHalfExit::Aborted;
+                    }
+                    if frame.fin {
+                        let captured = std::mem::take(&mut frag_buf);
+                        let recorded = if frag_rsv1 {
+                            inflate_permessage_deflate(&captured, MAX_WS_CAPTURE_BYTES)
+                                .unwrap_or(captured)
+                        } else {
+                            captured
+                        };
+                        ctx.record_ws_message(NewWsMessage {
+                            connection_id,
+                            timestamp_ms: now_unix_ms(),
+                            direction,
+                            opcode: op,
+                            payload: recorded,
+                            edited: false,
+                            dropped: false,
+                            truncated: true,
+                            note: String::new(),
+                        });
+                        frag_opcode = None;
+                        frag_rsv1 = false;
+                        frag_streaming = false;
+                    }
+                    continue;
+                }
 
-        // If the server still sent permessage-deflate compressed payload (`rsv1 == true`),
-        // inflate a readable copy for inspection & History while keeping raw bytes for unmodified forward.
-        let display_payload = if msg_rsv1 {
-            inflate_permessage_deflate(&msg_payload, MAX_WS_CAPTURE_BYTES)
-                .unwrap_or_else(|| msg_payload.clone())
-        } else {
-            msg_payload.clone()
-        };
+                if frag_buf.len().saturating_add(frame.payload.len()) > MAX_WS_CAPTURE_BYTES {
+                    // Flush buffered prefix as opening fragment, then stream this continuation verbatim.
+                    if write_ws_frame(writer, op, &frag_buf, frag_masked, false, frag_rsv1)
+                        .await
+                        .is_err()
+                        || write_ws_frame(
+                            writer,
+                            WsOpcode::Continuation,
+                            &frame.payload,
+                            frame.masked,
+                            frame.fin,
+                            false,
+                        )
+                        .await
+                        .is_err()
+                    {
+                        let _ = writer.shutdown().await;
+                        return WsHalfExit::Aborted;
+                    }
+                    let room = MAX_WS_CAPTURE_BYTES.saturating_sub(frag_buf.len());
+                    if room > 0 {
+                        let take = frame.payload.len().min(room);
+                        frag_buf.extend_from_slice(&frame.payload[..take]);
+                    }
+                    if frame.fin {
+                        let captured = std::mem::take(&mut frag_buf);
+                        let recorded = if frag_rsv1 {
+                            inflate_permessage_deflate(&captured, MAX_WS_CAPTURE_BYTES)
+                                .unwrap_or(captured)
+                        } else {
+                            captured
+                        };
+                        ctx.record_ws_message(NewWsMessage {
+                            connection_id,
+                            timestamp_ms: now_unix_ms(),
+                            direction,
+                            opcode: op,
+                            payload: recorded,
+                            edited: false,
+                            dropped: false,
+                            truncated: true,
+                            note: String::new(),
+                        });
+                        frag_opcode = None;
+                        frag_rsv1 = false;
+                        frag_streaming = false;
+                    } else {
+                        frag_streaming = true;
+                    }
+                    continue;
+                }
+
+                frag_buf.extend_from_slice(&frame.payload);
+                if !frame.fin {
+                    continue;
+                }
+                frag_opcode = None;
+                let rsv1 = frag_rsv1;
+                let masked = frag_masked;
+                frag_rsv1 = false;
+                (op, rsv1, masked, std::mem::take(&mut frag_buf))
+            } else if !frame.fin {
+                if frag_streaming {
+                    let _ = writer.shutdown().await;
+                    return WsHalfExit::Aborted;
+                }
+                frag_opcode = Some(frame.opcode);
+                frag_rsv1 = frame.rsv1;
+                frag_masked = frame.masked;
+                frag_buf = frame.payload;
+                continue;
+            } else {
+                if frag_streaming {
+                    let _ = writer.shutdown().await;
+                    return WsHalfExit::Aborted;
+                }
+                (frame.opcode, frame.rsv1, frame.masked, frame.payload)
+            };
 
         let (rules, _) = ctx.rules_snapshot();
         let should_intercept = ctx.intercept.is_enabled()
@@ -3862,84 +4008,142 @@ async fn relay_ws_half<R, W>(
                 .intercept
                 .should_intercept_ws_frame(&target.host, ws_path, direction);
 
-        let (forward_payload, forward_rsv1, recorded_payload, edited, dropped) = if should_intercept
-        {
-            let body = if msg_opcode == WsOpcode::Text
-                && display_payload.len() <= floatsuite_core::http_wire::MAX_INLINE_EDIT_BYTES
-            {
-                match String::from_utf8(display_payload.clone()) {
-                    Ok(s) => RequestBody::Utf8(s),
-                    Err(_) => RequestBody::RawBytes(display_payload.clone()),
-                }
-            } else {
-                RequestBody::RawBytes(display_payload.clone())
-            };
-
-            let decision = match ctx.intercept.enqueue_ws_frame(
-                connection_id,
-                target.clone(),
-                ws_path.to_owned(),
-                direction,
+        if !should_intercept {
+            if write_ws_frame(
+                writer,
                 msg_opcode,
-                body,
-                display_payload.clone(),
-            ) {
-                Some(pending) => Some(pending.wait().await),
-                None => None,
-            };
-
-            match decision {
-                Some(InterceptDecision::Drop) => (None, false, display_payload, false, true),
-                Some(InterceptDecision::ForwardModified { body, .. }) => {
-                    let mod_bytes = match body {
-                        RequestBody::Utf8(s) => s.into_bytes(),
-                        RequestBody::RawBytes(b) => b,
-                    };
-                    (Some(mod_bytes.clone()), false, mod_bytes, true, false)
-                }
-                Some(InterceptDecision::ForwardOriginal)
-                | Some(InterceptDecision::ForwardOriginalAndInterceptResponse)
-                | None => (Some(msg_payload), msg_rsv1, display_payload, false, false),
+                &msg_payload,
+                msg_masked,
+                true,
+                msg_rsv1,
+            )
+            .await
+            .is_err()
+            {
+                let _ = writer.shutdown().await;
+                return WsHalfExit::Aborted;
             }
-        } else {
-            (Some(msg_payload), msg_rsv1, display_payload, false, false)
-        };
-
-        if let Some(wire_payload) = forward_payload {
-            let out_masked = if edited {
-                direction == WsDirection::ClientToServer
+            let recorded_payload = if msg_rsv1 {
+                inflate_permessage_deflate(&msg_payload, MAX_WS_CAPTURE_BYTES)
+                    .unwrap_or(msg_payload)
             } else {
-                msg_masked
+                msg_payload
             };
-            let write_res = {
-                let mut w = writer.lock().await;
-                write_ws_frame(
-                    &mut *w,
-                    msg_opcode,
-                    &wire_payload,
-                    out_masked,
-                    true,
-                    forward_rsv1,
-                )
-                .await
-            };
-            if write_res.is_err() {
-                break;
-            }
+            ctx.record_ws_message(NewWsMessage {
+                connection_id,
+                timestamp_ms: now_unix_ms(),
+                direction,
+                opcode: msg_opcode,
+                payload: recorded_payload,
+                edited: false,
+                dropped: false,
+                truncated: false,
+                note: String::new(),
+            });
+            continue;
         }
 
-        ctx.record_ws_message(NewWsMessage {
+        // Intercept path: prepare readable copy for UI editing/inspection.
+        let display_payload = if msg_rsv1 {
+            inflate_permessage_deflate(&msg_payload, MAX_WS_CAPTURE_BYTES)
+                .unwrap_or_else(|| msg_payload.clone())
+        } else {
+            msg_payload.clone()
+        };
+
+        let body = if msg_opcode == WsOpcode::Text
+            && display_payload.len() <= floatsuite_core::http_wire::MAX_INLINE_EDIT_BYTES
+        {
+            match String::from_utf8(display_payload.clone()) {
+                Ok(s) => RequestBody::Utf8(s),
+                Err(_) => RequestBody::RawBytes(display_payload.clone()),
+            }
+        } else {
+            RequestBody::RawBytes(display_payload.clone())
+        };
+
+        let decision = match ctx.intercept.enqueue_ws_frame(
             connection_id,
-            timestamp_ms: now_unix_ms(),
+            target.clone(),
+            ws_path.to_owned(),
             direction,
-            opcode: msg_opcode,
-            payload: recorded_payload,
-            edited,
-            dropped,
-            truncated: false,
-            note: String::new(),
-        })
-        .await;
+            msg_opcode,
+            body,
+            display_payload.clone(),
+        ) {
+            Some(pending) => Some(pending.wait().await),
+            None => None,
+        };
+
+        match decision {
+            Some(InterceptDecision::Drop) => {
+                ctx.record_ws_message(NewWsMessage {
+                    connection_id,
+                    timestamp_ms: now_unix_ms(),
+                    direction,
+                    opcode: msg_opcode,
+                    payload: display_payload,
+                    edited: false,
+                    dropped: true,
+                    truncated: false,
+                    note: String::new(),
+                });
+            }
+            Some(InterceptDecision::ForwardModified { body, .. }) => {
+                let mod_bytes = match body {
+                    RequestBody::Utf8(s) => s.into_bytes(),
+                    RequestBody::RawBytes(b) => b,
+                };
+                let out_masked = direction == WsDirection::ClientToServer;
+                if write_ws_frame(writer, msg_opcode, &mod_bytes, out_masked, true, false)
+                    .await
+                    .is_err()
+                {
+                    let _ = writer.shutdown().await;
+                    return WsHalfExit::Aborted;
+                }
+                ctx.record_ws_message(NewWsMessage {
+                    connection_id,
+                    timestamp_ms: now_unix_ms(),
+                    direction,
+                    opcode: msg_opcode,
+                    payload: mod_bytes,
+                    edited: true,
+                    dropped: false,
+                    truncated: false,
+                    note: String::new(),
+                });
+            }
+            Some(InterceptDecision::ForwardOriginal)
+            | Some(InterceptDecision::ForwardOriginalAndInterceptResponse)
+            | None => {
+                if write_ws_frame(
+                    writer,
+                    msg_opcode,
+                    &msg_payload,
+                    msg_masked,
+                    true,
+                    msg_rsv1,
+                )
+                .await
+                .is_err()
+                {
+                    let _ = writer.shutdown().await;
+                    return WsHalfExit::Aborted;
+                }
+                ctx.record_ws_message(NewWsMessage {
+                    connection_id,
+                    timestamp_ms: now_unix_ms(),
+                    direction,
+                    opcode: msg_opcode,
+                    payload: display_payload,
+                    edited: false,
+                    dropped: false,
+                    truncated: false,
+                    note: String::new(),
+                });
+            }
+        }
     }
 }
 

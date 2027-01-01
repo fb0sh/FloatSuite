@@ -169,13 +169,21 @@ pub fn generate_ws_key() -> String {
     BASE64_STANDARD.encode(bytes)
 }
 
-/// Returns `true` when raw HTTP/1.1 headers contain `Upgrade: websocket` (case-insensitive).
+/// Returns `true` when raw HTTP/1.1 headers contain `Upgrade: websocket` (case-insensitive,
+/// supporting comma-separated token lists such as `Upgrade: h2c, websocket`).
 pub fn is_websocket_upgrade_head(raw_head: &[u8]) -> bool {
-    let head_str = String::from_utf8_lossy(raw_head);
-    for line in head_str.lines().skip(1) {
-        if let Some((name, val)) = line.split_once(':')
-            && name.trim().eq_ignore_ascii_case("upgrade")
-            && val.trim().eq_ignore_ascii_case("websocket")
+    let mut lines = raw_head.split(|&b| b == b'\n');
+    let _first = lines.next();
+    for raw_line in lines {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.is_empty() {
+            break;
+        }
+        if let Some(colon) = line.iter().position(|&b| b == b':')
+            && line[..colon].trim_ascii().eq_ignore_ascii_case(b"upgrade")
+            && line[colon + 1..]
+                .split(|&b| b == b',')
+                .any(|tok| tok.trim_ascii().eq_ignore_ascii_case(b"websocket"))
         {
             return true;
         }
@@ -185,33 +193,56 @@ pub fn is_websocket_upgrade_head(raw_head: &[u8]) -> bool {
 
 /// Strips `Sec-WebSocket-Extensions` headers from an HTTP/1.1 upgrade request head so
 /// MITM proxy interception negotiates uncompressed plaintext RFC 6455 frames cleanly.
+/// Operates directly on raw bytes without UTF-8 lossy conversion so non-UTF-8 headers stay intact.
 pub fn strip_ws_extensions_header(raw_head: &[u8]) -> Vec<u8> {
-    let text = String::from_utf8_lossy(raw_head);
-    let mut out = String::with_capacity(raw_head.len());
+    let mut out = Vec::with_capacity(raw_head.len());
     let mut first = true;
-    for line in text.split('\n') {
-        let trimmed_cr = line.strip_suffix('\r').unwrap_or(line);
-        if !first
-            && let Some((name, _)) = trimmed_cr.split_once(':')
-            && name.trim().eq_ignore_ascii_case("sec-websocket-extensions")
-        {
-            continue;
+    let mut past_headers = false;
+    for raw_line in raw_head.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if !first && !past_headers {
+            if line.is_empty() {
+                past_headers = true;
+            } else if let Some(colon) = line.iter().position(|&b| b == b':')
+                && line[..colon]
+                    .trim_ascii()
+                    .eq_ignore_ascii_case(b"sec-websocket-extensions")
+            {
+                continue;
+            }
         }
         if !first {
-            out.push_str("\r\n");
+            out.extend_from_slice(b"\r\n");
         }
         first = false;
-        out.push_str(trimmed_cr);
+        out.extend_from_slice(line);
     }
-    out.into_bytes()
+    out
+}
+
+/// XOR-masks or unmasks `buf` in place using the 4-byte RFC 6455 masking key,
+/// processing 8 bytes per iteration via SWAR `u64` operations.
+#[inline]
+pub fn apply_ws_mask_in_place(buf: &mut [u8], mask: [u8; 4]) {
+    let mask64 = u64::from_ne_bytes([
+        mask[0], mask[1], mask[2], mask[3], mask[0], mask[1], mask[2], mask[3],
+    ]);
+    let mut chunks = buf.chunks_exact_mut(8);
+    for chunk in &mut chunks {
+        let v = u64::from_ne_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        chunk.copy_from_slice(&(v ^ mask64).to_ne_bytes());
+    }
+    for (i, b) in chunks.into_remainder().iter_mut().enumerate() {
+        *b ^= mask[i & 3];
+    }
 }
 
 /// Attempts RFC 7692 `permessage-deflate` raw-DEFLATE decompression on a single message payload.
 pub fn inflate_permessage_deflate(payload: &[u8], max_out: usize) -> Option<Vec<u8>> {
-    let mut input = Vec::with_capacity(payload.len() + 4);
-    input.extend_from_slice(payload);
-    input.extend_from_slice(&[0x00, 0x00, 0xff, 0xff]);
-    let mut decoder = DeflateDecoder::new(input.as_slice());
+    const DEFLATE_TAIL: &[u8] = &[0x00, 0x00, 0xff, 0xff];
+    let mut decoder = DeflateDecoder::new(io::Read::chain(payload, DEFLATE_TAIL));
     let mut out = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
@@ -235,12 +266,14 @@ pub async fn read_ws_frame<R: AsyncRead + Unpin>(
     max_payload_bytes: usize,
 ) -> Result<Option<WsFrame>, WsWireError> {
     let mut hdr = [0u8; 2];
-    match reader.read_exact(&mut hdr[..1]).await {
+    match reader.read(&mut hdr).await {
+        Ok(0) => return Ok(None),
+        Ok(1) => {
+            reader.read_exact(&mut hdr[1..2]).await?;
+        }
         Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(e) => return Err(WsWireError::Io(e)),
     }
-    reader.read_exact(&mut hdr[1..2]).await?;
 
     let fin = (hdr[0] & 0x80) != 0;
     let rsv1 = (hdr[0] & 0x40) != 0;
@@ -249,6 +282,13 @@ pub async fn read_ws_frame<R: AsyncRead + Unpin>(
     let opcode = WsOpcode::from_u8(hdr[0] & 0x0F);
     let masked = (hdr[1] & 0x80) != 0;
     let len_code = hdr[1] & 0x7F;
+
+    // RFC 6455 §5.5: Control frames MUST NOT be fragmented and MUST have payload length <= 125.
+    if opcode.is_control() && (!fin || len_code > 125) {
+        return Err(WsWireError::Handshake(format!(
+            "invalid RFC 6455 control frame {opcode:?} (fin={fin}, len_code={len_code})"
+        )));
+    }
 
     let payload_len: u64 = match len_code {
         0..=125 => u64::from(len_code),
@@ -260,6 +300,12 @@ pub async fn read_ws_frame<R: AsyncRead + Unpin>(
         _ => {
             let mut ext = [0u8; 8];
             reader.read_exact(&mut ext).await?;
+            // RFC 6455 §5.2: The most significant bit of a 64-bit payload length MUST be 0.
+            if (ext[0] & 0x80) != 0 {
+                return Err(WsWireError::Handshake(
+                    "invalid RFC 6455 64-bit payload length with MSB set".to_owned(),
+                ));
+            }
             u64::from_be_bytes(ext)
         }
     };
@@ -278,9 +324,7 @@ pub async fn read_ws_frame<R: AsyncRead + Unpin>(
     if len > 0 {
         reader.read_exact(&mut payload).await?;
         if masked {
-            for (i, b) in payload.iter_mut().enumerate() {
-                *b ^= mask[i & 3];
-            }
+            apply_ws_mask_in_place(&mut payload, mask);
         }
     }
 
@@ -295,6 +339,32 @@ pub async fn read_ws_frame<R: AsyncRead + Unpin>(
     }))
 }
 
+/// Encodes an RFC 6455 frame header into `hdr` and returns the number of header bytes written.
+#[inline]
+fn encode_ws_header(
+    hdr: &mut [u8; 10],
+    opcode: WsOpcode,
+    payload_len: usize,
+    mask: bool,
+    fin: bool,
+    rsv1: bool,
+) -> usize {
+    hdr[0] = (if fin { 0x80 } else { 0x00 }) | (if rsv1 { 0x40 } else { 0x00 }) | opcode.to_u8();
+    let mask_bit = if mask { 0x80 } else { 0x00 };
+    if payload_len < 126 {
+        hdr[1] = mask_bit | (payload_len as u8);
+        2
+    } else if payload_len <= u16::MAX as usize {
+        hdr[1] = mask_bit | 126;
+        hdr[2..4].copy_from_slice(&(payload_len as u16).to_be_bytes());
+        4
+    } else {
+        hdr[1] = mask_bit | 127;
+        hdr[2..10].copy_from_slice(&(payload_len as u64).to_be_bytes());
+        10
+    }
+}
+
 /// Encodes an RFC 6455 frame to bytes (`mask = true` for Client→Server, `false` for Server→Client).
 pub fn encode_ws_frame(
     opcode: WsOpcode,
@@ -303,29 +373,18 @@ pub fn encode_ws_frame(
     fin: bool,
     rsv1: bool,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(payload.len() + 14);
-    let b0 = (if fin { 0x80 } else { 0x00 }) | (if rsv1 { 0x40 } else { 0x00 }) | opcode.to_u8();
-    out.push(b0);
-
-    let mask_bit = if mask { 0x80 } else { 0x00 };
-    let len = payload.len();
-    if len < 126 {
-        out.push(mask_bit | (len as u8));
-    } else if len <= u16::MAX as usize {
-        out.push(mask_bit | 126);
-        out.extend_from_slice(&(len as u16).to_be_bytes());
-    } else {
-        out.push(mask_bit | 127);
-        out.extend_from_slice(&(len as u64).to_be_bytes());
-    }
+    let mut hdr = [0u8; 10];
+    let hdr_len = encode_ws_header(&mut hdr, opcode, payload.len(), mask, fin, rsv1);
+    let mut out = Vec::with_capacity(hdr_len + if mask { 4 } else { 0 } + payload.len());
+    out.extend_from_slice(&hdr[..hdr_len]);
 
     if mask {
         let mut mask_key = [0u8; 4];
         rand::rng().fill_bytes(&mut mask_key);
         out.extend_from_slice(&mask_key);
-        for (i, &b) in payload.iter().enumerate() {
-            out.push(b ^ mask_key[i & 3]);
-        }
+        let payload_start = out.len();
+        out.extend_from_slice(payload);
+        apply_ws_mask_in_place(&mut out[payload_start..], mask_key);
     } else {
         out.extend_from_slice(payload);
     }
@@ -334,6 +393,9 @@ pub fn encode_ws_frame(
 }
 
 /// Writes and flushes a single RFC 6455 frame onto `writer`.
+///
+/// Uses stack buffers for small frames and zero-copy header+payload writes for unmasked frames
+/// (all Server→Client frames), eliminating per-frame heap allocations on the hot path.
 pub async fn write_ws_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     opcode: WsOpcode,
@@ -342,7 +404,40 @@ pub async fn write_ws_frame<W: AsyncWrite + Unpin>(
     fin: bool,
     rsv1: bool,
 ) -> Result<(), WsWireError> {
-    let encoded = encode_ws_frame(opcode, payload, mask, fin, rsv1);
+    const STACK_INLINE_LIMIT: usize = 1024;
+    let mut hdr = [0u8; 10];
+    let hdr_len = encode_ws_header(&mut hdr, opcode, payload.len(), mask, fin, rsv1);
+
+    if !mask {
+        if payload.len() <= STACK_INLINE_LIMIT {
+            let mut stack_buf = [0u8; 10 + STACK_INLINE_LIMIT];
+            stack_buf[..hdr_len].copy_from_slice(&hdr[..hdr_len]);
+            stack_buf[hdr_len..hdr_len + payload.len()].copy_from_slice(payload);
+            writer.write_all(&stack_buf[..hdr_len + payload.len()]).await?;
+        } else {
+            writer.write_all(&hdr[..hdr_len]).await?;
+            writer.write_all(payload).await?;
+        }
+        writer.flush().await?;
+        return Ok(());
+    }
+
+    if payload.len() <= STACK_INLINE_LIMIT {
+        let mut mask_key = [0u8; 4];
+        rand::rng().fill_bytes(&mut mask_key);
+        let mut stack_buf = [0u8; 14 + STACK_INLINE_LIMIT];
+        stack_buf[..hdr_len].copy_from_slice(&hdr[..hdr_len]);
+        stack_buf[hdr_len..hdr_len + 4].copy_from_slice(&mask_key);
+        let payload_start = hdr_len + 4;
+        let total = payload_start + payload.len();
+        stack_buf[payload_start..total].copy_from_slice(payload);
+        apply_ws_mask_in_place(&mut stack_buf[payload_start..total], mask_key);
+        writer.write_all(&stack_buf[..total]).await?;
+        writer.flush().await?;
+        return Ok(());
+    }
+
+    let encoded = encode_ws_frame(opcode, payload, true, fin, rsv1);
     writer.write_all(&encoded).await?;
     writer.flush().await?;
     Ok(())
@@ -421,11 +516,16 @@ impl WsClientStream {
 /// headers (preserving all user-provided headers, casing, and order) and returns `(wire, key)`.
 pub fn prepare_ws_upgrade_head(raw_head_text: &str, target: &TargetEndpoint) -> (Vec<u8>, String) {
     let normalized = normalize_head_crlf(raw_head_text);
-    let mut lines: Vec<String> = normalized
-        .split("\r\n")
-        .filter(|l| !l.is_empty())
-        .map(ToOwned::to_owned)
-        .collect();
+    let mut lines: Vec<String> = Vec::new();
+    for raw_line in normalized.split("\r\n") {
+        if raw_line.is_empty() {
+            if lines.is_empty() {
+                continue;
+            }
+            break;
+        }
+        lines.push(raw_line.to_owned());
+    }
 
     if lines.is_empty() {
         lines.push("GET / HTTP/1.1".to_owned());
@@ -436,8 +536,9 @@ pub fn prepare_ws_upgrade_head(raw_head_text: &str, target: &TargetEndpoint) -> 
     let mut has_connection = false;
     let mut has_version = false;
     let mut existing_key: Option<String> = None;
+    let mut empty_key_indices: Vec<usize> = Vec::new();
 
-    for line in lines.iter().skip(1) {
+    for (idx, line) in lines.iter().enumerate().skip(1) {
         if let Some((name, val)) = line.split_once(':') {
             let k = name.trim();
             if k.eq_ignore_ascii_case("host") {
@@ -450,7 +551,9 @@ pub fn prepare_ws_upgrade_head(raw_head_text: &str, target: &TargetEndpoint) -> 
                 has_version = true;
             } else if k.eq_ignore_ascii_case("sec-websocket-key") {
                 let v = val.trim();
-                if !v.is_empty() {
+                if v.is_empty() {
+                    empty_key_indices.push(idx);
+                } else if existing_key.is_none() {
                     existing_key = Some(v.to_owned());
                 }
             }
@@ -481,10 +584,22 @@ pub fn prepare_ws_upgrade_head(raw_head_text: &str, target: &TargetEndpoint) -> 
         lines.push("Sec-WebSocket-Version: 13".to_owned());
     }
     let key = match existing_key {
-        Some(k) => k,
+        Some(k) => {
+            for &idx in empty_key_indices.iter().rev() {
+                lines.remove(idx);
+            }
+            k
+        }
         None => {
             let fresh = generate_ws_key();
-            lines.push(format!("Sec-WebSocket-Key: {fresh}"));
+            if let Some(&first_empty) = empty_key_indices.first() {
+                lines[first_empty] = format!("Sec-WebSocket-Key: {fresh}");
+                for &idx in empty_key_indices.iter().skip(1).rev() {
+                    lines.remove(idx);
+                }
+            } else {
+                lines.push(format!("Sec-WebSocket-Key: {fresh}"));
+            }
             fresh
         }
     };
@@ -519,52 +634,56 @@ pub async fn connect_ws_raw(
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(&target.host);
     let port = target.port;
-
-    let connect_fut = async {
-        if let Some(rules) = opts.upstream_rules.as_ref() {
-            crate::upstream::connect_raw_tcp(host, port, rules).await
-        } else {
-            TcpStream::connect((host, port)).await
-        }
-    };
-    let tcp = tokio::time::timeout(opts.timeout, connect_fut)
-        .await
-        .map_err(|_| WsWireError::Timeout(opts.timeout))??;
-    let _ = tcp.set_nodelay(true);
-
-    let mut stream = if use_tls {
-        let server_name = ServerName::try_from(host.to_string()).map_err(|source| {
+    let server_name = if use_tls {
+        Some(ServerName::try_from(host.to_string()).map_err(|source| {
             WsWireError::InvalidServerName {
                 host: target.host.clone(),
                 source,
             }
-        })?;
-        let connector = TlsConnector::from(build_tls_client_config(opts.strict_tls));
-        let tls = tokio::time::timeout(opts.timeout, connector.connect(server_name, tcp))
-            .await
-            .map_err(|_| WsWireError::Timeout(opts.timeout))?
-            .map_err(WsWireError::Tls)?;
-        MaybeTlsStream::Tls(Box::new(tls))
+        })?)
     } else {
-        MaybeTlsStream::Plain(tcp)
+        None
     };
 
     let (wire_req, _key) = prepare_ws_upgrade_head(raw_upgrade_head, target);
-    tokio::time::timeout(opts.timeout, async {
-        stream.write_all(&wire_req).await?;
-        stream.flush().await
-    })
-    .await
-    .map_err(|_| WsWireError::Timeout(opts.timeout))??;
+    let timeout = opts.timeout;
 
-    let mut reader = BufReader::new(stream);
-    let raw_head = tokio::time::timeout(opts.timeout, read_head_bytes(&mut reader))
+    let handshake_fut = async {
+        let tcp = if let Some(rules) = opts.upstream_rules.as_ref() {
+            crate::upstream::connect_raw_tcp(host, port, rules).await?
+        } else {
+            TcpStream::connect((host, port)).await?
+        };
+        let _ = tcp.set_nodelay(true);
+
+        let mut stream = if let Some(name) = server_name {
+            let connector = TlsConnector::from(build_tls_client_config(opts.strict_tls));
+            let tls = connector
+                .connect(name, tcp)
+                .await
+                .map_err(WsWireError::Tls)?;
+            MaybeTlsStream::Tls(Box::new(tls))
+        } else {
+            MaybeTlsStream::Plain(tcp)
+        };
+
+        stream.write_all(&wire_req).await?;
+        stream.flush().await?;
+
+        let mut reader = BufReader::with_capacity(32 * 1024, stream);
+        let raw_head = read_head_bytes(&mut reader)
+            .await
+            .map_err(|e| WsWireError::Handshake(e.to_string()))?
+            .ok_or_else(|| {
+                WsWireError::Handshake("EOF while waiting for 101 Switching Protocols".to_owned())
+            })?;
+
+        Ok::<_, WsWireError>((reader, raw_head))
+    };
+
+    let (reader, raw_head) = tokio::time::timeout(timeout, handshake_fut)
         .await
-        .map_err(|_| WsWireError::Timeout(opts.timeout))?
-        .map_err(|e| WsWireError::Handshake(e.to_string()))?
-        .ok_or_else(|| {
-            WsWireError::Handshake("EOF while waiting for 101 Switching Protocols".to_owned())
-        })?;
+        .map_err(|_| WsWireError::Timeout(timeout))??;
 
     let parsed = parse_response_head(&raw_head, "GET")
         .map_err(|e| WsWireError::Handshake(e.to_string()))?;
@@ -728,5 +847,135 @@ mod tests {
         assert_eq!(reply.opcode, WsOpcode::Text);
         assert_eq!(reply.payload, b"pong-from-server");
         server.await.unwrap();
+    }
+
+    #[test]
+    fn swar_ws_mask_matches_byte_reference_across_all_alignments() {
+        let mask = [0x37, 0xFA, 0x21, 0x3D];
+        for len in [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 1025, 4099] {
+            let orig: Vec<u8> = (0..len).map(|i| ((i * 31 + 17) & 0xFF) as u8).collect();
+            let mut expected = orig.clone();
+            for (i, b) in expected.iter_mut().enumerate() {
+                *b ^= mask[i & 3];
+            }
+            let mut actual = orig.clone();
+            apply_ws_mask_in_place(&mut actual, mask);
+            assert_eq!(actual, expected, "mask mismatch at len {len}");
+            // Applying twice restores original bytes.
+            apply_ws_mask_in_place(&mut actual, mask);
+            assert_eq!(actual, orig, "unmask mismatch at len {len}");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_ws_frame_rejects_invalid_control_frames_and_64bit_msb() {
+        // 1) Fragmented Ping control frame (!fin) must be rejected per RFC 6455 §5.5.
+        let mut fragmented_ping: &[u8] = &[0x09, 0x02, b'h', b'i'];
+        assert!(matches!(
+            read_ws_frame(&mut fragmented_ping, MAX_WS_CAPTURE_BYTES).await,
+            Err(WsWireError::Handshake(_))
+        ));
+
+        // 2) Control frame with payload length > 125 (len_code == 126) must be rejected.
+        let mut huge_pong: &[u8] = &[0x8A, 126, 0x01, 0x00];
+        assert!(matches!(
+            read_ws_frame(&mut huge_pong, MAX_WS_CAPTURE_BYTES).await,
+            Err(WsWireError::Handshake(_))
+        ));
+
+        // 3) 64-bit payload length with MSB set (0x80...) must be rejected per RFC 6455 §5.2.
+        let mut msb_set: &[u8] = &[0x82, 127, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05];
+        assert!(matches!(
+            read_ws_frame(&mut msb_set, MAX_WS_CAPTURE_BYTES).await,
+            Err(WsWireError::Handshake(_))
+        ));
+    }
+
+    #[test]
+    fn upgrade_head_detection_strip_and_prepare_handle_edge_cases() {
+        // Comma-separated Upgrade list
+        let comma_head = b"GET /ws HTTP/1.1\r\nHost: a.test\r\nUpgrade: h2c, websocket\r\n\r\n";
+        assert!(is_websocket_upgrade_head(comma_head));
+
+        // Header-like line in body after blank line must NOT trigger upgrade detection
+        let body_spoof = b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\nUpgrade: websocket\r\n";
+        assert!(!is_websocket_upgrade_head(body_spoof));
+
+        // strip_ws_extensions_header must preserve non-UTF-8 bytes verbatim (no U+FFFD)
+        let raw_non_utf8 = b"GET /ws HTTP/1.1\r\nX-Raw: \xFF\xFE\r\nSec-WebSocket-Extensions: permessage-deflate\r\nUpgrade: websocket";
+        let stripped = strip_ws_extensions_header(raw_non_utf8);
+        assert!(stripped.windows(2).any(|w| w == [0xFF, 0xFE]));
+        assert!(!stripped.windows(3).any(|w| w == [0xEF, 0xBF, 0xBD]));
+        assert!(!String::from_utf8_lossy(&stripped)
+            .to_ascii_lowercase()
+            .contains("sec-websocket-extensions"));
+
+        // prepare_ws_upgrade_head stops at blank line and replaces empty Sec-WebSocket-Key in place
+        let target = TargetEndpoint {
+            scheme: "wss".to_owned(),
+            host: "demo.test".to_owned(),
+            port: 443,
+        };
+        let (wire, key) = prepare_ws_upgrade_head(
+            "GET /chat HTTP/1.1\nHost: demo.test\nSec-WebSocket-Key:   \n\nBody-Not-A-Header: 1",
+            &target,
+        );
+        let wire_str = String::from_utf8(wire).unwrap();
+        assert!(!wire_str.contains("Body-Not-A-Header"));
+        let key_headers: Vec<&str> = wire_str
+            .lines()
+            .filter(|l| l.to_ascii_lowercase().starts_with("sec-websocket-key:"))
+            .collect();
+        assert_eq!(key_headers.len(), 1, "must not emit duplicate key headers: {wire_str}");
+        assert_eq!(key_headers[0], format!("Sec-WebSocket-Key: {key}"));
+    }
+
+    #[test]
+    fn inflate_permessage_deflate_decompresses_zero_copy() {
+        use flate2::Compression;
+        use flate2::write::DeflateEncoder;
+        use std::io::Write as _;
+
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(b"hello permessage-deflate world!").unwrap();
+        let mut compressed = enc.finish().unwrap();
+        if compressed.ends_with(&[0x00, 0x00, 0xff, 0xff]) {
+            compressed.truncate(compressed.len() - 4);
+        }
+        let inflated = inflate_permessage_deflate(&compressed, 1024).unwrap();
+        assert_eq!(inflated, b"hello permessage-deflate world!");
+    }
+
+    #[tokio::test]
+    async fn connect_ws_raw_enforces_single_overall_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Server accepts TCP and stalls forever without sending 101.
+        let _stall = tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let target = TargetEndpoint {
+            scheme: "ws".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port: addr.port(),
+        };
+        let started = std::time::Instant::now();
+        let res = connect_ws_raw(
+            &target,
+            "GET /slow HTTP/1.1\nHost: 127.0.0.1",
+            SendOptions {
+                timeout: Duration::from_millis(120),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(matches!(res, Err(WsWireError::Timeout(_))));
+        assert!(
+            started.elapsed() < Duration::from_millis(800),
+            "overall timeout took too long: {:?}",
+            started.elapsed()
+        );
     }
 }

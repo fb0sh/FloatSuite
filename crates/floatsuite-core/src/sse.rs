@@ -26,17 +26,20 @@ pub fn is_sse_content_type(content_type: Option<&str>) -> bool {
 
 /// Returns `true` when raw HTTP/1.x response wire bytes carry `Content-Type: text/event-stream`.
 pub fn is_sse_raw_response(raw_response: &[u8]) -> bool {
-    let head_end = raw_response
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .or_else(|| raw_response.windows(2).position(|w| w == b"\n\n"))
-        .unwrap_or(raw_response.len().min(64 * 1024));
-    let head = String::from_utf8_lossy(&raw_response[..head_end]);
-    for line in head.lines().skip(1) {
-        if let Some((name, val)) = line.split_once(':')
-            && name.trim().eq_ignore_ascii_case("content-type")
+    let head = match crate::http_wire::split_head_and_body(raw_response) {
+        Some((h, _)) => h,
+        None => &raw_response[..raw_response.len().min(64 * 1024)],
+    };
+    for raw_line in head.split(|&b| b == b'\n').skip(1) {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if let Some(colon) = line.iter().position(|&b| b == b':')
+            && line[..colon]
+                .trim_ascii()
+                .eq_ignore_ascii_case(b"content-type")
         {
-            return is_sse_content_type(Some(val));
+            let val = line[colon + 1..].trim_ascii();
+            let mime = val.split(|&b| b == b';').next().unwrap_or(val).trim_ascii();
+            return mime.eq_ignore_ascii_case(b"text/event-stream");
         }
     }
     false
@@ -97,10 +100,36 @@ impl SseEvent {
     }
 }
 
+/// Appends `piece` into `dst` without exceeding `cap` bytes, clamping at a valid UTF-8 boundary.
+/// Returns `true` if `piece` had to be truncated.
+#[inline]
+fn push_str_capped(dst: &mut String, piece: &str, cap: usize) -> bool {
+    let room = cap.saturating_sub(dst.len());
+    if piece.len() <= room {
+        dst.push_str(piece);
+        false
+    } else {
+        if room > 0 {
+            let mut end = room;
+            while end > 0 && !piece.is_char_boundary(end) {
+                end -= 1;
+            }
+            dst.push_str(&piece[..end]);
+        }
+        true
+    }
+}
+
 /// Incremental W3C SSE parser accepting arbitrary UTF-8 or raw byte chunks.
+///
+/// Uses a tiny 4-byte UTF-8 boundary tail and a capped `cur_line` buffer so streaming chunks
+/// run in strictly O(N) time with zero intermediate full-chunk copies on valid UTF-8 input.
 #[derive(Debug, Clone, Default)]
 pub struct SseParser {
-    pending_bytes: Vec<u8>,
+    utf8_tail: [u8; 4],
+    utf8_tail_len: u8,
+    cur_line: String,
+    cur_line_truncated: bool,
     saw_first_chunk: bool,
     pending_cr: bool,
     next_seq: usize,
@@ -119,57 +148,133 @@ impl SseParser {
 
     /// Feeds raw bytes from the network and returns all complete SSE events dispatched so far.
     pub fn push_bytes(&mut self, bytes: &[u8], elapsed_ms: u64) -> Vec<SseEvent> {
-        if bytes.is_empty() {
-            return Vec::new();
-        }
-        self.pending_bytes.extend_from_slice(bytes);
+        let mut events = Vec::new();
+        self.push_bytes_into(bytes, elapsed_ms, &mut events, None);
+        events
+    }
 
-        // Decode valid UTF-8 prefix, keeping an incomplete trailing multibyte sequence buffered.
-        let mut decoded = String::new();
-        loop {
-            match std::str::from_utf8(&self.pending_bytes) {
-                Ok(valid) => {
-                    decoded.push_str(valid);
-                    self.pending_bytes.clear();
+    fn push_bytes_into(
+        &mut self,
+        bytes: &[u8],
+        elapsed_ms: u64,
+        events: &mut Vec<SseEvent>,
+        max_events: Option<usize>,
+    ) {
+        if bytes.is_empty() || max_events.is_some_and(|cap| events.len() >= cap) {
+            return;
+        }
+
+        let mut rem = bytes;
+        if self.utf8_tail_len > 0 {
+            let t = usize::from(self.utf8_tail_len);
+            let extra = rem.len().min(4);
+            let mut stack = [0u8; 8];
+            stack[..t].copy_from_slice(&self.utf8_tail[..t]);
+            stack[t..t + extra].copy_from_slice(&rem[..extra]);
+            let total = t + extra;
+            let mut pos = 0usize;
+
+            loop {
+                if pos >= t {
+                    self.utf8_tail_len = 0;
+                    rem = &rem[pos - t..];
                     break;
                 }
-                Err(err) => {
-                    let valid_up_to = err.valid_up_to();
-                    if valid_up_to > 0 {
-                        if let Ok(prefix) = std::str::from_utf8(&self.pending_bytes[..valid_up_to])
-                        {
-                            decoded.push_str(prefix);
-                        }
-                        self.pending_bytes.drain(..valid_up_to);
-                    }
-                    if let Some(error_len) = err.error_len() {
-                        decoded.push('\u{FFFD}');
-                        self.pending_bytes.drain(..error_len);
-                    } else {
-                        // Incomplete UTF-8 codepoint at chunk end; wait for more bytes.
+                match std::str::from_utf8(&stack[pos..total]) {
+                    Ok(valid) => {
+                        self.push_str_into(valid, elapsed_ms, events, max_events);
+                        self.utf8_tail_len = 0;
+                        rem = &rem[extra..];
                         break;
+                    }
+                    Err(err) => {
+                        let v = err.valid_up_to();
+                        if v > 0 {
+                            let valid = std::str::from_utf8(&stack[pos..pos + v]).unwrap();
+                            self.push_str_into(valid, elapsed_ms, events, max_events);
+                            pos += v;
+                            if max_events.is_some_and(|cap| events.len() >= cap) {
+                                self.utf8_tail_len = 0;
+                                return;
+                            }
+                            continue;
+                        }
+                        if let Some(err_len) = err.error_len() {
+                            self.push_str_into("\u{FFFD}", elapsed_ms, events, max_events);
+                            pos += err_len;
+                            if max_events.is_some_and(|cap| events.len() >= cap) {
+                                self.utf8_tail_len = 0;
+                                return;
+                            }
+                        } else {
+                            let left = total - pos;
+                            self.utf8_tail[..left].copy_from_slice(&stack[pos..total]);
+                            self.utf8_tail_len = left as u8;
+                            return;
+                        }
                     }
                 }
             }
         }
 
-        self.push_str(&decoded, elapsed_ms)
+        while !rem.is_empty() && !max_events.is_some_and(|cap| events.len() >= cap) {
+            match std::str::from_utf8(rem) {
+                Ok(valid) => {
+                    self.push_str_into(valid, elapsed_ms, events, max_events);
+                    break;
+                }
+                Err(err) => {
+                    let v = err.valid_up_to();
+                    if v > 0 {
+                        let valid = std::str::from_utf8(&rem[..v]).unwrap();
+                        self.push_str_into(valid, elapsed_ms, events, max_events);
+                        rem = &rem[v..];
+                        if max_events.is_some_and(|cap| events.len() >= cap) {
+                            break;
+                        }
+                    }
+                    if let Some(err_len) = err.error_len() {
+                        self.push_str_into("\u{FFFD}", elapsed_ms, events, max_events);
+                        rem = &rem[err_len..];
+                    } else {
+                        let len = rem.len();
+                        self.utf8_tail[..len].copy_from_slice(rem);
+                        self.utf8_tail_len = len as u8;
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     /// Feeds decoded text and returns all complete SSE events dispatched so far.
     pub fn push_str(&mut self, text: &str, elapsed_ms: u64) -> Vec<SseEvent> {
-        if text.is_empty() {
-            return Vec::new();
+        let mut events = Vec::new();
+        self.push_str_into(text, elapsed_ms, &mut events, None);
+        events
+    }
+
+    fn push_str_into(
+        &mut self,
+        text: &str,
+        elapsed_ms: u64,
+        events: &mut Vec<SseEvent>,
+        max_events: Option<usize>,
+    ) {
+        if text.is_empty() || max_events.is_some_and(|cap| events.len() >= cap) {
+            return;
         }
         let mut slice = text;
         if !self.saw_first_chunk {
             self.saw_first_chunk = true;
             if let Some(stripped) = slice.strip_prefix('\u{FEFF}') {
                 slice = stripped;
+                if slice.is_empty() {
+                    return;
+                }
             }
         }
 
-        let mut events = Vec::new();
         let mut line_start = 0usize;
         let bytes = slice.as_bytes();
         let mut i = 0usize;
@@ -185,50 +290,73 @@ impl SseParser {
 
         while i < bytes.len() {
             match bytes[i] {
-                b'\n' => {
-                    let line = &slice[line_start..i];
-                    self.process_complete_line(line, elapsed_ms, &mut events);
-                    i += 1;
-                    line_start = i;
-                }
-                b'\r' => {
-                    let line = &slice[line_start..i];
-                    self.process_complete_line(line, elapsed_ms, &mut events);
-                    if i + 1 < bytes.len() {
-                        if bytes[i + 1] == b'\n' {
-                            i += 2;
+                b'\n' | b'\r' => {
+                    let is_cr = bytes[i] == b'\r';
+                    let piece = &slice[line_start..i];
+                    if self.cur_line.is_empty() && !self.cur_line_truncated {
+                        self.process_complete_line(piece, elapsed_ms, events);
+                    } else {
+                        if !self.cur_line_truncated && !piece.is_empty() {
+                            push_str_capped(&mut self.cur_line, piece, MAX_SSE_EVENT_DATA_BYTES);
+                        }
+                        let mut line = std::mem::take(&mut self.cur_line);
+                        self.cur_line_truncated = false;
+                        self.process_complete_line(&line, elapsed_ms, events);
+                        line.clear();
+                        self.cur_line = line;
+                    }
+
+                    if is_cr {
+                        if i + 1 < bytes.len() {
+                            if bytes[i + 1] == b'\n' {
+                                i += 2;
+                            } else {
+                                i += 1;
+                            }
                         } else {
+                            self.pending_cr = true;
                             i += 1;
                         }
                     } else {
-                        self.pending_cr = true;
                         i += 1;
                     }
                     line_start = i;
+
+                    if max_events.is_some_and(|cap| events.len() >= cap) {
+                        return;
+                    }
                 }
                 _ => i += 1,
             }
         }
 
-        if line_start < slice.len() {
-            // Buffer incomplete trailing line across chunks.
-            self.pending_bytes
-                .splice(0..0, slice.as_bytes()[line_start..].iter().copied());
+        if line_start < slice.len() && !self.cur_line_truncated {
+            let tail = &slice[line_start..];
+            if push_str_capped(&mut self.cur_line, tail, MAX_SSE_EVENT_DATA_BYTES) {
+                self.cur_line_truncated = true;
+            }
         }
-
-        events
     }
 
     /// Flushes any trailing buffered line/event when the stream reaches EOF or is stopped.
     pub fn finish(&mut self, elapsed_ms: u64) -> Vec<SseEvent> {
         let mut events = Vec::new();
-        if !self.pending_bytes.is_empty() {
-            let tail = String::from_utf8_lossy(&self.pending_bytes).into_owned();
-            self.pending_bytes.clear();
-            let line = tail.trim_end_matches(['\r', '\n']);
-            if !line.is_empty() {
-                self.process_complete_line(line, elapsed_ms, &mut events);
+        if self.utf8_tail_len > 0 {
+            self.utf8_tail_len = 0;
+            if !self.cur_line_truncated
+                && push_str_capped(&mut self.cur_line, "\u{FFFD}", MAX_SSE_EVENT_DATA_BYTES)
+            {
+                self.cur_line_truncated = true;
             }
+        }
+        if !self.cur_line.is_empty() || self.cur_line_truncated {
+            let mut line = std::mem::take(&mut self.cur_line);
+            self.cur_line_truncated = false;
+            if !line.is_empty() {
+                self.process_complete_line(&line, elapsed_ms, &mut events);
+            }
+            line.clear();
+            self.cur_line = line;
         }
         if let Some(ev) = self.dispatch_current(elapsed_ms) {
             events.push(ev);
@@ -244,11 +372,11 @@ impl SseParser {
             return;
         }
 
-        if !self.cur_raw.is_empty() {
-            self.cur_raw.push('\n');
-        }
         if self.cur_raw.len() < MAX_SSE_EVENT_DATA_BYTES {
-            self.cur_raw.push_str(line);
+            if !self.cur_raw.is_empty() {
+                self.cur_raw.push('\n');
+            }
+            push_str_capped(&mut self.cur_raw, line, MAX_SSE_EVENT_DATA_BYTES);
         }
 
         // Comment line (starts with ':') — ignore per spec but retain in raw frame.
@@ -270,16 +398,7 @@ impl SseParser {
                     self.cur_data.push('\n');
                 }
                 if self.cur_data.len() < MAX_SSE_EVENT_DATA_BYTES {
-                    let room = MAX_SSE_EVENT_DATA_BYTES - self.cur_data.len();
-                    if raw_value.len() <= room {
-                        self.cur_data.push_str(raw_value);
-                    } else {
-                        let mut end = room;
-                        while end > 0 && !raw_value.is_char_boundary(end) {
-                            end -= 1;
-                        }
-                        self.cur_data.push_str(&raw_value[..end]);
-                    }
+                    push_str_capped(&mut self.cur_data, raw_value, MAX_SSE_EVENT_DATA_BYTES);
                 }
                 self.has_data = true;
             }
@@ -333,13 +452,19 @@ impl SseParser {
     }
 }
 
-/// Parses an entire SSE body payload into discrete events (for History / static inspection).
+/// Parses an entire SSE body payload into discrete events (for History / static inspection),
+/// stopping early once [`MAX_SSE_EVENTS`] events have been collected.
 pub fn parse_sse_events(body: &[u8]) -> Vec<SseEvent> {
     let mut parser = SseParser::new();
-    let mut events = parser.push_bytes(body, 0);
-    events.extend(parser.finish(0));
-    if events.len() > MAX_SSE_EVENTS {
-        events.truncate(MAX_SSE_EVENTS);
+    let mut events = Vec::new();
+    parser.push_bytes_into(body, 0, &mut events, Some(MAX_SSE_EVENTS));
+    if events.len() < MAX_SSE_EVENTS {
+        for ev in parser.finish(0) {
+            if events.len() >= MAX_SSE_EVENTS {
+                break;
+            }
+            events.push(ev);
+        }
     }
     events
 }
@@ -522,5 +647,70 @@ mod tests {
         let agg = aggregate_sse_text(&events);
         assert_eq!(agg.content, "line 1\nline 2");
         assert_eq!(agg.delta_events, 0);
+    }
+
+    #[test]
+    fn is_sse_raw_response_handles_lf_headers_without_scanning_body() {
+        // Non-SSE response with LF-only headers whose body contains a fake Content-Type + CRLFCRLF
+        let fake = b"HTTP/1.1 200 OK\nContent-Type: text/plain\n\nContent-Type: text/event-stream\r\n\r\n";
+        assert!(!is_sse_raw_response(fake));
+
+        // Real SSE response with LF-only headers and CRLFCRLF inside body
+        let real = b"HTTP/1.1 200 OK\nContent-Type: text/event-stream; charset=utf-8\n\ndata: ok\r\n\r\n";
+        assert!(is_sse_raw_response(real));
+    }
+
+    #[test]
+    fn cur_raw_enforces_byte_cap_without_unbounded_newline_growth() {
+        let mut parser = SseParser::new();
+        // Feed a single oversized line (> MAX_SSE_EVENT_DATA_BYTES) followed by many small lines.
+        let mut huge = String::from("data: ");
+        huge.push_str(&"a".repeat(MAX_SSE_EVENT_DATA_BYTES + 1024));
+        huge.push('\n');
+        let _ = parser.push_str(&huge, 1);
+        for _ in 0..500 {
+            let _ = parser.push_str("data: more\n", 2);
+        }
+        let events = parser.push_str("\n", 3);
+        assert_eq!(events.len(), 1);
+        assert!(
+            events[0].raw_frame.len() <= MAX_SSE_EVENT_DATA_BYTES,
+            "raw_frame exceeded cap: {}",
+            events[0].raw_frame.len()
+        );
+        assert!(
+            events[0].data.len() <= MAX_SSE_EVENT_DATA_BYTES,
+            "data exceeded cap: {}",
+            events[0].data.len()
+        );
+    }
+
+    #[test]
+    fn push_bytes_handles_split_bom_invalid_utf8_and_single_byte_chunks() {
+        let mut parser = SseParser::new();
+        let mut raw = Vec::new();
+        raw.extend_from_slice("\u{FEFF}data: ok".as_bytes());
+        raw.push(0xFF); // invalid standalone byte
+        raw.extend_from_slice("中\r\ndata: 2\r\n\r\n".as_bytes());
+
+        let mut events = Vec::new();
+        for b in raw.chunks(1) {
+            events.extend(parser.push_bytes(b, 7));
+        }
+        events.extend(parser.finish(8));
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data, "ok\u{FFFD}中\n2");
+    }
+
+    #[test]
+    fn parse_sse_events_stops_early_at_max_sse_events() {
+        let mut body = Vec::with_capacity((MAX_SSE_EVENTS + 500) * 10);
+        for _ in 0..(MAX_SSE_EVENTS + 500) {
+            body.extend_from_slice(b"data: x\n\n");
+        }
+        let events = parse_sse_events(&body);
+        assert_eq!(events.len(), MAX_SSE_EVENTS);
+        assert_eq!(events.last().unwrap().seq, MAX_SSE_EVENTS);
     }
 }

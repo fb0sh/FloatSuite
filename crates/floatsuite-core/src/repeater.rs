@@ -13,7 +13,7 @@ use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_t
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio_rustls::TlsConnector;
@@ -179,7 +179,7 @@ where
 {
     stream.write_all(raw_wire_bytes).await?;
     stream.flush().await?;
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::with_capacity(32 * 1024, stream);
     Ok(read_raw_response(&mut reader, method, max_response_bytes).await?)
 }
 
@@ -384,7 +384,7 @@ where
     }
 
     let request_method = extract_request_method(raw_wire_bytes);
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::with_capacity(32 * 1024, stream);
     let mut interim_count = 0usize;
     let (raw_head, parsed) = loop {
         let raw_head = tokio::select! {
@@ -438,7 +438,6 @@ where
         idle_timeout
     };
 
-    let mut buf = [0u8; 8192];
     if parsed.framing.is_chunked {
         loop {
             let size_line = tokio::select! {
@@ -458,12 +457,13 @@ where
                 // Drain capped trailer lines up to the final empty CRLF/LF line.
                 let mut trailer_bytes = 0usize;
                 loop {
+                    let remaining_trailer_cap = MAX_HEADER_BYTES.saturating_sub(trailer_bytes);
                     let trailer_line = tokio::select! {
                         biased;
                         () = wait_for_cancel(cancel) => return Err(RepeaterError::Cancelled),
                         res = tokio::time::timeout(
                             body_idle_timeout,
-                            read_line_crlf_capped(&mut reader, MAX_HEADER_BYTES, |_| WireError::HeaderTooLarge(MAX_HEADER_BYTES)),
+                            read_line_crlf_capped(&mut reader, remaining_trailer_cap, |_| WireError::HeaderTooLarge(MAX_HEADER_BYTES)),
                         ) => match res {
                             Ok(Ok(line)) => line,
                             Ok(Err(e)) => return Err(RepeaterError::Wire(e)),
@@ -483,24 +483,28 @@ where
                 break;
             }
             while remaining > 0 {
-                let to_read = remaining.min(buf.len());
-                let read_n = tokio::select! {
-                    biased;
-                    () = wait_for_cancel(cancel) => return Err(RepeaterError::Cancelled),
-                    res = tokio::time::timeout(body_idle_timeout, reader.read(&mut buf[..to_read])) => match res {
-                        Ok(Ok(n)) => n,
-                        Ok(Err(e)) => return Err(RepeaterError::Io(e)),
-                        Err(_) => return Err(RepeaterError::Timeout(body_idle_timeout)),
-                    },
+                let take = {
+                    let avail = tokio::select! {
+                        biased;
+                        () = wait_for_cancel(cancel) => return Err(RepeaterError::Cancelled),
+                        res = tokio::time::timeout(body_idle_timeout, reader.fill_buf()) => match res {
+                            Ok(Ok(buf)) => buf,
+                            Ok(Err(e)) => return Err(RepeaterError::Io(e)),
+                            Err(_) => return Err(RepeaterError::Timeout(body_idle_timeout)),
+                        },
+                    };
+                    if avail.is_empty() {
+                        return Err(RepeaterError::Io(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "unexpected EOF inside HTTP chunk",
+                        )));
+                    }
+                    let take = remaining.min(avail.len());
+                    on_chunk(&header, &avail[..take]);
+                    take
                 };
-                if read_n == 0 {
-                    return Err(RepeaterError::Io(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "unexpected EOF inside HTTP chunk",
-                    )));
-                }
-                on_chunk(&header, &buf[..read_n]);
-                remaining -= read_n;
+                reader.consume(take);
+                remaining -= take;
             }
             // Strictly consume chunk trailing CRLF/LF.
             tokio::select! {
@@ -517,40 +521,49 @@ where
         && let Some(mut remaining) = header.content_length
     {
         while remaining > 0 {
-            let to_read = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
-            let read_n = tokio::select! {
-                biased;
-                () = wait_for_cancel(cancel) => return Err(RepeaterError::Cancelled),
-                res = tokio::time::timeout(body_idle_timeout, reader.read(&mut buf[..to_read])) => match res {
-                    Ok(Ok(n)) => n,
-                    Ok(Err(e)) => return Err(RepeaterError::Io(e)),
-                    Err(_) => return Err(RepeaterError::Timeout(body_idle_timeout)),
-                },
+            let take = {
+                let avail = tokio::select! {
+                    biased;
+                    () = wait_for_cancel(cancel) => return Err(RepeaterError::Cancelled),
+                    res = tokio::time::timeout(body_idle_timeout, reader.fill_buf()) => match res {
+                        Ok(Ok(buf)) => buf,
+                        Ok(Err(e)) => return Err(RepeaterError::Io(e)),
+                        Err(_) => return Err(RepeaterError::Timeout(body_idle_timeout)),
+                    },
+                };
+                if avail.is_empty() {
+                    return Err(RepeaterError::Io(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF before Content-Length bytes received",
+                    )));
+                }
+                let take =
+                    usize::try_from(remaining.min(avail.len() as u64)).unwrap_or(avail.len());
+                on_chunk(&header, &avail[..take]);
+                take
             };
-            if read_n == 0 {
-                return Err(RepeaterError::Io(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "unexpected EOF before Content-Length bytes received",
-                )));
-            }
-            on_chunk(&header, &buf[..read_n]);
-            remaining -= read_n as u64;
+            reader.consume(take);
+            remaining -= take as u64;
         }
     } else {
         loop {
-            let read_n = tokio::select! {
-                biased;
-                () = wait_for_cancel(cancel) => return Err(RepeaterError::Cancelled),
-                res = tokio::time::timeout(body_idle_timeout, reader.read(&mut buf)) => match res {
-                    Ok(Ok(n)) => n,
-                    Ok(Err(e)) => return Err(RepeaterError::Io(e)),
-                    Err(_) => return Err(RepeaterError::Timeout(body_idle_timeout)),
-                },
+            let take = {
+                let avail = tokio::select! {
+                    biased;
+                    () = wait_for_cancel(cancel) => return Err(RepeaterError::Cancelled),
+                    res = tokio::time::timeout(body_idle_timeout, reader.fill_buf()) => match res {
+                        Ok(Ok(buf)) => buf,
+                        Ok(Err(e)) => return Err(RepeaterError::Io(e)),
+                        Err(_) => return Err(RepeaterError::Timeout(body_idle_timeout)),
+                    },
+                };
+                if avail.is_empty() {
+                    break;
+                }
+                on_chunk(&header, avail);
+                avail.len()
             };
-            if read_n == 0 {
-                break;
-            }
-            on_chunk(&header, &buf[..read_n]);
+            reader.consume(take);
         }
     }
 
@@ -758,9 +771,20 @@ fn rewrite_raw_http_for_proxy(
     };
 
     let rest = &raw_wire[rest_start..];
-    let has_proxy_auth = rest
-        .windows(20)
-        .any(|w| w.eq_ignore_ascii_case(b"proxy-authorization:"));
+    let head_section = crate::http_wire::split_head_and_body(raw_wire)
+        .map(|(head, _)| head)
+        .unwrap_or(raw_wire);
+    let has_proxy_auth = head_section
+        .split(|&b| b == b'\n')
+        .skip(1)
+        .any(|raw_line| {
+            let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+            line.iter().position(|&b| b == b':').is_some_and(|colon| {
+                line[..colon]
+                    .trim_ascii()
+                    .eq_ignore_ascii_case(b"proxy-authorization")
+            })
+        });
 
     let mut out = Vec::with_capacity(raw_wire.len() + 64);
     out.extend_from_slice(method.as_bytes());
@@ -1444,5 +1468,70 @@ mod tests {
             assert!(res.is_err(), "expected error for malformed/truncated chunked payload");
             srv.await.unwrap();
         }
+    }
+
+    #[test]
+    fn rewrite_raw_http_for_proxy_ignores_proxy_auth_string_inside_body() {
+        let target = TargetEndpoint {
+            scheme: "http".into(),
+            host: "api.test".into(),
+            port: 80,
+        };
+        let raw = b"POST /submit HTTP/1.1\r\nHost: api.test\r\nContent-Length: 32\r\n\r\nProxy-Authorization: fake-in-body";
+        let rewritten = rewrite_raw_http_for_proxy(raw, &target, Some("Basic dXNlcjpwYXNz"));
+        let (head, body) = crate::http_wire::split_head_and_body(&rewritten).unwrap();
+        let head_str = String::from_utf8_lossy(head);
+        assert!(head_str.starts_with("POST http://api.test/submit HTTP/1.1\r\n"));
+        assert!(
+            head_str.contains("Proxy-Authorization: Basic dXNlcjpwYXNz"),
+            "must inject Proxy-Authorization when only body mentions it: {head_str}"
+        );
+        assert_eq!(body, b"Proxy-Authorization: fake-in-body");
+
+        // When header already contains Proxy-Authorization, do NOT duplicate it.
+        let with_hdr = b"GET / HTTP/1.1\r\nHost: api.test\r\nProxy-Authorization: Basic existing\r\n\r\n";
+        let rewritten2 = rewrite_raw_http_for_proxy(with_hdr, &target, Some("Basic new"));
+        let s2 = String::from_utf8_lossy(&rewritten2);
+        assert_eq!(s2.matches("Proxy-Authorization:").count(), 1);
+        assert!(s2.contains("Basic existing"));
+    }
+
+    #[tokio::test]
+    async fn streaming_chunked_enforces_cumulative_trailer_cap() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = sock.read(&mut req_buf).await;
+            let mut resp = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n".to_vec();
+            let big_line = format!("X-Pad: {}\r\n", "a".repeat(2048));
+            for _ in 0..80 {
+                resp.extend_from_slice(big_line.as_bytes());
+            }
+            resp.extend_from_slice(b"\r\n");
+            let _ = sock.write_all(&resp).await;
+            let _ = sock.shutdown().await;
+        });
+
+        let (_tx, rx) = watch::channel(false);
+        let err = send_raw_request_streaming(
+            &TargetEndpoint {
+                scheme: "http".into(),
+                host: "127.0.0.1".into(),
+                port,
+            },
+            b"GET /trailers HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            SendOptions {
+                timeout: Duration::from_secs(3),
+                ..Default::default()
+            },
+            rx,
+            |_h, _c| {},
+        )
+        .await
+        .expect_err("oversized trailers must fail");
+        assert!(matches!(err, RepeaterError::Wire(WireError::HeaderTooLarge(_))));
+        srv.await.unwrap();
     }
 }

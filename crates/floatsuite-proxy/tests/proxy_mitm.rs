@@ -4199,3 +4199,444 @@ async fn mitm_proxy_captures_and_intercepts_websocket_frames_with_modify_and_dro
     .await
     .expect("WebSocket MITM capture & intercept test timed out");
 }
+
+#[tokio::test]
+async fn mitm_proxy_ws_disconnect_cancels_paused_intercept_and_exits_half_open_session() {
+    use floatsuite_core::ws_wire::{
+        MAX_WS_CAPTURE_BYTES, WsOpcode, compute_ws_accept_key, write_ws_frame,
+    };
+
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        // Upstream accepts WS, pushes a frame to client (which pauses in Intercept), then holds socket open.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut sock);
+            let req_head = floatsuite_core::http_wire::read_head_bytes(&mut reader)
+                .await
+                .unwrap()
+                .unwrap();
+            let key = String::from_utf8_lossy(&req_head)
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_owned())
+                })
+                .unwrap();
+            let accept = compute_ws_accept_key(&key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            reader.get_mut().write_all(resp.as_bytes()).await.unwrap();
+            reader.get_mut().flush().await.unwrap();
+
+            write_ws_frame(
+                reader.get_mut(),
+                WsOpcode::Text,
+                b"paused-in-intercept",
+                false,
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+
+            // Hold upstream open (ignoring half-close) to simulate a sluggish server!
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let (_dir, ca, store) = setup_ca_and_store();
+        let (tx, rx) = unbounded();
+        let proxy = start_proxy(
+            ProxyConfig {
+                listen_addr: "127.0.0.1:0".to_owned(),
+                strict_upstream_tls: false,
+                plugin_hook: None,
+                rules: Default::default(),
+                browser_relay: None,
+                browser_relay_mode: floatsuite_proxy::BrowserRelayMode::HeaderTriggered,
+            },
+            ca,
+            Arc::clone(&store),
+            tx,
+            Arc::new(|| {}),
+        )
+        .await
+        .expect("start proxy");
+
+        let sock = TcpStream::connect(proxy.listen_addr).await.unwrap();
+        let mut client = BufReader::new(sock);
+        let upgrade_req = format!(
+            "GET http://127.0.0.1:{}/ws/hang HTTP/1.1\r\n\
+             Host: 127.0.0.1:{}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            up_addr.port(),
+            up_addr.port()
+        );
+        client
+            .get_mut()
+            .write_all(upgrade_req.as_bytes())
+            .await
+            .unwrap();
+        client.get_mut().flush().await.unwrap();
+
+        let up_resp = read_raw_response(&mut client, "GET", MAX_WS_CAPTURE_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(up_resp.status_code, 101);
+
+        // Enable intercept so the server's S->C frame pauses inside PendingIntercept::wait().
+        proxy.intercept.set_enabled(true);
+
+        let mut log = EventLog::new(rx);
+        let queued = log
+            .wait_for(|ev| {
+                matches!(
+                    ev,
+                    ProxyEvent::InterceptQueued(r)
+                        if r.direction == floatsuite_proxy::InterceptDirection::WsServerToClient
+                )
+            })
+            .await;
+        let queued_id = match queued {
+            ProxyEvent::InterceptQueued(r) => r.id,
+            _ => unreachable!(),
+        };
+        assert_eq!(proxy.intercept.pending_ids(), vec![queued_id]);
+
+        // Abruptly drop client WITHOUT resolving the S->C intercept item!
+        drop(client);
+
+        // The paused S->C half must abort immediately, auto-cancelling the Intercept entry.
+        log.wait_for(|ev| matches!(ev, ProxyEvent::InterceptResolved(id) if *id == queued_id))
+            .await;
+        assert!(proxy.intercept.pending_ids().is_empty());
+
+        server.abort();
+        proxy.stop().await;
+    })
+    .await
+    .expect("half-open WS disconnect cleanup timed out");
+}
+
+#[tokio::test]
+async fn mitm_proxy_ws_streams_oversized_fragmented_message_verbatim_and_marks_truncated() {
+    use floatsuite_core::storage::WsMessageFilter;
+    use floatsuite_core::ws_wire::{
+        MAX_WS_CAPTURE_BYTES, WsOpcode, compute_ws_accept_key, read_ws_frame, write_ws_frame,
+    };
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        // 4 fragments x 4 MiB = 16 MiB (> 10 MiB MAX_WS_CAPTURE_BYTES), covering both the
+        // threshold-crossing flush and subsequent streaming continuation frames.
+        let frag_size = 4 * 1024 * 1024;
+        let expected_total = frag_size * 4;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut sock);
+            let req_head = floatsuite_core::http_wire::read_head_bytes(&mut reader)
+                .await
+                .unwrap()
+                .unwrap();
+            let key = String::from_utf8_lossy(&req_head)
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_owned())
+                })
+                .unwrap();
+            let accept = compute_ws_accept_key(&key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            reader.get_mut().write_all(resp.as_bytes()).await.unwrap();
+            reader.get_mut().flush().await.unwrap();
+
+            // Receive all streamed fragments and verify byte-for-byte integrity across all 16 MiB!
+            let mut reassembled = Vec::with_capacity(expected_total);
+            let mut frame_idx = 0usize;
+            loop {
+                let f = read_ws_frame(&mut reader, MAX_WS_CAPTURE_BYTES)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if frame_idx == 0 {
+                    assert_eq!(f.opcode, WsOpcode::Binary);
+                } else {
+                    assert_eq!(f.opcode, WsOpcode::Continuation);
+                }
+                reassembled.extend_from_slice(&f.payload);
+                frame_idx += 1;
+                if f.fin {
+                    break;
+                }
+            }
+            assert_eq!(reassembled.len(), expected_total);
+            for (seg, expected_byte) in (*b"ABCD").into_iter().enumerate() {
+                let start = seg * frag_size;
+                assert!(
+                    reassembled[start..start + frag_size]
+                        .iter()
+                        .all(|&b| b == expected_byte),
+                    "segment {seg} corrupted!"
+                );
+            }
+
+            write_ws_frame(reader.get_mut(), WsOpcode::Text, b"ack-16m", false, true, false)
+                .await
+                .unwrap();
+            let _ = read_ws_frame(&mut reader, MAX_WS_CAPTURE_BYTES).await;
+        });
+
+        let (_dir, ca, store) = setup_ca_and_store();
+        let (tx, _rx) = unbounded();
+        let proxy = start_proxy(
+            ProxyConfig {
+                listen_addr: "127.0.0.1:0".to_owned(),
+                strict_upstream_tls: false,
+                plugin_hook: None,
+                rules: Default::default(),
+                browser_relay: None,
+                browser_relay_mode: floatsuite_proxy::BrowserRelayMode::HeaderTriggered,
+            },
+            ca,
+            Arc::clone(&store),
+            tx,
+            Arc::new(|| {}),
+        )
+        .await
+        .expect("start proxy");
+
+        let sock = TcpStream::connect(proxy.listen_addr).await.unwrap();
+        let mut client = BufReader::new(sock);
+        let upgrade_req = format!(
+            "GET http://127.0.0.1:{}/ws/big HTTP/1.1\r\n\
+             Host: 127.0.0.1:{}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            up_addr.port(),
+            up_addr.port()
+        );
+        client
+            .get_mut()
+            .write_all(upgrade_req.as_bytes())
+            .await
+            .unwrap();
+        client.get_mut().flush().await.unwrap();
+        let up_resp = read_raw_response(&mut client, "GET", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(up_resp.status_code, 101);
+
+        // Send 4 x 4 MiB fragments (total 16 MiB > 10 MiB capture cap).
+        let f1 = vec![b'A'; frag_size];
+        let f2 = vec![b'B'; frag_size];
+        let f3 = vec![b'C'; frag_size];
+        let f4 = vec![b'D'; frag_size];
+        write_ws_frame(client.get_mut(), WsOpcode::Binary, &f1, true, false, false)
+            .await
+            .unwrap();
+        write_ws_frame(
+            client.get_mut(),
+            WsOpcode::Continuation,
+            &f2,
+            true,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        write_ws_frame(
+            client.get_mut(),
+            WsOpcode::Continuation,
+            &f3,
+            true,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        write_ws_frame(
+            client.get_mut(),
+            WsOpcode::Continuation,
+            &f4,
+            true,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let ack = read_ws_frame(&mut client, MAX_WS_CAPTURE_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ack.payload, b"ack-16m");
+
+        let _ = write_ws_frame(client.get_mut(), WsOpcode::Close, &[], true, true, false).await;
+        drop(client);
+        server.await.unwrap();
+
+        // Wait for batched WS writer to persist the truncated oversized record.
+        let mut msgs = Vec::new();
+        for _ in 0..50 {
+            msgs = store
+                .query_ws_messages(&WsMessageFilter::default())
+                .unwrap();
+            if msgs.iter().any(|m| m.opcode == WsOpcode::Binary && m.truncated) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let big = msgs
+            .iter()
+            .find(|m| m.opcode == WsOpcode::Binary)
+            .expect("oversized fragmented message must be recorded");
+        assert!(big.truncated, "oversized fragmented message must be marked truncated");
+        assert_eq!(big.payload_len, MAX_WS_CAPTURE_BYTES);
+
+        proxy.stop().await;
+    })
+    .await
+    .expect("oversized fragmented WS streaming test timed out");
+}
+
+#[tokio::test]
+async fn mitm_proxy_ws_batched_burst_persists_all_frames() {
+    use floatsuite_core::storage::WsMessageFilter;
+    use floatsuite_core::ws_wire::{
+        MAX_WS_CAPTURE_BYTES, WsOpcode, compute_ws_accept_key, read_ws_frame, write_ws_frame,
+    };
+
+    const BURST_COUNT: usize = 200;
+
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut sock);
+            let req_head = floatsuite_core::http_wire::read_head_bytes(&mut reader)
+                .await
+                .unwrap()
+                .unwrap();
+            let key = String::from_utf8_lossy(&req_head)
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_owned())
+                })
+                .unwrap();
+            let accept = compute_ws_accept_key(&key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            reader.get_mut().write_all(resp.as_bytes()).await.unwrap();
+            reader.get_mut().flush().await.unwrap();
+
+            for i in 0..BURST_COUNT {
+                let f = read_ws_frame(&mut reader, MAX_WS_CAPTURE_BYTES)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(f.payload, format!("burst-{i}").as_bytes());
+            }
+            write_ws_frame(reader.get_mut(), WsOpcode::Text, b"done", false, true, false)
+                .await
+                .unwrap();
+            let _ = read_ws_frame(&mut reader, MAX_WS_CAPTURE_BYTES).await;
+        });
+
+        let (_dir, ca, store) = setup_ca_and_store();
+        let (tx, _rx) = unbounded();
+        let proxy = start_proxy(
+            ProxyConfig {
+                listen_addr: "127.0.0.1:0".to_owned(),
+                strict_upstream_tls: false,
+                plugin_hook: None,
+                rules: Default::default(),
+                browser_relay: None,
+                browser_relay_mode: floatsuite_proxy::BrowserRelayMode::HeaderTriggered,
+            },
+            ca,
+            Arc::clone(&store),
+            tx,
+            Arc::new(|| {}),
+        )
+        .await
+        .expect("start proxy");
+
+        let sock = TcpStream::connect(proxy.listen_addr).await.unwrap();
+        let mut client = BufReader::new(sock);
+        let upgrade_req = format!(
+            "GET http://127.0.0.1:{}/ws/burst HTTP/1.1\r\n\
+             Host: 127.0.0.1:{}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            up_addr.port(),
+            up_addr.port()
+        );
+        client
+            .get_mut()
+            .write_all(upgrade_req.as_bytes())
+            .await
+            .unwrap();
+        client.get_mut().flush().await.unwrap();
+        let up_resp = read_raw_response(&mut client, "GET", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(up_resp.status_code, 101);
+
+        for i in 0..BURST_COUNT {
+            write_ws_frame(
+                client.get_mut(),
+                WsOpcode::Text,
+                format!("burst-{i}").as_bytes(),
+                true,
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+        }
+        let done = read_ws_frame(&mut client, MAX_WS_CAPTURE_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.payload, b"done");
+
+        let _ = write_ws_frame(client.get_mut(), WsOpcode::Close, &[], true, true, false).await;
+        drop(client);
+        server.await.unwrap();
+        proxy.stop().await;
+
+        // After proxy.stop() joins ws_writer_task, all 200+ frames must be durably persisted!
+        let msgs = store
+            .query_ws_messages(&WsMessageFilter::default())
+            .unwrap();
+        assert!(
+            msgs.len() > BURST_COUNT,
+            "expected more than {BURST_COUNT} persisted WS frames, got {}",
+            msgs.len()
+        );
+    })
+    .await
+    .expect("WS batched burst test timed out");
+}

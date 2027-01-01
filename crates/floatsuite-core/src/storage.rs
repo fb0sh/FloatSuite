@@ -1,6 +1,8 @@
 //! SQLite WAL history store with lazy raw-payload loading and decompressed text search.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
@@ -157,13 +159,17 @@ CREATE TABLE IF NOT EXISTS ws_messages (
     timestamp_ms INTEGER NOT NULL,
     direction INTEGER NOT NULL,
     opcode INTEGER NOT NULL,
-    payload BLOB NOT NULL,
     payload_len INTEGER NOT NULL,
     preview TEXT NOT NULL DEFAULT '',
     edited INTEGER NOT NULL DEFAULT 0,
     dropped INTEGER NOT NULL DEFAULT 0,
     truncated INTEGER NOT NULL DEFAULT 0,
     note TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS ws_message_payloads (
+    message_id INTEGER PRIMARY KEY,
+    payload BLOB NOT NULL
 );
 
 CREATE VIRTUAL TABLE IF NOT EXISTS ws_messages_fts USING fts5(
@@ -1811,6 +1817,50 @@ fn migrate_history_schema(conn: &mut Connection) -> Result<(), StorageError> {
         tx.execute_batch("PRAGMA user_version = 2;")?;
         tx.commit()?;
     }
+
+    // Schema v3: split inline `ws_messages.payload` blobs into `ws_message_payloads` so
+    // `query_ws_messages` scans compact metadata pages instead of multi-KB/MB payloads.
+    let ws_cols: Vec<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(ws_messages)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    if ws_cols.iter().any(|c| c == "payload") {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE ws_messages_v3 (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                connection_id INTEGER NOT NULL,
+                timestamp_ms INTEGER NOT NULL,
+                direction INTEGER NOT NULL,
+                opcode INTEGER NOT NULL,
+                payload_len INTEGER NOT NULL,
+                preview TEXT NOT NULL DEFAULT '',
+                edited INTEGER NOT NULL DEFAULT 0,
+                dropped INTEGER NOT NULL DEFAULT 0,
+                truncated INTEGER NOT NULL DEFAULT 0,
+                note TEXT NOT NULL DEFAULT ''
+            );
+            INSERT OR REPLACE INTO ws_message_payloads (message_id, payload)
+                SELECT id, payload FROM ws_messages;
+            INSERT INTO ws_messages_v3 (
+                id, connection_id, timestamp_ms, direction, opcode, payload_len,
+                preview, edited, dropped, truncated, note
+            )
+                SELECT id, connection_id, timestamp_ms, direction, opcode, payload_len,
+                       preview, edited, dropped, truncated, note
+                FROM ws_messages;
+            DROP TABLE ws_messages;
+            ALTER TABLE ws_messages_v3 RENAME TO ws_messages;
+            PRAGMA user_version = 3;",
+        )?;
+        tx.commit()?;
+    } else {
+        let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if ver < 3 {
+            conn.execute_batch("PRAGMA user_version = 3;")?;
+        }
+    }
     Ok(())
 }
 
@@ -2062,17 +2112,22 @@ pub struct WsMessageFilter {
 
 fn build_ws_preview(opcode: WsOpcode, payload: &[u8]) -> String {
     if opcode == WsOpcode::Binary {
-        let hex_prefix: String = payload
-            .iter()
-            .take(32)
-            .map(|b| format!("{b:02x}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        if payload.len() > 32 {
-            format!("[Binary {}B] {hex_prefix}…", payload.len())
-        } else {
-            format!("[Binary {}B] {hex_prefix}", payload.len())
+        let prefix = &payload[..payload.len().min(32)];
+        let mut out = String::with_capacity(24 + prefix.len() * 3);
+        let _ = write!(out, "[Binary {}B]", payload.len());
+        if !prefix.is_empty() {
+            out.push(' ');
+            for (i, b) in prefix.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                let _ = write!(out, "{b:02x}");
+            }
         }
+        if payload.len() > 32 {
+            out.push('…');
+        }
+        out
     } else if opcode == WsOpcode::Close {
         let (code, reason) = crate::ws_wire::parse_close_payload(payload);
         match (code, reason.is_empty()) {
@@ -2126,6 +2181,45 @@ fn build_ws_search_text(opcode: WsOpcode, payload: &[u8]) -> String {
     }
 }
 
+struct PreparedWsMessage {
+    connection_id: i64,
+    timestamp_ms: i64,
+    direction: WsDirection,
+    opcode: WsOpcode,
+    payload: Vec<u8>,
+    payload_len: usize,
+    preview: String,
+    search_text: String,
+    edited: bool,
+    dropped: bool,
+    truncated: bool,
+    note: String,
+}
+
+fn prepare_ws_message(mut entry: NewWsMessage) -> PreparedWsMessage {
+    let payload_len = entry.payload.len();
+    let truncated = entry.truncated || payload_len > MAX_CAPTURE_BODY_BYTES;
+    if payload_len > MAX_CAPTURE_BODY_BYTES {
+        entry.payload.truncate(MAX_CAPTURE_BODY_BYTES);
+    }
+    let preview = build_ws_preview(entry.opcode, &entry.payload);
+    let search_text = build_ws_search_text(entry.opcode, &entry.payload);
+    PreparedWsMessage {
+        connection_id: entry.connection_id,
+        timestamp_ms: entry.timestamp_ms,
+        direction: entry.direction,
+        opcode: entry.opcode,
+        payload: entry.payload,
+        payload_len,
+        preview,
+        search_text,
+        edited: entry.edited,
+        dropped: entry.dropped,
+        truncated,
+        note: entry.note,
+    }
+}
+
 impl HistoryStore {
     /// Inserts a new WebSocket connection handshake record and returns its connection ID.
     pub fn insert_ws_connection(&self, entry: NewWsConnection) -> Result<i64, StorageError> {
@@ -2170,90 +2264,114 @@ impl HistoryStore {
         Ok(())
     }
 
-    /// Inserts a single captured WebSocket frame/message and updates the FTS5 index.
+    /// Inserts a single captured WebSocket frame/message and updates the FTS5 index,
+    /// running preview/UTF-8 preprocessing before acquiring the write lock.
     pub fn insert_ws_message(
         &self,
         entry: NewWsMessage,
     ) -> Result<WsMessageSummary, StorageError> {
+        let mut summaries = self.insert_ws_message_batch(vec![entry])?;
+        Ok(summaries.pop().expect("single insert produces one summary"))
+    }
+
+    /// Inserts a batch of captured WebSocket frames/messages inside a single SQLite transaction
+    /// using cached prepared statements and per-batch connection metadata lookup caching.
+    pub fn insert_ws_message_batch(
+        &self,
+        entries: Vec<NewWsMessage>,
+    ) -> Result<Vec<WsMessageSummary>, StorageError> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let prepared: Vec<PreparedWsMessage> =
+            entries.into_iter().map(prepare_ws_message).collect();
+        let mut summaries = Vec::with_capacity(prepared.len());
+
         let mut conn = self
             .write_conn
             .lock()
             .map_err(|_| StorageError::LockPoisoned)?;
-        let payload_len = entry.payload.len();
-        let truncated = entry.truncated || payload_len > MAX_CAPTURE_BODY_BYTES;
-        let stored_payload = if payload_len > MAX_CAPTURE_BODY_BYTES {
-            &entry.payload[..MAX_CAPTURE_BODY_BYTES]
-        } else {
-            &entry.payload[..]
-        };
-        let preview = build_ws_preview(entry.opcode, stored_payload);
-        let search_text = build_ws_search_text(entry.opcode, stored_payload);
-
-        let (scheme, host, port, path): (String, String, u16, String) = conn
-            .query_row(
-                "SELECT scheme, host, port, path FROM ws_connections WHERE id = ?1",
-                params![entry.connection_id],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?.clamp(0, i64::from(u16::MAX)) as u16,
-                        row.get::<_, String>(3)?,
-                    ))
-                },
-            )
-            .optional()?
-            .unwrap_or_else(|| ("ws".to_owned(), String::new(), 0, "/".to_owned()));
-
         let tx = conn.transaction()?;
-        let id = {
-            let mut stmt = tx.prepare_cached(
-                "INSERT INTO ws_messages (
-                    connection_id, timestamp_ms, direction, opcode, payload, payload_len,
-                    preview, edited, dropped, truncated, note
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            )?;
-            stmt.execute(params![
-                entry.connection_id,
-                entry.timestamp_ms,
-                entry.direction.as_i64(),
-                i64::from(entry.opcode.to_u8()),
-                stored_payload,
-                payload_len as i64,
-                preview,
-                i64::from(entry.edited),
-                i64::from(entry.dropped),
-                i64::from(truncated),
-                entry.note,
-            ])?;
-            tx.last_insert_rowid()
-        };
         {
-            let mut fts = tx.prepare_cached(
+            let mut conn_meta_stmt = tx.prepare_cached(
+                "SELECT scheme, host, port, path FROM ws_connections WHERE id = ?1",
+            )?;
+            let mut msg_stmt = tx.prepare_cached(
+                "INSERT INTO ws_messages (
+                    connection_id, timestamp_ms, direction, opcode, payload_len,
+                    preview, edited, dropped, truncated, note
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )?;
+            let mut payload_stmt = tx.prepare_cached(
+                "INSERT INTO ws_message_payloads (message_id, payload) VALUES (?1, ?2)",
+            )?;
+            let mut fts_stmt = tx.prepare_cached(
                 "INSERT INTO ws_messages_fts (rowid, host, path, payload_text, note)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
-            fts.execute(params![id, host, path, search_text, entry.note])?;
+
+            let mut conn_cache: HashMap<i64, (String, String, u16, String)> = HashMap::new();
+            for item in prepared {
+                let (scheme, host, port, path) = match conn_cache.get(&item.connection_id) {
+                    Some(cached) => cached.clone(),
+                    None => {
+                        let meta = conn_meta_stmt
+                            .query_row(params![item.connection_id], |row| {
+                                Ok((
+                                    row.get::<_, String>(0)?,
+                                    row.get::<_, String>(1)?,
+                                    row.get::<_, i64>(2)?.clamp(0, i64::from(u16::MAX)) as u16,
+                                    row.get::<_, String>(3)?,
+                                ))
+                            })
+                            .optional()?
+                            .unwrap_or_else(|| {
+                                ("ws".to_owned(), String::new(), 0, "/".to_owned())
+                            });
+                        conn_cache.insert(item.connection_id, meta.clone());
+                        meta
+                    }
+                };
+
+                msg_stmt.execute(params![
+                    item.connection_id,
+                    item.timestamp_ms,
+                    item.direction.as_i64(),
+                    i64::from(item.opcode.to_u8()),
+                    item.payload_len as i64,
+                    item.preview,
+                    i64::from(item.edited),
+                    i64::from(item.dropped),
+                    i64::from(item.truncated),
+                    item.note,
+                ])?;
+                let id = tx.last_insert_rowid();
+
+                payload_stmt.execute(params![id, item.payload])?;
+                fts_stmt.execute(params![id, host, path, item.search_text, item.note])?;
+
+                summaries.push(WsMessageSummary {
+                    id,
+                    connection_id: item.connection_id,
+                    timestamp_ms: item.timestamp_ms,
+                    scheme,
+                    host,
+                    port,
+                    path,
+                    direction: item.direction,
+                    opcode: item.opcode,
+                    payload_len: item.payload_len,
+                    preview: item.preview,
+                    edited: item.edited,
+                    dropped: item.dropped,
+                    truncated: item.truncated,
+                    note: item.note,
+                });
+            }
         }
         tx.commit()?;
-
-        Ok(WsMessageSummary {
-            id,
-            connection_id: entry.connection_id,
-            timestamp_ms: entry.timestamp_ms,
-            scheme,
-            host,
-            port,
-            path,
-            direction: entry.direction,
-            opcode: entry.opcode,
-            payload_len,
-            preview,
-            edited: entry.edited,
-            dropped: entry.dropped,
-            truncated,
-            note: entry.note,
-        })
+        Ok(summaries)
     }
 
     /// Queries WebSocket message summaries newest-first matching `filter`.
@@ -2261,10 +2379,18 @@ impl HistoryStore {
         &self,
         filter: &WsMessageFilter,
     ) -> Result<Vec<WsMessageSummary>, StorageError> {
-        let conn = self
-            .read_conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned)?;
+        self.query_ws_messages_cancellable(filter, None)
+    }
+
+    /// Queries WebSocket message summaries newest-first matching `filter`, aborting early with
+    /// [`StorageError::Cancelled`] when `cancel` is set to `true` (including mid-scan inside
+    /// SQLite via `progress_handler`).
+    pub fn query_ws_messages_cancellable(
+        &self,
+        filter: &WsMessageFilter,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<WsMessageSummary>, StorageError> {
+        check_cancelled(cancel)?;
         let limit = filter.limit.unwrap_or(5_000).min(50_000) as i64;
         let search = filter.search.trim();
 
@@ -2287,7 +2413,7 @@ impl HistoryStore {
             args.push(Value::Integer(cid));
         }
         if !search.is_empty() {
-            if search.chars().count() >= 3 {
+            if search.chars().count() >= 3 && !search.contains('\0') {
                 let escaped = search.replace('"', "\"\"");
                 conds.push(
                     "m.id IN (SELECT rowid FROM ws_messages_fts WHERE ws_messages_fts MATCH ?)"
@@ -2295,9 +2421,9 @@ impl HistoryStore {
                 );
                 args.push(Value::Text(format!("\"{escaped}\"")));
             } else {
-                let like_pat = format!("%{}%", search.to_ascii_lowercase());
+                let like_pat = escape_like_pattern(&search.to_lowercase());
                 conds.push(
-                    "(LOWER(c.host) LIKE ? OR LOWER(c.path) LIKE ? OR LOWER(m.preview) LIKE ? OR LOWER(m.note) LIKE ?)".to_owned(),
+                    "(LOWER(c.host) LIKE ? ESCAPE '\\' OR LOWER(c.path) LIKE ? ESCAPE '\\' OR LOWER(m.preview) LIKE ? ESCAPE '\\' OR LOWER(m.note) LIKE ? ESCAPE '\\')".to_owned(),
                 );
                 args.push(Value::Text(like_pat.clone()));
                 args.push(Value::Text(like_pat.clone()));
@@ -2312,9 +2438,21 @@ impl HistoryStore {
         sql.push_str(" ORDER BY m.id DESC LIMIT ?");
         args.push(Value::Integer(limit));
 
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(args.iter()), |row| {
-            Ok(WsMessageSummary {
+        let conn = self
+            .read_conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?;
+        check_cancelled(cancel)?;
+        let _progress_guard = QueryProgressGuard::install(&conn, cancel);
+
+        let mut stmt = conn.prepare_cached(&sql).map_err(map_query_sqlite_err)?;
+        let mut rows = stmt
+            .query(params_from_iter(args.iter()))
+            .map_err(map_query_sqlite_err)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(map_query_sqlite_err)? {
+            check_cancelled(cancel)?;
+            out.push(WsMessageSummary {
                 id: row.get(0)?,
                 connection_id: row.get(1)?,
                 timestamp_ms: row.get(2)?,
@@ -2330,12 +2468,9 @@ impl HistoryStore {
                 dropped: row.get::<_, i64>(12)? != 0,
                 truncated: row.get::<_, i64>(13)? != 0,
                 note: row.get(14)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for item in rows {
-            out.push(item?);
+            });
         }
+        check_cancelled(cancel)?;
         Ok(out)
     }
 
@@ -2346,11 +2481,12 @@ impl HistoryStore {
             .lock()
             .map_err(|_| StorageError::LockPoisoned)?;
         let mut stmt = conn.prepare_cached(
-            "SELECT m.id, m.connection_id, m.timestamp_ms, m.direction, m.opcode, m.payload,
+            "SELECT m.id, m.connection_id, m.timestamp_ms, m.direction, m.opcode, p.payload,
                     m.payload_len, m.preview, m.edited, m.dropped, m.truncated, m.note,
                     c.history_id, c.timestamp_ms, c.scheme, c.host, c.port, c.path, c.query,
                     c.tls, c.request_head, c.response_head, c.closed_at_ms
              FROM ws_messages m
+             JOIN ws_message_payloads p ON p.message_id = m.id
              JOIN ws_connections c ON c.id = m.connection_id
              WHERE m.id = ?1",
         )?;
@@ -2402,7 +2538,7 @@ impl HistoryStore {
         .map_err(StorageError::from)
     }
 
-    /// Deletes WebSocket messages by IDs.
+    /// Deletes WebSocket messages by IDs and prunes orphaned closed `ws_connections` rows.
     pub fn delete_ws_messages(&self, ids: &[i64]) -> Result<usize, StorageError> {
         if ids.is_empty() {
             return Ok(0);
@@ -2415,13 +2551,24 @@ impl HistoryStore {
         let mut deleted = 0usize;
         {
             let mut del_msg = tx.prepare_cached("DELETE FROM ws_messages WHERE id = ?1")?;
+            let mut del_payload =
+                tx.prepare_cached("DELETE FROM ws_message_payloads WHERE message_id = ?1")?;
             let mut del_fts = tx.prepare_cached("DELETE FROM ws_messages_fts WHERE rowid = ?1")?;
             for &id in ids {
                 let n = del_msg.execute(params![id])?;
                 if n > 0 {
+                    let _ = del_payload.execute(params![id]);
                     let _ = del_fts.execute(params![id]);
                     deleted += n;
                 }
+            }
+            if deleted > 0 {
+                let mut prune_conns = tx.prepare_cached(
+                    "DELETE FROM ws_connections \
+                     WHERE closed_at_ms IS NOT NULL \
+                       AND NOT EXISTS (SELECT 1 FROM ws_messages WHERE connection_id = ws_connections.id)",
+                )?;
+                let _ = prune_conns.execute([]);
             }
         }
         tx.commit()?;
@@ -2437,6 +2584,7 @@ impl HistoryStore {
         let tx = conn.transaction()?;
         tx.execute_batch(
             "DELETE FROM ws_messages;
+             DELETE FROM ws_message_payloads;
              DELETE FROM ws_connections;
              INSERT INTO ws_messages_fts(ws_messages_fts) VALUES('delete-all');",
         )?;
@@ -2450,8 +2598,8 @@ impl HistoryStore {
             .read_conn
             .lock()
             .map_err(|_| StorageError::LockPoisoned)?;
-        let count: i64 =
-            conn.query_row("SELECT COUNT(*) FROM ws_messages", [], |row| row.get(0))?;
+        let mut stmt = conn.prepare_cached("SELECT COUNT(*) FROM ws_messages")?;
+        let count: i64 = stmt.query_row([], |row| row.get(0))?;
         Ok(count.max(0) as usize)
     }
 }
@@ -2554,6 +2702,218 @@ mod tests {
 
         store.clear_ws_messages().expect("clear");
         assert_eq!(store.ws_message_count().expect("count after clear"), 0);
+    }
+
+    #[test]
+    fn ws_batch_insert_nul_like_escape_cancel_and_orphan_prune() {
+        let dir = TempDir::new().expect("tempdir");
+        let store = HistoryStore::open(&dir.path().join("history.flow")).expect("open");
+        let open_conn = store
+            .insert_ws_connection(NewWsConnection {
+                history_id: None,
+                timestamp_ms: 1000,
+                scheme: "wss".to_owned(),
+                host: "live.example.com".to_owned(),
+                port: 443,
+                path: "/ws/live".to_owned(),
+                query: String::new(),
+                tls: true,
+                request_head: b"GET /ws/live HTTP/1.1".to_vec(),
+                response_head: b"HTTP/1.1 101 Switching Protocols".to_vec(),
+            })
+            .expect("open_conn");
+        let closed_conn = store
+            .insert_ws_connection(NewWsConnection {
+                history_id: None,
+                timestamp_ms: 1001,
+                scheme: "ws".to_owned(),
+                host: "closed.example.com".to_owned(),
+                port: 80,
+                path: "/ws/old".to_owned(),
+                query: String::new(),
+                tls: false,
+                request_head: b"GET /ws/old HTTP/1.1".to_vec(),
+                response_head: b"HTTP/1.1 101 Switching Protocols".to_vec(),
+            })
+            .expect("closed_conn");
+        store
+            .mark_ws_connection_closed(closed_conn, 2000)
+            .expect("close conn");
+
+        let batch = store
+            .insert_ws_message_batch(vec![
+                NewWsMessage {
+                    connection_id: open_conn,
+                    timestamp_ms: 1100,
+                    direction: WsDirection::ClientToServer,
+                    opcode: WsOpcode::Text,
+                    payload: b"hello_world 100% literal".to_vec(),
+                    edited: false,
+                    dropped: false,
+                    truncated: false,
+                    note: String::new(),
+                },
+                NewWsMessage {
+                    connection_id: closed_conn,
+                    timestamp_ms: 1200,
+                    direction: WsDirection::ServerToClient,
+                    opcode: WsOpcode::Binary,
+                    payload: vec![0xDE, 0xAD, 0xBE, 0xEF],
+                    edited: false,
+                    dropped: false,
+                    truncated: false,
+                    note: String::new(),
+                },
+            ])
+            .expect("batch insert");
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].host, "live.example.com");
+        assert_eq!(batch[1].host, "closed.example.com");
+        assert_eq!(batch[1].preview, "[Binary 4B] de ad be ef");
+
+        // Detail loads payload from split ws_message_payloads table.
+        let det = store
+            .load_ws_message_detail(batch[1].id)
+            .expect("detail")
+            .expect("present");
+        assert_eq!(det.payload, vec![0xDE, 0xAD, 0xBE, 0xEF]);
+
+        // FTS5 NUL guard: must not crash with SQLite FTS5 unterminated string error.
+        let nul_res = store
+            .query_ws_messages(&WsMessageFilter {
+                search: "abc\0def".to_owned(),
+                ..Default::default()
+            })
+            .expect("NUL query must not error");
+        assert!(nul_res.is_empty());
+
+        // Sub-3-char LIKE must escape `%` and `_` wildcards so `%` matches only literal `%`.
+        let pct_hits = store
+            .query_ws_messages(&WsMessageFilter {
+                search: "%".to_owned(),
+                ..Default::default()
+            })
+            .expect("percent query");
+        assert_eq!(pct_hits.len(), 1);
+        assert_eq!(pct_hits[0].id, batch[0].id);
+
+        let underscore_hits = store
+            .query_ws_messages(&WsMessageFilter {
+                search: "_".to_owned(),
+                ..Default::default()
+            })
+            .expect("underscore query");
+        assert_eq!(underscore_hits.len(), 1);
+        assert_eq!(underscore_hits[0].id, batch[0].id);
+
+        // Cancellation returns StorageError::Cancelled immediately.
+        let cancel = AtomicBool::new(true);
+        assert!(matches!(
+            store.query_ws_messages_cancellable(&WsMessageFilter::default(), Some(&cancel)),
+            Err(StorageError::Cancelled)
+        ));
+
+        // Deleting all messages of a closed connection prunes its orphaned ws_connections row,
+        // while keeping open connections (closed_at_ms IS NULL).
+        assert_eq!(store.delete_ws_messages(&[batch[1].id]).expect("del"), 1);
+        {
+            let conn = store.read_conn.lock().unwrap();
+            let closed_exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM ws_connections WHERE id = ?1",
+                    params![closed_conn],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(closed_exists, 0, "orphaned closed ws_connection must be pruned");
+            let open_exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM ws_connections WHERE id = ?1",
+                    params![open_conn],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(open_exists, 1, "active ws_connection must remain");
+        }
+    }
+
+    #[test]
+    fn migrates_legacy_v2_inline_ws_messages_payload_to_split_table() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("legacy_v2.flow");
+        {
+            let conn = Connection::open(&db_path).expect("open raw sqlite");
+            conn.execute_batch(
+                "CREATE TABLE history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp_ms INTEGER NOT NULL,
+                    scheme TEXT NOT NULL,
+                    host TEXT NOT NULL,
+                    port INTEGER NOT NULL,
+                    method TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    query TEXT NOT NULL,
+                    status_code INTEGER NOT NULL,
+                    response_len INTEGER NOT NULL,
+                    mime_type TEXT NOT NULL,
+                    duration_ms INTEGER NOT NULL,
+                    tls INTEGER NOT NULL,
+                    edited INTEGER NOT NULL,
+                    truncated INTEGER NOT NULL,
+                    tags TEXT NOT NULL DEFAULT '',
+                    note TEXT NOT NULL DEFAULT '',
+                    is_static INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE ws_connections (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    history_id INTEGER,
+                    timestamp_ms INTEGER NOT NULL,
+                    scheme TEXT NOT NULL,
+                    host TEXT NOT NULL,
+                    port INTEGER NOT NULL,
+                    path TEXT NOT NULL,
+                    query TEXT NOT NULL,
+                    tls INTEGER NOT NULL,
+                    request_head BLOB NOT NULL,
+                    response_head BLOB NOT NULL,
+                    closed_at_ms INTEGER
+                );
+                CREATE TABLE ws_messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    connection_id INTEGER NOT NULL,
+                    timestamp_ms INTEGER NOT NULL,
+                    direction INTEGER NOT NULL,
+                    opcode INTEGER NOT NULL,
+                    payload BLOB NOT NULL,
+                    payload_len INTEGER NOT NULL,
+                    preview TEXT NOT NULL DEFAULT '',
+                    edited INTEGER NOT NULL DEFAULT 0,
+                    dropped INTEGER NOT NULL DEFAULT 0,
+                    truncated INTEGER NOT NULL DEFAULT 0,
+                    note TEXT NOT NULL DEFAULT ''
+                );
+                INSERT INTO ws_connections (id, timestamp_ms, scheme, host, port, path, query, tls, request_head, response_head)
+                VALUES (1, 1000, 'wss', 'legacy.test', 443, '/ws', '', 1, X'474554', X'313031');
+                INSERT INTO ws_messages (id, connection_id, timestamp_ms, direction, opcode, payload, payload_len, preview)
+                VALUES (10, 1, 1001, 0, 1, X'68656C6C6F', 5, 'hello');
+                PRAGMA user_version = 2;",
+            )
+            .expect("seed legacy v2");
+        }
+
+        let store = HistoryStore::open(&db_path).expect("migrate v2->v3");
+        let rows = store
+            .query_ws_messages(&WsMessageFilter::default())
+            .expect("query migrated");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, 10);
+        assert_eq!(rows[0].host, "legacy.test");
+
+        let detail = store
+            .load_ws_message_detail(10)
+            .expect("detail")
+            .expect("present");
+        assert_eq!(detail.payload, b"hello");
     }
 
     fn assert_send_sync<T: Send + Sync>() {}

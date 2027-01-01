@@ -214,6 +214,15 @@ fn unescape_directive_payload(s: &str) -> String {
     out
 }
 
+fn strip_directive_keyword<'a>(directive: &'a str, keyword: &str) -> Option<&'a str> {
+    let rest = directive.strip_prefix(keyword)?;
+    if rest.is_empty() || rest.starts_with([' ', '\t']) {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
 /// Parses a plain-text `.ws` file into a [`WsFileDoc`].
 pub fn parse_ws_file(content: &str) -> Result<WsFileDoc, WsFileError> {
     let normalized = content.replace("\r\n", "\n");
@@ -224,25 +233,28 @@ pub fn parse_ws_file(content: &str) -> Result<WsFileDoc, WsFileError> {
 
     for line in normalized.lines() {
         if !in_head {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
+            let trimmed_start = line.trim_start();
+            if trimmed_start.is_empty() {
                 continue;
             }
-            if let Some(comment) = trimmed.strip_prefix('#') {
-                let directive = comment.trim();
-                if let Some(val) = directive.strip_prefix("@target") {
+            if let Some(comment) = trimmed_start.strip_prefix('#') {
+                let directive = comment.trim_start();
+                if let Some(val) = strip_directive_keyword(directive, "@target") {
                     target = Some(parse_ws_target_directive(val)?);
                     continue;
                 }
-                if let Some(val) = directive.strip_prefix("@message-hex") {
+                if let Some(val) = strip_directive_keyword(directive, "@message-hex") {
                     saved_messages.push(WsSavedMessage {
                         is_binary: true,
                         payload: val.trim().to_owned(),
                     });
                     continue;
                 }
-                if let Some(val) = directive.strip_prefix("@message") {
-                    let raw = val.strip_prefix(' ').unwrap_or(val);
+                if let Some(val) = strip_directive_keyword(directive, "@message") {
+                    let raw = val
+                        .strip_prefix(' ')
+                        .or_else(|| val.strip_prefix('\t'))
+                        .unwrap_or(val);
                     saved_messages.push(WsSavedMessage {
                         is_binary: false,
                         payload: unescape_directive_payload(raw),
@@ -338,5 +350,27 @@ mod tests {
         assert!(doc.head_text.contains("Cookie: a=1"));
         assert!(!doc.head_text.contains("oldkey=="));
         assert!(!doc.head_text.contains("permessage-deflate"));
+    }
+
+    #[test]
+    fn parse_ws_file_preserves_trailing_whitespace_and_avoids_directive_prefix_collisions() {
+        let raw = concat!(
+            "# @target wss://ws.example.com:443\n",
+            "# @target-note ignored comment\n",
+            "# @message-foo not a saved message\n",
+            "# @message-hex2 not a binary message\n",
+            "# @message trailing spaces   \n",
+            "# @message  leading and trailing  \n",
+            "GET /live HTTP/1.1\n",
+            "Host: ws.example.com\n",
+        );
+        let parsed = parse_ws_file(raw).expect("parse .ws");
+        assert_eq!(parsed.saved_messages.len(), 2);
+        assert_eq!(parsed.saved_messages[0].payload, "trailing spaces   ");
+        assert_eq!(parsed.saved_messages[1].payload, " leading and trailing  ");
+
+        // Round-trip preserves trailing & leading spaces identically.
+        let roundtripped = parse_ws_file(&serialize_ws_file(&parsed)).expect("roundtrip");
+        assert_eq!(roundtripped, parsed);
     }
 }
