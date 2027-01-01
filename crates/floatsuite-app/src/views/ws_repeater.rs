@@ -610,7 +610,7 @@ pub fn show_ws_repeater_view(app: &mut FloatSuiteApp, ws_id: u64, ui: &mut Ui<'_
 
                                     let cols = [
                                         TableColumn::new("#").w(42).align(Align::End),
-                                        TableColumn::new("时间").w(86),
+                                        TableColumn::new("时间").w(106),
                                         TableColumn::new("方向").w(62),
                                         TableColumn::new("类型").w(62),
                                         TableColumn::new("长度").w(64).align(Align::End),

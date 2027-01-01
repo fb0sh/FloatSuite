@@ -3535,10 +3535,13 @@ fn extract_method_and_url(req: &InterceptedRequest) -> (String, String) {
         };
         let path = req.ws_path.as_deref().unwrap_or("/");
         let preview = match &req.body {
-            RequestBody::Utf8(s) => {
-                let compact: String = s.replace(['\r', '\n'], " ").chars().take(80).collect();
-                compact
-            }
+            RequestBody::Utf8(s) => s
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(80)
+                .collect::<String>(),
             RequestBody::RawBytes(b) => format!("[Binary {}B]", b.len()),
         };
         return (

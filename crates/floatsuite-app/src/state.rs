@@ -517,7 +517,7 @@ impl WsRepeaterTabState {
             composer_text: initial_composer,
             inspector_mode: WsFramePayloadMode::Pretty,
             split_ratio: 0.40,
-            composer_height: 220.0,
+            composer_height: 265.0,
             detail_height: 190.0,
         }
     }

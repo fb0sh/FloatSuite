@@ -1315,7 +1315,7 @@ fn show_ws_history_view(app: &mut FloatSuiteApp, ws_mode_label: &str, ui: &mut U
 
                     let cols = [
                         TableColumn::new("#").w(52).align(Align::End),
-                        TableColumn::new("时间").w(88),
+                        TableColumn::new("时间").w(108),
                         TableColumn::new("连接").w(54).align(Align::End),
                         TableColumn::new("方向").w(66),
                         TableColumn::new("Host:Port").w(170),

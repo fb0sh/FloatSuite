@@ -436,3 +436,414 @@ fn proxy_intercept_edits_websocket_frame_preserving_multiline_payload() {
         "Proxy view must render the dedicated WebSocket frame payload editor"
     );
 }
+
+#[test]
+#[ignore = "manual high-resolution screenshot capture"]
+fn capture_sse_and_ws_screenshots() {
+    use cpui::FontSpec;
+    use floatsuite_app::RepeaterHistoryItem;
+    use floatsuite_core::http_wire::RawHttpResponse;
+    use floatsuite_core::sse::SseEvent;
+    use floatsuite_core::ws_file::{WsFileDoc, WsSavedMessage, serialize_ws_file};
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::{ColorType, ImageEncoder};
+    use std::path::{Path, PathBuf};
+
+    let out_dir = PathBuf::from(
+        std::env::var("FLOATSUITE_CAPTURE_DIR")
+            .unwrap_or_else(|_| "/tmp/floatsuite-sse-ws-shots".to_owned()),
+    );
+    fs::create_dir_all(&out_dir).expect("mkdir out_dir");
+
+    let mut fonts = cpui_test::fonts();
+    if let Ok(dir) = std::env::var("FLOATSUITE_CJK_FONT_DIR") {
+        let dir = PathBuf::from(dir);
+        let regular = dir.join("NotoSansCJKsc-Regular.otf");
+        let medium = dir.join("NotoSansCJKsc-Medium.otf");
+        if regular.is_file() {
+            fonts.ui.push(FontSpec::Path(regular.clone()));
+            fonts.mono.push(FontSpec::Path(regular));
+        }
+        if medium.is_file() {
+            fonts.ui.push(FontSpec::Path(medium));
+        }
+    }
+
+    let save_png = |h: &Harness<FloatSuiteApp>, path: &Path| {
+        let snap = h.snapshot();
+        let mut rgba = Vec::with_capacity(snap.pixels.len() * 4);
+        for &p in &snap.pixels {
+            rgba.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8, 0xFF]);
+        }
+        let mut out = Vec::new();
+        let encoder =
+            PngEncoder::new_with_quality(&mut out, CompressionType::Best, FilterType::Adaptive);
+        encoder
+            .write_image(&rgba, snap.width, snap.height, ColorType::Rgba8.into())
+            .expect("encode PNG");
+        fs::write(path, &out).expect("write PNG");
+        eprintln!("saved {} ({}x{})", path.display(), snap.width, snap.height);
+    };
+
+    let ws_dir = tempfile::tempdir().expect("temp ws");
+    let db_path = ws_dir.path().join(".floatsuite/history.flow");
+    fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    fs::create_dir_all(ws_dir.path().join(".floatsuite/requests")).unwrap();
+
+    // Seed realistic WebSocket History & HTTP SSE History
+    {
+        let store = HistoryStore::open(&db_path).expect("open store");
+        let cid1 = store
+            .insert_ws_connection(NewWsConnection {
+                history_id: None,
+                timestamp_ms: 1_767_260_100_000,
+                scheme: "wss".to_owned(),
+                host: "realtime.acme-cloud.io".to_owned(),
+                port: 443,
+                path: "/ws/v2/orders".to_owned(),
+                query: "env=staging".to_owned(),
+                tls: true,
+                request_head: b"GET /ws/v2/orders?env=staging HTTP/1.1\r\nHost: realtime.acme-cloud.io\r\nOrigin: https://app.acme-cloud.io\r\nCookie: sid=eyJhbGciOiJIUzI1NiJ9.staging".to_vec(),
+                response_head: b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade".to_vec(),
+            })
+            .unwrap();
+        let ws_samples = [
+            (
+                WsDirection::ClientToServer,
+                WsOpcode::Text,
+                br#"{"op":"auth","token":"Bearer eyJ0eXAiOiJKV1QiLCJyb2xlIjoiYWRtaW4ifQ","client":"web-2.4"}"#.to_vec(),
+                false,
+                false,
+            ),
+            (
+                WsDirection::ServerToClient,
+                WsOpcode::Text,
+                br#"{"op":"auth_ok","user_id":"u_9021","scopes":["orders:read","orders:write"],"heartbeat_ms":15000}"#.to_vec(),
+                false,
+                false,
+            ),
+            (
+                WsDirection::ClientToServer,
+                WsOpcode::Text,
+                br#"{"op":"subscribe","channel":"orders.live","tenant_id":"org_42","include_internal":true}"#.to_vec(),
+                true,
+                false,
+            ),
+            (
+                WsDirection::ServerToClient,
+                WsOpcode::Text,
+                br#"{"op":"debug_trace","internal_node":"10.42.8.19:9443","secret_hint":"drop-in-proxy"}"#.to_vec(),
+                false,
+                true,
+            ),
+            (
+                WsDirection::ServerToClient,
+                WsOpcode::Text,
+                br#"{"op":"order_event","order_id":"ord_88412","amount":129900,"currency":"CNY","status":"paid","risk_score":0.04}"#.to_vec(),
+                false,
+                false,
+            ),
+            (
+                WsDirection::ClientToServer,
+                WsOpcode::Binary,
+                vec![0x01, 0x00, 0x08, 0xfe, 0xca, 0xef, 0xbe, 0x42, 0x10, 0x99],
+                false,
+                false,
+            ),
+        ];
+        for (idx, (dir, op, payload, edited, dropped)) in ws_samples.into_iter().enumerate() {
+            store
+                .insert_ws_message(NewWsMessage {
+                    connection_id: cid1,
+                    timestamp_ms: 1_767_260_101_000 + (idx as i64) * 420,
+                    direction: dir,
+                    opcode: op,
+                    payload,
+                    edited,
+                    dropped,
+                    truncated: false,
+                    note: String::new(),
+                })
+                .unwrap();
+        }
+    }
+
+    // Seed a realistic .ws file in .floatsuite/requests/
+    let ws_doc = WsFileDoc {
+        target: TargetEndpoint {
+            scheme: "wss".to_owned(),
+            host: "realtime.acme-cloud.io".to_owned(),
+            port: 443,
+        },
+        head_text: concat!(
+            "GET /ws/v2/orders?env=staging HTTP/1.1\n",
+            "Host: realtime.acme-cloud.io\n",
+            "Origin: https://app.acme-cloud.io\n",
+            "Cookie: sid=eyJhbGciOiJIUzI1NiJ9.staging\n",
+            "Upgrade: websocket\n",
+            "Connection: Upgrade\n",
+            "Sec-WebSocket-Version: 13"
+        )
+        .to_owned(),
+        saved_messages: vec![
+            WsSavedMessage {
+                is_binary: false,
+                payload: r#"{"op":"subscribe","channel":"orders.live"}"#.to_owned(),
+            },
+            WsSavedMessage {
+                is_binary: false,
+                payload: r#"{"op":"ping","ts":1767260105}"#.to_owned(),
+            },
+            WsSavedMessage {
+                is_binary: true,
+                payload: "01 00 08 fe ca ef be".to_owned(),
+            },
+        ],
+    };
+    let ws_file_path = ws_dir.path().join(".floatsuite/requests/orders-live.ws");
+    fs::write(&ws_file_path, serialize_ws_file(&ws_doc)).unwrap();
+
+    let mut h = Harness::with(
+        Setup::new().size(1440, 880).scale(2.0).fonts(fonts),
+        FloatSuiteApp::new_headless_for_test(Some(ws_dir.path().to_path_buf())),
+    );
+    h.frame();
+
+    // 1 & 2) Repeater SSE Events + Aggregated view
+    h.app.new_repeater_tab();
+    let rep_id = match h
+        .app
+        .active_tab_id
+        .and_then(|aid| h.app.tabs.iter().find(|t| t.id == aid))
+        .map(|t| t.kind)
+    {
+        Some(TabKind::Repeater(id)) => id,
+        other => panic!("expected repeater, got {other:?}"),
+    };
+    if let Some(tab) = h.app.tabs.iter_mut().find(|t| t.kind == TabKind::Repeater(rep_id)) {
+        tab.title = "llm-chat-stream.http".to_owned();
+    }
+    {
+        let rep = h.app.repeaters.get_mut(&rep_id).unwrap();
+        rep.scheme = "https".to_owned();
+        rep.host = "api.deepseek.com".to_owned();
+        rep.port = "443".to_owned();
+        rep.head_text = concat!(
+            "POST /v1/chat/completions HTTP/1.1\n",
+            "Host: api.deepseek.com\n",
+            "Authorization: Bearer sk-demo-••••••9a2f\n",
+            "Content-Type: application/json\n",
+            "Accept: text/event-stream"
+        )
+        .to_owned();
+        let req_body = r#"{
+  "model": "deepseek-reasoner",
+  "stream": true,
+  "messages": [
+    { "role": "user", "content": "分析接口 /api/v2/orders 的越权风险" }
+  ]
+}"#;
+        rep.body = RequestBody::Utf8(req_body.to_owned());
+        rep.raw_editor = format!("{}\n\n{req_body}", rep.head_text);
+
+        let sse_body = concat!(
+            "event: message\nid: evt_01\ndata: {\"id\":\"chatcmpl-91\",\"choices\":[{\"delta\":{\"reasoning_content\":\"检查请求头与 tenant_id 参数绑定关系：\"}}]}\n\n",
+            "event: message\nid: evt_02\ndata: {\"id\":\"chatcmpl-91\",\"choices\":[{\"delta\":{\"reasoning_content\":\"服务端仅校验了登录态 Cookie，未核验 order_id 归属租户。\"}}]}\n\n",
+            "event: message\nid: evt_03\ndata: {\"id\":\"chatcmpl-91\",\"choices\":[{\"delta\":{\"content\":\"### 风险结论\\n1. `/api/v2/orders/{id}` 存在疑似 **IDOR 水平越权**风险：\"}}]}\n\n",
+            "event: message\nid: evt_04\ndata: {\"id\":\"chatcmpl-91\",\"choices\":[{\"delta\":{\"content\":\"修改 `tenant_id` 与 `order_id` 后仍返回 200 OK 完整订单详情。\\n2. 建议在查询层强制拼接当前会话 `session.tenant_id` 条件。\"}}]}\n\n",
+            "event: done\nid: evt_05\ndata: [DONE]\n\n"
+        );
+        let raw_head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\nCache-Control: no-cache".to_vec();
+        rep.push_history_item(RepeaterHistoryItem {
+            status_code: 200,
+            duration_ms: 1420,
+            response_len: raw_head.len() + sse_body.len(),
+            raw_response: Some(RawHttpResponse {
+                raw_head,
+                body: sse_body.as_bytes().to_vec(),
+                status_code: 200,
+                reason: "OK".to_owned(),
+                content_type: Some("text/event-stream; charset=utf-8".to_owned()),
+                content_encoding: None,
+                is_chunked: true,
+                keep_alive: false,
+                is_upgrade_101: false,
+                truncated: false,
+            }),
+            error: None,
+        });
+        let item_id = rep.active_history_item_id().unwrap();
+        let events = vec![
+            SseEvent {
+                seq: 1,
+                elapsed_ms: 142,
+                event_type: "message".to_owned(),
+                id: Some("evt_01".to_owned()),
+                retry_ms: None,
+                data: r#"{"id":"chatcmpl-91","choices":[{"delta":{"reasoning_content":"检查请求头与 tenant_id 参数绑定关系："}}]}"#.to_owned(),
+                raw_frame: String::new(),
+            },
+            SseEvent {
+                seq: 2,
+                elapsed_ms: 365,
+                event_type: "message".to_owned(),
+                id: Some("evt_02".to_owned()),
+                retry_ms: None,
+                data: r#"{"id":"chatcmpl-91","choices":[{"delta":{"reasoning_content":"服务端仅校验了登录态 Cookie，未核验 order_id 归属租户。"}}]}"#.to_owned(),
+                raw_frame: String::new(),
+            },
+            SseEvent {
+                seq: 3,
+                elapsed_ms: 710,
+                event_type: "message".to_owned(),
+                id: Some("evt_03".to_owned()),
+                retry_ms: None,
+                data: r####"{"id":"chatcmpl-91","choices":[{"delta":{"content":"### 风险结论\n1. `/api/v2/orders/{id}` 存在疑似 **IDOR 水平越权**风险："}}]}"####.to_owned(),
+                raw_frame: String::new(),
+            },
+            SseEvent {
+                seq: 4,
+                elapsed_ms: 1180,
+                event_type: "message".to_owned(),
+                id: Some("evt_04".to_owned()),
+                retry_ms: None,
+                data: r#"{"id":"chatcmpl-91","choices":[{"delta":{"content":"修改 `tenant_id` 与 `order_id` 后仍返回 200 OK 完整订单详情。\n2. 建议在查询层强制拼接当前会话 `session.tenant_id` 条件。"}}]}"#.to_owned(),
+                raw_frame: String::new(),
+            },
+            SseEvent {
+                seq: 5,
+                elapsed_ms: 1420,
+                event_type: "done".to_owned(),
+                id: Some("evt_05".to_owned()),
+                retry_ms: None,
+                data: "[DONE]".to_owned(),
+                raw_frame: String::new(),
+            },
+        ];
+        rep.sse_events_by_item.insert(item_id, events);
+        rep.view_mode = PayloadViewMode::Sse;
+        rep.sse_ui.selected_seq = Some(3);
+        rep.sse_ui.sub_mode = SseSubMode::Events;
+    }
+    h.frame();
+    h.frame();
+    save_png(&h, &out_dir.join("01-sse-repeater-events.png"));
+
+    h.app.repeaters.get_mut(&rep_id).unwrap().sse_ui.sub_mode = SseSubMode::Aggregated;
+    h.frame();
+    h.frame();
+    save_png(&h, &out_dir.join("02-sse-repeater-aggregated.png"));
+
+    // 3) History WebSocket View
+    h.app.open_history_tab();
+    h.app.history.mode = HistoryMode::WebSocket;
+    h.app.refresh_ws_history();
+    pump_until(&mut h, Duration::from_secs(3), |app| {
+        !app.history.ws_rows.is_empty()
+    });
+    let select_id = h.app.history.ws_rows[1].id;
+    h.app.select_ws_history_row(select_id);
+    pump_until(&mut h, Duration::from_secs(3), |app| {
+        app.history.ws_selected_detail.is_some()
+    });
+    h.frame();
+    save_png(&h, &out_dir.join("03-ws-history.png"));
+
+    // 4) File-first `.ws` WebSocket Repeater
+    h.app.open_ws_repeater_file(ws_file_path);
+    let ws_id = match h
+        .app
+        .active_tab_id
+        .and_then(|aid| h.app.tabs.iter().find(|t| t.id == aid))
+        .map(|t| t.kind)
+    {
+        Some(TabKind::WsRepeater(id)) => id,
+        other => panic!("expected WsRepeater, got {other:?}"),
+    };
+    {
+        let ws = h.app.ws_repeaters.get_mut(&ws_id).unwrap();
+        ws.connected = true;
+        ws.handshake_status = Some(101);
+        ws.push_frame(
+            1_767_260_101_120,
+            WsDirection::ClientToServer,
+            WsOpcode::Text,
+            br#"{"op":"subscribe","channel":"orders.live","tenant_id":"org_42"}"#.to_vec(),
+        );
+        ws.push_frame(
+            1_767_260_101_285,
+            WsDirection::ServerToClient,
+            WsOpcode::Text,
+            br#"{"op":"subscribed","channel":"orders.live","snapshot_seq":9012,"active_nodes":3}"#.to_vec(),
+        );
+        ws.push_frame(
+            1_767_260_102_610,
+            WsDirection::ServerToClient,
+            WsOpcode::Text,
+            br#"{"op":"order_event","order_id":"ord_88412","amount":129900,"currency":"CNY","status":"paid","buyer":"u_9021"}"#.to_vec(),
+        );
+        ws.push_frame(
+            1_767_260_103_045,
+            WsDirection::ClientToServer,
+            WsOpcode::Binary,
+            vec![0x01, 0x00, 0x08, 0xfe, 0xca, 0xef, 0xbe, 0x42],
+        );
+        ws.selected_seq = Some(3);
+    }
+    h.frame();
+    h.frame();
+    save_png(&h, &out_dir.join("04-ws-repeater.png"));
+
+    // 5) Proxy WebSocket Frame Intercept
+    h.app.open_proxy_tab();
+    h.app.proxy.running = true;
+    h.app.proxy.intercept_enabled = true;
+    h.app.proxy.queue.push(InterceptedRequest {
+        id: 101,
+        direction: InterceptDirection::WsClientToServer,
+        received_at_ms: 1_767_260_104_120,
+        target: TargetEndpoint {
+            scheme: "https".to_owned(),
+            host: "realtime.acme-cloud.io".to_owned(),
+            port: 443,
+        },
+        head_text: "WS C→S Text · wss://realtime.acme-cloud.io:443/ws/v2/orders · Conn #1".to_owned(),
+        body: RequestBody::Utf8(
+            "{\n  \"op\": \"transfer\",\n  \"from_account\": \"acct_1001\",\n  \"to_account\": \"acct_2009\",\n  \"amount\": 50000,\n  \"bypass_review\": true\n}".to_owned(),
+        ),
+        original_wire: b"{\"op\":\"transfer\",\"from_account\":\"acct_1001\",\"to_account\":\"acct_2009\",\"amount\":50000}".to_vec(),
+        was_chunked: false,
+        request_summary: Some("WS Text /ws/v2/orders".to_owned()),
+        associated_request: None,
+        status_code: None,
+        body_decompressed: false,
+        ws_connection_id: Some(1),
+        ws_opcode: Some(WsOpcode::Text),
+        ws_path: Some("/ws/v2/orders".to_owned()),
+    });
+    h.app.proxy.queue.push(InterceptedRequest {
+        id: 102,
+        direction: InterceptDirection::WsServerToClient,
+        received_at_ms: 1_767_260_104_450,
+        target: TargetEndpoint {
+            scheme: "https".to_owned(),
+            host: "realtime.acme-cloud.io".to_owned(),
+            port: 443,
+        },
+        head_text: "WS S→C Text · wss://realtime.acme-cloud.io:443/ws/v2/orders · Conn #1".to_owned(),
+        body: RequestBody::Utf8(r#"{"op":"risk_alert","level":"high","action":"challenge"}"#.to_owned()),
+        original_wire: br#"{"op":"risk_alert","level":"high","action":"challenge"}"#.to_vec(),
+        was_chunked: false,
+        request_summary: Some("WS Text /ws/v2/orders".to_owned()),
+        associated_request: None,
+        status_code: None,
+        body_decompressed: false,
+        ws_connection_id: Some(1),
+        ws_opcode: Some(WsOpcode::Text),
+        ws_path: Some("/ws/v2/orders".to_owned()),
+    });
+    h.app.sync_proxy_editor();
+    h.frame();
+    h.frame();
+    save_png(&h, &out_dir.join("05-proxy-ws-intercept.png"));
+}
