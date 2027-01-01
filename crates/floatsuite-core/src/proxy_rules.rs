@@ -21,6 +21,16 @@ fn default_true() -> bool {
 pub struct InterceptPolicy {
     /// Globally intercept HTTP responses (independent of per-request "Do intercept -> Response").
     pub intercept_responses: bool,
+    /// Intercept Client→Server WebSocket frames when Proxy Intercept is enabled (Burp default).
+    #[serde(default = "default_true")]
+    pub intercept_ws_client_to_server: bool,
+    /// Intercept Server→Client WebSocket frames when Proxy Intercept is enabled (Burp default).
+    #[serde(default = "default_true")]
+    pub intercept_ws_server_to_client: bool,
+    /// Strip `Sec-WebSocket-Extensions` (e.g. `permessage-deflate`) on MITM WebSocket handshakes
+    /// so frames are negotiated as clean plaintext for reliable inspection & tampering.
+    #[serde(default = "default_true")]
+    pub strip_ws_permessage_deflate: bool,
     /// Skip common static asset extensions (images, fonts, CSS, media) during interception.
     #[serde(default = "default_true")]
     pub ignore_static_assets: bool,
@@ -36,6 +46,9 @@ impl Default for InterceptPolicy {
     fn default() -> Self {
         Self {
             intercept_responses: false,
+            intercept_ws_client_to_server: true,
+            intercept_ws_server_to_client: true,
+            strip_ws_permessage_deflate: true,
             ignore_static_assets: true,
             include_hosts: Vec::new(),
             exclude_hosts: Vec::new(),
@@ -45,6 +58,19 @@ impl Default for InterceptPolicy {
 }
 
 impl InterceptPolicy {
+    /// Returns `true` if a WebSocket frame on `(host, path)` in `direction` should pause in Intercept.
+    pub fn should_intercept_ws_frame(
+        &self,
+        host: &str,
+        _path: &str,
+        direction: crate::ws_wire::WsDirection,
+    ) -> bool {
+        let dir_enabled = match direction {
+            crate::ws_wire::WsDirection::ClientToServer => self.intercept_ws_client_to_server,
+            crate::ws_wire::WsDirection::ServerToClient => self.intercept_ws_server_to_client,
+        };
+        dir_enabled && self.host_allowed(host)
+    }
     /// Returns `true` if a request to `(host, path)` passes all Scope / ignore rules for interception.
     pub fn should_intercept_request(&self, host: &str, path: &str) -> bool {
         if !self.host_allowed(host) {

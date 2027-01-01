@@ -4044,6 +4044,7 @@ pub(crate) fn icon_for_file(path: &Path, history_db: Option<&Path>) -> IconName 
 
     match ext_lower {
         Some("http") => IconName::Send,
+        Some("ws") => IconName::Globe,
         Some("chat") => IconName::MessageSquare,
         Some("flow") => IconName::History,
         Some("db" | "sqlite" | "sqlite3") => IconName::Database,

@@ -21,6 +21,7 @@ use crate::views::proxy::show_downstream_forward_menu;
 use crate::views::response_render::{
     RenderContextMenu, RenderViewAction, RenderViewConfig, show_rendered_response,
 };
+use crate::views::sse_view::{SseStreamStatus, SseViewAction, show_sse_inspector};
 use crate::views::{
     responsive_split_bounds, show_quiet_empty, status_tone, with_chrome_icons,
     with_toolbar_controls,
@@ -946,6 +947,9 @@ pub fn show_repeater_view(
             })
             .second(|ui| {
                 ui.column().fill().min_w(0).bg(t.background).children(|ui| {
+                    let active_is_sse = rep.active_response_is_sse();
+                    let active_is_streaming = rep.is_active_item_streaming();
+                    let active_stopped_by_user = rep.is_active_item_stopped_by_user();
                     let resp_w = ui.available_width();
                     let mut render_resp_hdr = |ui: &mut Ui<'_>, use_spacer: bool| {
                         ui.text("Response").text_size(12.0);
@@ -967,11 +971,15 @@ pub fn show_repeater_view(
                         if use_spacer {
                             ui.spacer();
                         }
+                        let show_sse_tab = active_is_sse || rep.view_mode == PayloadViewMode::Sse;
                         if ui
                             .segmented(&mut rep.view_mode)
                             .small()
                             .aria_label("Request 响应视图模式")
                             .children(|g| {
+                                if show_sse_tab {
+                                    g.item(PayloadViewMode::Sse, "SSE");
+                                }
                                 g.item(PayloadViewMode::Raw, "Raw");
                                 g.item(PayloadViewMode::Pretty, "Pretty");
                                 g.item(PayloadViewMode::Render, "Render");
@@ -1006,7 +1014,7 @@ pub fn show_repeater_view(
                     }
                     ui.separator();
 
-                    if sending {
+                    if sending && !active_is_streaming {
                         ui.column().fill().center().gap(8).children(|ui| {
                             ui.spinner();
                             ui.text("正在发送请求…").text_sm().muted();
@@ -1087,7 +1095,38 @@ pub fn show_repeater_view(
                             }
                         });
                     } else if active_meta.is_some_and(|m| m.3) {
-                        if rep.view_mode == PayloadViewMode::Render {
+                        if rep.view_mode == PayloadViewMode::Sse {
+                            let sse_status = if active_is_streaming {
+                                SseStreamStatus::Streaming
+                            } else if active_stopped_by_user {
+                                SseStreamStatus::StoppedByUser
+                            } else {
+                                SseStreamStatus::Completed
+                            };
+                            let events_snapshot: Vec<_> = rep.active_sse_events().to_vec();
+                            let sse_salt =
+                                0x5353_4552_u64 ^ rep_id ^ ((hist_idx.unwrap_or(0) as u64) << 32);
+                            if let Some(ev) = show_sse_inspector(
+                                sse_salt,
+                                &events_snapshot,
+                                sse_status,
+                                true,
+                                &mut rep.sse_ui,
+                                ui,
+                            ) {
+                                match ev {
+                                    SseViewAction::StopStream => {
+                                        action = Some(RepeaterAction::Cancel);
+                                    }
+                                    SseViewAction::CopyText(text, _msg) => {
+                                        action = Some(RepeaterAction::CopyText(
+                                            text,
+                                            "已复制 SSE 内容",
+                                        ));
+                                    }
+                                }
+                            }
+                        } else if rep.view_mode == PayloadViewMode::Render {
                             if let Some(rendered) = rep.resp_rendered.as_ref() {
                                 let outcome = show_rendered_response(
                                     rendered,

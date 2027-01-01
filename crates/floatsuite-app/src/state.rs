@@ -398,12 +398,223 @@ pub enum CaExportFormat {
     Der,
 }
 
+/// Active traffic view inside `history.flow` (`HTTP` vs Burp-style `WebSocket`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HistoryMode {
+    #[default]
+    Http,
+    WebSocket,
+}
+
+/// Composer payload mode inside a `.ws` WebSocket Repeater tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WsComposerKind {
+    #[default]
+    Text,
+    BinaryHex,
+    Ping,
+}
+
+/// Direction filter for WebSocket frame tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WsDirectionFilter {
+    #[default]
+    All,
+    ClientToServer,
+    ServerToClient,
+}
+
+/// Payload formatting mode for inspecting a WebSocket frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WsFramePayloadMode {
+    #[default]
+    Pretty,
+    Text,
+    Hex,
+}
+
+/// A single live frame recorded during a `.ws` Repeater session.
+#[derive(Debug, Clone)]
+pub struct WsSessionFrame {
+    pub seq: usize,
+    pub timestamp_ms: i64,
+    pub direction: floatsuite_core::ws_wire::WsDirection,
+    pub opcode: floatsuite_core::ws_wire::WsOpcode,
+    pub payload: Vec<u8>,
+    pub preview: String,
+}
+
+/// Maximum frames retained per live `.ws` Repeater tab.
+pub const MAX_WS_REPEATER_FRAMES: usize = 20_000;
+
+/// Full interactive state for a `.ws` WebSocket Repeater tab (`TabKind::WsRepeater`).
+#[derive(Debug, Clone)]
+pub struct WsRepeaterTabState {
+    pub path: Option<PathBuf>,
+    pub scheme: String,
+    pub host: String,
+    pub port: String,
+    pub head_text: String,
+    pub saved_messages: Vec<floatsuite_core::ws_file::WsSavedMessage>,
+    pub dirty: bool,
+    pub connected: bool,
+    pub connecting: bool,
+    pub active_session_id: u64,
+    pub handshake_status: Option<u16>,
+    pub handshake_response: String,
+    pub error: Option<String>,
+    pub frames: Vec<WsSessionFrame>,
+    next_frame_seq: usize,
+    pub selected_seq: Option<usize>,
+    pub filter: String,
+    pub dir_filter: WsDirectionFilter,
+    pub composer_kind: WsComposerKind,
+    pub composer_text: String,
+    pub inspector_mode: WsFramePayloadMode,
+    pub split_ratio: f32,
+    pub composer_height: f32,
+    pub detail_height: f32,
+}
+
+impl WsRepeaterTabState {
+    pub fn from_doc(path: Option<PathBuf>, doc: floatsuite_core::ws_file::WsFileDoc) -> Self {
+        let initial_composer = doc
+            .saved_messages
+            .first()
+            .map(|m| m.payload.clone())
+            .unwrap_or_default();
+        let initial_kind = doc
+            .saved_messages
+            .first()
+            .map(|m| {
+                if m.is_binary {
+                    WsComposerKind::BinaryHex
+                } else {
+                    WsComposerKind::Text
+                }
+            })
+            .unwrap_or(WsComposerKind::Text);
+        Self {
+            path,
+            scheme: doc.target.scheme,
+            host: doc.target.host,
+            port: doc.target.port.to_string(),
+            head_text: doc.head_text,
+            saved_messages: doc.saved_messages,
+            dirty: false,
+            connected: false,
+            connecting: false,
+            active_session_id: 0,
+            handshake_status: None,
+            handshake_response: String::new(),
+            error: None,
+            frames: Vec::new(),
+            next_frame_seq: 1,
+            selected_seq: None,
+            filter: String::new(),
+            dir_filter: WsDirectionFilter::All,
+            composer_kind: initial_kind,
+            composer_text: initial_composer,
+            inspector_mode: WsFramePayloadMode::Pretty,
+            split_ratio: 0.40,
+            composer_height: 220.0,
+            detail_height: 190.0,
+        }
+    }
+
+    pub fn to_doc(&self) -> Result<floatsuite_core::ws_file::WsFileDoc, String> {
+        let host = self.host.trim();
+        if host.is_empty() {
+            return Err("WebSocket 目标 Host 不能为空".to_owned());
+        }
+        let scheme = if self.scheme.eq_ignore_ascii_case("ws") {
+            "ws".to_owned()
+        } else {
+            "wss".to_owned()
+        };
+        let port = if self.port.trim().is_empty() {
+            if scheme == "ws" { 80 } else { 443 }
+        } else {
+            self.port
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p > 0)
+                .ok_or_else(|| format!("无效端口号: {}", self.port))?
+        };
+        Ok(floatsuite_core::ws_file::WsFileDoc {
+            target: TargetEndpoint {
+                scheme,
+                host: host.to_owned(),
+                port,
+            },
+            head_text: self.head_text.clone(),
+            saved_messages: self.saved_messages.clone(),
+        })
+    }
+
+    pub fn push_frame(
+        &mut self,
+        timestamp_ms: i64,
+        direction: floatsuite_core::ws_wire::WsDirection,
+        opcode: floatsuite_core::ws_wire::WsOpcode,
+        payload: Vec<u8>,
+    ) {
+        let seq = self.next_frame_seq;
+        self.next_frame_seq = self.next_frame_seq.saturating_add(1);
+        let preview = crate::views::ws_repeater::ws_frame_preview(opcode, &payload);
+        self.frames.push(WsSessionFrame {
+            seq,
+            timestamp_ms,
+            direction,
+            opcode,
+            payload,
+            preview,
+        });
+        if self.frames.len() > MAX_WS_REPEATER_FRAMES {
+            self.frames.remove(0);
+        }
+        if self.selected_seq.is_none() {
+            self.selected_seq = Some(seq);
+        }
+    }
+}
+
+/// Formats a Unix millisecond timestamp as `HH:MM:SS.mmm` (UTC/local compact display).
+pub fn format_time_hms_ms(ts_ms: i64) -> String {
+    let secs = ts_ms.div_euclid(1_000);
+    let ms = ts_ms.rem_euclid(1_000);
+    let h = secs.div_euclid(3_600).rem_euclid(24);
+    let m = secs.div_euclid(60).rem_euclid(60);
+    let s = secs.rem_euclid(60);
+    format!("{h:02}:{m:02}:{s:02}.{ms:03}")
+}
+
+fn decode_hex_bytes(hex_str: &str) -> Result<Vec<u8>, String> {
+    if !hex_str.len().is_multiple_of(2) {
+        return Err("十六进制字符长度必须为偶数".to_owned());
+    }
+    let bytes = hex_str.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = (pair[0] as char)
+            .to_digit(16)
+            .ok_or_else(|| format!("非法十六进制字符: '{}'", pair[0] as char))?;
+        let lo = (pair[1] as char)
+            .to_digit(16)
+            .ok_or_else(|| format!("非法十六进制字符: '{}'", pair[1] as char))?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Ok(out)
+}
+
 /// Display format for HTTP request/response bodies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PayloadViewMode {
     Raw,
     Pretty,
     Render,
+    Sse,
 }
 
 /// Request view mode inside the Burp-style `stream.proxy` lower inspector/editor pane.
@@ -425,6 +636,7 @@ pub enum TabKind {
     Settings,
     ReleaseNotes,
     Repeater(u64),
+    WsRepeater(u64),
     File(u64),
     Plugin(u64),
     Database(u64),
@@ -546,6 +758,7 @@ impl SiteNodeTabState {
             PayloadViewMode::Raw => 0,
             PayloadViewMode::Pretty => 1,
             PayloadViewMode::Render => 2,
+            PayloadViewMode::Sse => 3,
         };
         let key = (
             format!("{}:{}", sample.method, sample.request_text.len()),
@@ -2149,6 +2362,10 @@ pub struct RepeaterTabState {
     pub resp_view_notice: Option<String>,
     pub resp_rendered: Option<crate::views::response_render::RenderedResponse>,
     cached_render_item_id: Option<u64>,
+    pub live_stream_item_id: Option<u64>,
+    pub stopped_stream_item_ids: BTreeSet<u64>,
+    pub sse_events_by_item: HashMap<u64, Vec<floatsuite_core::sse::SseEvent>>,
+    pub sse_ui: crate::views::sse_view::SseViewState,
     pub req_canvas: FileTabState,
     pub resp_canvas: FileTabState,
     resp_preview_cache: HashMap<(u64, PayloadViewMode), (String, Option<String>)>,
@@ -2214,6 +2431,10 @@ impl RepeaterTabState {
             resp_view_notice: None,
             resp_rendered: None,
             cached_render_item_id: None,
+            live_stream_item_id: None,
+            stopped_stream_item_ids: BTreeSet::new(),
+            sse_events_by_item: HashMap::new(),
+            sse_ui: crate::views::sse_view::SseViewState::default(),
             req_canvas: FileTabState::new(req_path, String::new(), None, false),
             resp_canvas: FileTabState::new(
                 PathBuf::from("response.http"),
@@ -2270,6 +2491,10 @@ impl RepeaterTabState {
             resp_view_notice: None,
             resp_rendered: None,
             cached_render_item_id: None,
+            live_stream_item_id: None,
+            stopped_stream_item_ids: BTreeSet::new(),
+            sse_events_by_item: HashMap::new(),
+            sse_ui: crate::views::sse_view::SseViewState::default(),
             req_canvas: FileTabState::new(req_path, String::new(), None, false),
             resp_canvas: FileTabState::new(
                 PathBuf::from("response.http"),
@@ -2427,6 +2652,11 @@ impl RepeaterTabState {
             total_bytes = total_bytes.saturating_sub(Self::history_item_bytes(&evicted));
             self.resp_preview_cache
                 .retain(|(k_id, _), _| *k_id != evicted_id);
+            self.sse_events_by_item.remove(&evicted_id);
+            self.stopped_stream_item_ids.remove(&evicted_id);
+            if self.live_stream_item_id == Some(evicted_id) {
+                self.live_stream_item_id = None;
+            }
             if self.cached_render_item_id == Some(evicted_id) {
                 self.cached_render_item_id = None;
             }
@@ -2435,6 +2665,83 @@ impl RepeaterTabState {
             }
         }
         self.history_index = Some(self.history.len() - 1);
+    }
+
+    /// Returns the stable internal item ID of the currently selected history entry.
+    pub fn active_history_item_id(&self) -> Option<u64> {
+        let idx = self.history_index?;
+        self.history_item_ids.get(idx).copied()
+    }
+
+    /// Returns `true` when the currently selected history entry carries an SSE stream.
+    pub fn active_response_is_sse(&self) -> bool {
+        let Some(idx) = self.history_index else {
+            return false;
+        };
+        let Some(item) = self.history.get(idx) else {
+            return false;
+        };
+        if let Some(id) = self.history_item_ids.get(idx)
+            && (self.live_stream_item_id == Some(*id)
+                || self.sse_events_by_item.get(id).is_some_and(|v| !v.is_empty()))
+        {
+            return true;
+        }
+        item.raw_response
+            .as_ref()
+            .is_some_and(|r| floatsuite_core::sse::is_sse_content_type(r.content_type.as_deref()))
+    }
+
+    /// Returns `true` when the active history item is currently receiving live SSE chunks.
+    pub fn is_active_item_streaming(&self) -> bool {
+        self.sending
+            && self.live_stream_item_id.is_some()
+            && self.active_history_item_id() == self.live_stream_item_id
+    }
+
+    /// Returns `true` when the active SSE history item was manually stopped by the user.
+    pub fn is_active_item_stopped_by_user(&self) -> bool {
+        self.active_history_item_id()
+            .is_some_and(|id| self.stopped_stream_item_ids.contains(&id))
+    }
+
+    /// Returns the parsed SSE events for the active history entry (empty when none).
+    pub fn active_sse_events(&self) -> &[floatsuite_core::sse::SseEvent] {
+        self.active_history_item_id()
+            .and_then(|id| self.sse_events_by_item.get(&id))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Finds the history slice index corresponding to `item_id`.
+    pub fn history_index_for_item_id(&self, item_id: u64) -> Option<usize> {
+        self.history_item_ids.iter().position(|&id| id == item_id)
+    }
+
+    /// Lazily parses SSE events for non-streamed SSE responses (e.g. Browser Fetch or restored).
+    pub fn ensure_active_sse_events(&mut self) {
+        self.sync_history_item_ids();
+        let Some(idx) = self.history_index else {
+            return;
+        };
+        let Some(&item_id) = self.history_item_ids.get(idx) else {
+            return;
+        };
+        if self.sse_events_by_item.contains_key(&item_id) {
+            return;
+        }
+        let Some(resp) = self.history.get(idx).and_then(|it| it.raw_response.as_ref()) else {
+            return;
+        };
+        if !floatsuite_core::sse::is_sse_content_type(resp.content_type.as_deref()) {
+            return;
+        }
+        let decoded = floatsuite_core::http_wire::decompress_body(
+            &resp.body,
+            resp.content_encoding.as_deref(),
+        );
+        let events = floatsuite_core::sse::parse_sse_events(decoded.as_deref().unwrap_or(&resp.body));
+        self.sse_events_by_item.insert(item_id, events);
     }
 
     /// Recomputes cached response preview text from the active history entry and `view_mode`,
@@ -2458,6 +2765,10 @@ impl RepeaterTabState {
             self.cached_resp_key = None;
             return;
         };
+        if self.view_mode == PayloadViewMode::Sse {
+            self.ensure_active_sse_events();
+            return;
+        }
         if self.view_mode == PayloadViewMode::Render {
             if self.cached_render_item_id != Some(item_id) {
                 self.resp_rendered = self
@@ -3208,6 +3519,20 @@ pub struct HistoryState {
     pub resp_canvas: FileTabState,
     pub resp_rendered: Option<crate::views::response_render::RenderedResponse>,
     cached_render_id: Option<i64>,
+    pub resp_sse_events: Vec<floatsuite_core::sse::SseEvent>,
+    pub cached_sse_id: Option<i64>,
+    pub resp_sse_ui: crate::views::sse_view::SseViewState,
+    pub mode: HistoryMode,
+    pub ws_filter: floatsuite_core::storage::WsMessageFilter,
+    pub ws_dir_filter: WsDirectionFilter,
+    pub ws_rows: Vec<floatsuite_core::storage::WsMessageSummary>,
+    pub ws_total_count: usize,
+    pub ws_selected_id: Option<i64>,
+    pub ws_selected_detail: Option<floatsuite_core::storage::WsMessageDetail>,
+    pub ws_inspector_mode: WsFramePayloadMode,
+    pub ws_split_size: f32,
+    pub active_ws_req_id: u64,
+    pub pending_send_ws_repeater_id: Option<i64>,
     pub inspector_split_ratio: f32,
     req_preview_cache: HashMap<(i64, PayloadViewMode), (String, Option<String>)>,
     resp_preview_cache: HashMap<(i64, PayloadViewMode), (String, Option<String>)>,
@@ -3258,6 +3583,9 @@ impl HistoryState {
         self.cached_resp_key = None;
         self.resp_rendered = None;
         self.cached_render_id = None;
+        self.resp_sse_events.clear();
+        self.cached_sse_id = None;
+        self.resp_sse_ui.reset_selection();
         let mut cache = self.row_index_cache.borrow_mut();
         cache.len = usize::MAX;
         cache.map.clear();
@@ -3277,7 +3605,23 @@ impl HistoryState {
             self.resp_rendered = None;
             self.cached_render_id = None;
         }
+        if self.cached_sse_id == Some(id) {
+            self.resp_sse_events.clear();
+            self.cached_sse_id = None;
+            self.resp_sse_ui.reset_selection();
+        }
         self.row_index_cache.borrow_mut().len = usize::MAX;
+    }
+
+    /// Returns `true` when the currently selected History entry has an SSE response.
+    pub fn selected_response_is_sse(&self) -> bool {
+        let Some(detail) = self.selected_detail.as_ref() else {
+            return false;
+        };
+        if floatsuite_core::sse::is_sse_content_type(Some(&detail.summary.mime_type)) {
+            return true;
+        }
+        floatsuite_core::sse::is_sse_raw_response(&detail.response_raw)
     }
 }
 
@@ -3304,6 +3648,20 @@ impl Default for HistoryState {
             resp_canvas: FileTabState::new(PathBuf::from("history-resp.http"), String::new(), None, false),
             resp_rendered: None,
             cached_render_id: None,
+            resp_sse_events: Vec::new(),
+            cached_sse_id: None,
+            resp_sse_ui: crate::views::sse_view::SseViewState::default(),
+            mode: HistoryMode::Http,
+            ws_filter: floatsuite_core::storage::WsMessageFilter::default(),
+            ws_dir_filter: WsDirectionFilter::All,
+            ws_rows: Vec::new(),
+            ws_total_count: 0,
+            ws_selected_id: None,
+            ws_selected_detail: None,
+            ws_inspector_mode: WsFramePayloadMode::Pretty,
+            ws_split_size: 240.0,
+            active_ws_req_id: 0,
+            pending_send_ws_repeater_id: None,
             inspector_split_ratio: 0.5,
             req_preview_cache: HashMap::new(),
             resp_preview_cache: HashMap::new(),
@@ -4569,6 +4927,7 @@ pub struct FloatSuiteApp {
     pub files: HashMap<u64, FileTabState>,
     pub plugin_tabs: HashMap<u64, PluginTabState>,
     pub repeaters: HashMap<u64, RepeaterTabState>,
+    pub ws_repeaters: HashMap<u64, WsRepeaterTabState>,
     pub databases: HashMap<u64, DatabaseTabState>,
     pub sqlite_req_seq: u64,
     pub site_tabs: HashMap<u64, SiteNodeTabState>,
@@ -4872,6 +5231,7 @@ impl FloatSuiteApp {
             files: HashMap::new(),
             plugin_tabs: HashMap::new(),
             repeaters: HashMap::new(),
+            ws_repeaters: HashMap::new(),
             databases: HashMap::new(),
             sqlite_req_seq: 0,
             site_tabs: HashMap::new(),
@@ -5396,6 +5756,13 @@ impl FloatSuiteApp {
                 TabKind::History => 1u8.hash(&mut h),
                 TabKind::Proxy => 2u8.hash(&mut h),
                 TabKind::BrowserConsole => 13u8.hash(&mut h),
+                TabKind::WsRepeater(wid) => {
+                    14u8.hash(&mut h);
+                    if let Some(w) = self.ws_repeaters.get(&wid) {
+                        w.path.hash(&mut h);
+                        w.dirty.hash(&mut h);
+                    }
+                }
                 TabKind::Plugins => 3u8.hash(&mut h),
                 TabKind::Settings => {
                     4u8.hash(&mut h);
@@ -5538,6 +5905,19 @@ impl FloatSuiteApp {
                 TabKind::History => Some(PersistedTabKind::History),
                 TabKind::Proxy => Some(PersistedTabKind::Proxy),
                 TabKind::BrowserConsole => Some(PersistedTabKind::BrowserConsole),
+                TabKind::WsRepeater(wid) => self.ws_repeaters.get(&wid).and_then(|w| {
+                    w.path.as_ref().map(|p| PersistedTabKind::File {
+                        path: encode_session_path(root, p),
+                        is_scratch: false,
+                        unsaved_content: None,
+                        cursor: 0,
+                        anchor: 0,
+                        scroll_x: 0.0,
+                        scroll_y: 0.0,
+                        toml_mode: None,
+                        md_mode: None,
+                    })
+                }),
                 TabKind::Plugins => Some(PersistedTabKind::Plugins),
                 TabKind::Settings => Some(PersistedTabKind::Settings {
                     section: match self.settings_section {
@@ -8310,8 +8690,14 @@ impl FloatSuiteApp {
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("http"));
+        let is_ws = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ws"));
         if is_http {
             self.open_repeater_file(path);
+        } else if is_ws {
+            self.open_ws_repeater_file(path);
         } else if is_chat_file(&path) {
             self.open_ai_chat_tab(Some(path));
         } else {
@@ -11948,6 +12334,18 @@ impl FloatSuiteApp {
             .and_then(|id| self.tabs.iter().find(|t| t.id == id))
         {
             match tab.kind {
+                TabKind::WsRepeater(wid) => {
+                    if let Some(w) = self.ws_repeaters.get(&wid) {
+                        lines.push(format!(
+                            "active_tab: ws_repeater ({}://{}:{}, connected={}, frames={})",
+                            w.scheme,
+                            w.host,
+                            w.port,
+                            w.connected,
+                            w.frames.len()
+                        ));
+                    }
+                }
                 TabKind::File(fid) => {
                     if let Some(file) = self.files.get(&fid) {
                         if file.is_scratch {
@@ -16252,6 +16650,313 @@ impl FloatSuiteApp {
         self.active_tab_id = Some(id);
     }
 
+    /// Opens a `.ws` file as a WebSocket Repeater tab (or focuses it if already open).
+    pub fn open_ws_repeater_file(&mut self, path: PathBuf) {
+        self.tree_selected = Some(path.clone());
+        if let Some((&tab_id, _)) = self
+            .ws_repeaters
+            .iter()
+            .find(|(_, st)| st.path.as_ref() == Some(&path))
+        {
+            self.active_tab_id = Some(tab_id);
+            return;
+        }
+        let title = file_label(&path);
+        let state = match fs::read_to_string(&path) {
+            Ok(content) => match floatsuite_core::ws_file::parse_ws_file(&content) {
+                Ok(doc) => WsRepeaterTabState::from_doc(Some(path), doc),
+                Err(err) => {
+                    self.status_message = Some(format!(".ws 文件解析失败，以源码打开: {err}"));
+                    self.open_file_tab(path);
+                    return;
+                }
+            },
+            Err(err) => {
+                self.status_message = Some(format!("读取 .ws 文件失败: {err}"));
+                return;
+            }
+        };
+        let id = self.alloc_tab_id();
+        self.ws_repeaters.insert(id, state);
+        self.tabs
+            .push(TabEntry::new(id, TabKind::WsRepeater(id), title, false));
+        self.active_tab_id = Some(id);
+    }
+
+    /// Creates a new `.ws` WebSocket Repeater file in `.floatsuite/requests/` and opens it.
+    pub fn new_ws_repeater_tab(&mut self) {
+        let doc = floatsuite_core::ws_file::default_ws_file_doc();
+        self.create_ws_repeater_from_doc("socket", doc);
+    }
+
+    /// Creates a new `.ws` Repeater tab from a captured WebSocket History detail.
+    pub fn create_ws_repeater_from_ws_detail(
+        &mut self,
+        detail: &floatsuite_core::storage::WsMessageDetail,
+    ) {
+        let initial_msg = if detail.summary.opcode == floatsuite_core::ws_wire::WsOpcode::Binary {
+            Some(floatsuite_core::ws_file::WsSavedMessage {
+                is_binary: true,
+                payload: detail
+                    .payload
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            })
+        } else if !detail.payload.is_empty() {
+            Some(floatsuite_core::ws_file::WsSavedMessage {
+                is_binary: false,
+                payload: String::from_utf8_lossy(&detail.payload).into_owned(),
+            })
+        } else {
+            None
+        };
+        let doc = floatsuite_core::ws_file::ws_doc_from_upgrade_exchange(
+            &detail.connection.scheme,
+            &detail.connection.host,
+            detail.connection.port,
+            &detail.connection.request_head,
+            initial_msg,
+        );
+        let stem = detail
+            .connection
+            .host
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect::<String>();
+        let stem = if stem.is_empty() {
+            "socket".to_owned()
+        } else {
+            stem
+        };
+        self.create_ws_repeater_from_doc(&stem, doc);
+    }
+
+    fn create_ws_repeater_from_doc(
+        &mut self,
+        stem: &str,
+        doc: floatsuite_core::ws_file::WsFileDoc,
+    ) {
+        let serialized = floatsuite_core::ws_file::serialize_ws_file(&doc);
+        if let Some(ws) = &self.workspace {
+            let req_dir = ws.repeater_dir();
+            let _ = fs::create_dir_all(&req_dir);
+            let mut candidate = req_dir.join(format!("{stem}.ws"));
+            let mut idx = 1usize;
+            while candidate.exists() {
+                candidate = req_dir.join(format!("{stem}-{idx}.ws"));
+                idx += 1;
+            }
+            if fs::write(&candidate, serialized.as_bytes()).is_ok() {
+                let fs_dir = ws.floatsuite_dir();
+                self.refresh_file_tree();
+                self.tree_expanded.insert(fs_dir);
+                self.tree_expanded.insert(req_dir);
+                self.open_ws_repeater_file(candidate);
+                return;
+            }
+        }
+        let id = self.alloc_tab_id();
+        self.ws_repeaters
+            .insert(id, WsRepeaterTabState::from_doc(None, doc));
+        self.tabs.push(TabEntry::new(
+            id,
+            TabKind::WsRepeater(id),
+            format!("{stem}-{id}.ws"),
+            false,
+        ));
+        self.active_tab_id = Some(id);
+    }
+
+    /// Saves a `.ws` Repeater tab to disk (creating a file under `.floatsuite/requests/` if needed).
+    pub fn save_ws_repeater_tab(&mut self, ws_id: u64) {
+        let Some(ws_tab) = self.ws_repeaters.get(&ws_id) else {
+            return;
+        };
+        let doc = match ws_tab.to_doc() {
+            Ok(d) => d,
+            Err(err) => {
+                if let Some(t) = self.ws_repeaters.get_mut(&ws_id) {
+                    t.error = Some(err.clone());
+                }
+                self.status_message = Some(format!("保存 .ws 失败：{err}"));
+                return;
+            }
+        };
+        let serialized = floatsuite_core::ws_file::serialize_ws_file(&doc);
+        let existing_path = ws_tab.path.clone();
+        if let Some(path) = existing_path {
+            match fs::write(&path, serialized.as_bytes()) {
+                Ok(()) => {
+                    if let Some(t) = self.ws_repeaters.get_mut(&ws_id) {
+                        t.dirty = false;
+                        t.error = None;
+                    }
+                    self.status_message = Some(format!("已保存 {}", file_label(&path)));
+                }
+                Err(err) => {
+                    self.status_message = Some(format!("保存 .ws 失败：{err}"));
+                }
+            }
+        } else if let Some(workspace) = &self.workspace {
+            let req_dir = workspace.repeater_dir();
+            let _ = fs::create_dir_all(&req_dir);
+            let mut candidate = req_dir.join(format!("socket-{ws_id}.ws"));
+            let mut n = 1usize;
+            while candidate.exists() {
+                candidate = req_dir.join(format!("socket-{ws_id}-{n}.ws"));
+                n += 1;
+            }
+            if fs::write(&candidate, serialized.as_bytes()).is_ok() {
+                let title = file_label(&candidate);
+                if let Some(t) = self.ws_repeaters.get_mut(&ws_id) {
+                    t.path = Some(candidate.clone());
+                    t.dirty = false;
+                    t.error = None;
+                }
+                if let Some(tab) = self
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.kind == TabKind::WsRepeater(ws_id))
+                {
+                    tab.title = title.clone();
+                }
+                self.refresh_file_tree();
+                self.status_message = Some(format!("已保存 {title}"));
+            }
+        }
+    }
+
+    /// Connects (or reconnects) a `.ws` Repeater tab to its target WebSocket server.
+    pub fn connect_ws_repeater_tab(&mut self, ws_id: u64) {
+        let doc = match self.ws_repeaters.get(&ws_id).map(|w| w.to_doc()) {
+            Some(Ok(d)) => d,
+            Some(Err(err)) => {
+                if let Some(w) = self.ws_repeaters.get_mut(&ws_id) {
+                    w.error = Some(err);
+                }
+                return;
+            }
+            None => return,
+        };
+        let strict_tls = self.proxy.strict_upstream_tls;
+        let opts = SendOptions {
+            timeout: Duration::from_secs(15),
+            strict_tls,
+            upstream_rules: Some(self.proxy.rules.clone()),
+        };
+        let session_id =
+            self.backend
+                .connect_ws_repeater(ws_id, doc.target, doc.head_text, opts);
+        if let Some(w) = self.ws_repeaters.get_mut(&ws_id) {
+            w.connecting = true;
+            w.connected = false;
+            w.error = None;
+            w.active_session_id = session_id;
+        }
+    }
+
+    /// Sends the current composer message on an active `.ws` Repeater tab.
+    pub fn send_ws_repeater_tab_message(&mut self, ws_id: u64) {
+        let Some(ws) = self.ws_repeaters.get_mut(&ws_id) else {
+            return;
+        };
+        if !ws.connected {
+            ws.error = Some("尚未连接到 WebSocket 服务器".to_owned());
+            return;
+        }
+        let (opcode, payload) = match ws.composer_kind {
+            WsComposerKind::Text => (
+                floatsuite_core::ws_wire::WsOpcode::Text,
+                ws.composer_text.as_bytes().to_vec(),
+            ),
+            WsComposerKind::Ping => (
+                floatsuite_core::ws_wire::WsOpcode::Ping,
+                ws.composer_text.as_bytes().to_vec(),
+            ),
+            WsComposerKind::BinaryHex => {
+                let hex_clean: String = ws
+                    .composer_text
+                    .chars()
+                    .filter(|c| !c.is_ascii_whitespace())
+                    .collect();
+                match decode_hex_bytes(&hex_clean) {
+                    Ok(bytes) => (floatsuite_core::ws_wire::WsOpcode::Binary, bytes),
+                    Err(err) => {
+                        ws.error = Some(format!("Binary Hex 解析失败：{err}"));
+                        return;
+                    }
+                }
+            }
+        };
+        ws.error = None;
+        if !self.backend.send_ws_repeater_message(ws_id, opcode, payload) {
+            ws.connected = false;
+            ws.error = Some("连接已断开，请重新连接".to_owned());
+        }
+    }
+
+    /// Disconnects a live `.ws` Repeater session.
+    pub fn disconnect_ws_repeater_tab(&mut self, ws_id: u64) {
+        self.backend.disconnect_ws_repeater(ws_id);
+        if let Some(w) = self.ws_repeaters.get_mut(&ws_id) {
+            w.connecting = false;
+            w.connected = false;
+            w.active_session_id = 0;
+        }
+    }
+
+    /// Refreshes the WebSocket History list from `history.flow`.
+    pub fn refresh_ws_history(&mut self) {
+        self.history.ws_filter.direction = match self.history.ws_dir_filter {
+            WsDirectionFilter::All => None,
+            WsDirectionFilter::ClientToServer => {
+                Some(floatsuite_core::ws_wire::WsDirection::ClientToServer)
+            }
+            WsDirectionFilter::ServerToClient => {
+                Some(floatsuite_core::ws_wire::WsDirection::ServerToClient)
+            }
+        };
+        self.history.active_ws_req_id = self
+            .backend
+            .query_ws_history(self.history.ws_filter.clone());
+    }
+
+    /// Selects a WebSocket History message row and loads its full payload + handshake detail.
+    pub fn select_ws_history_row(&mut self, id: i64) {
+        self.history.ws_selected_id = Some(id);
+        self.backend.load_ws_message_detail(id);
+    }
+
+    /// Sends a WebSocket History message (and its parent upgrade handshake) to a new `.ws` Repeater tab.
+    pub fn request_send_ws_history_to_repeater(&mut self, id: i64) {
+        if let Some(detail) = self.history.ws_selected_detail.clone()
+            && detail.summary.id == id
+        {
+            self.create_ws_repeater_from_ws_detail(&detail);
+            return;
+        }
+        self.history.pending_send_ws_repeater_id = Some(id);
+        self.backend.load_ws_message_detail(id);
+    }
+
+    /// Deletes a single WebSocket History message and refreshes the list.
+    pub fn delete_ws_history_row(&mut self, id: i64) {
+        self.backend.delete_ws_messages(vec![id]);
+        self.history.ws_rows.retain(|r| r.id != id);
+        if self.history.ws_selected_id == Some(id) {
+            self.history.ws_selected_id = None;
+            self.history.ws_selected_detail = None;
+        }
+        self.history.ws_total_count = self.history.ws_total_count.saturating_sub(1);
+    }
+
+    /// Clears all WebSocket History records in `history.flow`.
+    pub fn clear_ws_history(&mut self) {
+        self.backend.clear_ws_history();
+    }
+
     /// Opens a new Terminal tab running a shell in the workspace directory.
     pub fn open_terminal_tab(&mut self) {
         let cwd = self.terminal_cwd();
@@ -16668,6 +17373,9 @@ impl FloatSuiteApp {
             return;
         };
         match kind {
+            TabKind::WsRepeater(id) => {
+                self.save_ws_repeater_tab(id);
+            }
             TabKind::File(id) => {
                 if self.files.get(&id).is_some_and(|f| f.is_scratch) {
                     let suggested = self
@@ -17025,6 +17733,10 @@ impl FloatSuiteApp {
                 }
                 self.repeaters.remove(&id);
             }
+            TabKind::WsRepeater(id) => {
+                self.backend.disconnect_ws_repeater(id);
+                self.ws_repeaters.remove(&id);
+            }
             TabKind::Database(id) => {
                 self.databases.remove(&id);
             }
@@ -17198,10 +17910,18 @@ impl FloatSuiteApp {
         let head_text = selected.head_text;
         let body = selected.body;
         let inline_editable = is_inline_editable_body(&body);
-        let unified = match &body {
-            RequestBody::Utf8(s) if inline_editable && s.is_empty() => head_text.clone(),
-            RequestBody::Utf8(s) if inline_editable => format!("{head_text}\n\n{s}"),
-            _ => head_text.clone(),
+        let is_ws_frame = selected.direction.is_ws();
+        let unified = if is_ws_frame {
+            match &body {
+                RequestBody::Utf8(s) if inline_editable => s.clone(),
+                _ => String::new(),
+            }
+        } else {
+            match &body {
+                RequestBody::Utf8(s) if inline_editable && s.is_empty() => head_text.clone(),
+                RequestBody::Utf8(s) if inline_editable => format!("{head_text}\n\n{s}"),
+                _ => head_text.clone(),
+            }
         };
         let (preview, notice) = if inline_editable {
             (String::new(), None)
@@ -17270,6 +17990,16 @@ impl FloatSuiteApp {
             .effective_intercept_target_for(id)
             .unwrap_or_else(|| req.target.clone());
         if self.proxy.editor_req_id == Some(id) && self.proxy.editor_dirty {
+            if req.direction.is_ws() {
+                if self.proxy.is_inline_editable() {
+                    return Some((
+                        target,
+                        req.head_text.clone(),
+                        RequestBody::Utf8(self.proxy.editor_unified.clone()),
+                    ));
+                }
+                return Some((target, req.head_text.clone(), self.proxy.editor_body.clone()));
+            }
             if self.proxy.is_inline_editable() {
                 let (head, body_text) = split_head_and_body_str(&self.proxy.editor_unified);
                 return Some((target, head, RequestBody::Utf8(body_text)));
@@ -18636,7 +19366,22 @@ impl FloatSuiteApp {
             self.history.cached_req_key = Some(req_key);
         }
 
-        if self.history.resp_view == PayloadViewMode::Render {
+        if self.history.resp_view == PayloadViewMode::Sse {
+            if self.history.cached_sse_id != Some(detail_id) {
+                let resp_ce = detail.response_content_encoding.clone().or_else(|| {
+                    extract_header_value_from_raw(&detail.response_raw, "content-encoding")
+                });
+                let body = floatsuite_core::http_wire::split_head_and_body(&detail.response_raw)
+                    .map(|(_, b)| b)
+                    .unwrap_or(&[]);
+                let decoded =
+                    floatsuite_core::http_wire::decompress_body(body, resp_ce.as_deref());
+                self.history.resp_sse_events =
+                    floatsuite_core::sse::parse_sse_events(decoded.as_deref().unwrap_or(body));
+                self.history.cached_sse_id = Some(detail_id);
+                self.history.resp_sse_ui.reset_selection();
+            }
+        } else if self.history.resp_view == PayloadViewMode::Render {
             if self.history.cached_render_id != Some(detail_id) {
                 let resp_ct = if detail.summary.mime_type.is_empty() {
                     extract_header_value_from_raw(&detail.response_raw, "content-type")
@@ -18698,8 +19443,10 @@ impl FloatSuiteApp {
     /// Returns the text to copy when the user clicks "Copy Response" in the History inspector,
     /// falling back to formatting `selected_detail.response_raw` when in `Render` mode.
     pub fn history_response_copy_text(&self) -> String {
-        if self.history.resp_view != PayloadViewMode::Render
-            && !self.history.resp_inspector_text.is_empty()
+        if !matches!(
+            self.history.resp_view,
+            PayloadViewMode::Render | PayloadViewMode::Sse
+        ) && !self.history.resp_inspector_text.is_empty()
         {
             return self.history.resp_inspector_text.clone();
         }
@@ -19772,6 +20519,13 @@ impl FloatSuiteApp {
         if let Some(rep) = self.repeaters.get_mut(&rep_id) {
             rep.sending = false;
             rep.active_send_id = 0;
+            if let Some(stream_id) = rep.live_stream_item_id.take() {
+                rep.stopped_stream_item_ids.insert(stream_id);
+                rep.error = None;
+                rep.error_is_send = false;
+                self.status_message = Some("已断开 SSE 流，已保留接收到的事件".to_owned());
+                return;
+            }
             let has_prior_resp = rep
                 .history_index
                 .and_then(|idx| rep.history.get(idx))
@@ -20384,8 +21138,10 @@ impl FloatSuiteApp {
             }
             TabKind::Repeater(rid) => {
                 let rep = self.repeaters.get_mut(&rid)?;
-                let resp_visible = rep.view_mode != PayloadViewMode::Render
-                    && !rep.resp_view_text.is_empty();
+                let resp_visible = !matches!(
+                    rep.view_mode,
+                    PayloadViewMode::Render | PayloadViewMode::Sse
+                ) && !rep.resp_view_text.is_empty();
                 let use_resp =
                     resp_visible && rep.resp_canvas.last_focus_tick > rep.req_canvas.last_focus_tick;
                 if use_resp {
@@ -20397,8 +21153,10 @@ impl FloatSuiteApp {
                 }
             }
             TabKind::History => {
-                let resp_visible = self.history.resp_view != PayloadViewMode::Render
-                    && !self.history.resp_inspector_text.is_empty();
+                let resp_visible = !matches!(
+                    self.history.resp_view,
+                    PayloadViewMode::Render | PayloadViewMode::Sse
+                ) && !self.history.resp_inspector_text.is_empty();
                 let req_visible = !self.history.req_inspector_text.is_empty();
                 if !resp_visible && !req_visible {
                     return None;
@@ -21841,6 +22599,12 @@ impl FloatSuiteApp {
                             .map(|d| format_history_url(&d.summary))
                             .unwrap_or_default();
                         self.history.selected_detail = detail.clone();
+                        let is_sse = self.history.selected_response_is_sse();
+                        if is_sse && self.history.resp_view == PayloadViewMode::Pretty {
+                            self.history.resp_view = PayloadViewMode::Sse;
+                        } else if !is_sse && self.history.resp_view == PayloadViewMode::Sse {
+                            self.history.resp_view = PayloadViewMode::Pretty;
+                        }
                         self.sync_history_inspector();
                     }
                     if self.history.pending_send_repeater_id == Some(id) {
@@ -21925,6 +22689,191 @@ impl FloatSuiteApp {
                         self.history.last_error = Some(error);
                     }
                 }
+                BackendEvent::WsHistoryLoaded {
+                    workspace_gen,
+                    request_id,
+                    rows,
+                    total_count,
+                } => {
+                    if workspace_gen == self.workspace_gen
+                        && request_id == self.history.active_ws_req_id
+                    {
+                        self.history.ws_rows = rows;
+                        self.history.ws_total_count = total_count;
+                    }
+                }
+                BackendEvent::WsHistoryDetailLoaded {
+                    workspace_gen,
+                    id,
+                    detail,
+                } => {
+                    if workspace_gen != self.workspace_gen {
+                        continue;
+                    }
+                    if self.history.ws_selected_id == Some(id) {
+                        self.history.ws_selected_detail = detail.clone();
+                    }
+                    if self.history.pending_send_ws_repeater_id == Some(id) {
+                        self.history.pending_send_ws_repeater_id = None;
+                        if let Some(d) = detail {
+                            self.create_ws_repeater_from_ws_detail(&d);
+                        }
+                    }
+                }
+                BackendEvent::WsHistoryCleared { workspace_gen } => {
+                    if workspace_gen == self.workspace_gen {
+                        self.history.ws_rows.clear();
+                        self.history.ws_total_count = 0;
+                        self.history.ws_selected_id = None;
+                        self.history.ws_selected_detail = None;
+                    }
+                }
+                BackendEvent::WsSessionConnected {
+                    tab_id,
+                    session_id,
+                    handshake_status,
+                    handshake_head,
+                } => {
+                    if let Some(ws) = self.ws_repeaters.get_mut(&tab_id)
+                        && ws.active_session_id == session_id
+                    {
+                        ws.connecting = false;
+                        ws.connected = true;
+                        ws.error = None;
+                        ws.handshake_status = Some(handshake_status);
+                        ws.handshake_response = handshake_head;
+                        self.status_message = Some(format!(
+                            "WebSocket 已连接（HTTP {handshake_status}）"
+                        ));
+                    }
+                }
+                BackendEvent::WsSessionMessage {
+                    tab_id,
+                    session_id,
+                    direction,
+                    opcode,
+                    payload,
+                    timestamp_ms,
+                } => {
+                    if let Some(ws) = self.ws_repeaters.get_mut(&tab_id)
+                        && ws.active_session_id == session_id
+                    {
+                        ws.push_frame(timestamp_ms, direction, opcode, payload);
+                    }
+                }
+                BackendEvent::WsSessionClosed {
+                    tab_id,
+                    session_id,
+                    reason,
+                    error,
+                } => {
+                    if let Some(ws) = self.ws_repeaters.get_mut(&tab_id)
+                        && ws.active_session_id == session_id
+                    {
+                        ws.connecting = false;
+                        ws.connected = false;
+                        if let Some(err) = error {
+                            ws.error = Some(err);
+                        } else if let Some(r) = reason {
+                            self.status_message = Some(r);
+                        }
+                    }
+                }
+                BackendEvent::RepeaterStreamHead {
+                    tab_id,
+                    send_id,
+                    header,
+                    elapsed_ms,
+                } => {
+                    if let Some(rep) = self.repeaters.get_mut(&tab_id)
+                        && rep.active_send_id == send_id
+                    {
+                        rep.error = None;
+                        rep.error_is_send = false;
+                        let reason = std::str::from_utf8(&header.raw_head)
+                            .ok()
+                            .and_then(|s| s.lines().next())
+                            .and_then(|line| {
+                                let rest = line.split_once(' ')?.1;
+                                rest.split_once(' ').map(|(_, r)| r.trim().to_owned())
+                            })
+                            .unwrap_or_default();
+                        let raw_len = header.raw_head.len();
+                        let live_resp = RawHttpResponse {
+                            raw_head: header.raw_head,
+                            body: Vec::new(),
+                            status_code: header.status_code,
+                            reason,
+                            content_type: header.content_type,
+                            content_encoding: header.content_encoding,
+                            is_chunked: header.is_chunked,
+                            keep_alive: false,
+                            is_upgrade_101: header.is_upgrade_101,
+                            truncated: false,
+                        };
+                        rep.push_history_item(RepeaterHistoryItem {
+                            status_code: live_resp.status_code,
+                            duration_ms: elapsed_ms,
+                            response_len: raw_len,
+                            raw_response: Some(live_resp),
+                            error: None,
+                        });
+                        if let Some(item_id) = rep.active_history_item_id() {
+                            rep.live_stream_item_id = Some(item_id);
+                            rep.sse_events_by_item.insert(item_id, Vec::new());
+                            rep.sse_ui.reset_selection();
+                        }
+                        if header.is_sse {
+                            rep.view_mode = PayloadViewMode::Sse;
+                        }
+                        rep.sync_response_view();
+                    }
+                }
+                BackendEvent::RepeaterStreamChunk {
+                    tab_id,
+                    send_id,
+                    chunk,
+                    events,
+                    elapsed_ms,
+                } => {
+                    if let Some(rep) = self.repeaters.get_mut(&tab_id)
+                        && rep.active_send_id == send_id
+                        && let Some(item_id) = rep.live_stream_item_id
+                    {
+                        if let Some(idx) = rep.history_index_for_item_id(item_id)
+                            && let Some(item) = rep.history.get_mut(idx)
+                        {
+                            item.duration_ms = elapsed_ms;
+                            if let Some(resp) = item.raw_response.as_mut() {
+                                let room = floatsuite_core::http_wire::MAX_CAPTURE_BODY_BYTES
+                                    .saturating_sub(resp.body.len());
+                                if room > 0 {
+                                    let keep = chunk.len().min(room);
+                                    resp.body.extend_from_slice(&chunk[..keep]);
+                                }
+                                if chunk.len() > room {
+                                    resp.truncated = true;
+                                }
+                                item.response_len = resp.raw_head.len() + resp.body.len();
+                            }
+                        }
+                        if !events.is_empty() {
+                            let list = rep.sse_events_by_item.entry(item_id).or_default();
+                            let room =
+                                floatsuite_core::sse::MAX_SSE_EVENTS.saturating_sub(list.len());
+                            if room > 0 {
+                                list.extend(events.into_iter().take(room));
+                            }
+                        }
+                        rep.resp_preview_cache.retain(|(k_id, _), _| *k_id != item_id);
+                        if rep.cached_resp_key.is_some_and(|(k_id, _)| k_id == item_id) {
+                            rep.cached_resp_key = None;
+                        }
+                        if rep.view_mode != PayloadViewMode::Sse {
+                            rep.sync_response_view();
+                        }
+                    }
+                }
                 BackendEvent::RepeaterFinished {
                     tab_id,
                     send_id,
@@ -21934,18 +22883,46 @@ impl FloatSuiteApp {
                         && rep.active_send_id == send_id
                     {
                         rep.sending = false;
+                        let live_item_id = rep.live_stream_item_id.take();
                         match result {
                             Ok(outcome) => {
                                 rep.error = None;
                                 rep.error_is_send = false;
-                                rep.push_history_item(RepeaterHistoryItem {
-                                    status_code: outcome.response.status_code,
-                                    duration_ms: outcome.duration_ms,
-                                    response_len: outcome.response.raw_head.len()
-                                        + outcome.response.body.len(),
-                                    raw_response: Some(outcome.response),
-                                    error: None,
-                                });
+                                let is_sse = floatsuite_core::sse::is_sse_content_type(
+                                    outcome.response.content_type.as_deref(),
+                                );
+                                if let Some(item_id) = live_item_id
+                                    && let Some(idx) = rep.history_index_for_item_id(item_id)
+                                    && let Some(item) = rep.history.get_mut(idx)
+                                {
+                                    item.status_code = outcome.response.status_code;
+                                    item.duration_ms = outcome.duration_ms;
+                                    item.response_len = outcome.response.raw_head.len()
+                                        + outcome.response.body.len();
+                                    item.raw_response = Some(outcome.response);
+                                    item.error = None;
+                                    rep.resp_preview_cache
+                                        .retain(|(k_id, _), _| *k_id != item_id);
+                                    if rep.cached_resp_key.is_some_and(|(k_id, _)| k_id == item_id)
+                                    {
+                                        rep.cached_resp_key = None;
+                                    }
+                                } else {
+                                    rep.push_history_item(RepeaterHistoryItem {
+                                        status_code: outcome.response.status_code,
+                                        duration_ms: outcome.duration_ms,
+                                        response_len: outcome.response.raw_head.len()
+                                            + outcome.response.body.len(),
+                                        raw_response: Some(outcome.response),
+                                        error: None,
+                                    });
+                                    if is_sse {
+                                        rep.view_mode = PayloadViewMode::Sse;
+                                        rep.sse_ui.reset_selection();
+                                    } else if rep.view_mode == PayloadViewMode::Sse {
+                                        rep.view_mode = PayloadViewMode::Pretty;
+                                    }
+                                }
                             }
                             Err(err) => {
                                 rep.error = Some(err.clone());
@@ -24229,6 +25206,14 @@ impl FloatSuiteApp {
                     self.refresh_selected_plugin_logs();
                 }
             }
+            ProxyEvent::WsMessageAdded(summary) => {
+                self.history.ws_total_count = self.history.ws_total_count.saturating_add(1);
+                if self.history.ws_filter == floatsuite_core::storage::WsMessageFilter::default() {
+                    self.history.ws_rows.insert(0, summary);
+                } else if self.history.mode == HistoryMode::WebSocket {
+                    self.refresh_ws_history();
+                }
+            }
             ProxyEvent::InterceptQueued(req) => {
                 self.proxy.queue.push(req);
                 self.sync_proxy_editor();
@@ -24295,6 +25280,7 @@ fn payload_mode_to_str(mode: PayloadViewMode) -> &'static str {
         PayloadViewMode::Raw => "raw",
         PayloadViewMode::Pretty => "pretty",
         PayloadViewMode::Render => "render",
+        PayloadViewMode::Sse => "sse",
     }
 }
 
@@ -24302,6 +25288,7 @@ fn payload_mode_from_str(s: &str) -> PayloadViewMode {
     match s {
         "raw" => PayloadViewMode::Raw,
         "render" => PayloadViewMode::Render,
+        "sse" => PayloadViewMode::Sse,
         _ => PayloadViewMode::Pretty,
     }
 }

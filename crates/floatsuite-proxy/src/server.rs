@@ -21,7 +21,14 @@ use floatsuite_core::http_wire::{
 };
 use floatsuite_core::proxy_rules::{MatchReplaceScope, ProxyRuntimeRules};
 use floatsuite_core::repeater::build_tls_client_config;
-use floatsuite_core::storage::{HistoryStore, HistorySummary, NewHistoryEntry};
+use floatsuite_core::sse::is_sse_content_type;
+use floatsuite_core::storage::{
+    HistoryStore, HistorySummary, NewHistoryEntry, NewWsConnection, NewWsMessage, WsMessageSummary,
+};
+use floatsuite_core::ws_wire::{
+    MAX_WS_CAPTURE_BYTES, WsDirection, WsOpcode, inflate_permessage_deflate,
+    is_websocket_upgrade_head, read_ws_frame, strip_ws_extensions_header, write_ws_frame,
+};
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
 use thiserror::Error;
@@ -93,6 +100,7 @@ pub enum ProxyEvent {
     Stopped,
     Error(String),
     HistoryAdded(HistorySummary),
+    WsMessageAdded(WsMessageSummary),
     InterceptQueued(crate::intercept::InterceptedRequest),
     InterceptResolved(u64),
 }
@@ -205,6 +213,7 @@ struct ProxyContext {
     browser_relay: Option<Arc<dyn ProxyBrowserRelay>>,
     browser_relay_mode: BrowserRelayMode,
     history_tx: Mutex<Option<mpsc::Sender<NewHistoryEntry>>>,
+    history_store: Option<Arc<HistoryStore>>,
     events: Sender<ProxyEvent>,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
@@ -249,6 +258,58 @@ impl ProxyContext {
         {
             self.emit_error("history writer channel closed".to_owned());
         }
+    }
+
+    async fn record_ws_connection(&self, entry: NewWsConnection) -> i64 {
+        let Some(store) = self.history_store.as_ref().map(Arc::clone) else {
+            return 0;
+        };
+        match tokio::task::spawn_blocking(move || store.insert_ws_connection(entry)).await {
+            Ok(Ok(id)) => id,
+            Ok(Err(err)) => {
+                self.emit_error(format!("ws connection insert failed: {err}"));
+                0
+            }
+            Err(_) => 0,
+        }
+    }
+
+    async fn mark_ws_connection_closed(&self, connection_id: i64) {
+        if connection_id <= 0 {
+            return;
+        }
+        let Some(store) = self.history_store.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let closed_at = now_unix_ms();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = store.mark_ws_connection_closed(connection_id, closed_at);
+        })
+        .await;
+    }
+
+    async fn record_ws_message(&self, entry: NewWsMessage) {
+        if entry.connection_id <= 0 {
+            return;
+        }
+        let Some(store) = self.history_store.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let events = self.events.clone();
+        let wake = Arc::clone(&self.wake);
+        let _ = tokio::task::spawn_blocking(move || match store.insert_ws_message(entry) {
+            Ok(summary) => {
+                let _ = events.send(ProxyEvent::WsMessageAdded(summary));
+                (wake)();
+            }
+            Err(err) => {
+                let _ = events.send(ProxyEvent::Error(format!(
+                    "ws message insert failed: {err}"
+                )));
+                (wake)();
+            }
+        })
+        .await;
     }
 }
 
@@ -618,6 +679,7 @@ async fn start_proxy_inner(
     let plugin_internal_token = generate_plugin_internal_token();
     let enforce_plugin_internal_token = Arc::new(AtomicBool::new(false));
 
+    let history_store_for_ctx = store.clone();
     let (history_tx, writer_task) = if let Some(writer_store) = store {
         let (history_tx, mut history_rx) =
             mpsc::channel::<NewHistoryEntry>(HISTORY_WRITER_QUEUE_CAP);
@@ -670,6 +732,7 @@ async fn start_proxy_inner(
         browser_relay: cfg.browser_relay,
         browser_relay_mode: cfg.browser_relay_mode,
         history_tx: Mutex::new(history_tx),
+        history_store: history_store_for_ctx,
         events,
         wake,
     });
@@ -1265,6 +1328,14 @@ where
                 // Upstream Proxy / Don't Intercept) take effect immediately.
                 let (post_rules, post_rules_ver) = ctx.rules_snapshot();
 
+                // Strip `Sec-WebSocket-Extensions` (e.g. `permessage-deflate`) on WebSocket
+                // upgrades when configured so intercepted/captured frames are clean plaintext.
+                if post_rules.intercept.strip_ws_permessage_deflate
+                    && is_websocket_upgrade_head(&final_head)
+                {
+                    final_head = strip_ws_extensions_header(&final_head);
+                }
+
                 // Burp Match & Replace on request (after Intercept, before plugin hooks).
                 if !is_plugin_internal
                     && let Some((mr_head, mr_body)) =
@@ -1506,6 +1577,27 @@ where
             .map(|s| s.trim().to_ascii_lowercase())
             .unwrap_or_default();
 
+        let ws_upgrade_req_head = if resp.parsed.is_upgrade_101 {
+            floatsuite_core::http_wire::split_head_and_body(&req_raw_history)
+                .map(|(h, _)| h.to_vec())
+                .unwrap_or_else(|| req_raw_history.clone())
+        } else {
+            Vec::new()
+        };
+        let ws_upgrade_resp_head = if resp.parsed.is_upgrade_101 {
+            floatsuite_core::http_wire::split_head_and_body(&resp.raw_message)
+                .map(|(h, _)| h.to_vec())
+                .unwrap_or_else(|| resp.raw_message.clone())
+        } else {
+            Vec::new()
+        };
+        let ws_is_websocket = resp.parsed.is_upgrade_101
+            && (is_websocket_upgrade_head(&ws_upgrade_resp_head)
+                || is_websocket_upgrade_head(&ws_upgrade_req_head));
+        let ws_path_copy = path.clone();
+        let ws_query_copy = query.clone();
+        let ws_tls = is_tls || effective_target_endpoint.scheme.eq_ignore_ascii_case("https");
+
         let entry = NewHistoryEntry {
             timestamp_ms: now_unix_ms(),
             scheme: effective_target_endpoint.scheme.clone(),
@@ -1517,7 +1609,7 @@ where
             status_code: resp.parsed.status_code,
             mime_type,
             duration_ms,
-            tls: is_tls || effective_target_endpoint.scheme.eq_ignore_ascii_case("https"),
+            tls: ws_tls,
             edited: req_edited,
             truncated: req_truncated || resp.truncated,
             tags: resp.plugin_tags,
@@ -1530,7 +1622,39 @@ where
         ctx.record_history(entry).await;
 
         if resp.parsed.is_upgrade_101 {
-            let _ = tokio::io::copy_bidirectional(client, &mut upstream.reader).await;
+            if ws_is_websocket {
+                let ws_scheme = if ws_tls {
+                    "wss".to_owned()
+                } else {
+                    "ws".to_owned()
+                };
+                let conn_id = ctx
+                    .record_ws_connection(NewWsConnection {
+                        history_id: None,
+                        timestamp_ms: now_unix_ms(),
+                        scheme: ws_scheme,
+                        host: effective_target_endpoint.host.clone(),
+                        port: effective_target_endpoint.port,
+                        path: ws_path_copy.clone(),
+                        query: ws_query_copy,
+                        tls: ws_tls,
+                        request_head: ws_upgrade_req_head,
+                        response_head: ws_upgrade_resp_head,
+                    })
+                    .await;
+                relay_websocket_session(
+                    client,
+                    upstream.reader,
+                    conn_id,
+                    effective_target_endpoint,
+                    ws_path_copy,
+                    Arc::clone(&ctx),
+                )
+                .await;
+                ctx.mark_ws_connection_closed(conn_id).await;
+            } else {
+                let _ = tokio::io::copy_bidirectional(client, &mut upstream.reader).await;
+            }
             return Ok(());
         }
 
@@ -1664,8 +1788,12 @@ where
 
     // Fast-path check: buffer response only when plugin `onResponse`, response-body Match &
     // Replace, framing-changing response-header Match & Replace, or Response Interception applies.
+    // Server-Sent Events (`text/event-stream`) are exempt from full-body buffering so live
+    // streams flow immediately without stalling until EOF or hitting the 10 MiB capture cap.
+    let is_sse = is_sse_content_type(parsed.framing.content_type.as_deref());
     if let Some(hc) = hook_ctx {
         let within_cap = !parsed.is_upgrade_101
+            && !is_sse
             && !parsed
                 .framing
                 .content_length
@@ -1771,7 +1899,15 @@ where
                 client_head_sent: true,
             }
         })?;
-        stream_chunked_body(upstream, client, &mut raw_message, &mut truncated)
+        if is_sse {
+            client.flush().await.map_err(|e| {
+                ResponseFailure::AfterUpstreamBytes {
+                    err: ConnError::Io(e),
+                    client_head_sent: true,
+                }
+            })?;
+        }
+        stream_chunked_body(upstream, client, &mut raw_message, &mut truncated, is_sse)
             .await
             .map_err(|err| ResponseFailure::AfterUpstreamBytes {
                 err,
@@ -1818,7 +1954,15 @@ where
                 client_head_sent: true,
             }
         })?;
-        stream_until_eof(upstream, client, &mut raw_message, &mut truncated)
+        if is_sse {
+            client.flush().await.map_err(|e| {
+                ResponseFailure::AfterUpstreamBytes {
+                    err: ConnError::Io(e),
+                    client_head_sent: true,
+                }
+            })?;
+        }
+        stream_until_eof(upstream, client, &mut raw_message, &mut truncated, is_sse)
             .await
             .map_err(|err| ResponseFailure::AfterUpstreamBytes {
                 err,
@@ -1936,7 +2080,7 @@ where
                         client_head_sent: true,
                     }
                 })?;
-                stream_chunked_body(upstream, client, &mut captured, &mut truncated)
+                stream_chunked_body(upstream, client, &mut captured, &mut truncated, false)
                     .await
                     .map_err(|err| ResponseFailure::AfterUpstreamBytes {
                         err,
@@ -2013,7 +2157,7 @@ where
             })?;
             let mut captured = build_capped_raw_message(&raw_head, &body);
             let mut truncated = true;
-            stream_until_eof(upstream, client, &mut captured, &mut truncated)
+            stream_until_eof(upstream, client, &mut captured, &mut truncated, false)
                 .await
                 .map_err(|err| ResponseFailure::AfterUpstreamBytes {
                     err,
@@ -2609,7 +2753,7 @@ where
             writer.write_all(b"\r\n").await?;
 
             // Stream remaining chunks and trailers verbatim.
-            stream_chunked_body(client, writer, &mut body, &mut truncated).await?;
+            stream_chunked_body(client, writer, &mut body, &mut truncated, false).await?;
             writer.flush().await?;
             return Ok(ClientBody::OversizedStreamed {
                 captured_prefix: body,
@@ -2628,6 +2772,7 @@ async fn stream_chunked_body<R, W>(
     writer: &mut W,
     captured: &mut Vec<u8>,
     truncated: &mut bool,
+    flush_each_chunk: bool,
 ) -> Result<(), ConnError>
 where
     R: AsyncBufRead + Unpin,
@@ -2649,6 +2794,9 @@ where
         stream_exact_bytes(reader, writer, chunk_size, captured, truncated).await?;
         consume_chunk_terminator(reader).await?;
         writer.write_all(b"\r\n").await?;
+        if flush_each_chunk {
+            writer.flush().await?;
+        }
     }
 }
 
@@ -2693,6 +2841,7 @@ async fn stream_until_eof<R, W>(
     writer: &mut W,
     captured: &mut Vec<u8>,
     truncated: &mut bool,
+    flush_each_chunk: bool,
 ) -> Result<(), ConnError>
 where
     R: AsyncBufRead + Unpin,
@@ -2706,6 +2855,9 @@ where
         let take = chunk.len();
         record_capture_slice(captured, truncated, chunk);
         writer.write_all(chunk).await?;
+        if flush_each_chunk {
+            writer.flush().await?;
+        }
         reader.consume(take);
     }
     Ok(())
@@ -3512,6 +3664,283 @@ fn build_browser_relay_response_head(
         out.extend_from_slice(b"Connection: close\r\n\r\n");
     }
     (out, omit_body)
+}
+
+struct PrefixedRead<R> {
+    prefix: Vec<u8>,
+    offset: usize,
+    inner: R,
+}
+
+impl<R> PrefixedRead<R> {
+    fn new(prefix: Vec<u8>, inner: R) -> Self {
+        Self {
+            prefix,
+            offset: 0,
+            inner,
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for PrefixedRead<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.offset < self.prefix.len() {
+            let remaining = &self.prefix[self.offset..];
+            let take = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..take]);
+            self.offset += take;
+            if self.offset >= self.prefix.len() {
+                self.prefix.clear();
+                self.prefix.shrink_to_fit();
+            }
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+async fn relay_websocket_session<S, U>(
+    client: &mut BufReader<S>,
+    mut upstream: BufReader<U>,
+    connection_id: i64,
+    target: TargetEndpoint,
+    ws_path: String,
+    ctx: Arc<ProxyContext>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    let client_prefix = client.buffer().to_vec();
+    client.consume(client_prefix.len());
+    let upstream_prefix = upstream.buffer().to_vec();
+    upstream.consume(upstream_prefix.len());
+
+    let (client_r, client_w) = tokio::io::split(client.get_mut());
+    let (upstream_r, upstream_w) = tokio::io::split(upstream.into_inner());
+
+    let mut client_reader = PrefixedRead::new(client_prefix, client_r);
+    let mut upstream_reader = PrefixedRead::new(upstream_prefix, upstream_r);
+    let client_writer = Arc::new(tokio::sync::Mutex::new(client_w));
+    let upstream_writer = Arc::new(tokio::sync::Mutex::new(upstream_w));
+
+    let c2s = relay_ws_half(
+        &mut client_reader,
+        Arc::clone(&upstream_writer),
+        WsDirection::ClientToServer,
+        connection_id,
+        &target,
+        &ws_path,
+        &ctx,
+    );
+    let s2c = relay_ws_half(
+        &mut upstream_reader,
+        Arc::clone(&client_writer),
+        WsDirection::ServerToClient,
+        connection_id,
+        &target,
+        &ws_path,
+        &ctx,
+    );
+
+    let _ = tokio::join!(c2s, s2c);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn relay_ws_half<R, W>(
+    reader: &mut R,
+    writer: Arc<tokio::sync::Mutex<W>>,
+    direction: WsDirection,
+    connection_id: i64,
+    target: &TargetEndpoint,
+    ws_path: &str,
+    ctx: &Arc<ProxyContext>,
+) where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut frag_opcode: Option<WsOpcode> = None;
+    let mut frag_rsv1 = false;
+    let mut frag_masked = direction == WsDirection::ClientToServer;
+    let mut frag_buf: Vec<u8> = Vec::new();
+
+    loop {
+        let frame = match read_ws_frame(reader, MAX_WS_CAPTURE_BYTES).await {
+            Ok(Some(f)) => f,
+            Ok(None) | Err(_) => {
+                let mut w = writer.lock().await;
+                let _ = w.shutdown().await;
+                break;
+            }
+        };
+
+        // Control frames (Ping / Pong / Close) may be interleaved between fragmented data frames.
+        if frame.opcode.is_control() {
+            if frame.opcode == WsOpcode::Close {
+                ctx.record_ws_message(NewWsMessage {
+                    connection_id,
+                    timestamp_ms: now_unix_ms(),
+                    direction,
+                    opcode: WsOpcode::Close,
+                    payload: frame.payload.clone(),
+                    edited: false,
+                    dropped: false,
+                    truncated: false,
+                    note: String::new(),
+                })
+                .await;
+            }
+            let write_res = {
+                let mut w = writer.lock().await;
+                write_ws_frame(
+                    &mut *w,
+                    frame.opcode,
+                    &frame.payload,
+                    frame.masked,
+                    true,
+                    false,
+                )
+                .await
+            };
+            if write_res.is_err() || frame.opcode == WsOpcode::Close {
+                if frame.opcode == WsOpcode::Close {
+                    let mut w = writer.lock().await;
+                    let _ = w.shutdown().await;
+                }
+                break;
+            }
+            continue;
+        }
+
+        // Reassemble fragmented data messages (FIN=0 followed by Continuation frames).
+        let (msg_opcode, msg_rsv1, msg_masked, msg_payload) = if frame.opcode
+            == WsOpcode::Continuation
+        {
+            let Some(op) = frag_opcode else {
+                continue;
+            };
+            let room = MAX_WS_CAPTURE_BYTES.saturating_sub(frag_buf.len());
+            if room > 0 {
+                let take = frame.payload.len().min(room);
+                frag_buf.extend_from_slice(&frame.payload[..take]);
+            }
+            if !frame.fin {
+                continue;
+            }
+            frag_opcode = None;
+            let rsv1 = frag_rsv1;
+            let masked = frag_masked;
+            frag_rsv1 = false;
+            (op, rsv1, masked, std::mem::take(&mut frag_buf))
+        } else if !frame.fin {
+            frag_opcode = Some(frame.opcode);
+            frag_rsv1 = frame.rsv1;
+            frag_masked = frame.masked;
+            frag_buf.clear();
+            let take = frame.payload.len().min(MAX_WS_CAPTURE_BYTES);
+            frag_buf.extend_from_slice(&frame.payload[..take]);
+            continue;
+        } else {
+            (frame.opcode, frame.rsv1, frame.masked, frame.payload)
+        };
+
+        // If the server still sent permessage-deflate compressed payload (`rsv1 == true`),
+        // inflate a readable copy for inspection & History while keeping raw bytes for unmodified forward.
+        let display_payload = if msg_rsv1 {
+            inflate_permessage_deflate(&msg_payload, MAX_WS_CAPTURE_BYTES)
+                .unwrap_or_else(|| msg_payload.clone())
+        } else {
+            msg_payload.clone()
+        };
+
+        let (rules, _) = ctx.rules_snapshot();
+        let should_intercept = ctx.intercept.is_enabled()
+            && rules
+                .intercept
+                .should_intercept_ws_frame(&target.host, ws_path, direction);
+
+        let (forward_payload, forward_rsv1, recorded_payload, edited, dropped) = if should_intercept
+        {
+            let body = if msg_opcode == WsOpcode::Text
+                && display_payload.len() <= floatsuite_core::http_wire::MAX_INLINE_EDIT_BYTES
+            {
+                match String::from_utf8(display_payload.clone()) {
+                    Ok(s) => RequestBody::Utf8(s),
+                    Err(_) => RequestBody::RawBytes(display_payload.clone()),
+                }
+            } else {
+                RequestBody::RawBytes(display_payload.clone())
+            };
+
+            let decision = match ctx.intercept.enqueue_ws_frame(
+                connection_id,
+                target.clone(),
+                ws_path.to_owned(),
+                direction,
+                msg_opcode,
+                body,
+                display_payload.clone(),
+            ) {
+                Some(pending) => Some(pending.wait().await),
+                None => None,
+            };
+
+            match decision {
+                Some(InterceptDecision::Drop) => (None, false, display_payload, false, true),
+                Some(InterceptDecision::ForwardModified { body, .. }) => {
+                    let mod_bytes = match body {
+                        RequestBody::Utf8(s) => s.into_bytes(),
+                        RequestBody::RawBytes(b) => b,
+                    };
+                    (Some(mod_bytes.clone()), false, mod_bytes, true, false)
+                }
+                Some(InterceptDecision::ForwardOriginal)
+                | Some(InterceptDecision::ForwardOriginalAndInterceptResponse)
+                | None => (Some(msg_payload), msg_rsv1, display_payload, false, false),
+            }
+        } else {
+            (Some(msg_payload), msg_rsv1, display_payload, false, false)
+        };
+
+        if let Some(wire_payload) = forward_payload {
+            let out_masked = if edited {
+                direction == WsDirection::ClientToServer
+            } else {
+                msg_masked
+            };
+            let write_res = {
+                let mut w = writer.lock().await;
+                write_ws_frame(
+                    &mut *w,
+                    msg_opcode,
+                    &wire_payload,
+                    out_masked,
+                    true,
+                    forward_rsv1,
+                )
+                .await
+            };
+            if write_res.is_err() {
+                break;
+            }
+        }
+
+        ctx.record_ws_message(NewWsMessage {
+            connection_id,
+            timestamp_ms: now_unix_ms(),
+            direction,
+            opcode: msg_opcode,
+            payload: recorded_payload,
+            edited,
+            dropped,
+            truncated: false,
+            note: String::new(),
+        })
+        .await;
+    }
 }
 
 #[cfg(test)]

@@ -79,6 +79,9 @@ fn sample_intercepted_request(
         associated_request: (direction == InterceptDirection::Response)
             .then(|| "POST /api/items HTTP/1.1\nHost: api.example.com\nContent-Type: application/json\n\n{\"a\":1,\"b\":2}".to_owned()),
         body_decompressed: false,
+        ws_connection_id: None,
+        ws_opcode: None,
+        ws_path: None,
     }
 }
 

@@ -8,19 +8,38 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::Sender;
 use floatsuite_core::http_wire::{RequestBody, TargetEndpoint};
+use floatsuite_core::ws_wire::{WsDirection, WsOpcode};
 use tokio::sync::oneshot;
 
 use crate::ProxyEvent;
 
-/// Direction of a queued intercepted HTTP message (Request or Response).
+/// Direction of a queued intercepted message (HTTP Request/Response or WebSocket C→S/S→C frame).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum InterceptDirection {
     #[default]
     Request,
     Response,
+    WsClientToServer,
+    WsServerToClient,
 }
 
-/// Captured HTTP request or response held in the Intercept queue awaiting a user decision.
+impl InterceptDirection {
+    /// Returns `true` when this queue item represents a WebSocket frame.
+    pub const fn is_ws(self) -> bool {
+        matches!(self, Self::WsClientToServer | Self::WsServerToClient)
+    }
+
+    /// Returns the WebSocket direction when `self` is a WebSocket frame.
+    pub const fn ws_direction(self) -> Option<WsDirection> {
+        match self {
+            Self::WsClientToServer => Some(WsDirection::ClientToServer),
+            Self::WsServerToClient => Some(WsDirection::ServerToClient),
+            Self::Request | Self::Response => None,
+        }
+    }
+}
+
+/// Captured HTTP request/response or WebSocket frame held in the Intercept queue awaiting a decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InterceptedRequest {
     pub id: u64,
@@ -41,6 +60,12 @@ pub struct InterceptedRequest {
     /// `true` when a compressed response body (`gzip`/`deflate`/`br`) was transparently
     /// decompressed into `body` for readable editing (so `Content-Encoding` is stripped on edit).
     pub body_decompressed: bool,
+    /// Associated WebSocket connection ID in `history.flow` (`ws_connections.id`).
+    pub ws_connection_id: Option<i64>,
+    /// RFC 6455 opcode when `direction.is_ws()`.
+    pub ws_opcode: Option<WsOpcode>,
+    /// Upgrade request path (e.g. `"/ws/chat"`) when `direction.is_ws()`.
+    pub ws_path: Option<String>,
 }
 
 /// Resolution decision applied to a queued [`InterceptedRequest`].
@@ -248,6 +273,9 @@ impl InterceptController {
                 associated_request: None,
                 status_code: None,
                 body_decompressed: false,
+                ws_connection_id: None,
+                ws_opcode: None,
+                ws_path: None,
             };
             // Send event while holding state lock (requires unbounded channel) to guarantee
             // InterceptQueued precedes InterceptResolved.
@@ -311,6 +339,84 @@ impl InterceptController {
                 associated_request,
                 status_code: Some(status_code),
                 body_decompressed,
+                ws_connection_id: None,
+                ws_opcode: None,
+                ws_path: None,
+            };
+            let _ = self.inner.events.send(ProxyEvent::InterceptQueued(item));
+            (id, rx)
+        };
+
+        (self.inner.wake)();
+        Some(PendingIntercept {
+            id,
+            rx: Some(rx),
+            controller: self.clone(),
+            resolved: false,
+        })
+    }
+
+    /// Enqueues a single bidirectional WebSocket frame for interactive inspection/editing.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn enqueue_ws_frame(
+        &self,
+        connection_id: i64,
+        target: TargetEndpoint,
+        ws_path: String,
+        ws_dir: WsDirection,
+        opcode: WsOpcode,
+        body: RequestBody,
+        original_payload: Vec<u8>,
+    ) -> Option<PendingIntercept> {
+        let (id, rx) = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.enabled {
+                return None;
+            }
+            let id = state.next_id;
+            state.next_id = state.next_id.saturating_add(1);
+            let (tx, rx) = oneshot::channel();
+            state.order.push_back(id);
+            state.pending.insert(id, tx);
+
+            let received_at_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let direction = match ws_dir {
+                WsDirection::ClientToServer => InterceptDirection::WsClientToServer,
+                WsDirection::ServerToClient => InterceptDirection::WsServerToClient,
+            };
+            let ws_scheme = if target.scheme.eq_ignore_ascii_case("https")
+                || target.scheme.eq_ignore_ascii_case("wss")
+            {
+                "wss"
+            } else {
+                "ws"
+            };
+            let head_text = format!(
+                "WS {} {} · {ws_scheme}://{}:{}{ws_path} · Conn #{connection_id}",
+                ws_dir.short_label(),
+                opcode.label(),
+                target.host,
+                target.port
+            );
+            let item = InterceptedRequest {
+                id,
+                direction,
+                received_at_ms,
+                target,
+                head_text,
+                body,
+                original_wire: original_payload,
+                was_chunked: false,
+                request_summary: Some(format!("WS {} {}", opcode.label(), ws_path)),
+                associated_request: None,
+                status_code: None,
+                body_decompressed: false,
+                ws_connection_id: Some(connection_id),
+                ws_opcode: Some(opcode),
+                ws_path: Some(ws_path),
             };
             let _ = self.inner.events.send(ProxyEvent::InterceptQueued(item));
             (id, rx)

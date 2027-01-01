@@ -23,11 +23,13 @@ pub mod settings;
 pub mod sidebar;
 pub mod site;
 pub mod sqlite_viewer;
+pub mod sse_view;
 pub mod syntax;
 pub mod terminal;
 pub mod toml_editor;
 pub mod toml_meta;
 pub mod webview_host;
+pub mod ws_repeater;
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -335,6 +337,7 @@ enum TabBarAction {
     OpenFolder,
     OpenWorkspace(PathBuf),
     NewRepeater,
+    NewWsRepeater,
     NewTerminal,
     OpenHistory,
     OpenProxy,
@@ -1662,6 +1665,7 @@ fn show_tab_bar(
                                         crate::views::sidebar::icon_for_file(p, ws_history_db.as_deref())
                                     })
                                     .unwrap_or(IconName::Send),
+                                TabKind::WsRepeater(_) => IconName::Globe,
                                 TabKind::File(id) => app
                                     .files
                                     .get(&id)
@@ -1683,6 +1687,10 @@ fn show_tab_bar(
                                     Cow::Owned(format!("{title} •{queue_len}"))
                                 } else if matches!(kind, TabKind::BrowserConsole)
                                     && app.browser_console.connected
+                                {
+                                    Cow::Owned(format!("{title} ●"))
+                                } else if let TabKind::WsRepeater(wid) = kind
+                                    && app.ws_repeaters.get(&wid).is_some_and(|w| w.connected)
                                 {
                                     Cow::Owned(format!("{title} ●"))
                                 } else if let TabKind::AiChat(cid) = kind
@@ -1959,6 +1967,13 @@ fn show_tab_bar(
                         action = Some(TabBarAction::NewRepeater);
                     }
                     if ui
+                        .menu_item("新建 WebSocket (.ws)")
+                        .icon(IconName::Globe)
+                        .clicked()
+                    {
+                        action = Some(TabBarAction::NewWsRepeater);
+                    }
+                    if ui
                         .menu_item("新建终端")
                         .icon(IconName::Terminal)
                         .clicked()
@@ -2189,6 +2204,7 @@ fn show_tab_bar(
                 }
             }
             TabBarAction::NewRepeater => app.new_repeater_tab(),
+            TabBarAction::NewWsRepeater => app.new_ws_repeater_tab(),
             TabBarAction::NewTerminal => app.open_terminal_tab(),
             TabBarAction::OpenHistory => app.open_history_tab(),
             TabBarAction::OpenProxy => app.open_proxy_tab(),
@@ -2579,6 +2595,7 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     }
                 }
                 TabBarAction::NewRepeater => app.new_repeater_tab(),
+            TabBarAction::NewWsRepeater => app.new_ws_repeater_tab(),
                 TabBarAction::OpenHistory => app.open_history_tab(),
                 TabBarAction::OpenProxy => app.open_proxy_tab(),
                 TabBarAction::OpenPlugins => app.open_plugins_tab(),
@@ -2653,6 +2670,9 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         }
         TabKind::Repeater(rep_id) => {
             repeater::show_repeater_view(app, tab_id, rep_id, &title, ui);
+        }
+        TabKind::WsRepeater(ws_id) => {
+            ws_repeater::show_ws_repeater_view(app, ws_id, ui);
         }
         TabKind::File(file_id) => {
             let has_rich_preview = app

@@ -336,6 +336,12 @@ pub struct StreamingResponseHeader {
     pub content_encoding: Option<String>,
     pub is_chunked: bool,
     pub content_length: Option<u64>,
+    /// Raw HTTP response status line + headers (without the trailing `\r\n\r\n`).
+    pub raw_head: Vec<u8>,
+    /// True when the response carries `Content-Type: text/event-stream`.
+    pub is_sse: bool,
+    /// True when the response is `101 Switching Protocols`.
+    pub is_upgrade_101: bool,
 }
 
 fn extract_request_method(raw_wire_bytes: &[u8]) -> &str {
@@ -351,15 +357,17 @@ fn extract_request_method(raw_wire_bytes: &[u8]) -> &str {
     std::str::from_utf8(method_bytes).unwrap_or("GET")
 }
 
-async fn stream_body_raw<S, F>(
+async fn stream_body_raw<S, H, F>(
     mut stream: S,
     raw_wire_bytes: &[u8],
     idle_timeout: Duration,
     cancel: &mut watch::Receiver<bool>,
+    on_head: &mut H,
     on_chunk: &mut F,
 ) -> Result<StreamingResponseHeader, RepeaterError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
+    H: FnMut(&StreamingResponseHeader),
     F: FnMut(&StreamingResponseHeader, &[u8]),
 {
     tokio::select! {
@@ -378,7 +386,7 @@ where
     let request_method = extract_request_method(raw_wire_bytes);
     let mut reader = BufReader::new(stream);
     let mut interim_count = 0usize;
-    let parsed = loop {
+    let (raw_head, parsed) = loop {
         let raw_head = tokio::select! {
             biased;
             () = wait_for_cancel(cancel) => return Err(RepeaterError::Cancelled),
@@ -402,20 +410,33 @@ where
             }
             continue;
         }
-        break parsed;
+        break (raw_head, parsed);
     };
 
+    let is_sse = crate::sse::is_sse_content_type(parsed.framing.content_type.as_deref());
     let header = StreamingResponseHeader {
         status_code: parsed.status_code,
         content_type: parsed.framing.content_type.clone(),
         content_encoding: parsed.framing.content_encoding.clone(),
         is_chunked: parsed.framing.is_chunked,
         content_length: parsed.framing.content_length.map(|n| n as u64),
+        raw_head,
+        is_sse,
+        is_upgrade_101: parsed.is_upgrade_101,
     };
+    on_head(&header);
 
     if parsed.no_body {
         return Ok(header);
     }
+
+    // For SSE streams, allow a generous per-chunk idle timeout (at least 180s) so quiet
+    // real-time streams with heartbeats don't spuriously time out at the default 30s mark.
+    let body_idle_timeout = if is_sse {
+        idle_timeout.max(Duration::from_secs(180))
+    } else {
+        idle_timeout
+    };
 
     let mut buf = [0u8; 8192];
     if parsed.framing.is_chunked {
@@ -424,12 +445,12 @@ where
                 biased;
                 () = wait_for_cancel(cancel) => return Err(RepeaterError::Cancelled),
                 res = tokio::time::timeout(
-                    idle_timeout,
+                    body_idle_timeout,
                     read_line_crlf_capped(&mut reader, MAX_CHUNK_SIZE_LINE_BYTES, chunk_size_line_too_large),
                 ) => match res {
                     Ok(Ok(line)) => line,
                     Ok(Err(e)) => return Err(RepeaterError::Wire(e)),
-                    Err(_) => return Err(RepeaterError::Timeout(idle_timeout)),
+                    Err(_) => return Err(RepeaterError::Timeout(body_idle_timeout)),
                 },
             };
             let mut remaining = parse_chunk_size(&size_line)?;
@@ -441,12 +462,12 @@ where
                         biased;
                         () = wait_for_cancel(cancel) => return Err(RepeaterError::Cancelled),
                         res = tokio::time::timeout(
-                            idle_timeout,
+                            body_idle_timeout,
                             read_line_crlf_capped(&mut reader, MAX_HEADER_BYTES, |_| WireError::HeaderTooLarge(MAX_HEADER_BYTES)),
                         ) => match res {
                             Ok(Ok(line)) => line,
                             Ok(Err(e)) => return Err(RepeaterError::Wire(e)),
-                            Err(_) => return Err(RepeaterError::Timeout(idle_timeout)),
+                            Err(_) => return Err(RepeaterError::Timeout(body_idle_timeout)),
                         },
                     };
                     if trailer_line.is_empty() {
@@ -466,10 +487,10 @@ where
                 let read_n = tokio::select! {
                     biased;
                     () = wait_for_cancel(cancel) => return Err(RepeaterError::Cancelled),
-                    res = tokio::time::timeout(idle_timeout, reader.read(&mut buf[..to_read])) => match res {
+                    res = tokio::time::timeout(body_idle_timeout, reader.read(&mut buf[..to_read])) => match res {
                         Ok(Ok(n)) => n,
                         Ok(Err(e)) => return Err(RepeaterError::Io(e)),
-                        Err(_) => return Err(RepeaterError::Timeout(idle_timeout)),
+                        Err(_) => return Err(RepeaterError::Timeout(body_idle_timeout)),
                     },
                 };
                 if read_n == 0 {
@@ -485,10 +506,10 @@ where
             tokio::select! {
                 biased;
                 () = wait_for_cancel(cancel) => return Err(RepeaterError::Cancelled),
-                res = tokio::time::timeout(idle_timeout, consume_chunk_terminator(&mut reader)) => match res {
+                res = tokio::time::timeout(body_idle_timeout, consume_chunk_terminator(&mut reader)) => match res {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => return Err(RepeaterError::Wire(e)),
-                    Err(_) => return Err(RepeaterError::Timeout(idle_timeout)),
+                    Err(_) => return Err(RepeaterError::Timeout(body_idle_timeout)),
                 },
             };
         }
@@ -500,10 +521,10 @@ where
             let read_n = tokio::select! {
                 biased;
                 () = wait_for_cancel(cancel) => return Err(RepeaterError::Cancelled),
-                res = tokio::time::timeout(idle_timeout, reader.read(&mut buf[..to_read])) => match res {
+                res = tokio::time::timeout(body_idle_timeout, reader.read(&mut buf[..to_read])) => match res {
                     Ok(Ok(n)) => n,
                     Ok(Err(e)) => return Err(RepeaterError::Io(e)),
-                    Err(_) => return Err(RepeaterError::Timeout(idle_timeout)),
+                    Err(_) => return Err(RepeaterError::Timeout(body_idle_timeout)),
                 },
             };
             if read_n == 0 {
@@ -520,10 +541,10 @@ where
             let read_n = tokio::select! {
                 biased;
                 () = wait_for_cancel(cancel) => return Err(RepeaterError::Cancelled),
-                res = tokio::time::timeout(idle_timeout, reader.read(&mut buf)) => match res {
+                res = tokio::time::timeout(body_idle_timeout, reader.read(&mut buf)) => match res {
                     Ok(Ok(n)) => n,
                     Ok(Err(e)) => return Err(RepeaterError::Io(e)),
-                    Err(_) => return Err(RepeaterError::Timeout(idle_timeout)),
+                    Err(_) => return Err(RepeaterError::Timeout(body_idle_timeout)),
                 },
             };
             if read_n == 0 {
@@ -544,10 +565,28 @@ pub async fn send_raw_request_streaming<F>(
     target: &TargetEndpoint,
     raw_wire_bytes: &[u8],
     opts: SendOptions,
+    cancel: watch::Receiver<bool>,
+    on_chunk: F,
+) -> Result<StreamingResponseHeader, RepeaterError>
+where
+    F: FnMut(&StreamingResponseHeader, &[u8]),
+{
+    send_raw_request_streaming_with_head(target, raw_wire_bytes, opts, cancel, |_| {}, on_chunk)
+        .await
+}
+
+/// Variant of [`send_raw_request_streaming`] that also notifies `on_head` as soon as the final
+/// HTTP response status line & headers arrive (before any body bytes are read).
+pub async fn send_raw_request_streaming_with_head<H, F>(
+    target: &TargetEndpoint,
+    raw_wire_bytes: &[u8],
+    opts: SendOptions,
     mut cancel: watch::Receiver<bool>,
+    mut on_head: H,
     mut on_chunk: F,
 ) -> Result<StreamingResponseHeader, RepeaterError>
 where
+    H: FnMut(&StreamingResponseHeader),
     F: FnMut(&StreamingResponseHeader, &[u8]),
 {
     if *cancel.borrow() {
@@ -578,6 +617,42 @@ where
 
     let port = target.port;
     let upstream_rules = opts.upstream_rules.clone();
+
+    if !use_tls
+        && let Some(rule) = upstream_rules
+            .as_ref()
+            .and_then(|r| r.resolve_upstream(host))
+        && rule.kind == crate::proxy_rules::UpstreamProxyKind::Http
+    {
+        let proxy_host = strip_ipv6_brackets(&rule.proxy_host);
+        let tcp = tokio::select! {
+            biased;
+            () = wait_for_cancel(&mut cancel) => return Err(RepeaterError::Cancelled),
+            res = tokio::time::timeout(opts.timeout, TcpStream::connect((proxy_host, rule.proxy_port))) => match res {
+                Ok(Ok(tcp)) => tcp,
+                Ok(Err(e)) => return Err(RepeaterError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("HTTP proxy {proxy_host}:{} unreachable: {e}", rule.proxy_port),
+                ))),
+                Err(_) => return Err(RepeaterError::Timeout(opts.timeout)),
+            },
+        };
+        let _ = tcp.set_nodelay(true);
+        let proxy_auth =
+            crate::upstream::format_proxy_authorization_basic(&rule.username, &rule.password);
+        let proxied_wire =
+            rewrite_raw_http_for_proxy(raw_wire_bytes, target, proxy_auth.as_deref());
+        return stream_body_raw(
+            tcp,
+            &proxied_wire,
+            opts.timeout,
+            &mut cancel,
+            &mut on_head,
+            &mut on_chunk,
+        )
+        .await;
+    }
+
     let connect_fut = async {
         if let Some(rules) = upstream_rules.as_ref() {
             crate::upstream::connect_raw_tcp(host, port, rules).await
@@ -612,6 +687,7 @@ where
             raw_wire_bytes,
             opts.timeout,
             &mut cancel,
+            &mut on_head,
             &mut on_chunk,
         )
         .await
@@ -621,6 +697,7 @@ where
             raw_wire_bytes,
             opts.timeout,
             &mut cancel,
+            &mut on_head,
             &mut on_chunk,
         )
         .await

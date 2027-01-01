@@ -218,6 +218,9 @@ fn status_bar_intercept_ca_history_and_right_buttons_context_menus_work() {
         associated_request: None,
         status_code: None,
         body_decompressed: false,
+        ws_connection_id: None,
+        ws_opcode: None,
+        ws_path: None,
     });
     h.frame();
     h.secondary_click(Role::Button, "切换拦截状态");
@@ -648,6 +651,9 @@ fn rename_tab_esc_clears_state_long_tab_truncates_and_proxy_action_works_without
         associated_request: None,
         status_code: None,
         body_decompressed: false,
+        ws_connection_id: None,
+        ws_opcode: None,
+        ws_path: None,
     });
     h.app.proxy.selected_id = None;
     h.frame();

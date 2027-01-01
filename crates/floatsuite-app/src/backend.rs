@@ -28,10 +28,13 @@ use floatsuite_core::fuzzer::{
     AttackMode, FuzzControl, FuzzPlan, FuzzResultItem, FuzzRunConfig, PayloadSetConfig,
     run_fuzz_plan,
 };
-use floatsuite_core::http_wire::{TargetEndpoint, decompress_body};
+use floatsuite_core::http_wire::{
+    MAX_CAPTURE_BODY_BYTES, RawHttpResponse, TargetEndpoint, decompress_body,
+};
 use floatsuite_core::proxy_rules::DownstreamProxyRule;
 use floatsuite_core::repeater::{
-    RepeaterError, RepeaterOutcome, SendOptions, send_raw_request, send_raw_request_streaming,
+    RepeaterError, RepeaterOutcome, SendOptions, StreamingResponseHeader, send_raw_request,
+    send_raw_request_streaming, send_raw_request_streaming_with_head,
 };
 use floatsuite_core::search::{
     CompiledMatcher, FileSearchResult, SearchQuery, replace_in_disk_file, search_workspace_multi,
@@ -40,8 +43,14 @@ use floatsuite_core::sqlite_viewer::{
     SqlitePageQuery, SqlitePageResult, SqliteSchemaSummary, SqliteSearchHit, load_sqlite_schema,
     query_sqlite_page, search_sqlite_database,
 };
+use floatsuite_core::sse::{SseEvent, SseParser};
 use floatsuite_core::storage::{
-    HistoryDetail, HistoryFilter, HistorySearchHit, HistoryStore, HistorySummary,
+    HistoryDetail, HistoryFilter, HistorySearchHit, HistoryStore, HistorySummary, WsMessageDetail,
+    WsMessageFilter, WsMessageSummary,
+};
+use floatsuite_core::ws_wire::{
+    MAX_WS_CAPTURE_BYTES, WsDirection, WsOpcode, connect_ws_raw, parse_close_payload,
+    read_ws_frame, write_ws_frame,
 };
 use floatsuite_core::workspace::{FileTreeNode, GlobalConfigDir, Workspace};
 use floatsuite_plugin::{
@@ -526,6 +535,19 @@ pub enum BackendEvent {
         workspace_gen: u64,
         error: String,
     },
+    RepeaterStreamHead {
+        tab_id: u64,
+        send_id: u64,
+        header: StreamingResponseHeader,
+        elapsed_ms: u64,
+    },
+    RepeaterStreamChunk {
+        tab_id: u64,
+        send_id: u64,
+        chunk: Vec<u8>,
+        events: Vec<SseEvent>,
+        elapsed_ms: u64,
+    },
     RepeaterFinished {
         tab_id: u64,
         send_id: u64,
@@ -810,6 +832,46 @@ pub enum BackendEvent {
     BrowserTunnelRuntimeError {
         tunnel_gen: u64,
         error: String,
+    },
+    /// WebSocket History summaries loaded for the active workspace.
+    WsHistoryLoaded {
+        workspace_gen: u64,
+        request_id: u64,
+        rows: Vec<WsMessageSummary>,
+        total_count: usize,
+    },
+    /// Full payload + handshake details loaded for a single WebSocket History message.
+    WsHistoryDetailLoaded {
+        workspace_gen: u64,
+        id: i64,
+        detail: Option<WsMessageDetail>,
+    },
+    /// All WebSocket History records cleared for the active workspace.
+    WsHistoryCleared {
+        workspace_gen: u64,
+    },
+    /// A `.ws` Repeater tab completed its `101 Switching Protocols` handshake.
+    WsSessionConnected {
+        tab_id: u64,
+        session_id: u64,
+        handshake_status: u16,
+        handshake_head: String,
+    },
+    /// A live frame arrived or was sent on a `.ws` Repeater tab session.
+    WsSessionMessage {
+        tab_id: u64,
+        session_id: u64,
+        direction: WsDirection,
+        opcode: WsOpcode,
+        payload: Vec<u8>,
+        timestamp_ms: i64,
+    },
+    /// A `.ws` Repeater tab session closed or failed to connect.
+    WsSessionClosed {
+        tab_id: u64,
+        session_id: u64,
+        reason: Option<String>,
+        error: Option<String>,
     },
     /// Background `mtime` check for `~/.floatsuite/config/*.toml` detected external edits.
     GlobalConfigMtimeChecked {
@@ -4074,6 +4136,11 @@ impl ProxyBrowserRelay for AppBrowserRelay {
     }
 }
 
+enum WsRepeaterCmd {
+    Send { opcode: WsOpcode, payload: Vec<u8> },
+    Disconnect,
+}
+
 enum ProxyActorCmd {
     Start {
         generation: u64,
@@ -4476,8 +4543,11 @@ pub struct BackendBridge {
     ai_sessions_load_seq: AtomicU64,
     history_cancel: Arc<AtomicBool>,
     history_req_id: u64,
+    ws_history_req_id: u64,
     repeater_cancels: HashMap<u64, (u64, watch::Sender<bool>)>,
     next_repeater_send_id: u64,
+    ws_sessions: HashMap<u64, (u64, mpsc::UnboundedSender<WsRepeaterCmd>)>,
+    next_ws_session_id: u64,
     fuzz_controls: HashMap<u64, (u64, watch::Sender<FuzzControl>)>,
     next_fuzz_run_id: u64,
     plugin_manager: Arc<PluginManager>,
@@ -4610,8 +4680,11 @@ impl BackendBridge {
             ai_sessions_load_seq: AtomicU64::new(0),
             history_cancel: Arc::new(AtomicBool::new(false)),
             history_req_id: 0,
+            ws_history_req_id: 0,
             repeater_cancels: HashMap::new(),
             next_repeater_send_id: 1,
+            ws_sessions: HashMap::new(),
+            next_ws_session_id: 1,
             fuzz_controls: HashMap::new(),
             next_fuzz_run_id: 1,
             plugin_manager,
@@ -7729,6 +7802,329 @@ impl BackendBridge {
         });
     }
 
+    /// Queries WebSocket History messages asynchronously in `history.flow`.
+    pub fn query_ws_history(&mut self, filter: WsMessageFilter) -> u64 {
+        self.ws_history_req_id = self.ws_history_req_id.saturating_add(1);
+        let request_id = self.ws_history_req_id;
+        let Some(store) = self.history_store.as_ref().map(Arc::clone) else {
+            return request_id;
+        };
+        let workspace_gen = self.workspace_gen();
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn_blocking(move || {
+            let total_count = store.ws_message_count().unwrap_or(0);
+            match store.query_ws_messages(&filter) {
+                Ok(rows) => {
+                    let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::WsHistoryLoaded {
+                        workspace_gen,
+                        request_id,
+                        rows,
+                        total_count,
+                    }));
+                    wake();
+                }
+                Err(err) => {
+                    let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryError {
+                        workspace_gen,
+                        error: err.to_string(),
+                    }));
+                    wake();
+                }
+            }
+        });
+        request_id
+    }
+
+    /// Loads full payload and handshake details for a single WebSocket History message.
+    pub fn load_ws_message_detail(&self, id: i64) {
+        let Some(store) = self.history_store.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let workspace_gen = self.workspace_gen();
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn_blocking(move || {
+            let detail = store.load_ws_message_detail(id).ok().flatten();
+            let _ = event_tx.send(RawBackendEvent::Other(
+                BackendEvent::WsHistoryDetailLoaded {
+                    workspace_gen,
+                    id,
+                    detail,
+                },
+            ));
+            wake();
+        });
+    }
+
+    /// Deletes WebSocket History messages asynchronously.
+    pub fn delete_ws_messages(&self, ids: Vec<i64>) {
+        if ids.is_empty() {
+            return;
+        }
+        let Some(store) = self.history_store.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let workspace_gen = self.workspace_gen();
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn_blocking(move || {
+            if let Err(err) = store.delete_ws_messages(&ids) {
+                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryError {
+                    workspace_gen,
+                    error: err.to_string(),
+                }));
+                wake();
+            }
+        });
+    }
+
+    /// Clears all recorded WebSocket History messages and connections.
+    pub fn clear_ws_history(&self) {
+        let Some(store) = self.history_store.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let workspace_gen = self.workspace_gen();
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn_blocking(move || match store.clear_ws_messages() {
+            Ok(()) => {
+                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::WsHistoryCleared {
+                    workspace_gen,
+                }));
+                wake();
+            }
+            Err(err) => {
+                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryError {
+                    workspace_gen,
+                    error: err.to_string(),
+                }));
+                wake();
+            }
+        });
+    }
+
+    /// Opens a live RFC 6455 WebSocket Repeater session for `.ws` tab `tab_id`.
+    pub fn connect_ws_repeater(
+        &mut self,
+        tab_id: u64,
+        target: TargetEndpoint,
+        raw_upgrade_head: String,
+        mut opts: SendOptions,
+    ) -> u64 {
+        if opts.upstream_rules.is_none() {
+            opts.upstream_rules = Some(self.desired_proxy_rules.clone());
+        }
+        self.disconnect_ws_repeater(tab_id);
+        let session_id = self.next_ws_session_id;
+        self.next_ws_session_id = self.next_ws_session_id.saturating_add(1);
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<WsRepeaterCmd>();
+        self.ws_sessions.insert(tab_id, (session_id, cmd_tx));
+
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn(async move {
+            let (ws_stream, handshake_resp) =
+                match connect_ws_raw(&target, &raw_upgrade_head, opts).await {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        let _ = event_tx.send(RawBackendEvent::Other(
+                            BackendEvent::WsSessionClosed {
+                                tab_id,
+                                session_id,
+                                reason: None,
+                                error: Some(err.to_string()),
+                            },
+                        ));
+                        wake();
+                        return;
+                    }
+                };
+
+            let handshake_head = String::from_utf8_lossy(&handshake_resp.raw_head).into_owned();
+            let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::WsSessionConnected {
+                tab_id,
+                session_id,
+                handshake_status: handshake_resp.status_code,
+                handshake_head,
+            }));
+            wake();
+
+            let buf_reader = ws_stream.into_inner();
+            let pre_bytes = buf_reader.buffer().to_vec();
+            let inner = buf_reader.into_inner();
+            let (r_half, mut w_half) = tokio::io::split(inner);
+            let mut reader = tokio::io::AsyncReadExt::chain(std::io::Cursor::new(pre_bytes), r_half);
+
+            let mut close_reason: Option<String> = None;
+            let mut close_error: Option<String> = None;
+            let mut frag_opcode: Option<WsOpcode> = None;
+            let mut frag_buf: Vec<u8> = Vec::new();
+
+            loop {
+                tokio::select! {
+                    biased;
+                    cmd = cmd_rx.recv() => {
+                        match cmd {
+                            Some(WsRepeaterCmd::Send { opcode, payload }) => {
+                                if let Err(err) = write_ws_frame(&mut w_half, opcode, &payload, true, true, false).await {
+                                    close_error = Some(format!("发送帧失败：{err}"));
+                                    break;
+                                }
+                                let ts = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as i64)
+                                    .unwrap_or(0);
+                                let _ = event_tx.send(RawBackendEvent::Other(
+                                    BackendEvent::WsSessionMessage {
+                                        tab_id,
+                                        session_id,
+                                        direction: WsDirection::ClientToServer,
+                                        opcode,
+                                        payload,
+                                        timestamp_ms: ts,
+                                    },
+                                ));
+                                wake();
+                            }
+                            Some(WsRepeaterCmd::Disconnect) | None => {
+                                let _ = write_ws_frame(&mut w_half, WsOpcode::Close, &[], true, true, false).await;
+                                close_reason = Some("已手动断开连接".to_owned());
+                                break;
+                            }
+                        }
+                    }
+                    frame_res = read_ws_frame(&mut reader, MAX_WS_CAPTURE_BYTES) => {
+                        match frame_res {
+                            Ok(Some(frame)) => {
+                                if frame.opcode == WsOpcode::Ping {
+                                    let _ = write_ws_frame(&mut w_half, WsOpcode::Pong, &frame.payload, true, true, false).await;
+                                    continue;
+                                }
+                                if frame.opcode == WsOpcode::Pong {
+                                    let ts = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_millis() as i64)
+                                        .unwrap_or(0);
+                                    let _ = event_tx.send(RawBackendEvent::Other(
+                                        BackendEvent::WsSessionMessage {
+                                            tab_id,
+                                            session_id,
+                                            direction: WsDirection::ServerToClient,
+                                            opcode: WsOpcode::Pong,
+                                            payload: frame.payload,
+                                            timestamp_ms: ts,
+                                        },
+                                    ));
+                                    wake();
+                                    continue;
+                                }
+                                if frame.opcode == WsOpcode::Close {
+                                    let (code, reason) = parse_close_payload(&frame.payload);
+                                    let _ = write_ws_frame(&mut w_half, WsOpcode::Close, &[], true, true, false).await;
+                                    let ts = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_millis() as i64)
+                                        .unwrap_or(0);
+                                    let _ = event_tx.send(RawBackendEvent::Other(
+                                        BackendEvent::WsSessionMessage {
+                                            tab_id,
+                                            session_id,
+                                            direction: WsDirection::ServerToClient,
+                                            opcode: WsOpcode::Close,
+                                            payload: frame.payload,
+                                            timestamp_ms: ts,
+                                        },
+                                    ));
+                                    close_reason = Some(match (code, reason.is_empty()) {
+                                        (Some(c), false) => format!("服务端关闭连接 ({c}: {reason})"),
+                                        (Some(c), true) => format!("服务端关闭连接 ({c})"),
+                                        (None, _) => "服务端已关闭连接".to_owned(),
+                                    });
+                                    break;
+                                }
+
+                                let (op, payload) = if frame.opcode == WsOpcode::Continuation {
+                                    let Some(op) = frag_opcode else {
+                                        continue;
+                                    };
+                                    let room = MAX_WS_CAPTURE_BYTES.saturating_sub(frag_buf.len());
+                                    if room > 0 {
+                                        frag_buf.extend_from_slice(&frame.payload[..frame.payload.len().min(room)]);
+                                    }
+                                    if !frame.fin {
+                                        continue;
+                                    }
+                                    frag_opcode = None;
+                                    (op, std::mem::take(&mut frag_buf))
+                                } else if !frame.fin {
+                                    frag_opcode = Some(frame.opcode);
+                                    frag_buf.clear();
+                                    frag_buf.extend_from_slice(&frame.payload[..frame.payload.len().min(MAX_WS_CAPTURE_BYTES)]);
+                                    continue;
+                                } else {
+                                    (frame.opcode, frame.payload)
+                                };
+
+                                let ts = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as i64)
+                                    .unwrap_or(0);
+                                let _ = event_tx.send(RawBackendEvent::Other(
+                                    BackendEvent::WsSessionMessage {
+                                        tab_id,
+                                        session_id,
+                                        direction: WsDirection::ServerToClient,
+                                        opcode: op,
+                                        payload,
+                                        timestamp_ms: ts,
+                                    },
+                                ));
+                                wake();
+                            }
+                            Ok(None) => {
+                                close_reason = Some("连接已关闭 (EOF)".to_owned());
+                                break;
+                            }
+                            Err(err) => {
+                                close_error = Some(err.to_string());
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::WsSessionClosed {
+                tab_id,
+                session_id,
+                reason: close_reason,
+                error: close_error,
+            }));
+            wake();
+        });
+        session_id
+    }
+
+    /// Sends a single frame on an active `.ws` Repeater session.
+    pub fn send_ws_repeater_message(
+        &self,
+        tab_id: u64,
+        opcode: WsOpcode,
+        payload: Vec<u8>,
+    ) -> bool {
+        self.ws_sessions
+            .get(&tab_id)
+            .is_some_and(|(_, tx)| tx.send(WsRepeaterCmd::Send { opcode, payload }).is_ok())
+    }
+
+    /// Gracefully disconnects an active `.ws` Repeater session for `tab_id`.
+    pub fn disconnect_ws_repeater(&mut self, tab_id: u64) {
+        if let Some((_, tx)) = self.ws_sessions.remove(&tab_id) {
+            let _ = tx.send(WsRepeaterCmd::Disconnect);
+        }
+    }
+
     /// Sends a raw Repeater HTTP/HTTPS request on the background Tokio runtime.
     pub fn send_repeater(
         &mut self,
@@ -7749,10 +8145,137 @@ impl BackendBridge {
 
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
+        let _ = method;
         self.runtime.spawn(async move {
-            let result = send_raw_request(&target, &raw_wire, &method, opts, cancel_rx)
-                .await
-                .map_err(|err| err.to_string());
+            let started = Instant::now();
+            let mut captured_head: Option<StreamingResponseHeader> = None;
+            let mut captured_body = Vec::new();
+            let mut truncated = false;
+            let mut sse_parser = SseParser::new();
+            let mut last_wake = Instant::now() - Duration::from_secs(1);
+
+            let stream_res = send_raw_request_streaming_with_head(
+                &target,
+                &raw_wire,
+                opts,
+                cancel_rx,
+                |hdr| {
+                    captured_head = Some(hdr.clone());
+                    if hdr.is_sse {
+                        let elapsed_ms =
+                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        let _ = event_tx.send(RawBackendEvent::Other(
+                            BackendEvent::RepeaterStreamHead {
+                                tab_id,
+                                send_id,
+                                header: hdr.clone(),
+                                elapsed_ms,
+                            },
+                        ));
+                        wake();
+                    }
+                },
+                |hdr, chunk| {
+                    let room = MAX_CAPTURE_BODY_BYTES.saturating_sub(captured_body.len());
+                    if room > 0 {
+                        let keep = chunk.len().min(room);
+                        captured_body.extend_from_slice(&chunk[..keep]);
+                    }
+                    if chunk.len() > room {
+                        truncated = true;
+                    }
+                    if hdr.is_sse {
+                        let elapsed_ms =
+                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        let events = sse_parser.push_bytes(chunk, elapsed_ms);
+                        let _ = event_tx.send(RawBackendEvent::Other(
+                            BackendEvent::RepeaterStreamChunk {
+                                tab_id,
+                                send_id,
+                                chunk: chunk.to_vec(),
+                                events,
+                                elapsed_ms,
+                            },
+                        ));
+                        if last_wake.elapsed() >= Duration::from_millis(16) {
+                            last_wake = Instant::now();
+                            wake();
+                        }
+                    }
+                },
+            )
+            .await;
+
+            let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let build_raw_resp = |hdr: &StreamingResponseHeader, body: Vec<u8>, trunc: bool| {
+                let reason = std::str::from_utf8(&hdr.raw_head)
+                    .ok()
+                    .and_then(|s| s.lines().next())
+                    .and_then(|line| {
+                        let rest = line.split_once(' ')?.1;
+                        rest.split_once(' ').map(|(_, r)| r.trim().to_owned())
+                    })
+                    .unwrap_or_default();
+                RawHttpResponse {
+                    raw_head: hdr.raw_head.clone(),
+                    body,
+                    status_code: hdr.status_code,
+                    reason,
+                    content_type: hdr.content_type.clone(),
+                    content_encoding: hdr.content_encoding.clone(),
+                    is_chunked: hdr.is_chunked,
+                    keep_alive: false,
+                    is_upgrade_101: hdr.is_upgrade_101,
+                    truncated: trunc,
+                }
+            };
+
+            let result = match stream_res {
+                Ok(hdr) => {
+                    if hdr.is_sse {
+                        let tail_events = sse_parser.finish(duration_ms);
+                        if !tail_events.is_empty() {
+                            let _ = event_tx.send(RawBackendEvent::Other(
+                                BackendEvent::RepeaterStreamChunk {
+                                    tab_id,
+                                    send_id,
+                                    chunk: Vec::new(),
+                                    events: tail_events,
+                                    elapsed_ms: duration_ms,
+                                },
+                            ));
+                        }
+                    }
+                    Ok(RepeaterOutcome {
+                        response: build_raw_resp(&hdr, captured_body, truncated),
+                        duration_ms,
+                    })
+                }
+                Err(err) => {
+                    if let Some(hdr) = captured_head.as_ref().filter(|h| h.is_sse) {
+                        // Preserve received SSE events on user stop / idle timeout / server EOF.
+                        let tail_events = sse_parser.finish(duration_ms);
+                        if !tail_events.is_empty() {
+                            let _ = event_tx.send(RawBackendEvent::Other(
+                                BackendEvent::RepeaterStreamChunk {
+                                    tab_id,
+                                    send_id,
+                                    chunk: Vec::new(),
+                                    events: tail_events,
+                                    elapsed_ms: duration_ms,
+                                },
+                            ));
+                        }
+                        Ok(RepeaterOutcome {
+                            response: build_raw_resp(hdr, captured_body, truncated),
+                            duration_ms,
+                        })
+                    } else {
+                        Err(err.to_string())
+                    }
+                }
+            };
+
             let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::RepeaterFinished {
                 tab_id,
                 send_id,

@@ -1371,6 +1371,9 @@ fn capture_visual_screenshots() {
         associated_request: None,
         status_code: None,
         body_decompressed: false,
+        ws_connection_id: None,
+        ws_opcode: None,
+        ws_path: None,
     });
     h.app.proxy.queue.push(InterceptedRequest {
         id: 2,
@@ -1389,6 +1392,9 @@ fn capture_visual_screenshots() {
         associated_request: None,
         status_code: None,
         body_decompressed: false,
+        ws_connection_id: None,
+        ws_opcode: None,
+        ws_path: None,
     });
     h.app.proxy.queue.push(InterceptedRequest {
         id: 3,
@@ -1407,6 +1413,9 @@ fn capture_visual_screenshots() {
         associated_request: None,
         status_code: None,
         body_decompressed: false,
+        ws_connection_id: None,
+        ws_opcode: None,
+        ws_path: None,
     });
     h.app.sync_proxy_editor();
 
@@ -2473,6 +2482,9 @@ fn stream_proxy_file_opens_burp_queue_table_and_right_click_sends_to_repeater() 
         associated_request: None,
         status_code: None,
         body_decompressed: false,
+        ws_connection_id: None,
+        ws_opcode: None,
+        ws_path: None,
     });
     h.app.proxy.queue.push(InterceptedRequest {
         id: 102,
@@ -2492,6 +2504,9 @@ fn stream_proxy_file_opens_burp_queue_table_and_right_click_sends_to_repeater() 
         associated_request: None,
         status_code: None,
         body_decompressed: false,
+        ws_connection_id: None,
+        ws_opcode: None,
+        ws_path: None,
     });
     h.app.sync_proxy_editor();
     h.frame();
@@ -4307,6 +4322,9 @@ export function onAction(actionId, ctx) {
         associated_request: None,
         status_code: None,
         body_decompressed: false,
+        ws_connection_id: None,
+        ws_opcode: None,
+        ws_path: None,
     });
     h.app.proxy.queue.push(InterceptedRequest {
         id: 2,
@@ -4325,6 +4343,9 @@ export function onAction(actionId, ctx) {
         associated_request: None,
         status_code: None,
         body_decompressed: false,
+        ws_connection_id: None,
+        ws_opcode: None,
+        ws_path: None,
     });
     h.app.open_proxy_tab();
     h.app.select_intercept(1);
@@ -8167,6 +8188,9 @@ export function onEvent(eventId) {
         associated_request: None,
         status_code: None,
         body_decompressed: false,
+        ws_connection_id: None,
+        ws_opcode: None,
+        ws_path: None,
     });
     h.frame();
     h.frame();
@@ -8305,6 +8329,9 @@ export function render() {
         associated_request: None,
         status_code: None,
         body_decompressed: false,
+        ws_connection_id: None,
+        ws_opcode: None,
+        ws_path: None,
     });
     h.frame();
     h.frame();
@@ -9544,6 +9571,9 @@ export function render() {
         ),
         status_code: Some(200),
         body_decompressed: false,
+        ws_connection_id: None,
+        ws_opcode: None,
+        ws_path: None,
     });
     h.app.select_intercept(77);
     h.frame();
@@ -9802,6 +9832,9 @@ export function onAction(actionId, ctx) {
         associated_request: Some("GET /tok HTTP/1.1\nHost: resp.example.test".to_owned()),
         status_code: Some(200),
         body_decompressed: false,
+        ws_connection_id: None,
+        ws_opcode: None,
+        ws_path: None,
     });
     h.app.select_intercept(88);
     {

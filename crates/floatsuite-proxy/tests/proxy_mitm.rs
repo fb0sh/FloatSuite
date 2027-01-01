@@ -3619,8 +3619,8 @@ async fn browser_tunnel_dedicated_listener_relays_http_and_https_mitm_without_up
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn main_proxy_header_trigger_relays_strips_header_and_respects_live_toggle() {
     use floatsuite_proxy::{
-        BROWSER_RELAY_HEADER, BrowserRelayMode, BrowserRelayRequest, BrowserRelayResponse,
-        BrowserRelayTransport, ProxyBrowserRelay,
+        BROWSER_RELAY_HEADER, BrowserRelayRequest, BrowserRelayResponse, BrowserRelayTransport,
+        ProxyBrowserRelay,
     };
     use std::future::Future;
     use std::pin::Pin;
@@ -3705,7 +3705,7 @@ async fn main_proxy_header_trigger_relays_strips_header_and_respects_live_toggle
                     enabled: Arc::clone(&relay_enabled),
                     hits: Arc::clone(&relay_hits),
                 })),
-                browser_relay_mode: BrowserRelayMode::HeaderTriggered,
+                browser_relay_mode: floatsuite_proxy::BrowserRelayMode::HeaderTriggered,
             },
             ca,
             Arc::clone(&store),
@@ -3876,4 +3876,326 @@ async fn dedicated_browser_tunnel_preserves_head_content_length_and_sanitizes_re
     })
     .await
     .expect("timeout");
+}
+
+#[tokio::test]
+async fn mitm_proxy_streams_sse_chunks_immediately_without_buffering_even_with_response_intercept() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        // Upstream SSE server: emits first event immediately, then waits for client signal
+        // before emitting the second event — proving the proxy flushed event #1 live!
+        let (got_first_tx, got_first_rx) = tokio::sync::oneshot::channel::<()>();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            sock.write_all(head).await.unwrap();
+            let ev1 = b"data: hello-1\n\n";
+            let c1 = format!("{:x}\r\n", ev1.len());
+            sock.write_all(c1.as_bytes()).await.unwrap();
+            sock.write_all(ev1).await.unwrap();
+            sock.write_all(b"\r\n").await.unwrap();
+            sock.flush().await.unwrap();
+
+            // Wait until client actually received event #1 through the proxy!
+            got_first_rx.await.unwrap();
+
+            let ev2 = b"data: hello-2\n\n";
+            let c2 = format!("{:x}\r\n", ev2.len());
+            sock.write_all(c2.as_bytes()).await.unwrap();
+            sock.write_all(ev2).await.unwrap();
+            sock.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+            sock.flush().await.unwrap();
+        });
+
+        let (_dir, ca, store) = setup_ca_and_store();
+        let (tx, _rx) = unbounded();
+        let mut rules = floatsuite_core::proxy_rules::ProxyRuntimeRules::default();
+        rules.intercept.intercept_responses = true;
+        let proxy = start_proxy(
+            ProxyConfig {
+                listen_addr: "127.0.0.1:0".to_owned(),
+                strict_upstream_tls: false,
+                plugin_hook: None,
+                rules,
+                browser_relay: None,
+                browser_relay_mode: floatsuite_proxy::BrowserRelayMode::HeaderTriggered,
+            },
+            ca,
+            store,
+            tx,
+            Arc::new(|| {}),
+        )
+        .await
+        .expect("start proxy");
+
+        let mut client = TcpStream::connect(proxy.listen_addr).await.unwrap();
+        let req = format!(
+            "GET http://127.0.0.1:{}/events HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n",
+            up_addr.port(),
+            up_addr.port()
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        client.flush().await.unwrap();
+
+        let mut received = Vec::new();
+        let mut tmp = [0u8; 512];
+        while !String::from_utf8_lossy(&received).contains("data: hello-1") {
+            let n = client.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF before first SSE event");
+            received.extend_from_slice(&tmp[..n]);
+        }
+        let _ = got_first_tx.send(());
+
+        while !String::from_utf8_lossy(&received).contains("data: hello-2") {
+            let n = client.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF before second SSE event");
+            received.extend_from_slice(&tmp[..n]);
+        }
+
+        server.await.unwrap();
+        proxy.stop().await;
+    })
+    .await
+    .expect("SSE live streaming through proxy timed out");
+}
+
+#[tokio::test]
+async fn mitm_proxy_captures_and_intercepts_websocket_frames_with_modify_and_drop() {
+    use floatsuite_core::storage::WsMessageFilter;
+    use floatsuite_core::ws_wire::{
+        MAX_WS_CAPTURE_BYTES, WsDirection, WsOpcode, compute_ws_accept_key, read_ws_frame,
+        write_ws_frame,
+    };
+
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        // Mock WebSocket echo/push server verifying extensions were stripped + tampered C->S frame received.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut sock);
+            let req_head = floatsuite_core::http_wire::read_head_bytes(&mut reader)
+                .await
+                .unwrap()
+                .unwrap();
+            let head_str = String::from_utf8_lossy(&req_head);
+            assert!(
+                !head_str.to_ascii_lowercase().contains("sec-websocket-extensions"),
+                "proxy must strip Sec-WebSocket-Extensions by default: {head_str}"
+            );
+            let key = head_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_owned())
+                })
+                .unwrap();
+            let accept = compute_ws_accept_key(&key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            reader.get_mut().write_all(resp.as_bytes()).await.unwrap();
+            reader.get_mut().flush().await.unwrap();
+
+            // Receive tampered C->S message
+            let c_msg = read_ws_frame(&mut reader, MAX_WS_CAPTURE_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(c_msg.masked, "proxy must re-mask C->S WebSocket frames");
+            assert_eq!(c_msg.opcode, WsOpcode::Text);
+            assert_eq!(c_msg.payload, b"tampered-from-proxy");
+
+            // Send two S->C messages: #1 will be dropped by intercept, #2 will be forwarded!
+            write_ws_frame(
+                reader.get_mut(),
+                WsOpcode::Text,
+                b"secret-drop-me",
+                false,
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+            write_ws_frame(
+                reader.get_mut(),
+                WsOpcode::Text,
+                b"visible-server-msg",
+                false,
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+
+            let _ = read_ws_frame(&mut reader, MAX_WS_CAPTURE_BYTES).await;
+        });
+
+        let (_dir, ca, store) = setup_ca_and_store();
+        let (tx, rx) = unbounded();
+        let proxy = start_proxy(
+            ProxyConfig {
+                listen_addr: "127.0.0.1:0".to_owned(),
+                strict_upstream_tls: false,
+                plugin_hook: None,
+                rules: Default::default(),
+                browser_relay: None,
+                browser_relay_mode: floatsuite_proxy::BrowserRelayMode::HeaderTriggered,
+            },
+            ca,
+            Arc::clone(&store),
+            tx,
+            Arc::new(|| {}),
+        )
+        .await
+        .expect("start proxy");
+
+        // Handshake through HTTP proxy (before enabling intercept so upgrade passes straight through)
+        let sock = TcpStream::connect(proxy.listen_addr).await.unwrap();
+        let mut client = BufReader::new(sock);
+        let upgrade_req = format!(
+            "GET http://127.0.0.1:{}/ws/chat HTTP/1.1\r\n\
+             Host: 127.0.0.1:{}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n",
+            up_addr.port(),
+            up_addr.port()
+        );
+        client
+            .get_mut()
+            .write_all(upgrade_req.as_bytes())
+            .await
+            .unwrap();
+        client.get_mut().flush().await.unwrap();
+
+        let up_resp = read_raw_response(&mut client, "GET", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(up_resp.status_code, 101);
+
+        // Enable Burp-style WS interception!
+        proxy.intercept.set_enabled(true);
+
+        // Client sends frame -> proxy intercepts -> user modifies to "tampered-from-proxy"
+        write_ws_frame(
+            client.get_mut(),
+            WsOpcode::Text,
+            b"original-client-msg",
+            true,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+
+        // Wait for C->S InterceptQueued event and modify it
+        let mut ws_intercepted_c2s = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            while let Ok(ev) = rx.try_recv() {
+                if let ProxyEvent::InterceptQueued(item) = ev
+                    && item.direction == floatsuite_proxy::InterceptDirection::WsClientToServer
+                {
+                    ws_intercepted_c2s = Some(item);
+                    break;
+                }
+            }
+            if ws_intercepted_c2s.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let item_c2s = ws_intercepted_c2s.expect("expected C->S WS frame in intercept queue");
+        assert_eq!(
+            item_c2s.body,
+            RequestBody::Utf8("original-client-msg".to_owned())
+        );
+        proxy.intercept.decide(
+            item_c2s.id,
+            InterceptDecision::ForwardModified {
+                head_text: item_c2s.head_text,
+                body: RequestBody::Utf8("tampered-from-proxy".to_owned()),
+                auto_content_length: false,
+                target_override: None,
+                intercept_response: false,
+            },
+        );
+
+        // Server sends 2 frames: intercept #1 -> Drop, intercept #2 -> ForwardOriginal
+        let mut handled_s2c = 0usize;
+        while handled_s2c < 2 && tokio::time::Instant::now() < deadline {
+            while let Ok(ev) = rx.try_recv() {
+                if let ProxyEvent::InterceptQueued(item) = ev
+                    && item.direction == floatsuite_proxy::InterceptDirection::WsServerToClient
+                {
+                    if item.body == RequestBody::Utf8("secret-drop-me".to_owned()) {
+                        proxy.intercept.decide(item.id, InterceptDecision::Drop);
+                        handled_s2c += 1;
+                    } else if item.body == RequestBody::Utf8("visible-server-msg".to_owned()) {
+                        proxy
+                            .intercept
+                            .decide(item.id, InterceptDecision::ForwardOriginal);
+                        handled_s2c += 1;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(handled_s2c, 2, "expected both S->C WS frames to be intercepted");
+
+        // Client must ONLY receive "visible-server-msg" (dropped frame must never arrive, socket still open!)
+        let received = read_ws_frame(&mut client, MAX_WS_CAPTURE_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!received.masked, "S->C frame to client must be unmasked");
+        assert_eq!(received.payload, b"visible-server-msg");
+
+        // Close cleanly
+        let _ = write_ws_frame(client.get_mut(), WsOpcode::Close, &[], true, true, false).await;
+        drop(client);
+        server.await.unwrap();
+
+        // Verify all 3 WS frames (1 edited C->S, 1 dropped S->C, 1 forwarded S->C) were recorded in history.flow!
+        let mut msgs = Vec::new();
+        for _ in 0..50 {
+            msgs = store
+                .query_ws_messages(&WsMessageFilter::default())
+                .unwrap();
+            if msgs.len() >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            msgs.iter().any(|m| m.direction == WsDirection::ClientToServer
+                && m.edited
+                && m.preview.contains("tampered-from-proxy")),
+            "expected edited C->S frame in ws_messages: {msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| m.direction == WsDirection::ServerToClient
+                && m.dropped
+                && m.preview.contains("secret-drop-me")),
+            "expected dropped S->C frame in ws_messages: {msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| m.direction == WsDirection::ServerToClient
+                && !m.dropped
+                && m.preview.contains("visible-server-msg")),
+            "expected forwarded S->C frame in ws_messages: {msgs:?}"
+        );
+
+        proxy.stop().await;
+    })
+    .await
+    .expect("WebSocket MITM capture & intercept test timed out");
 }

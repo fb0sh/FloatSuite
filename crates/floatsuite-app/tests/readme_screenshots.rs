@@ -907,6 +907,9 @@ fn populate_demo_proxy_intercept(h: &mut Harness<FloatSuiteApp>) {
             associated_request: None,
             status_code: None,
             body_decompressed: false,
+            ws_connection_id: None,
+            ws_opcode: None,
+            ws_path: None,
         });
     }
     h.app.proxy.selected_id = Some(1);

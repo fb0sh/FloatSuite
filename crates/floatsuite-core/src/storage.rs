@@ -12,6 +12,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params, params_fro
 use thiserror::Error;
 
 use crate::http_wire::{MAX_CAPTURE_BODY_BYTES, decompress_body_prefix, split_head_and_body};
+use crate::ws_wire::{WsDirection, WsOpcode};
 
 /// Maximum decompressed payload size indexed for full-text substring search (2 MiB).
 pub const MAX_SEARCH_DECOMPRESS_BYTES: usize = 2 * 1024 * 1024;
@@ -134,6 +135,46 @@ CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(
     contentless_delete=1,
     tokenize='trigram'
 );
+
+CREATE TABLE IF NOT EXISTS ws_connections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    history_id INTEGER,
+    timestamp_ms INTEGER NOT NULL,
+    scheme TEXT NOT NULL,
+    host TEXT NOT NULL,
+    port INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    query TEXT NOT NULL,
+    tls INTEGER NOT NULL,
+    request_head BLOB NOT NULL,
+    response_head BLOB NOT NULL,
+    closed_at_ms INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS ws_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    connection_id INTEGER NOT NULL,
+    timestamp_ms INTEGER NOT NULL,
+    direction INTEGER NOT NULL,
+    opcode INTEGER NOT NULL,
+    payload BLOB NOT NULL,
+    payload_len INTEGER NOT NULL,
+    preview TEXT NOT NULL DEFAULT '',
+    edited INTEGER NOT NULL DEFAULT 0,
+    dropped INTEGER NOT NULL DEFAULT 0,
+    truncated INTEGER NOT NULL DEFAULT 0,
+    note TEXT NOT NULL DEFAULT ''
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS ws_messages_fts USING fts5(
+    host,
+    path,
+    payload_text,
+    note,
+    content='',
+    contentless_delete=1,
+    tokenize='trigram'
+);
 "#;
 
 const INIT_INDEXES_SQL: &str = r#"
@@ -150,6 +191,9 @@ CREATE INDEX IF NOT EXISTS idx_history_port_id ON history (port, id DESC);
 CREATE INDEX IF NOT EXISTS idx_history_static_id ON history (is_static, id DESC);
 CREATE INDEX IF NOT EXISTS idx_history_static_method_id ON history (is_static, method COLLATE NOCASE, id DESC);
 CREATE INDEX IF NOT EXISTS idx_history_static_status_id ON history (is_static, status_code, id DESC);
+CREATE INDEX IF NOT EXISTS idx_ws_messages_conn_id ON ws_messages (connection_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_ws_messages_dir_id ON ws_messages (direction, id DESC);
+CREATE INDEX IF NOT EXISTS idx_ws_connections_ts ON ws_connections (timestamp_ms DESC);
 "#;
 
 /// Errors returned by [`HistoryStore`] operations.
@@ -1933,6 +1977,485 @@ fn build_response_search_text(
     out
 }
 
+/// Input payload for recording a captured WebSocket upgrade connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewWsConnection {
+    pub history_id: Option<i64>,
+    pub timestamp_ms: i64,
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+    pub query: String,
+    pub tls: bool,
+    pub request_head: Vec<u8>,
+    pub response_head: Vec<u8>,
+}
+
+/// Persisted metadata and handshake headers for a captured WebSocket connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WsConnectionRecord {
+    pub id: i64,
+    pub history_id: Option<i64>,
+    pub timestamp_ms: i64,
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+    pub query: String,
+    pub tls: bool,
+    pub request_head: Vec<u8>,
+    pub response_head: Vec<u8>,
+    pub closed_at_ms: Option<i64>,
+}
+
+/// Input payload for recording a single captured WebSocket message/frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewWsMessage {
+    pub connection_id: i64,
+    pub timestamp_ms: i64,
+    pub direction: WsDirection,
+    pub opcode: WsOpcode,
+    pub payload: Vec<u8>,
+    pub edited: bool,
+    pub dropped: bool,
+    pub truncated: bool,
+    pub note: String,
+}
+
+/// Lightweight metadata row returned by [`HistoryStore::query_ws_messages`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WsMessageSummary {
+    pub id: i64,
+    pub connection_id: i64,
+    pub timestamp_ms: i64,
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+    pub direction: WsDirection,
+    pub opcode: WsOpcode,
+    pub payload_len: usize,
+    pub preview: String,
+    pub edited: bool,
+    pub dropped: bool,
+    pub truncated: bool,
+    pub note: String,
+}
+
+/// Full persisted WebSocket message payload plus parent connection handshake metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WsMessageDetail {
+    pub summary: WsMessageSummary,
+    pub payload: Vec<u8>,
+    pub connection: WsConnectionRecord,
+}
+
+/// Filter criteria for [`HistoryStore::query_ws_messages`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WsMessageFilter {
+    pub search: String,
+    pub direction: Option<WsDirection>,
+    pub connection_id: Option<i64>,
+    pub limit: Option<usize>,
+}
+
+fn build_ws_preview(opcode: WsOpcode, payload: &[u8]) -> String {
+    if opcode == WsOpcode::Binary {
+        let hex_prefix: String = payload
+            .iter()
+            .take(32)
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if payload.len() > 32 {
+            format!("[Binary {}B] {hex_prefix}…", payload.len())
+        } else {
+            format!("[Binary {}B] {hex_prefix}", payload.len())
+        }
+    } else if opcode == WsOpcode::Close {
+        let (code, reason) = crate::ws_wire::parse_close_payload(payload);
+        match (code, reason.is_empty()) {
+            (Some(c), false) => format!("Close {c}: {reason}"),
+            (Some(c), true) => format!("Close {c}"),
+            (None, _) => "Close".to_owned(),
+        }
+    } else {
+        let sample = &payload[..payload.len().min(512)];
+        let text = String::from_utf8_lossy(sample);
+        let mut out = String::new();
+        let mut prev_ws = false;
+        let mut count = 0usize;
+        for ch in text.chars() {
+            let mapped = if ch == '\r' || ch == '\n' || ch == '\t' {
+                ' '
+            } else {
+                ch
+            };
+            if mapped == ' ' {
+                if prev_ws || out.is_empty() {
+                    continue;
+                }
+                prev_ws = true;
+            } else {
+                prev_ws = false;
+            }
+            if count >= 160 {
+                out.push('…');
+                break;
+            }
+            out.push(mapped);
+            count += 1;
+        }
+        out
+    }
+}
+
+fn build_ws_search_text(opcode: WsOpcode, payload: &[u8]) -> String {
+    if opcode == WsOpcode::Binary {
+        let sample = &payload[..payload.len().min(1024)];
+        if std::str::from_utf8(sample).is_ok() {
+            String::from_utf8_lossy(&payload[..payload.len().min(MAX_SEARCH_DECOMPRESS_BYTES)])
+                .into_owned()
+        } else {
+            String::new()
+        }
+    } else {
+        String::from_utf8_lossy(&payload[..payload.len().min(MAX_SEARCH_DECOMPRESS_BYTES)])
+            .into_owned()
+    }
+}
+
+impl HistoryStore {
+    /// Inserts a new WebSocket connection handshake record and returns its connection ID.
+    pub fn insert_ws_connection(&self, entry: NewWsConnection) -> Result<i64, StorageError> {
+        let conn = self
+            .write_conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?;
+        let mut stmt = conn.prepare_cached(
+            "INSERT INTO ws_connections (
+                history_id, timestamp_ms, scheme, host, port, path, query, tls,
+                request_head, response_head
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )?;
+        stmt.execute(params![
+            entry.history_id,
+            entry.timestamp_ms,
+            entry.scheme,
+            entry.host,
+            i64::from(entry.port),
+            entry.path,
+            entry.query,
+            i64::from(entry.tls),
+            entry.request_head,
+            entry.response_head,
+        ])?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Marks an existing WebSocket connection record as closed.
+    pub fn mark_ws_connection_closed(
+        &self,
+        connection_id: i64,
+        closed_at_ms: i64,
+    ) -> Result<(), StorageError> {
+        let conn = self
+            .write_conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?;
+        let mut stmt =
+            conn.prepare_cached("UPDATE ws_connections SET closed_at_ms = ?1 WHERE id = ?2")?;
+        stmt.execute(params![closed_at_ms, connection_id])?;
+        Ok(())
+    }
+
+    /// Inserts a single captured WebSocket frame/message and updates the FTS5 index.
+    pub fn insert_ws_message(
+        &self,
+        entry: NewWsMessage,
+    ) -> Result<WsMessageSummary, StorageError> {
+        let mut conn = self
+            .write_conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?;
+        let payload_len = entry.payload.len();
+        let truncated = entry.truncated || payload_len > MAX_CAPTURE_BODY_BYTES;
+        let stored_payload = if payload_len > MAX_CAPTURE_BODY_BYTES {
+            &entry.payload[..MAX_CAPTURE_BODY_BYTES]
+        } else {
+            &entry.payload[..]
+        };
+        let preview = build_ws_preview(entry.opcode, stored_payload);
+        let search_text = build_ws_search_text(entry.opcode, stored_payload);
+
+        let (scheme, host, port, path): (String, String, u16, String) = conn
+            .query_row(
+                "SELECT scheme, host, port, path FROM ws_connections WHERE id = ?1",
+                params![entry.connection_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?.clamp(0, i64::from(u16::MAX)) as u16,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?
+            .unwrap_or_else(|| ("ws".to_owned(), String::new(), 0, "/".to_owned()));
+
+        let tx = conn.transaction()?;
+        let id = {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO ws_messages (
+                    connection_id, timestamp_ms, direction, opcode, payload, payload_len,
+                    preview, edited, dropped, truncated, note
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            )?;
+            stmt.execute(params![
+                entry.connection_id,
+                entry.timestamp_ms,
+                entry.direction.as_i64(),
+                i64::from(entry.opcode.to_u8()),
+                stored_payload,
+                payload_len as i64,
+                preview,
+                i64::from(entry.edited),
+                i64::from(entry.dropped),
+                i64::from(truncated),
+                entry.note,
+            ])?;
+            tx.last_insert_rowid()
+        };
+        {
+            let mut fts = tx.prepare_cached(
+                "INSERT INTO ws_messages_fts (rowid, host, path, payload_text, note)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            fts.execute(params![id, host, path, search_text, entry.note])?;
+        }
+        tx.commit()?;
+
+        Ok(WsMessageSummary {
+            id,
+            connection_id: entry.connection_id,
+            timestamp_ms: entry.timestamp_ms,
+            scheme,
+            host,
+            port,
+            path,
+            direction: entry.direction,
+            opcode: entry.opcode,
+            payload_len,
+            preview,
+            edited: entry.edited,
+            dropped: entry.dropped,
+            truncated,
+            note: entry.note,
+        })
+    }
+
+    /// Queries WebSocket message summaries newest-first matching `filter`.
+    pub fn query_ws_messages(
+        &self,
+        filter: &WsMessageFilter,
+    ) -> Result<Vec<WsMessageSummary>, StorageError> {
+        let conn = self
+            .read_conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?;
+        let limit = filter.limit.unwrap_or(5_000).min(50_000) as i64;
+        let search = filter.search.trim();
+
+        let mut sql = String::from(
+            "SELECT m.id, m.connection_id, m.timestamp_ms, c.scheme, c.host, c.port, c.path,
+                    m.direction, m.opcode, m.payload_len, m.preview, m.edited, m.dropped,
+                    m.truncated, m.note
+             FROM ws_messages m
+             JOIN ws_connections c ON c.id = m.connection_id",
+        );
+        let mut conds: Vec<String> = Vec::new();
+        let mut args: Vec<Value> = Vec::new();
+
+        if let Some(dir) = filter.direction {
+            conds.push("m.direction = ?".to_owned());
+            args.push(Value::Integer(dir.as_i64()));
+        }
+        if let Some(cid) = filter.connection_id {
+            conds.push("m.connection_id = ?".to_owned());
+            args.push(Value::Integer(cid));
+        }
+        if !search.is_empty() {
+            if search.chars().count() >= 3 {
+                let escaped = search.replace('"', "\"\"");
+                conds.push(
+                    "m.id IN (SELECT rowid FROM ws_messages_fts WHERE ws_messages_fts MATCH ?)"
+                        .to_owned(),
+                );
+                args.push(Value::Text(format!("\"{escaped}\"")));
+            } else {
+                let like_pat = format!("%{}%", search.to_ascii_lowercase());
+                conds.push(
+                    "(LOWER(c.host) LIKE ? OR LOWER(c.path) LIKE ? OR LOWER(m.preview) LIKE ? OR LOWER(m.note) LIKE ?)".to_owned(),
+                );
+                args.push(Value::Text(like_pat.clone()));
+                args.push(Value::Text(like_pat.clone()));
+                args.push(Value::Text(like_pat.clone()));
+                args.push(Value::Text(like_pat));
+            }
+        }
+        if !conds.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&conds.join(" AND "));
+        }
+        sql.push_str(" ORDER BY m.id DESC LIMIT ?");
+        args.push(Value::Integer(limit));
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(args.iter()), |row| {
+            Ok(WsMessageSummary {
+                id: row.get(0)?,
+                connection_id: row.get(1)?,
+                timestamp_ms: row.get(2)?,
+                scheme: row.get(3)?,
+                host: row.get(4)?,
+                port: row.get::<_, i64>(5)?.clamp(0, i64::from(u16::MAX)) as u16,
+                path: row.get(6)?,
+                direction: WsDirection::from_i64(row.get(7)?),
+                opcode: WsOpcode::from_u8(row.get::<_, i64>(8)? as u8),
+                payload_len: row.get::<_, i64>(9)?.max(0) as usize,
+                preview: row.get(10)?,
+                edited: row.get::<_, i64>(11)? != 0,
+                dropped: row.get::<_, i64>(12)? != 0,
+                truncated: row.get::<_, i64>(13)? != 0,
+                note: row.get(14)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    /// Loads full payload and parent connection handshake for a single WebSocket message.
+    pub fn load_ws_message_detail(&self, id: i64) -> Result<Option<WsMessageDetail>, StorageError> {
+        let conn = self
+            .read_conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT m.id, m.connection_id, m.timestamp_ms, m.direction, m.opcode, m.payload,
+                    m.payload_len, m.preview, m.edited, m.dropped, m.truncated, m.note,
+                    c.history_id, c.timestamp_ms, c.scheme, c.host, c.port, c.path, c.query,
+                    c.tls, c.request_head, c.response_head, c.closed_at_ms
+             FROM ws_messages m
+             JOIN ws_connections c ON c.id = m.connection_id
+             WHERE m.id = ?1",
+        )?;
+        stmt.query_row(params![id], |row| {
+            let scheme: String = row.get(14)?;
+            let host: String = row.get(15)?;
+            let port = row.get::<_, i64>(16)?.clamp(0, i64::from(u16::MAX)) as u16;
+            let path: String = row.get(17)?;
+            let connection_id: i64 = row.get(1)?;
+            let summary = WsMessageSummary {
+                id: row.get(0)?,
+                connection_id,
+                timestamp_ms: row.get(2)?,
+                scheme: scheme.clone(),
+                host: host.clone(),
+                port,
+                path: path.clone(),
+                direction: WsDirection::from_i64(row.get(3)?),
+                opcode: WsOpcode::from_u8(row.get::<_, i64>(4)? as u8),
+                payload_len: row.get::<_, i64>(6)?.max(0) as usize,
+                preview: row.get(7)?,
+                edited: row.get::<_, i64>(8)? != 0,
+                dropped: row.get::<_, i64>(9)? != 0,
+                truncated: row.get::<_, i64>(10)? != 0,
+                note: row.get(11)?,
+            };
+            let payload: Vec<u8> = row.get(5)?;
+            let connection = WsConnectionRecord {
+                id: connection_id,
+                history_id: row.get(12)?,
+                timestamp_ms: row.get(13)?,
+                scheme,
+                host,
+                port,
+                path,
+                query: row.get(18)?,
+                tls: row.get::<_, i64>(19)? != 0,
+                request_head: row.get(20)?,
+                response_head: row.get(21)?,
+                closed_at_ms: row.get(22)?,
+            };
+            Ok(WsMessageDetail {
+                summary,
+                payload,
+                connection,
+            })
+        })
+        .optional()
+        .map_err(StorageError::from)
+    }
+
+    /// Deletes WebSocket messages by IDs.
+    pub fn delete_ws_messages(&self, ids: &[i64]) -> Result<usize, StorageError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self
+            .write_conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let mut deleted = 0usize;
+        {
+            let mut del_msg = tx.prepare_cached("DELETE FROM ws_messages WHERE id = ?1")?;
+            let mut del_fts = tx.prepare_cached("DELETE FROM ws_messages_fts WHERE rowid = ?1")?;
+            for &id in ids {
+                let n = del_msg.execute(params![id])?;
+                if n > 0 {
+                    let _ = del_fts.execute(params![id]);
+                    deleted += n;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    /// Clears all recorded WebSocket connections and messages.
+    pub fn clear_ws_messages(&self) -> Result<(), StorageError> {
+        let mut conn = self
+            .write_conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "DELETE FROM ws_messages;
+             DELETE FROM ws_connections;
+             INSERT INTO ws_messages_fts(ws_messages_fts) VALUES('delete-all');",
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Returns total persisted WebSocket message count.
+    pub fn ws_message_count(&self) -> Result<usize, StorageError> {
+        let conn = self
+            .read_conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?;
+        let count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM ws_messages", [], |row| row.get(0))?;
+        Ok(count.max(0) as usize)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;
@@ -1945,6 +2468,93 @@ mod tests {
     use crate::http_wire::MAX_CAPTURE_BODY_BYTES;
 
     use super::*;
+
+    #[test]
+    fn ws_connection_and_messages_insert_query_fts_and_clear() {
+        let dir = TempDir::new().expect("tempdir");
+        let store = HistoryStore::open(&dir.path().join("history.flow")).expect("open");
+        let conn_id = store
+            .insert_ws_connection(NewWsConnection {
+                history_id: None,
+                timestamp_ms: 1_700_000_000_000,
+                scheme: "wss".to_owned(),
+                host: "chat.example.com".to_owned(),
+                port: 443,
+                path: "/ws/room".to_owned(),
+                query: "room=42".to_owned(),
+                tls: true,
+                request_head: b"GET /ws/room HTTP/1.1\r\nHost: chat.example.com".to_vec(),
+                response_head: b"HTTP/1.1 101 Switching Protocols".to_vec(),
+            })
+            .expect("insert conn");
+
+        let m1 = store
+            .insert_ws_message(NewWsMessage {
+                connection_id: conn_id,
+                timestamp_ms: 1_700_000_000_100,
+                direction: WsDirection::ClientToServer,
+                opcode: WsOpcode::Text,
+                payload: br#"{"op":"subscribe","channel":"alpha"}"#.to_vec(),
+                edited: false,
+                dropped: false,
+                truncated: false,
+                note: String::new(),
+            })
+            .expect("insert m1");
+        let m2 = store
+            .insert_ws_message(NewWsMessage {
+                connection_id: conn_id,
+                timestamp_ms: 1_700_000_000_200,
+                direction: WsDirection::ServerToClient,
+                opcode: WsOpcode::Text,
+                payload: br#"{"op":"ack","status":"ok"}"#.to_vec(),
+                edited: true,
+                dropped: false,
+                truncated: false,
+                note: "tampered".to_owned(),
+            })
+            .expect("insert m2");
+
+        assert_eq!(store.ws_message_count().expect("count"), 2);
+
+        let all = store
+            .query_ws_messages(&WsMessageFilter::default())
+            .expect("query all");
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].id, m2.id);
+        assert_eq!(all[1].id, m1.id);
+
+        let fts_hits = store
+            .query_ws_messages(&WsMessageFilter {
+                search: "subscribe".to_owned(),
+                ..Default::default()
+            })
+            .expect("fts");
+        assert_eq!(fts_hits.len(), 1);
+        assert_eq!(fts_hits[0].id, m1.id);
+
+        let s2c = store
+            .query_ws_messages(&WsMessageFilter {
+                direction: Some(WsDirection::ServerToClient),
+                ..Default::default()
+            })
+            .expect("s2c");
+        assert_eq!(s2c.len(), 1);
+        assert_eq!(s2c[0].id, m2.id);
+
+        let detail = store
+            .load_ws_message_detail(m1.id)
+            .expect("detail")
+            .expect("present");
+        assert_eq!(detail.connection.host, "chat.example.com");
+        assert_eq!(detail.payload, br#"{"op":"subscribe","channel":"alpha"}"#);
+
+        assert_eq!(store.delete_ws_messages(&[m1.id]).expect("delete"), 1);
+        assert_eq!(store.ws_message_count().expect("count after del"), 1);
+
+        store.clear_ws_messages().expect("clear");
+        assert_eq!(store.ws_message_count().expect("count after clear"), 0);
+    }
 
     fn assert_send_sync<T: Send + Sync>() {}
 

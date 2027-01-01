@@ -810,8 +810,9 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                 let req_id = req.id;
                                 let is_selected = selected_id == Some(req_id);
                                 let is_response = req.direction == InterceptDirection::Response;
+                                let is_ws = req.direction.is_ws();
                                 let (method_or_status, url) = extract_method_and_url(req);
-                                let row_ext = if is_response {
+                                let row_ext = if is_response || is_ws {
                                     None
                                 } else {
                                     let path = req
@@ -823,19 +824,34 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                     extract_path_extension(path)
                                 };
                                 let row_can_toggle_method = !is_response
+                                    && !is_ws
                                     && if editor_req_id == Some(req_id) {
                                         editor_inline_editable
                                     } else {
                                         matches!(&req.body, RequestBody::Utf8(s) if s.len() <= MAX_INLINE_EDIT_BYTES)
                                     };
-                                let proto = if req.target.scheme.eq_ignore_ascii_case("https") {
+                                let proto = if is_ws {
+                                    if req.target.scheme.eq_ignore_ascii_case("https")
+                                        || req.target.scheme.eq_ignore_ascii_case("wss")
+                                    {
+                                        "WSS"
+                                    } else {
+                                        "WS"
+                                    }
+                                } else if req.target.scheme.eq_ignore_ascii_case("https") {
                                     "HTTPS"
                                 } else {
                                     "HTTP"
                                 };
                                 let time_label = format_time_hms(req.received_at_ms);
                                 let length = req.original_wire.len();
-                                let col_color = if is_response {
+                                let col_color = if is_ws {
+                                    match req.direction {
+                                        InterceptDirection::WsClientToServer => t.accent,
+                                        InterceptDirection::WsServerToClient => t.success,
+                                        _ => t.muted_foreground,
+                                    }
+                                } else if is_response {
                                     match status_tone(req.status_code.unwrap_or(0)) {
                                         Tone::Success => t.success,
                                         Tone::Accent => t.accent,
@@ -882,12 +898,27 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                 });
                                             }
                                             ui.row().w(92).children(|ui| {
-                                                if is_response {
-                                                    ui.text("← Response")
-                                                        .text_size(11.5)
-                                                        .text_color(t.success);
-                                                } else {
-                                                    ui.text("→ Request").text_size(11.5).muted();
+                                                match req.direction {
+                                                    InterceptDirection::Response => {
+                                                        ui.text("← Response")
+                                                            .text_size(11.5)
+                                                            .text_color(t.success);
+                                                    }
+                                                    InterceptDirection::WsClientToServer => {
+                                                        ui.text("↑ WS C→S")
+                                                            .text_size(11.5)
+                                                            .text_color(t.accent);
+                                                    }
+                                                    InterceptDirection::WsServerToClient => {
+                                                        ui.text("↓ WS S→C")
+                                                            .text_size(11.5)
+                                                            .text_color(t.success);
+                                                    }
+                                                    InterceptDirection::Request => {
+                                                        ui.text("→ Request")
+                                                            .text_size(11.5)
+                                                            .muted();
+                                                    }
                                                 }
                                             });
                                             ui.row().w(66).children(|ui| {
@@ -1306,6 +1337,9 @@ pub(crate) fn show_proxy_intercept_rules_slot(
     let t = ui.theme();
     let mut intercept_responses = proxy.rules.intercept.intercept_responses;
     let mut ignore_static = proxy.rules.intercept.ignore_static_assets;
+    let mut intercept_ws_c2s = proxy.rules.intercept.intercept_ws_client_to_server;
+    let mut intercept_ws_s2c = proxy.rules.intercept.intercept_ws_server_to_client;
+    let mut strip_ws_deflate = proxy.rules.intercept.strip_ws_permessage_deflate;
     let include_hosts = proxy.rules.intercept.include_hosts.clone();
     let exclude_hosts = proxy.rules.intercept.exclude_hosts.clone();
     let exclude_exts = proxy.rules.intercept.exclude_extensions.clone();
@@ -1326,6 +1360,30 @@ pub(crate) fn show_proxy_intercept_rules_slot(
                 .changed()
             {
                 proxy.rules.intercept.ignore_static_assets = ignore_static;
+                *action = Some(ProxySettingsAction::RulesMutated);
+            }
+            if ui
+                .switch(&mut intercept_ws_c2s, "拦截 WebSocket 客户端→服务端 (C→S)")
+                .aria_label("拦截 WS 客户端到服务端开关")
+                .changed()
+            {
+                proxy.rules.intercept.intercept_ws_client_to_server = intercept_ws_c2s;
+                *action = Some(ProxySettingsAction::RulesMutated);
+            }
+            if ui
+                .switch(&mut intercept_ws_s2c, "拦截 WebSocket 服务端→客户端 (S→C)")
+                .aria_label("拦截 WS 服务端到客户端开关")
+                .changed()
+            {
+                proxy.rules.intercept.intercept_ws_server_to_client = intercept_ws_s2c;
+                *action = Some(ProxySettingsAction::RulesMutated);
+            }
+            if ui
+                .switch(&mut strip_ws_deflate, "剥离 WS 压缩扩展 (permessage-deflate)")
+                .aria_label("剥离 WS 压缩扩展开关")
+                .changed()
+            {
+                proxy.rules.intercept.strip_ws_permessage_deflate = strip_ws_deflate;
                 *action = Some(ProxySettingsAction::RulesMutated);
             }
         });
@@ -2639,25 +2697,115 @@ fn show_intercept_request_pane(
 ) {
     let t = ui.theme();
     // Extract strictly lightweight Copy metadata — NEVER clone `InterceptedRequest` (up to 20 MiB)!
-    let Some((req_id, is_response, status_code, was_chunked, body_decompressed, wire_len)) =
-        app.proxy.selected_request().map(|r| {
-            (
-                r.id,
-                r.direction == InterceptDirection::Response,
-                r.status_code.unwrap_or(0),
-                r.was_chunked,
-                r.body_decompressed,
-                r.original_wire.len(),
-            )
-        })
+    let Some((
+        req_id,
+        direction,
+        status_code,
+        was_chunked,
+        body_decompressed,
+        wire_len,
+        ws_opcode,
+        ws_head_summary,
+    )) = app.proxy.selected_request().map(|r| {
+        (
+            r.id,
+            r.direction,
+            r.status_code.unwrap_or(0),
+            r.was_chunked,
+            r.body_decompressed,
+            r.original_wire.len(),
+            r.ws_opcode,
+            if r.direction.is_ws() {
+                Some(r.head_text.clone())
+            } else {
+                None
+            },
+        )
+    })
     else {
         ui.column().fill().center().bg(t.background).children(|ui| {
-            ui.text("选择上方拦截队列中的请求或响应以查看、编辑、放行或保存为 Request")
+            ui.text("选择上方拦截队列中的请求、响应或 WebSocket 帧以查看、编辑、放行或丢弃")
                 .text_sm()
                 .muted();
         });
         return;
     };
+    let is_response = direction == InterceptDirection::Response;
+    let is_ws = direction.is_ws();
+
+    if is_ws {
+        let inline_editable = app.proxy.is_inline_editable();
+        let opcode_label = ws_opcode.map(|o| o.label()).unwrap_or("Frame");
+        let dir_badge = match direction {
+            InterceptDirection::WsClientToServer => ("↑ WS C→S", Tone::Accent),
+            _ => ("↓ WS S→C", Tone::Success),
+        };
+        ui.column()
+            .fill()
+            .min_w(0)
+            .min_h(0)
+            .bg(t.background)
+            .children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .h(34)
+                    .px(10)
+                    .gap(8)
+                    .items_center()
+                    .bg(t.background)
+                    .children(|ui| {
+                        ui.badge(dir_badge.0).tone(dir_badge.1);
+                        ui.badge(opcode_label).tone(Tone::Neutral);
+                        if let Some(summary) = &ws_head_summary {
+                            ui.text(summary.as_str())
+                                .mono()
+                                .text_size(11.5)
+                                .muted()
+                                .truncate();
+                        }
+                        ui.spacer();
+                        ui.text(format_args!("{wire_len} B"))
+                            .mono()
+                            .text_size(11.0)
+                            .muted()
+                            .tabular_nums(true);
+                    });
+                ui.separator();
+                if inline_editable {
+                    ui.column().fill().p(10).children(|ui| {
+                        if ui
+                            .textarea(&mut app.proxy.editor_unified)
+                            .mono()
+                            .w_fill()
+                            .h_fill()
+                            .aria_label("WebSocket 拦截帧载荷编辑")
+                            .changed()
+                        {
+                            app.proxy.editor_dirty = true;
+                        }
+                    });
+                } else {
+                    let bytes = match &app.proxy.editor_body {
+                        RequestBody::RawBytes(b) => b.as_slice(),
+                        RequestBody::Utf8(s) => s.as_bytes(),
+                    };
+                    let formatted = crate::views::ws_repeater::format_ws_payload(
+                        ws_opcode.unwrap_or(floatsuite_core::ws_wire::WsOpcode::Binary),
+                        bytes,
+                        crate::state::WsFramePayloadMode::Hex,
+                    );
+                    ui.scroll().fill().children(|ui| {
+                        ui.column().w_fill().p(10).gap(6).children(|ui| {
+                            if let Some(notice) = &app.proxy.editor_body_notice {
+                                ui.alert(format_args!("{notice}")).warning();
+                            }
+                            ui.text(formatted.as_str()).mono().text_size(12.0);
+                        });
+                    });
+                }
+            });
+        return;
+    }
 
     let menu_meta = ProxyMenuMeta {
         req_id,
@@ -2944,7 +3092,7 @@ fn show_intercept_request_pane(
                                 });
                             }
                         }
-                        PayloadViewMode::Render => {
+                        PayloadViewMode::Render | PayloadViewMode::Sse => {
                             proxy.sync_resp_rendered();
                             if let Some(rendered) = proxy.resp_rendered.as_ref() {
                                 let outcome = show_rendered_response(
@@ -3019,7 +3167,7 @@ fn show_intercept_request_pane(
             match proxy.response_view {
                 PayloadViewMode::Pretty => proxy.sync_pretty_preview(),
                 PayloadViewMode::Render => proxy.sync_resp_rendered(),
-                PayloadViewMode::Raw => {}
+                PayloadViewMode::Raw | PayloadViewMode::Sse => {}
             }
         }
         if webview_slot.is_some() {
@@ -3373,6 +3521,34 @@ fn show_split_binary_editor(
 }
 
 fn extract_method_and_url(req: &InterceptedRequest) -> (String, String) {
+    if req.direction.is_ws() {
+        let op = req
+            .ws_opcode
+            .map(|o| o.label().to_owned())
+            .unwrap_or_else(|| "WS".to_owned());
+        let ws_scheme = if req.target.scheme.eq_ignore_ascii_case("https")
+            || req.target.scheme.eq_ignore_ascii_case("wss")
+        {
+            "wss"
+        } else {
+            "ws"
+        };
+        let path = req.ws_path.as_deref().unwrap_or("/");
+        let preview = match &req.body {
+            RequestBody::Utf8(s) => {
+                let compact: String = s.replace(['\r', '\n'], " ").chars().take(80).collect();
+                compact
+            }
+            RequestBody::RawBytes(b) => format!("[Binary {}B]", b.len()),
+        };
+        return (
+            op,
+            format!(
+                "{ws_scheme}://{}:{}{path}  ·  {preview}",
+                req.target.host, req.target.port
+            ),
+        );
+    }
     if req.direction == InterceptDirection::Response {
         let status = req
             .status_code

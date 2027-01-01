@@ -883,6 +883,9 @@ fn unified_multi_source_search_hits_files_history_proxy_sqlite_plugins_and_quick
         associated_request: None,
         status_code: None,
         body_decompressed: false,
+        ws_connection_id: None,
+        ws_opcode: None,
+        ws_path: None,
     });
 
     // 5. Seed a plugin bundle exporting `onSearch(query, ctx)`

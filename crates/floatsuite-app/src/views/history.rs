@@ -7,7 +7,10 @@ use cpui::{Align, IconName, TableColumn, Theme, Tone, Ui};
 use floatsuite_core::storage::HistorySummary;
 use floatsuite_plugin::{ActionTarget, ResolvedPluginMenuAction};
 
-use crate::state::{FloatSuiteApp, PayloadViewMode, format_history_url};
+use crate::state::{
+    FloatSuiteApp, HistoryMode, PayloadViewMode, WsDirectionFilter, WsFramePayloadMode,
+    format_history_url, format_time_hms_ms,
+};
 use crate::views::file_editor::{
     AiContextAction, show_ai_context_submenu, show_http_pane_canvas_with_menu,
 };
@@ -16,6 +19,7 @@ use crate::views::proxy::{DownstreamMenuSnapshot, show_downstream_forward_menu};
 use crate::views::response_render::{
     RenderContextMenu, RenderViewAction, RenderViewConfig, show_rendered_response,
 };
+use crate::views::sse_view::{SseStreamStatus, SseViewAction, show_sse_inspector};
 use crate::views::{
     responsive_split_bounds, show_quiet_empty, status_tone, with_chrome_icons,
     with_toolbar_controls,
@@ -170,6 +174,19 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         TableColumn::new("Note").w(160).resizable(),
     ];
 
+    let ws_count = app.history.ws_total_count;
+    let ws_mode_label = if ws_count > 0 {
+        format!("WebSocket ({ws_count})")
+    } else {
+        "WebSocket".to_owned()
+    };
+    if app.history.mode == HistoryMode::WebSocket {
+        show_ws_history_view(app, &ws_mode_label, ui);
+        return;
+    }
+
+    let mut switched_to_ws = false;
+
     ui.column().fill().min_w(0).bg(t.background).children(|ui| {
         // Slim Winc-style filter toolbar on pure card background
         let filter_bar_w = ui.available_width();
@@ -181,6 +198,30 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             .items_center()
             .bg(t.background)
             .children(|ui| {
+                with_toolbar_controls(ui, |ui| {
+                    ui.row().gap(2).items_center().children(|ui| {
+                        if ui
+                            .button("HTTP")
+                            .small()
+                            .outline()
+                            .aria_label("切换到 HTTP 历史")
+                            .clicked()
+                        {
+                            app.history.mode = HistoryMode::Http;
+                        }
+                        if ui
+                            .button(ws_mode_label.as_str())
+                            .small()
+                            .ghost()
+                            .aria_label("切换到 WebSocket 历史")
+                            .clicked()
+                        {
+                            app.history.mode = HistoryMode::WebSocket;
+                            switched_to_ws = true;
+                        }
+                    });
+                });
+
                 let search = ui
                     .text_input(&mut app.history.filter.search)
                     .placeholder("搜索 Host:Port / Path / 状态码 / 备注...")
@@ -476,6 +517,11 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         .confirmed();
     if confirmed_clear {
         action = Some(HistoryAction::ClearAllConfirmed);
+    }
+
+    if switched_to_ws {
+        app.refresh_ws_history();
+        return;
     }
 
     if req_view_changed || resp_view_changed {
@@ -903,11 +949,17 @@ fn show_inspector(
                         if use_spacer {
                             ui.spacer();
                         }
+                        let show_sse_tab =
+                            history.selected_response_is_sse()
+                                || history.resp_view == PayloadViewMode::Sse;
                         if ui
                             .segmented(&mut history.resp_view)
                             .small()
                             .aria_label("Response 视图模式")
                             .children(|g| {
+                                if show_sse_tab {
+                                    g.item(PayloadViewMode::Sse, "SSE");
+                                }
                                 g.item(PayloadViewMode::Raw, "Raw");
                                 g.item(PayloadViewMode::Pretty, "Pretty");
                                 g.item(PayloadViewMode::Render, "Render");
@@ -957,7 +1009,18 @@ fn show_inspector(
                     ui.separator();
 
                     let mut render_menu_open = false;
-                    if history.resp_view == PayloadViewMode::Render {
+                    if history.resp_view == PayloadViewMode::Sse {
+                        if let Some(SseViewAction::CopyText(text, _)) = show_sse_inspector(
+                            0x5353_4548_u64 ^ (selected_id as u64),
+                            &history.resp_sse_events,
+                            SseStreamStatus::Completed,
+                            false,
+                            &mut history.resp_sse_ui,
+                            ui,
+                        ) {
+                            *action = Some(HistoryAction::CopyText(text));
+                        }
+                    } else if history.resp_view == PayloadViewMode::Render {
                         if let Some(rendered) = history.resp_rendered.as_ref() {
                             let outcome = show_rendered_response(
                                 rendered,
@@ -1109,6 +1172,361 @@ fn status_color(code: u16, t: &Theme) -> cpui::Color {
         t.danger
     } else {
         t.muted_foreground
+    }
+}
+
+enum WsHistoryAction {
+    Refresh,
+    Select(i64),
+    SendToWsRepeater(i64),
+    Delete(i64),
+    ClearAll,
+    CopyText(String, &'static str),
+}
+
+fn show_ws_history_view(app: &mut FloatSuiteApp, ws_mode_label: &str, ui: &mut Ui<'_>) {
+    let t = ui.theme();
+    let mut act: Option<WsHistoryAction> = None;
+
+    ui.column()
+        .fill()
+        .min_w(0)
+        .min_h(0)
+        .bg(t.background)
+        .children(|ui| {
+            // Top toolbar on pure card background (no gray bar)
+            ui.flow()
+                .w_fill()
+                .px(10)
+                .py(6)
+                .gap(6)
+                .items_center()
+                .bg(t.background)
+                .children(|ui| {
+                    with_toolbar_controls(ui, |ui| {
+                        ui.row().gap(2).items_center().children(|ui| {
+                            if ui
+                                .button("HTTP")
+                                .small()
+                                .ghost()
+                                .aria_label("切换到 HTTP 历史")
+                                .clicked()
+                            {
+                                app.history.mode = HistoryMode::Http;
+                            }
+                            if ui
+                                .button(ws_mode_label)
+                                .small()
+                                .outline()
+                                .aria_label("切换到 WebSocket 历史")
+                                .clicked()
+                            {
+                                app.history.mode = HistoryMode::WebSocket;
+                            }
+                        });
+
+                        let search_resp = ui
+                            .text_input(&mut app.history.ws_filter.search)
+                            .placeholder("搜索 WS Host / Path / 载荷…")
+                            .icon(IconName::Search)
+                            .small()
+                            .w(210)
+                            .aria_label("搜索 WebSocket 历史")
+                            .response();
+                        if search_resp.submitted() || search_resp.changed() {
+                            act = Some(WsHistoryAction::Refresh);
+                        }
+
+                        if ui
+                            .segmented(&mut app.history.ws_dir_filter)
+                            .small()
+                            .aria_label("WebSocket 历史方向筛选")
+                            .children(|g| {
+                                g.item(WsDirectionFilter::All, "全部");
+                                g.item(WsDirectionFilter::ClientToServer, "↑ C→S");
+                                g.item(WsDirectionFilter::ServerToClient, "↓ S→C");
+                            })
+                        {
+                            act = Some(WsHistoryAction::Refresh);
+                        }
+
+                        ui.text(format_args!("{} 条帧", app.history.ws_rows.len()))
+                            .text_size(11.5)
+                            .muted()
+                            .tabular_nums(true);
+
+                        if ui
+                            .button("刷新")
+                            .icon(IconName::Refresh)
+                            .small()
+                            .ghost()
+                            .clicked()
+                        {
+                            act = Some(WsHistoryAction::Refresh);
+                        }
+                        if ui
+                            .button("新建 .ws")
+                            .icon(IconName::Plus)
+                            .small()
+                            .outline()
+                            .clicked()
+                        {
+                            app.new_ws_repeater_tab();
+                        }
+                        if !app.history.ws_rows.is_empty()
+                            && ui
+                                .button("清空 WS")
+                                .icon(IconName::Trash)
+                                .small()
+                                .ghost()
+                                .clicked()
+                        {
+                            act = Some(WsHistoryAction::ClearAll);
+                        }
+                    });
+                });
+            ui.separator();
+
+            let mut split_h = app.history.ws_split_size;
+            ui.resizable(&mut split_h)
+                .vertical()
+                .size_second()
+                .min(150)
+                .max(480)
+                .min_rest(140)
+                .first(|ui| {
+                    let row_count = app.history.ws_rows.len();
+                    if row_count == 0 {
+                        ui.column()
+                            .fill()
+                            .center()
+                            .bg(t.background)
+                            .gap(8)
+                            .p(16)
+                            .children(|ui| {
+                                show_quiet_empty(
+                                    ui,
+                                    IconName::Globe,
+                                    "暂无 WebSocket 帧历史：开启代理捕获 ws:// / wss:// 流量后将自动记录每一帧",
+                                );
+                            });
+                        return;
+                    }
+
+                    let cols = [
+                        TableColumn::new("#").w(52).align(Align::End),
+                        TableColumn::new("时间").w(88),
+                        TableColumn::new("连接").w(54).align(Align::End),
+                        TableColumn::new("方向").w(66),
+                        TableColumn::new("Host:Port").w(170),
+                        TableColumn::new("Path").w(140),
+                        TableColumn::new("类型").w(64),
+                        TableColumn::new("长度").w(68).align(Align::End),
+                        TableColumn::new("载荷预览").w_fill(),
+                    ];
+                    let rows_ref = &app.history.ws_rows;
+                    let mut sel_row = app
+                        .history
+                        .ws_selected_id
+                        .and_then(|id| rows_ref.iter().position(|r| r.id == id));
+
+                    let tbl_resp = ui
+                        .table(&cols, row_count)
+                        .row_height(26)
+                        .selected(&mut sel_row)
+                        .h_fill()
+                        .show(|row, i| {
+                            let item = &rows_ref[i];
+                            let row_id = item.id;
+                            let resp = row.response();
+                            row.text(format_args!("{}", item.id))
+                                .mono()
+                                .muted()
+                                .tabular_nums(true);
+                            let ts = format_time_hms_ms(item.timestamp_ms);
+                            row.text(ts.as_str()).mono().muted().tabular_nums(true);
+                            row.text(format_args!("#{}", item.connection_id))
+                                .mono()
+                                .muted()
+                                .tabular_nums(true);
+                            let (dir_lbl, dir_col) = match item.direction {
+                                floatsuite_core::ws_wire::WsDirection::ClientToServer => {
+                                    ("↑ C→S", t.accent)
+                                }
+                                floatsuite_core::ws_wire::WsDirection::ServerToClient => {
+                                    ("↓ S→C", t.success)
+                                }
+                            };
+                            row.cell(|ui| {
+                                ui.text(dir_lbl)
+                                    .mono()
+                                    .text_size(11.5)
+                                    .text_color(dir_col);
+                            });
+                            let host_port = format!("{}:{}", item.host, item.port);
+                            row.text(host_port.as_str()).mono().truncate();
+                            row.text(item.path.as_str()).mono().truncate();
+                            row.text(item.opcode.label()).mono().muted();
+                            row.text(format_args!("{}B", item.payload_len))
+                                .mono()
+                                .muted()
+                                .tabular_nums(true);
+                            row.cell(|ui| {
+                                ui.row()
+                                    .w_fill()
+                                    .h_fill()
+                                    .min_w(0)
+                                    .gap(4)
+                                    .items_center()
+                                    .overflow_hidden()
+                                    .children(|ui| {
+                                        if item.edited {
+                                            ui.badge("已改").tone(Tone::Warning);
+                                        }
+                                        if item.dropped {
+                                            ui.badge("已丢弃").tone(Tone::Danger);
+                                        }
+                                        ui.text(item.preview.as_str())
+                                            .mono()
+                                            .text_size(11.5)
+                                            .truncate();
+                                    });
+                                ui.context_menu(&resp).children(|ui| {
+                                    if ui.menu_item("发送到 WS Repeater").clicked() {
+                                        act = Some(WsHistoryAction::SendToWsRepeater(row_id));
+                                    }
+                                    if ui.menu_item("复制预览文本").clicked() {
+                                        act = Some(WsHistoryAction::CopyText(
+                                            item.preview.clone(),
+                                            "已复制 WS 帧预览",
+                                        ));
+                                    }
+                                    ui.menu_separator();
+                                    if ui.menu_item("删除此帧").clicked() {
+                                        act = Some(WsHistoryAction::Delete(row_id));
+                                    }
+                                });
+                            });
+                        });
+
+                    if tbl_resp.changed()
+                        && let Some(r) = sel_row
+                        && let Some(item) = rows_ref.get(r)
+                    {
+                        act = Some(WsHistoryAction::Select(item.id));
+                    }
+                })
+                .second(|ui| {
+                    let detail = app.history.ws_selected_detail.clone();
+                    ui.column()
+                        .fill()
+                        .min_w(0)
+                        .min_h(0)
+                        .bg(t.background)
+                        .children(|ui| {
+                            let Some(d) = detail else {
+                                ui.column().fill().center().children(|ui| {
+                                    show_quiet_empty(
+                                        ui,
+                                        IconName::Eye,
+                                        "点击上方任意 WebSocket 帧查看完整载荷与握手信息",
+                                    );
+                                });
+                                return;
+                            };
+
+                            let formatted = crate::views::ws_repeater::format_ws_payload(
+                                d.summary.opcode,
+                                &d.payload,
+                                app.history.ws_inspector_mode,
+                            );
+
+                            ui.row()
+                                .w_fill()
+                                .h(34)
+                                .px(10)
+                                .gap(8)
+                                .items_center()
+                                .bg(t.background)
+                                .children(|ui| {
+                                    let dir_tone = match d.summary.direction {
+                                        floatsuite_core::ws_wire::WsDirection::ClientToServer => {
+                                            Tone::Accent
+                                        }
+                                        floatsuite_core::ws_wire::WsDirection::ServerToClient => {
+                                            Tone::Success
+                                        }
+                                    };
+                                    ui.badge(d.summary.direction.short_label()).tone(dir_tone);
+                                    ui.badge(d.summary.opcode.label()).tone(Tone::Neutral);
+                                    ui.text(format_args!(
+                                        "{}://{}:{}{} · Conn #{} · {}B",
+                                        d.connection.scheme,
+                                        d.connection.host,
+                                        d.connection.port,
+                                        d.connection.path,
+                                        d.connection.id,
+                                        d.summary.payload_len
+                                    ))
+                                    .mono()
+                                    .text_size(11.5)
+                                    .muted()
+                                    .truncate();
+                                    ui.spacer();
+                                    ui.segmented(&mut app.history.ws_inspector_mode)
+                                        .small()
+                                        .aria_label("WS 历史载荷视图")
+                                        .children(|g| {
+                                            g.item(WsFramePayloadMode::Pretty, "Pretty");
+                                            g.item(WsFramePayloadMode::Text, "Text");
+                                            g.item(WsFramePayloadMode::Hex, "Hex");
+                                        });
+                                    if ui
+                                        .button("发送到 WS Repeater")
+                                        .icon(IconName::Send)
+                                        .small()
+                                        .primary()
+                                        .clicked()
+                                    {
+                                        act =
+                                            Some(WsHistoryAction::SendToWsRepeater(d.summary.id));
+                                    }
+                                    if ui
+                                        .button("复制")
+                                        .icon(IconName::Copy)
+                                        .small()
+                                        .ghost()
+                                        .clicked()
+                                    {
+                                        act = Some(WsHistoryAction::CopyText(
+                                            formatted.clone(),
+                                            "已复制 WS 帧载荷",
+                                        ));
+                                    }
+                                });
+                            ui.separator();
+                            ui.scroll().fill().children(|ui| {
+                                ui.column().w_fill().p(10).children(|ui| {
+                                    ui.text(formatted.as_str()).mono().text_size(12.0);
+                                });
+                            });
+                        });
+                });
+            app.history.ws_split_size = split_h;
+        });
+
+    if let Some(a) = act {
+        match a {
+            WsHistoryAction::Refresh => app.refresh_ws_history(),
+            WsHistoryAction::Select(id) => app.select_ws_history_row(id),
+            WsHistoryAction::SendToWsRepeater(id) => app.request_send_ws_history_to_repeater(id),
+            WsHistoryAction::Delete(id) => app.delete_ws_history_row(id),
+            WsHistoryAction::ClearAll => app.clear_ws_history(),
+            WsHistoryAction::CopyText(text, msg) => {
+                app.clipboard.write_text(ui, &text);
+                app.status_message = Some(msg.to_owned());
+            }
+        }
     }
 }
 
