@@ -734,6 +734,27 @@ fn capture_sse_and_ws_screenshots() {
     h.frame();
     save_png(&h, &out_dir.join("02-sse-repeater-aggregated.png"));
 
+    // 2b) Repeater SSE Live Streaming state ("流式接收中" + "断开流")
+    {
+        let rep = h.app.repeaters.get_mut(&rep_id).unwrap();
+        let item_id = rep.active_history_item_id().unwrap();
+        rep.sending = true;
+        rep.live_stream_item_id = Some(item_id);
+        rep.sse_ui.sub_mode = SseSubMode::Events;
+        if let Some(ev_list) = rep.sse_events_by_item.get_mut(&item_id) {
+            ev_list.truncate(3);
+        }
+        rep.sse_ui.selected_seq = Some(3);
+    }
+    h.frame();
+    h.frame();
+    save_png(&h, &out_dir.join("06-sse-live-streaming.png"));
+    {
+        let rep = h.app.repeaters.get_mut(&rep_id).unwrap();
+        rep.sending = false;
+        rep.live_stream_item_id = None;
+    }
+
     // 3) History WebSocket View
     h.app.open_history_tab();
     h.app.history.mode = HistoryMode::WebSocket;
