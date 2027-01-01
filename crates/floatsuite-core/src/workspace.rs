@@ -19,6 +19,7 @@ use crate::proxy_rules::ProxyRuntimeRules;
 const WORKSPACE_META_DIR: &str = ".floatsuite";
 const CONFIG_DIR: &str = "config";
 const DOCS_DIR: &str = "docs";
+const PLUGIN_HOME_DIR: &str = "plugin-home";
 const AGENTS_DIR: &str = "agents";
 const SKILLS_DIR: &str = "skills";
 const MCP_CONFIG_FILENAME: &str = "mcp.json";
@@ -143,7 +144,7 @@ auto_save = true
 
 [layout]
 columns = 1
-group_order = ["installed", "store", "runtime_pools", "runtime_timeouts", "disabled_raw"]
+group_order = ["installed", "store", "runtime_security", "runtime_pools", "runtime_timeouts", "disabled_raw"]
 
 [layout.sections.runtime]
 hidden = true
@@ -167,6 +168,17 @@ placeholder = "https://raw.githubusercontent.com/fb0sh/FloatSuite/registry/index
 mono = true
 locked = true
 default = "https://raw.githubusercontent.com/fb0sh/FloatSuite/registry/index.json"
+
+[layout.groups.runtime_security]
+title = "高危宿主能力开关（慎用 · 故意开放）"
+description = "FloatSuite 故意向受信任工作区插件开放本机命令执行能力（floatsuite.exec / floatsuite.shell），方便集成 java / python3 / sqlmap / nuclei 等本地工具；请仅运行来源可信的插件，也可随时在此全局关闭"
+items = ["runtime.allow_exec"]
+
+[layout.fields."runtime.allow_exec"]
+label = "允许插件执行本机命令（exec / shell · 慎用）"
+description = "默认开启（故意开放）。关闭后所有插件调用 floatsuite.exec / floatsuite.shell 将被立即拦截，无需重启"
+locked = true
+default = true
 
 [layout.groups.runtime_pools]
 title = "线程池与并发限制"
@@ -773,6 +785,10 @@ pub struct PluginRuntimeConfig {
     pub search_timeout_ms: u64,
     /// Per-QuickJS-VM memory limit in MiB (`16..=2048`, default `128`).
     pub vm_memory_limit_mb: usize,
+    /// Intentionally open high-risk capability switch (`慎用`): allows plugins in trusted
+    /// workspaces to invoke local binaries via `floatsuite.exec` / `floatsuite.shell`
+    /// (default `true`; disabling immediately blocks all plugin process spawns).
+    pub allow_exec: bool,
 }
 
 impl Default for PluginRuntimeConfig {
@@ -791,6 +807,7 @@ impl Default for PluginRuntimeConfig {
             render_timeout_ms: 500,
             search_timeout_ms: 250,
             vm_memory_limit_mb: 128,
+            allow_exec: true,
         }
     }
 }
@@ -831,6 +848,7 @@ impl PluginRuntimeConfig {
             render_timeout_ms,
             search_timeout_ms,
             vm_memory_limit_mb,
+            allow_exec: self.allow_exec,
         }
     }
 
@@ -1418,6 +1436,7 @@ impl GlobalConfigDir {
         let docs_dir = root.join(DOCS_DIR);
         fs::create_dir_all(&cfg_dir)?;
         fs::create_dir_all(root.join(PLUGINS_DIR))?;
+        fs::create_dir_all(root.join(PLUGIN_HOME_DIR))?;
         fs::create_dir_all(&docs_dir)?;
 
         // Seed built-in out-of-the-box global plugins (`codec.plugin`, `framework-fingerprint.plugin`)
@@ -1530,6 +1549,34 @@ impl GlobalConfigDir {
     /// Returns the path to `<global_root>/plugins`.
     pub fn plugins_dir(&self) -> PathBuf {
         self.root.join(PLUGINS_DIR)
+    }
+
+    /// Returns the path to `<global_root>/plugin-home` (cross-workspace persistent per-plugin home
+    /// root exposed to plugins via `floatsuite.home.*`).
+    pub fn plugin_home_dir(&self) -> PathBuf {
+        self.root.join(PLUGIN_HOME_DIR)
+    }
+
+    /// Returns the dedicated persistent home directory `<global_root>/plugin-home/<plugin-id>` for
+    /// a specific plugin ID (sanitizing any unsafe characters).
+    pub fn plugin_home_for(&self, plugin_id: &str) -> PathBuf {
+        let safe: String = plugin_id
+            .trim()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let safe = if safe.is_empty() || safe == "." || safe == ".." {
+            "plugin".to_owned()
+        } else {
+            safe
+        };
+        self.plugin_home_dir().join(safe)
     }
 
     /// Restores missing (or optionally factory-resets modified) built-in global plugins into
@@ -3052,9 +3099,14 @@ where
                 .and_then(toml::Value::as_table)
                 .and_then(|l| l.get("groups"))
                 .and_then(toml::Value::as_table)
-                .is_some_and(|g| g.contains_key("runtime_pools"));
-        let is_missing_runtime_plugins =
-            is_plugins_file && !raw_tbl.get("runtime").is_some_and(toml::Value::is_table);
+                .is_some_and(|g| {
+                    g.contains_key("runtime_pools") && g.contains_key("runtime_security")
+                });
+        let is_missing_runtime_plugins = is_plugins_file
+            && !raw_tbl
+                .get("runtime")
+                .and_then(toml::Value::as_table)
+                .is_some_and(|rt| rt.contains_key("allow_exec"));
         // Also upgrade earlier built-in ai.toml files that lacked the `agent_context` group
         // or `max_tool_rounds` / `auto_compact_percent` keys without touching user credentials.
         let is_ai_file = path

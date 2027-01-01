@@ -1992,3 +1992,114 @@ fn ai_compact_ui_slash_command_collapsed_earlier_and_tool_round_limit_continue()
         "pending user message must be dispatched seamlessly after auto-compaction"
     );
 }
+
+#[test]
+fn settings_allow_exec_toggle_and_plugins_home_dir_and_exec_store_badge() {
+    use floatsuite_app::state::{PluginsTabView, SettingsSection};
+    use floatsuite_plugin::{RegistryIndex, RegistryIndexEntry, RegistryPluginEntry};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("ws");
+    fs::create_dir_all(&root).expect("mkdir ws");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 900),
+        FloatSuiteApp::new_headless_for_test(Some(root)),
+    );
+    h.app.trust_current_workspace();
+    h.frame();
+
+    // 1) Settings -> 插件控制 exposes `runtime.allow_exec` (default true) and live-syncs to PluginManager
+    assert!(
+        h.app.backend.plugin_manager().runtime_config().allow_exec,
+        "allow_exec must default to true (intentionally open)"
+    );
+    h.app.open_settings_tab(SettingsSection::Plugins);
+    h.frame();
+
+    assert!(
+        h.find(Role::Switch, "TOML runtime.allow_exec").is_some(),
+        "Settings -> 插件控制 must expose TOML runtime.allow_exec switch"
+    );
+    h.click(Role::Switch, "TOML runtime.allow_exec");
+    h.frame();
+
+    assert!(
+        !h.app.global_dir.config.plugin_runtime.allow_exec,
+        "toggling runtime.allow_exec must persist to global config"
+    );
+    assert!(
+        !h.app.backend.plugin_manager().runtime_config().allow_exec,
+        "toggling runtime.allow_exec must immediately propagate to PluginManager"
+    );
+
+    // 2) Plugins tab: selected plugin shows "打开插件家目录" button, clicking creates ~/.floatsuite/plugin-home/<id>
+    h.app.open_plugins_tab();
+    h.frame();
+    if h.app.plugins.list.is_empty() {
+        h.app.create_plugin_from_template(0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while h.app.plugins.list.is_empty() && std::time::Instant::now() < deadline {
+            h.app.poll_backend();
+            h.frame();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+    let selected_pid = h
+        .app
+        .plugins
+        .list
+        .first()
+        .map(|p| p.manifest.id.clone())
+        .expect("at least one plugin loaded");
+    h.app.open_plugins_tab();
+    h.app.plugins.selected_id = Some(selected_pid.clone());
+    h.frame();
+
+    let open_home_label = format!("打开插件家目录 {selected_pid}");
+    assert!(
+        h.find(Role::Button, open_home_label.as_str()).is_some(),
+        "selected plugin detail must render '{open_home_label}' button"
+    );
+    h.click(Role::Button, open_home_label.as_str());
+    h.frame();
+
+    let expected_home = h.app.global_dir.plugin_home_for(&selected_pid);
+    assert!(
+        expected_home.is_dir(),
+        "clicking 打开家目录 must ensure plugin home directory exists on disk: {}",
+        expected_home.display()
+    );
+
+    // 3) Plugin Store renders "本机命令 · 慎用" danger badge for plugins with `exec` capability
+    h.app.plugins.store.view = PluginsTabView::Store;
+    h.app.plugins.store.index = Some(RegistryIndex {
+        schema_version: 1,
+        generated_at: "2027-01-01T00:00:00Z".to_owned(),
+        plugins: vec![RegistryIndexEntry {
+            entry: RegistryPluginEntry {
+                id: "cli-exec-demo".to_owned(),
+                repo: "fb0sh/floatsuite-cli-exec-demo".to_owned(),
+                commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                version: "1.0.0".to_owned(),
+                display_name: "CLI Exec Demo".to_owned(),
+                description: "Demo plugin using exec and home".to_owned(),
+                author: "fb0sh".to_owned(),
+                ..Default::default()
+            },
+            sha256: "deadbeef".to_owned(),
+            capabilities: vec!["ui".to_owned(), "home".to_owned(), "exec".to_owned()],
+            verified_at: "2027-01-01T00:00:00Z".to_owned(),
+        }],
+    });
+    h.frame();
+
+    assert!(
+        h.find(Role::Label, "本机命令 · 慎用").is_some(),
+        "Plugin Store card must render '本机命令 · 慎用' badge for exec capability"
+    );
+    assert!(
+        h.find(Role::Label, "插件家目录").is_some(),
+        "Plugin Store card must render '插件家目录' badge for home capability"
+    );
+}

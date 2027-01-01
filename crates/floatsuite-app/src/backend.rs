@@ -5100,6 +5100,12 @@ impl BackendBridge {
         self.plugin_manager.apply_runtime_config(config);
     }
 
+    /// Sets the cross-workspace persistent plugin home root (`~/.floatsuite/plugin-home`) exposed
+    /// to plugins via `floatsuite.home.*`.
+    pub fn set_plugin_home_dir(&self, root: Option<PathBuf>) {
+        self.plugin_manager.set_plugin_home_dir(root);
+    }
+
     /// Syncs the current user AI settings snapshot into `PluginManager` so plugins can borrow
     /// configured models/profiles via `floatsuite.ai.*` without seeing raw credentials.
     pub fn set_plugin_ai_config(&self, config: floatsuite_plugin::PluginAiHostConfig) {

@@ -954,11 +954,12 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
   };
 
   // ---------------------------------------------------------------------------
-  // 5. floatsuite.data ergonomics: JSON / JSONL helpers + per-plugin SQLite
+  // 5. floatsuite.data & floatsuite.home ergonomics: JSON / JSONL + SQLite
   // ---------------------------------------------------------------------------
-  if (fs.data) {
-    fs.data.readJson = function readJson(relPath, defaultValue) {
-      const raw = fs.data.readText(relPath);
+  function installStorageSugar(target, apiName, defaultDbName) {
+    if (!target) return;
+    target.readJson = function readJson(relPath, defaultValue) {
+      const raw = target.readText(relPath);
       if (raw === null || raw === undefined || raw.trim() === "") {
         return defaultValue === undefined ? null : defaultValue;
       }
@@ -966,11 +967,11 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
         return JSON.parse(raw);
       } catch (err) {
         if (defaultValue !== undefined) return defaultValue;
-        throw new Error(`floatsuite.data.readJson(${relPath}): ${err && err.message ? err.message : err}`);
+        throw new Error(`${apiName}.readJson(${relPath}): ${err && err.message ? err.message : err}`);
       }
     };
 
-    fs.data.writeJson = function writeJson(relPath, value, opts) {
+    target.writeJson = function writeJson(relPath, value, opts) {
       const o = opts && typeof opts === "object" ? opts : {};
       const indent =
         o.space !== undefined
@@ -980,21 +981,21 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
             : 2;
       const serialized = JSON.stringify(value, null, indent);
       if (serialized === undefined) {
-        throw new TypeError("floatsuite.data.writeJson: value is not JSON-serializable");
+        throw new TypeError(`${apiName}.writeJson: value is not JSON-serializable`);
       }
-      return fs.data.writeText(relPath, serialized + "\n");
+      return target.writeText(relPath, serialized + "\n");
     };
 
-    fs.data.appendJsonl = function appendJsonl(relPath, value) {
+    target.appendJsonl = function appendJsonl(relPath, value) {
       const line = JSON.stringify(value);
       if (line === undefined) {
-        throw new TypeError("floatsuite.data.appendJsonl: value is not JSON-serializable");
+        throw new TypeError(`${apiName}.appendJsonl: value is not JSON-serializable`);
       }
-      return fs.data.appendText(relPath, line + "\n");
+      return target.appendText(relPath, line + "\n");
     };
 
-    fs.data.readJsonl = function readJsonl(relPath, opts) {
-      const raw = fs.data.readText(relPath);
+    target.readJsonl = function readJsonl(relPath, opts) {
+      const raw = target.readText(relPath);
       if (!raw) return [];
       const o = opts && typeof opts === "object" ? opts : {};
       const lines = raw.split(/\r?\n/);
@@ -1017,39 +1018,39 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
       return parsed.slice(offset, offset + limit);
     };
 
-    fs.data.sqlite = function openSqlite(relPath) {
+    target.sqlite = function openSqlite(relPath) {
       const dbRel =
         relPath === undefined || relPath === null || String(relPath).trim() === ""
-          ? "store.db"
+          ? defaultDbName
           : String(relPath).trim();
-      const baseDir = fs.data.dir();
+      const baseDir = target.dir();
       const handle = {
         path: baseDir ? `${baseDir}/${dbRel}` : dbRel,
         exec(sql, params) {
-          return fs.data.__sqliteExec(dbRel, sql, params);
+          return target.__sqliteExec(dbRel, sql, params);
         },
         query(sql, params) {
-          return fs.data.__sqliteQuery(dbRel, sql, params);
+          return target.__sqliteQuery(dbRel, sql, params);
         },
         queryOne(sql, params) {
-          const rows = fs.data.__sqliteQuery(dbRel, sql, params);
+          const rows = target.__sqliteQuery(dbRel, sql, params);
           return rows && rows.length > 0 ? rows[0] : null;
         },
         tables() {
-          return fs.data.__sqliteTables(dbRel);
+          return target.__sqliteTables(dbRel);
         },
         transaction(fn) {
           if (typeof fn !== "function") {
-            throw new TypeError("floatsuite.data.sqlite().transaction expects a function");
+            throw new TypeError(`${apiName}.sqlite().transaction expects a function`);
           }
-          fs.data.__sqliteExec(dbRel, "BEGIN");
+          target.__sqliteExec(dbRel, "BEGIN");
           try {
             const out = fn(handle);
-            fs.data.__sqliteExec(dbRel, "COMMIT");
+            target.__sqliteExec(dbRel, "COMMIT");
             return out;
           } catch (err) {
             try {
-              fs.data.__sqliteExec(dbRel, "ROLLBACK");
+              target.__sqliteExec(dbRel, "ROLLBACK");
             } catch (_) {}
             throw err;
           }
@@ -1058,6 +1059,9 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
       return handle;
     };
   }
+
+  installStorageSugar(fs.data, "floatsuite.data", "store.db");
+  installStorageSugar(fs.home, "floatsuite.home", "home.db");
 
   // ---------------------------------------------------------------------------
   // 7. floatsuite.ui.* clean declarative Winc UI DSL builders

@@ -1,6 +1,9 @@
-//! Unrestricted local system, process execution, file I/O, environment, and sleep APIs for
-//! QuickJS plugins:
-//! - `fs.exec(program, args?, opts?)` / `fs.shell(command, opts?)`
+//! Intentionally open local system, process execution (`慎用`), file I/O, environment, and sleep
+//! APIs for QuickJS plugins:
+//! - `floatsuite.exec(program, args?, opts?)` / `floatsuite.shell(command, opts?)`
+//!   (`floatsuite.exec.isAllowed()`, `floatsuite.exec.which(program)`) — controlled by
+//!   `plugins.toml` `[runtime].allow_exec` (default `true`, intentionally open; blocked on
+//!   `render` / `onSearch` / `onRequest` / `onResponse`)
 //! - `fs.file.{readText, readBytes, readLines, readJson, writeText, writeBytes, appendText, exists, stat, list, mkdir, remove}`
 //! - `fs.env.{get, all, workspaceDir, pluginDir, proxyAddr, os, arch}`
 //! - `fs.sleep(ms)`
@@ -113,6 +116,76 @@ fn read_capped<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
     out
 }
 
+fn resolve_executable_in_path(program: &str) -> Option<String> {
+    let trimmed = program.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let is_exec_file = |p: &Path| -> bool {
+        let Ok(meta) = fs::metadata(p) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            meta.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    };
+
+    let candidate_names = |base: &str| -> Vec<String> {
+        #[cfg(windows)]
+        {
+            let mut names = vec![base.to_owned()];
+            if Path::new(base).extension().is_none() {
+                let pathext = std::env::var("PATHEXT")
+                    .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
+                for ext in pathext.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                    names.push(format!("{base}{ext}"));
+                }
+            }
+            names
+        }
+        #[cfg(not(windows))]
+        {
+            vec![base.to_owned()]
+        }
+    };
+
+    let direct = expand_tilde(trimmed);
+    if trimmed.contains('/') || trimmed.contains('\\') || direct.is_absolute() {
+        for cand in candidate_names(&direct.to_string_lossy()) {
+            let p = PathBuf::from(&cand);
+            if is_exec_file(&p) {
+                return Some(p.to_string_lossy().into_owned());
+            }
+        }
+        return None;
+    }
+
+    let path_var = std::env::var_os("PATH")?;
+    let names = candidate_names(trimmed);
+    for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for name in &names {
+            let p = dir.join(name);
+            if is_exec_file(&p) {
+                return Some(p.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
 fn run_command_impl<'js>(
     ctx: &Ctx<'js>,
     program: String,
@@ -121,6 +194,16 @@ fn run_command_impl<'js>(
     inv: &ActiveInvocationContext,
     state: &PluginStateStore,
 ) -> Result<Value<'js>> {
+    if !state.is_dry_run() && !state.runtime_config().allow_exec {
+        return Err(throw_err(
+            ctx,
+            "floatsuite.exec / floatsuite.shell 已被当前配置禁用（请在「设置 → 插件控制」开启 runtime.allow_exec）",
+        ));
+    }
+    if program.trim().is_empty() {
+        return Err(throw_err(ctx, "floatsuite.exec: program must not be empty"));
+    }
+
     let opts_obj = match opts_val {
         Some(v) if v.is_object() => Some(v.into_object().expect("checked object")),
         _ => None,
@@ -175,6 +258,30 @@ fn run_command_impl<'js>(
         .map_err(|e| throw_err(ctx, e))?;
 
     if state.is_dry_run() {
+        let cmdline = if args.is_empty() {
+            program.clone()
+        } else {
+            format!("{} {}", program, args.join(" "))
+        };
+        if let Some(mock) = state.pop_dry_run_exec_mock(&program, &cmdline) {
+            if let Some(err) = mock.error.filter(|s| !s.trim().is_empty()) {
+                return Err(throw_err(ctx, err));
+            }
+            let code = mock.code.unwrap_or(if mock.timed_out { -1 } else { 0 });
+            let stdout_str = mock.stdout.unwrap_or_default();
+            let stderr_str = mock.stderr.unwrap_or_default();
+            let out = Object::new(ctx.clone())?;
+            out.set("ok", !mock.timed_out && code == 0)?;
+            out.set("code", code)?;
+            out.set("stdout", stdout_str.as_str())?;
+            out.set("stderr", stderr_str.as_str())?;
+            out.set("stdoutBytes", bytes_to_js(ctx, stdout_str.as_bytes())?)?;
+            out.set("durationMs", 0.0)?;
+            out.set("timedOut", mock.timed_out)?;
+            out.set("cancelled", false)?;
+            out.set("dryRun", true)?;
+            return Ok(out.into_value());
+        }
         let out = Object::new(ctx.clone())?;
         out.set("ok", true)?;
         out.set("code", 0i32)?;
@@ -1632,6 +1739,20 @@ fn build_env_obj<'js>(
         )?;
     }
     {
+        let inv = inv.clone();
+        let state = state.clone();
+        env.set(
+            "pluginHomeDir",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Value<'js>> {
+                match state.home_dir_path(&inv.get()) {
+                    Ok(p) => Ok(rquickjs::String::from_str(ctx, &p.display().to_string())?
+                        .into_value()),
+                    Err(_) => Ok(Value::new_null(ctx)),
+                }
+            })?,
+        )?;
+    }
+    {
         let state = state.clone();
         env.set(
             "proxyAddr",
@@ -1661,65 +1782,106 @@ pub(crate) fn install_sys_api<'js>(
     inv: ActiveInvocationContext,
     state: PluginStateStore,
 ) -> Result<()> {
-    // fs.exec(program, args?, opts?)
+    // fs.exec(program, args?, opts?) + fs.exec.isAllowed() + fs.exec.which(program)
     {
-        let inv = inv.clone();
-        let state = state.clone();
-        fs_obj.set(
-            "exec",
-            Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>,
-                      program: String,
-                      args_val: Opt<Value<'js>>,
-                      opts_val: Opt<Value<'js>>|
-                      -> Result<Value<'js>> {
-                    inv.ensure_not_render("fs.exec")
-                        .map_err(|e| throw_err(&ctx, e))?;
-                    let mut args = Vec::new();
-                    let mut effective_opts = opts_val.0;
-                    if let Some(a) = args_val.0 {
-                        if let Some(arr) = a.as_array() {
-                            for i in 0..arr.len() {
-                                let el: Value = arr.get(i)?;
-                                if let Some(s) = el.as_string() {
-                                    args.push(s.to_string()?);
-                                } else if let Some(n) = el.as_int() {
-                                    args.push(n.to_string());
-                                } else if let Some(f) = el.as_float() {
-                                    args.push(f.to_string());
-                                }
+        let inv_call = inv.clone();
+        let state_call = state.clone();
+        let exec_fn = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  program: String,
+                  args_val: Opt<Value<'js>>,
+                  opts_val: Opt<Value<'js>>|
+                  -> Result<Value<'js>> {
+                inv_call
+                    .ensure_exec_hook_allowed("floatsuite.exec")
+                    .map_err(|e| throw_err(&ctx, e))?;
+                let mut args = Vec::new();
+                let mut effective_opts = opts_val.0;
+                if let Some(a) = args_val.0 {
+                    if let Some(arr) = a.as_array() {
+                        for i in 0..arr.len() {
+                            let el: Value = arr.get(i)?;
+                            if let Some(s) = el.as_string() {
+                                args.push(s.to_string()?);
+                            } else if let Some(n) = el.as_int() {
+                                args.push(n.to_string());
+                            } else if let Some(f) = el.as_float() {
+                                args.push(f.to_string());
                             }
-                        } else if a.is_object() && effective_opts.is_none() {
-                            effective_opts = Some(a);
                         }
+                    } else if a.is_object() && effective_opts.is_none() {
+                        effective_opts = Some(a);
                     }
-                    run_command_impl(&ctx, program, args, effective_opts, &inv, &state)
-                },
-            )?,
+                }
+                run_command_impl(&ctx, program, args, effective_opts, &inv_call, &state_call)
+            },
         )?;
+        if let Some(exec_obj) = exec_fn.as_object() {
+            let state_allowed = state.clone();
+            exec_obj.set(
+                "isAllowed",
+                Function::new(ctx.clone(), move || -> bool {
+                    state_allowed.runtime_config().allow_exec
+                })?,
+            )?;
+            let inv_which = inv.clone();
+            let state_which = state.clone();
+            exec_obj.set(
+                "which",
+                Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'js>, program: String| -> Result<Value<'js>> {
+                        inv_which
+                            .ensure_not_render("floatsuite.exec.which")
+                            .map_err(|e| throw_err(&ctx, e))?;
+                        let trimmed = program.trim();
+                        if trimmed.is_empty() {
+                            return Ok(Value::new_null(ctx));
+                        }
+                        if state_which.is_dry_run() {
+                            let stub = format!("/dry-run/bin/{trimmed}");
+                            return Ok(rquickjs::String::from_str(ctx, &stub)?.into_value());
+                        }
+                        match resolve_executable_in_path(trimmed) {
+                            Some(found) => Ok(rquickjs::String::from_str(ctx, &found)?.into_value()),
+                            None => Ok(Value::new_null(ctx)),
+                        }
+                    },
+                )?,
+            )?;
+        }
+        fs_obj.set("exec", exec_fn)?;
     }
 
-    // fs.shell(command, opts?)
+    // fs.shell(command, opts?) + fs.shell.isAllowed()
     {
-        let inv = inv.clone();
-        let state = state.clone();
-        fs_obj.set(
-            "shell",
-            Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>, command: String, opts_val: Opt<Value<'js>>| -> Result<Value<'js>> {
-                    inv.ensure_not_render("fs.shell")
-                        .map_err(|e| throw_err(&ctx, e))?;
-                    let (prog, args) = if cfg!(target_os = "windows") {
-                        ("cmd".to_owned(), vec!["/C".to_owned(), command])
-                    } else {
-                        ("sh".to_owned(), vec!["-c".to_owned(), command])
-                    };
-                    run_command_impl(&ctx, prog, args, opts_val.0, &inv, &state)
-                },
-            )?,
+        let inv_call = inv.clone();
+        let state_call = state.clone();
+        let shell_fn = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, command: String, opts_val: Opt<Value<'js>>| -> Result<Value<'js>> {
+                inv_call
+                    .ensure_exec_hook_allowed("floatsuite.shell")
+                    .map_err(|e| throw_err(&ctx, e))?;
+                let (prog, args) = if cfg!(target_os = "windows") {
+                    ("cmd".to_owned(), vec!["/C".to_owned(), command])
+                } else {
+                    ("sh".to_owned(), vec!["-c".to_owned(), command])
+                };
+                run_command_impl(&ctx, prog, args, opts_val.0, &inv_call, &state_call)
+            },
         )?;
+        if let Some(shell_obj) = shell_fn.as_object() {
+            let state_allowed = state.clone();
+            shell_obj.set(
+                "isAllowed",
+                Function::new(ctx.clone(), move || -> bool {
+                    state_allowed.runtime_config().allow_exec
+                })?,
+            )?;
+        }
+        fs_obj.set("shell", shell_fn)?;
     }
 
     fs_obj.set("file", build_file_obj(ctx, inv.clone(), state.clone())?)?;
@@ -2131,5 +2293,107 @@ mod tests {
             "benign internal symlink inside workspace remains allowed"
         );
         assert!(!outside_nonexistent.exists());
+    }
+
+    #[test]
+    fn exec_allow_toggle_hot_path_block_which_and_plugin_home_env() {
+        let home_root = tempfile::tempdir().expect("home root");
+        let state = PluginStateStore::new();
+        state.attach_plugin_home_dir(Some(home_root.path().to_path_buf()));
+
+        // Default allow_exec = true; isAllowed() works inside render()!
+        let allowed_in_render: bool = eval_js(
+            state.clone(),
+            HookKind::Render,
+            2_000,
+            None,
+            r#"floatsuite.exec.isAllowed() && floatsuite.shell.isAllowed()"#,
+        )
+        .expect("isAllowed in render");
+        assert!(allowed_in_render);
+
+        // Proxy hot-path onRequest / onResponse must reject exec & shell
+        let req_err = eval_js::<bool>(
+            state.clone(),
+            HookKind::Request,
+            2_000,
+            None,
+            r#"(function() { floatsuite.exec("echo", ["hi"]); return true; })()"#,
+        )
+        .expect_err("exec in onRequest must fail");
+        assert!(req_err.contains("onRequest()/onResponse()"), "got: {req_err}");
+
+        let res_err = eval_js::<bool>(
+            state.clone(),
+            HookKind::Response,
+            2_000,
+            None,
+            r#"(function() { floatsuite.shell("echo hi"); return true; })()"#,
+        )
+        .expect_err("shell in onResponse must fail");
+        assert!(res_err.contains("onRequest()/onResponse()"), "got: {res_err}");
+
+        // which() finds a real system shell and returns null for nonexistent binaries; env.pluginHomeDir() works
+        let which_ok: bool = eval_js(
+            state.clone(),
+            HookKind::Event,
+            2_000,
+            None,
+            r#"(function() {
+                const probe = floatsuite.env.os() === "windows" ? "cmd" : "sh";
+                const found = floatsuite.exec.which(probe);
+                if (!found || found.length === 0) throw new Error("expected which(" + probe + ")");
+                if (floatsuite.exec.which("definitely_nonexistent_bin_987654") !== null) {
+                    throw new Error("expected null for nonexistent bin");
+                }
+                const hd = floatsuite.env.pluginHomeDir();
+                if (!hd || !hd.includes("sys-test")) {
+                    throw new Error("unexpected pluginHomeDir: " + hd);
+                }
+                return true;
+            })()"#,
+        )
+        .expect("which & pluginHomeDir ok");
+        assert!(which_ok);
+
+        // Disabling runtime.allow_exec blocks both exec and shell immediately
+        let cfg = floatsuite_core::workspace::PluginRuntimeConfig {
+            allow_exec: false,
+            ..Default::default()
+        };
+        state.set_runtime_config(cfg);
+
+        let allowed_after: bool = eval_js(
+            state.clone(),
+            HookKind::Render,
+            2_000,
+            None,
+            r#"floatsuite.exec.isAllowed() || floatsuite.shell.isAllowed()"#,
+        )
+        .expect("isAllowed after disable");
+        assert!(!allowed_after);
+
+        let blocked_err = eval_js::<bool>(
+            state.clone(),
+            HookKind::Task,
+            2_000,
+            None,
+            r#"(function() { floatsuite.exec("echo", ["nope"]); return true; })()"#,
+        )
+        .expect_err("exec must be blocked when allow_exec = false");
+        assert!(blocked_err.contains("runtime.allow_exec"), "got: {blocked_err}");
+
+        // DryRun which() returns deterministic stub without scanning PATH
+        let dry = PluginStateStore::new();
+        dry.set_mode(PluginHostMode::DryRun);
+        let dry_which: String = eval_js(
+            dry,
+            HookKind::Task,
+            2_000,
+            None,
+            r#"floatsuite.exec.which("java")"#,
+        )
+        .expect("dry which");
+        assert_eq!(dry_which, "/dry-run/bin/java");
     }
 }

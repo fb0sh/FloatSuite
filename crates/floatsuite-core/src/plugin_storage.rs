@@ -238,11 +238,29 @@ impl PluginStorageManager {
         Ok(format!(".floatsuite/data/{safe_id}"))
     }
 
-    /// Returns the absolute directory path for `plugin_id` inside the attached workspace.
+    /// Returns the absolute directory path for `plugin_id` inside the attached root.
     pub fn plugin_dir(&self, plugin_id: &str) -> Result<PathBuf, PluginStorageError> {
         let root = self.data_root().ok_or(PluginStorageError::NoWorkspace)?;
         let safe_id = sanitize_plugin_dir_name(plugin_id)?;
         Ok(root.join(safe_id))
+    }
+
+    /// Resolves a jailed relative path (`""` or `"."` for the plugin root) inside `plugin_id`'s
+    /// directory, rejecting path traversal (`..`), absolute paths, and symlink escapes.
+    pub fn resolve_path(
+        &self,
+        plugin_id: &str,
+        rel_path: &str,
+    ) -> Result<PathBuf, PluginStorageError> {
+        let (_, target) = self.resolve_plugin_path(plugin_id, rel_path, true)?;
+        Ok(target)
+    }
+
+    /// Ensures `plugin_id`'s root directory exists on disk and returns its absolute path.
+    pub fn ensure_plugin_dir(&self, plugin_id: &str) -> Result<PathBuf, PluginStorageError> {
+        let dir = self.plugin_dir(plugin_id)?;
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
     }
 
     fn resolve_plugin_path(

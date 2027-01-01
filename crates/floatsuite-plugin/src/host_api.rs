@@ -336,11 +336,27 @@ pub struct DryRunBrowserMock {
     pub error: Option<String>,
 }
 
+/// Synthetic local command execution stub injected during `check_plugin` dry-runs (`test_exec`)
+/// so plugins invoking `floatsuite.exec` / `floatsuite.shell` can be verified offline without
+/// spawning real OS processes.
+#[derive(Debug, Clone, Default)]
+pub struct DryRunExecMock {
+    pub program: Option<String>,
+    pub match_text: Option<String>,
+    pub code: Option<i32>,
+    pub stdout: Option<String>,
+    pub stderr: Option<String>,
+    pub timed_out: bool,
+    pub error: Option<String>,
+}
+
 /// Thread-safe per-plugin data storage (`.floatsuite/data/<plugin-id>/`) and live host services
 /// handle shared across all QuickJS workers, proxy hooks, and background task workers.
 #[derive(Clone)]
 pub struct PluginStateStore {
     storage: PluginStorageManager,
+    /// Cross-workspace persistent per-plugin home directory root (`~/.floatsuite/plugin-home/<id>/`).
+    home_storage: PluginStorageManager,
     /// Lightweight per-plugin cache for declarative UI `stateKey` bindings (backed by
     /// `<workspace>/.floatsuite/data/<plugin-id>/.ui-state.json`).
     ui_state_cache: Arc<RwLock<HashMap<String, HashMap<String, serde_json::Value>>>>,
@@ -371,6 +387,7 @@ pub struct PluginStateStore {
     dry_run_ai_mocks: Arc<Mutex<std::collections::VecDeque<DryRunAiMock>>>,
     browser_config: Arc<RwLock<PluginBrowserHostConfig>>,
     dry_run_browser_mocks: Arc<Mutex<std::collections::VecDeque<DryRunBrowserMock>>>,
+    dry_run_exec_mocks: Arc<Mutex<std::collections::VecDeque<DryRunExecMock>>>,
     task_manager: Arc<RwLock<Weak<crate::tasks::PluginTaskManager>>>,
 }
 
@@ -378,6 +395,7 @@ impl Default for PluginStateStore {
     fn default() -> Self {
         Self {
             storage: PluginStorageManager::new(),
+            home_storage: PluginStorageManager::new(),
             ui_state_cache: Arc::new(RwLock::new(HashMap::new())),
             mem_cache: Arc::new(RwLock::new(HashMap::new())),
             revisions: Arc::new(RwLock::new(HashMap::new())),
@@ -403,6 +421,7 @@ impl Default for PluginStateStore {
             dry_run_ai_mocks: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             browser_config: Arc::new(RwLock::new(PluginBrowserHostConfig::default())),
             dry_run_browser_mocks: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            dry_run_exec_mocks: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             task_manager: Arc::new(RwLock::new(Weak::new())),
         }
     }
@@ -566,6 +585,46 @@ impl PluginStateStore {
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && *s != "*")
                 && !url_low.contains(&pat.to_ascii_lowercase())
+            {
+                return false;
+            }
+            true
+        })?;
+        queue.remove(idx)
+    }
+
+    /// Registers queued synthetic local-exec mocks used exclusively when `mode == DryRun`.
+    pub fn set_dry_run_exec_mocks(&self, mocks: Vec<DryRunExecMock>) {
+        *self
+            .dry_run_exec_mocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = mocks.into_iter().collect();
+    }
+
+    /// Consumes the first matching [`DryRunExecMock`] in FIFO order for `(program, cmdline)`.
+    pub fn pop_dry_run_exec_mock(&self, program: &str, cmdline: &str) -> Option<DryRunExecMock> {
+        let mut queue = self
+            .dry_run_exec_mocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prog_low = program.to_ascii_lowercase();
+        let cmd_low = cmdline.to_ascii_lowercase();
+        let idx = queue.iter().position(|mock| {
+            if let Some(p) = mock
+                .program
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "*")
+                && !prog_low.contains(&p.to_ascii_lowercase())
+            {
+                return false;
+            }
+            if let Some(pat) = mock
+                .match_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "*")
+                && !cmd_low.contains(&pat.to_ascii_lowercase())
             {
                 return false;
             }
@@ -932,6 +991,193 @@ impl PluginStateStore {
 
     pub fn workspace_data_dir(&self) -> Option<PathBuf> {
         self.storage.data_root()
+    }
+
+    /// Attaches (or detaches) the cross-workspace persistent per-plugin home root
+    /// (`~/.floatsuite/plugin-home` in production, isolated temp dir in `DryRun`).
+    pub fn attach_plugin_home_dir(&self, home_dir: Option<PathBuf>) {
+        self.home_storage.set_data_root(home_dir);
+    }
+
+    pub fn plugin_home_root(&self) -> Option<PathBuf> {
+        self.home_storage.data_root()
+    }
+
+    pub fn home_dir_path(&self, plugin_id: &str) -> std::result::Result<PathBuf, String> {
+        self.home_storage
+            .plugin_dir(plugin_id)
+            .map_err(|_| "plugin home directory is not configured".to_owned())
+    }
+
+    pub fn home_resolve_path(
+        &self,
+        plugin_id: &str,
+        rel: &str,
+    ) -> std::result::Result<PathBuf, String> {
+        self.home_storage
+            .resolve_path(plugin_id, rel)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn home_ensure_dir(&self, plugin_id: &str) -> std::result::Result<PathBuf, String> {
+        self.home_storage
+            .ensure_plugin_dir(plugin_id)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn home_exists(&self, plugin_id: &str, rel: &str) -> std::result::Result<bool, String> {
+        self.home_storage
+            .exists(plugin_id, rel)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn home_stat(
+        &self,
+        plugin_id: &str,
+        rel: &str,
+    ) -> std::result::Result<Option<PluginFileStat>, String> {
+        self.home_storage
+            .stat(plugin_id, rel)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn home_list(
+        &self,
+        plugin_id: &str,
+        rel_dir: &str,
+    ) -> std::result::Result<Vec<PluginDirEntry>, String> {
+        self.home_storage
+            .list(plugin_id, rel_dir)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn home_mkdir(&self, plugin_id: &str, rel_dir: &str) -> std::result::Result<bool, String> {
+        let created = self
+            .home_storage
+            .mkdir(plugin_id, rel_dir)
+            .map_err(|e| e.to_string())?;
+        if created {
+            self.bump_revision_and_notify(plugin_id);
+        }
+        Ok(created)
+    }
+
+    pub fn home_read_text(
+        &self,
+        plugin_id: &str,
+        rel: &str,
+    ) -> std::result::Result<Option<String>, String> {
+        self.home_storage
+            .read_text(plugin_id, rel)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn home_read_bytes(
+        &self,
+        plugin_id: &str,
+        rel: &str,
+    ) -> std::result::Result<Option<Vec<u8>>, String> {
+        self.home_storage
+            .read_bytes(plugin_id, rel)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn home_write_text(
+        &self,
+        plugin_id: &str,
+        rel: &str,
+        text: &str,
+    ) -> std::result::Result<(), String> {
+        self.home_storage
+            .write_text(plugin_id, rel, text)
+            .map_err(|e| e.to_string())?;
+        self.bump_revision_and_notify(plugin_id);
+        Ok(())
+    }
+
+    pub fn home_append_text(
+        &self,
+        plugin_id: &str,
+        rel: &str,
+        text: &str,
+    ) -> std::result::Result<(), String> {
+        self.home_storage
+            .append_text(plugin_id, rel, text)
+            .map_err(|e| e.to_string())?;
+        self.bump_revision_and_notify(plugin_id);
+        Ok(())
+    }
+
+    pub fn home_write_bytes(
+        &self,
+        plugin_id: &str,
+        rel: &str,
+        bytes: &[u8],
+    ) -> std::result::Result<(), String> {
+        self.home_storage
+            .write_bytes(plugin_id, rel, bytes)
+            .map_err(|e| e.to_string())?;
+        self.bump_revision_and_notify(plugin_id);
+        Ok(())
+    }
+
+    pub fn home_remove(&self, plugin_id: &str, rel: &str) -> std::result::Result<bool, String> {
+        let removed = self
+            .home_storage
+            .remove(plugin_id, rel)
+            .map_err(|e| e.to_string())?;
+        if removed {
+            self.bump_revision_and_notify(plugin_id);
+        }
+        Ok(removed)
+    }
+
+    pub fn home_clear(&self, plugin_id: &str) -> std::result::Result<bool, String> {
+        let cleared = self
+            .home_storage
+            .clear(plugin_id)
+            .map_err(|e| e.to_string())?;
+        if cleared {
+            self.bump_revision_and_notify(plugin_id);
+        }
+        Ok(cleared)
+    }
+
+    pub fn home_sqlite_exec(
+        &self,
+        plugin_id: &str,
+        db_rel: &str,
+        sql: &str,
+        params: &PluginSqlParams,
+    ) -> std::result::Result<PluginSqlExecResult, String> {
+        let res = self
+            .home_storage
+            .sqlite_exec(plugin_id, db_rel, sql, params)
+            .map_err(|e| e.to_string())?;
+        self.bump_revision_and_notify(plugin_id);
+        Ok(res)
+    }
+
+    pub fn home_sqlite_query(
+        &self,
+        plugin_id: &str,
+        db_rel: &str,
+        sql: &str,
+        params: &PluginSqlParams,
+    ) -> std::result::Result<Vec<PluginSqlRow>, String> {
+        self.home_storage
+            .sqlite_query(plugin_id, db_rel, sql, params)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn home_sqlite_tables(
+        &self,
+        plugin_id: &str,
+        db_rel: &str,
+    ) -> std::result::Result<Vec<String>, String> {
+        self.home_storage
+            .sqlite_tables(plugin_id, db_rel)
+            .map_err(|e| e.to_string())
     }
 
     fn bump_revision_and_notify(&self, plugin_id: &str) {
@@ -1622,6 +1868,19 @@ impl ActiveInvocationContext {
         }
     }
 
+    /// Guard for local process execution (`floatsuite.exec` / `floatsuite.shell`): blocks
+    /// `render()`, `onSearch()`, module top-level `Load`, and proxy hot-path
+    /// `onRequest()`/`onResponse()` so spawning OS processes never stalls live traffic.
+    pub(crate) fn ensure_exec_hook_allowed(&self, api: &str) -> std::result::Result<(), String> {
+        self.ensure_not_render(api)?;
+        match self.hook_kind() {
+            HookKind::Request | HookKind::Response => Err(format!(
+                "{api} cannot be called inside onRequest()/onResponse() proxy hot-path; spawn a background task via floatsuite.task.spawn() instead"
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// Clamps `requested_ms` against the active hook's remaining deadline and checks cancellation.
     ///
     /// Returns `(effective_duration, clamped_by_hook_budget, hook_kind)` so callers can format
@@ -1719,6 +1978,10 @@ pub(crate) fn install_host_api<'js>(
     api_obj.set(
         "data",
         build_data_obj(ctx, active_plugin.clone(), state_store.clone())?,
+    )?;
+    api_obj.set(
+        "home",
+        build_home_obj(ctx, active_plugin.clone(), state_store.clone())?,
     )?;
     api_obj.set(
         "cache",
@@ -4564,6 +4827,361 @@ fn build_data_obj<'js>(
     Ok(obj)
 }
 
+fn build_home_obj<'js>(
+    ctx: &Ctx<'js>,
+    active_plugin: ActivePluginTag,
+    store: PluginStateStore,
+) -> Result<Object<'js>> {
+    let obj = Object::new(ctx.clone())?;
+
+    // floatsuite.home.dir() & root() — pure path calculation, safe inside render()
+    for alias in ["dir", "root"] {
+        let tag = active_plugin.clone();
+        let st = store.clone();
+        obj.set(
+            alias,
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<String> {
+                st.home_dir_path(&tag.get())
+                    .map(|p| p.display().to_string())
+                    .map_err(|e| throw_err(&ctx, format!("floatsuite.home.{alias}: {e}")))
+            })?,
+        )?;
+    }
+
+    // floatsuite.home.path(relPath?) — jailed absolute path inside ~/.floatsuite/plugin-home/<id>
+    {
+        let tag = active_plugin.clone();
+        let st = store.clone();
+        obj.set(
+            "path",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, rel: Opt<String>| -> Result<String> {
+                    let rel_str = rel.0.unwrap_or_default();
+                    st.home_resolve_path(&tag.get(), &rel_str)
+                        .map(|p| p.display().to_string())
+                        .map_err(|e| throw_err(&ctx, format!("floatsuite.home.path: {e}")))
+                },
+            )?,
+        )?;
+    }
+
+    // floatsuite.home.ensure() — creates ~/.floatsuite/plugin-home/<id> on disk if absent
+    {
+        let tag = active_plugin.clone();
+        let st = store.clone();
+        obj.set(
+            "ensure",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<String> {
+                tag.ensure_not_render("floatsuite.home.ensure")
+                    .map_err(|e| throw_err(&ctx, e))?;
+                st.home_ensure_dir(&tag.get())
+                    .map(|p| p.display().to_string())
+                    .map_err(|e| throw_err(&ctx, format!("floatsuite.home.ensure: {e}")))
+            })?,
+        )?;
+    }
+
+    // floatsuite.home.exists(path?)
+    {
+        let tag = active_plugin.clone();
+        let st = store.clone();
+        obj.set(
+            "exists",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, path: Opt<String>| -> Result<bool> {
+                    st.home_exists(&tag.get(), path.0.as_deref().unwrap_or(""))
+                        .map_err(|e| throw_err(&ctx, format!("floatsuite.home.exists: {e}")))
+                },
+            )?,
+        )?;
+    }
+
+    // floatsuite.home.stat(path?)
+    {
+        let tag = active_plugin.clone();
+        let st = store.clone();
+        obj.set(
+            "stat",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, path: Opt<String>| -> Result<Value<'js>> {
+                    let rel = path.0.unwrap_or_default();
+                    match st
+                        .home_stat(&tag.get(), &rel)
+                        .map_err(|e| throw_err(&ctx, format!("floatsuite.home.stat: {e}")))?
+                    {
+                        Some(stat) => {
+                            let o = Object::new(ctx.clone())?;
+                            o.set("exists", true)?;
+                            o.set("isFile", stat.is_file)?;
+                            o.set("isDir", stat.is_dir)?;
+                            o.set("size", stat.size as f64)?;
+                            o.set("modifiedAt", stat.modified_at_ms as f64)?;
+                            if let Ok(abs) = st.home_resolve_path(&tag.get(), &rel) {
+                                o.set("path", abs.display().to_string())?;
+                            }
+                            Ok(o.into_value())
+                        }
+                        None => Ok(Value::new_null(ctx.clone())),
+                    }
+                },
+            )?,
+        )?;
+    }
+
+    // floatsuite.home.list(dir?)
+    {
+        let tag = active_plugin.clone();
+        let st = store.clone();
+        obj.set(
+            "list",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, dir: Opt<String>| -> Result<Value<'js>> {
+                    let rel = dir.0.unwrap_or_default();
+                    let entries = st
+                        .home_list(&tag.get(), &rel)
+                        .map_err(|e| throw_err(&ctx, format!("floatsuite.home.list: {e}")))?;
+                    let arr = Array::new(ctx.clone())?;
+                    for (idx, item) in entries.into_iter().enumerate() {
+                        let o = Object::new(ctx.clone())?;
+                        o.set("name", item.name)?;
+                        o.set("path", item.path)?;
+                        o.set("isDir", item.is_dir)?;
+                        o.set("size", item.size as f64)?;
+                        o.set("modifiedAt", item.modified_at_ms as f64)?;
+                        arr.set(idx, o)?;
+                    }
+                    Ok(arr.into_value())
+                },
+            )?,
+        )?;
+    }
+
+    // floatsuite.home.mkdir(dir)
+    {
+        let tag = active_plugin.clone();
+        let st = store.clone();
+        obj.set(
+            "mkdir",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, dir: String| -> Result<bool> {
+                tag.ensure_not_render("floatsuite.home.mkdir")
+                    .map_err(|e| throw_err(&ctx, e))?;
+                st.home_mkdir(&tag.get(), &dir)
+                    .map_err(|e| throw_err(&ctx, format!("floatsuite.home.mkdir: {e}")))
+            })?,
+        )?;
+    }
+
+    // floatsuite.home.readText(path) & read(path)
+    {
+        let make_read = |tag: ActivePluginTag, st: PluginStateStore| {
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, path: String| -> Result<Value<'js>> {
+                    match st
+                        .home_read_text(&tag.get(), &path)
+                        .map_err(|e| throw_err(&ctx, format!("floatsuite.home.readText: {e}")))?
+                    {
+                        Some(text) => Ok(rquickjs::String::from_str(ctx.clone(), &text)?.into_value()),
+                        None => Ok(Value::new_null(ctx.clone())),
+                    }
+                },
+            )
+        };
+        obj.set("readText", make_read(active_plugin.clone(), store.clone())?)?;
+        obj.set("read", make_read(active_plugin.clone(), store.clone())?)?;
+    }
+
+    // floatsuite.home.writeText(path, text) & write(path, text)
+    {
+        let make_write = |tag: ActivePluginTag, st: PluginStateStore| {
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, path: String, text: String| -> Result<bool> {
+                    tag.ensure_not_render("floatsuite.home.writeText")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    st.home_write_text(&tag.get(), &path, &text)
+                        .map_err(|e| throw_err(&ctx, format!("floatsuite.home.writeText: {e}")))?;
+                    Ok(true)
+                },
+            )
+        };
+        obj.set("writeText", make_write(active_plugin.clone(), store.clone())?)?;
+        obj.set("write", make_write(active_plugin.clone(), store.clone())?)?;
+    }
+
+    // floatsuite.home.appendText(path, text) & append(path, text)
+    {
+        let make_append = |tag: ActivePluginTag, st: PluginStateStore| {
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, path: String, text: String| -> Result<bool> {
+                    tag.ensure_not_render("floatsuite.home.appendText")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    st.home_append_text(&tag.get(), &path, &text)
+                        .map_err(|e| throw_err(&ctx, format!("floatsuite.home.appendText: {e}")))?;
+                    Ok(true)
+                },
+            )
+        };
+        obj.set("appendText", make_append(active_plugin.clone(), store.clone())?)?;
+        obj.set("append", make_append(active_plugin.clone(), store.clone())?)?;
+    }
+
+    // floatsuite.home.readBytes(path)
+    {
+        let tag = active_plugin.clone();
+        let st = store.clone();
+        obj.set(
+            "readBytes",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, path: String| -> Result<Value<'js>> {
+                    match st
+                        .home_read_bytes(&tag.get(), &path)
+                        .map_err(|e| throw_err(&ctx, format!("floatsuite.home.readBytes: {e}")))?
+                    {
+                        Some(bytes) => bytes_to_js(&ctx, &bytes),
+                        None => Ok(Value::new_null(ctx.clone())),
+                    }
+                },
+            )?,
+        )?;
+    }
+
+    // floatsuite.home.writeBytes(path, bytes)
+    {
+        let tag = active_plugin.clone();
+        let st = store.clone();
+        obj.set(
+            "writeBytes",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, path: String, val: Value<'js>| -> Result<bool> {
+                    tag.ensure_not_render("floatsuite.home.writeBytes")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let bytes = value_to_bytes(&ctx, val)?;
+                    st.home_write_bytes(&tag.get(), &path, &bytes)
+                        .map_err(|e| throw_err(&ctx, format!("floatsuite.home.writeBytes: {e}")))?;
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    // floatsuite.home.remove(path) & delete(path)
+    {
+        let make_remove = |tag: ActivePluginTag, st: PluginStateStore| {
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, path: String| -> Result<bool> {
+                    tag.ensure_not_render("floatsuite.home.remove")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    st.home_remove(&tag.get(), &path)
+                        .map_err(|e| throw_err(&ctx, format!("floatsuite.home.remove: {e}")))
+                },
+            )
+        };
+        obj.set("remove", make_remove(active_plugin.clone(), store.clone())?)?;
+        obj.set("delete", make_remove(active_plugin.clone(), store.clone())?)?;
+    }
+
+    // floatsuite.home.clear()
+    {
+        let tag = active_plugin.clone();
+        let st = store.clone();
+        obj.set(
+            "clear",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<bool> {
+                tag.ensure_not_render("floatsuite.home.clear")
+                    .map_err(|e| throw_err(&ctx, e))?;
+                st.home_clear(&tag.get())
+                    .map_err(|e| throw_err(&ctx, format!("floatsuite.home.clear: {e}")))
+            })?,
+        )?;
+    }
+
+    // Internal cross-workspace SQLite bridges wrapped by sdk_v2_js `floatsuite.home.sqlite(relPath)`
+    {
+        let tag = active_plugin.clone();
+        let st = store.clone();
+        obj.set(
+            "__sqliteExec",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      db_rel: String,
+                      sql: String,
+                      params: Opt<Value<'js>>|
+                      -> Result<Value<'js>> {
+                    tag.ensure_not_render("floatsuite.home.sqlite.exec")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let bound = parse_sql_params(&ctx, params)?;
+                    let res = st
+                        .home_sqlite_exec(&tag.get(), &db_rel, &sql, &bound)
+                        .map_err(|e| throw_err(&ctx, format!("floatsuite.home.sqlite.exec: {e}")))?;
+                    let o = Object::new(ctx.clone())?;
+                    o.set("changes", res.changes as f64)?;
+                    o.set("lastInsertRowId", res.last_insert_rowid as f64)?;
+                    Ok(o.into_value())
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let tag = active_plugin.clone();
+        let st = store.clone();
+        obj.set(
+            "__sqliteQuery",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      db_rel: String,
+                      sql: String,
+                      params: Opt<Value<'js>>|
+                      -> Result<Value<'js>> {
+                    let bound = parse_sql_params(&ctx, params)?;
+                    let rows = st
+                        .home_sqlite_query(&tag.get(), &db_rel, &sql, &bound)
+                        .map_err(|e| throw_err(&ctx, format!("floatsuite.home.sqlite.query: {e}")))?;
+                    let arr = Array::new(ctx.clone())?;
+                    for (i, row) in rows.iter().enumerate() {
+                        arr.set(i, sql_row_to_js(&ctx, row)?)?;
+                    }
+                    Ok(arr.into_value())
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let tag = active_plugin;
+        let st = store;
+        obj.set(
+            "__sqliteTables",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, db_rel: String| -> Result<Value<'js>> {
+                    let tables = st
+                        .home_sqlite_tables(&tag.get(), &db_rel)
+                        .map_err(|e| throw_err(&ctx, format!("floatsuite.home.sqlite.tables: {e}")))?;
+                    let arr = Array::new(ctx.clone())?;
+                    for (i, name) in tables.into_iter().enumerate() {
+                        arr.set(i, name)?;
+                    }
+                    Ok(arr.into_value())
+                },
+            )?,
+        )?;
+    }
+
+    Ok(obj)
+}
+
 fn build_crypto_obj<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let obj = Object::new(ctx.clone())?;
 
@@ -5860,5 +6478,87 @@ mod tests {
             "clear_all() must clear mem_cache entries"
         );
         assert_eq!(store.cache_size("fp-plugin"), 0);
+    }
+
+    #[test]
+    fn floatsuite_home_api_persists_across_workspaces_and_jails_paths() {
+        let home_root = tempfile::tempdir().expect("home root");
+        let ws_a = tempfile::tempdir().expect("ws a");
+        let ws_b = tempfile::tempdir().expect("ws b");
+
+        let store = PluginStateStore::new();
+        store.attach_plugin_home_dir(Some(home_root.path().to_path_buf()));
+        store.attach_workspace_data_dir(Some(ws_a.path().join(".floatsuite/data")));
+
+        let rt = rquickjs::Runtime::new().expect("rt");
+        let ctx = rquickjs::Context::full(&rt).expect("ctx");
+        let inv = ActiveInvocationContext::default();
+        let sink: LogSink = Arc::new(|_, _, _| {});
+
+        ctx.with(|c| {
+            inv.begin("tool-bridge", HookKind::Event, 5_000, None);
+            install_host_api(&c, inv.clone(), sink.clone(), store.clone()).expect("install");
+
+            let ok: bool = c
+                .eval(
+                    r#"(function () {
+                        const dir = floatsuite.home.dir();
+                        if (dir !== floatsuite.home.root() || !dir.endsWith("tool-bridge")) {
+                            throw new Error("unexpected home dir: " + dir);
+                        }
+                        const ensured = floatsuite.home.ensure();
+                        if (ensured !== dir) throw new Error("ensure mismatch");
+
+                        const jarPath = floatsuite.home.path("tools/helper.jar");
+                        if (!jarPath.includes("tool-bridge") || !jarPath.endsWith("helper.jar")) {
+                            throw new Error("unexpected home.path: " + jarPath);
+                        }
+
+                        // Path traversal and absolute escape must be rejected
+                        let escaped = false;
+                        try { floatsuite.home.path("../other/secret"); escaped = true; } catch (_) {}
+                        if (escaped) throw new Error("traversal should be blocked");
+                        try { floatsuite.home.path("/etc/passwd"); escaped = true; } catch (_) {}
+                        if (escaped) throw new Error("absolute path should be blocked");
+
+                        floatsuite.home.writeJson("settings.json", { javaBin: "/usr/bin/java", retries: 3 });
+                        floatsuite.home.appendJsonl("history.jsonl", { n: 1 });
+                        floatsuite.home.appendJsonl("history.jsonl", { n: 2 });
+                        const db = floatsuite.home.sqlite("shared.db");
+                        db.exec("CREATE TABLE IF NOT EXISTS tools (name TEXT PRIMARY KEY, ver TEXT)");
+                        db.exec("INSERT OR REPLACE INTO tools (name, ver) VALUES (?, ?)", ["helper", "1.0"]);
+                        return true;
+                    })()"#,
+                )
+                .expect("home write ok");
+            assert!(ok);
+        });
+
+        // Switch workspace from A -> B: workspace `data` switches, but `home` persists!
+        store.attach_workspace_data_dir(Some(ws_b.path().join(".floatsuite/data")));
+
+        ctx.with(|c| {
+            inv.begin("tool-bridge", HookKind::Render, 5_000, None);
+            let render_ok: bool = c
+                .eval(
+                    r#"(function () {
+                        const cfg = floatsuite.home.readJson("settings.json");
+                        if (!cfg || cfg.javaBin !== "/usr/bin/java" || cfg.retries !== 3) {
+                            throw new Error("home settings did not persist across workspaces");
+                        }
+                        const lines = floatsuite.home.readJsonl("history.jsonl", { reverse: true, limit: 1 });
+                        if (lines.length !== 1 || lines[0].n !== 2) throw new Error("jsonl mismatch");
+                        const row = floatsuite.home.sqlite("shared.db").queryOne("SELECT ver FROM tools WHERE name = ?", ["helper"]);
+                        if (!row || row.ver !== "1.0") throw new Error("home sqlite did not persist");
+                        // Writes inside render() must still be blocked
+                        let wroteInRender = false;
+                        try { floatsuite.home.writeText("bad.txt", "x"); wroteInRender = true; } catch (_) {}
+                        if (wroteInRender) throw new Error("writeText in render must be blocked");
+                        return true;
+                    })()"#,
+                )
+                .expect("home read in render after workspace switch");
+            assert!(render_ok);
+        });
     }
 }

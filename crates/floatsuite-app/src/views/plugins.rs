@@ -58,6 +58,7 @@ enum PluginsUiAction {
     UntrustWorkspace,
     OpenPage(PathBuf),
     EditSource(PathBuf),
+    OpenPluginHome(String),
     ClearLogs,
     StoreRefresh,
     StoreSelectCategory(String),
@@ -764,6 +765,8 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
                         let path_clone = plugin.path.clone();
                         let path_for_source = plugin.path.clone();
+                        let home_dir = app.global_dir.plugin_home_for(&plugin.manifest.id);
+                        let pid_for_home = plugin.manifest.id.clone();
                         let linked_bundle_name =
                             if plugin.origin == PluginOrigin::Global && plugin.is_symlink {
                                 plugin
@@ -852,6 +855,40 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                 .muted()
                                 .truncate();
                         });
+
+                        ui.row()
+                            .w_fill()
+                            .min_w(0)
+                            .gap(6)
+                            .items_center()
+                            .overflow_hidden()
+                            .children(|ui| {
+                                ui.row()
+                                    .w_fill()
+                                    .min_w(0)
+                                    .overflow_hidden()
+                                    .children(|ui| {
+                                        ui.text(format_args!(
+                                            "插件家目录: {}",
+                                            home_dir.display()
+                                        ))
+                                        .text_size(11.5)
+                                        .mono()
+                                        .muted()
+                                        .truncate();
+                                    });
+                                if ui
+                                    .button("打开家目录")
+                                    .icon(IconName::FolderOpen)
+                                    .small()
+                                    .ghost()
+                                    .aria_label(format_args!("打开插件家目录 {pid_for_home}"))
+                                    .tooltip("打开该插件跨工作区持久化家目录（~/.floatsuite/plugin-home/<id>，可存放外部工具、字典与共享数据）")
+                                    .clicked()
+                                {
+                                    action = Some(PluginsUiAction::OpenPluginHome(pid_for_home));
+                                }
+                            });
 
                         if let PluginStatus::Error(err) = &plugin.status {
                             ui.alert(format_args!("{err}"))
@@ -1008,6 +1045,9 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             PluginsUiAction::EditSource(path) => {
                 app.open_file_tab(path);
             }
+            PluginsUiAction::OpenPluginHome(plugin_id) => {
+                app.open_plugin_home_dir(&plugin_id);
+            }
             PluginsUiAction::ClearLogs => app.clear_selected_plugin_logs(),
             PluginsUiAction::StoreRefresh => app.refresh_plugin_store_index(),
             PluginsUiAction::StoreSelectCategory(cat) => {
@@ -1055,6 +1095,8 @@ fn capability_badge_label(cap: &str) -> (&'static str, Tone) {
         "browser" => ("浏览器联动", Tone::Accent),
         "sqlite" => ("SQLite", Tone::Neutral),
         "workspace" => ("工作区文件", Tone::Warning),
+        "home" => ("插件家目录", Tone::Neutral),
+        "exec" => ("本机命令 · 慎用", Tone::Danger),
         "tasks" => ("后台任务", Tone::Neutral),
         _ => ("扩展", Tone::Neutral),
     }

@@ -5463,6 +5463,7 @@ impl FloatSuiteApp {
         backend.set_intercept_enabled(initial_proxy.intercept_enabled);
         backend.update_proxy_rules(initial_proxy.rules.clone());
         backend.apply_plugin_runtime_config(global_dir.config.plugin_runtime.clone());
+        backend.set_plugin_home_dir(Some(global_dir.plugin_home_dir()));
         backend.set_plugin_ai_config(Self::plugin_ai_config_from_workspace(
             &global_dir.config,
             &[],
@@ -17453,6 +17454,20 @@ impl FloatSuiteApp {
             }
         }
         self.global_search.pending_focus_query = true;
+    }
+
+    /// Ensures a plugin's persistent home directory (`~/.floatsuite/plugin-home/<plugin-id>`)
+    /// exists and reveals it in the OS file manager.
+    pub fn open_plugin_home_dir(&mut self, plugin_id: &str) {
+        let dir = self.global_dir.plugin_home_for(plugin_id);
+        if let Err(err) = fs::create_dir_all(&dir) {
+            self.set_status_message(format!("创建插件家目录失败: {err}"));
+            return;
+        }
+        if let Ok(tree) = self.global_dir.scan_tree() {
+            self.global_tree = tree;
+        }
+        self.reveal_in_file_manager(dir);
     }
 
     /// Reveals `path` in the OS file manager (Finder / Explorer / xdg-open), matching Winc.

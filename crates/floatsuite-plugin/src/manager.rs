@@ -320,6 +320,12 @@ impl PluginManager {
         self.state_store.set_workspace_root(root);
     }
 
+    /// Sets (or clears) the cross-workspace persistent plugin home root (`~/.floatsuite/plugin-home`)
+    /// exposed to plugins via `floatsuite.home.*` and `floatsuite.env.pluginHomeDir()`.
+    pub fn set_plugin_home_dir(&self, root: Option<PathBuf>) {
+        self.state_store.attach_plugin_home_dir(root);
+    }
+
     /// Sets (or clears) the active local proxy listen address (e.g. `"http://127.0.0.1:8080"`).
     pub fn set_proxy_addr(&self, addr: Option<String>) {
         self.state_store.set_proxy_addr(addr);

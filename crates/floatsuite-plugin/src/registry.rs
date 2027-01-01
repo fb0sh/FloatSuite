@@ -842,6 +842,16 @@ pub fn detect_plugin_capabilities(dir: &Path, report: &PluginCheckReport) -> Vec
             if src.contains("floatsuite.workspace") || src.contains("floatsuite.file") {
                 caps.insert("workspace".to_owned());
             }
+            if src.contains("floatsuite.home") || src.contains("fs.home") {
+                caps.insert("home".to_owned());
+            }
+            if src.contains("floatsuite.exec")
+                || src.contains("fs.exec")
+                || src.contains("floatsuite.shell")
+                || src.contains("fs.shell")
+            {
+                caps.insert("exec".to_owned());
+            }
         }
     }
 
@@ -1117,6 +1127,11 @@ pub fn verify_plugin_dir(
     }
 
     let capabilities = detect_plugin_capabilities(dir, &check_report);
+    if capabilities.iter().any(|c| c == "exec") {
+        warnings.push(
+            "高风险能力提示（慎用 · 故意开放）：该插件调用本机命令执行 API（floatsuite.exec / floatsuite.shell），请务必确认来源可信；如需全局禁用，可在「设置 → 插件控制」关闭 runtime.allow_exec".to_owned(),
+        );
+    }
 
     PluginVerificationReport {
         ok: errors.is_empty(),
@@ -1570,5 +1585,54 @@ export function onRequest(req) {
         assert_eq!((c1, b1), (c2, b2));
         assert_eq!(c1, 2);
         assert_eq!(b1, bytes);
+    }
+
+    #[test]
+    fn verify_plugin_dir_flags_exec_and_home_capabilities_with_caution_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("cli-runner.plugin");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("package.json"),
+            r#"{
+  "name": "cli-runner",
+  "version": "1.0.0",
+  "description": "Local CLI wrapper",
+  "main": "index.js",
+  "floatsuite": { "id": "cli-runner", "displayName": "CLI Runner" }
+}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("index.js"),
+            r#"
+export function onTask() {
+  const p = floatsuite.home.path("tools/run.bin");
+  return floatsuite.exec(p, ["--check"]);
+}
+export function render() {
+  return floatsuite.ui.page({ title: "CLI Runner", body: [floatsuite.ui.text(floatsuite.home.dir())] });
+}
+"#,
+        )
+        .unwrap();
+
+        let report = verify_plugin_dir(&dir, None, None);
+        assert!(report.ok, "exec-capable plugin must still pass verification: {report:?}");
+        assert!(
+            report.capabilities.iter().any(|c| c == "exec"),
+            "expected 'exec' capability, got {:?}",
+            report.capabilities
+        );
+        assert!(
+            report.capabilities.iter().any(|c| c == "home"),
+            "expected 'home' capability, got {:?}",
+            report.capabilities
+        );
+        assert!(
+            report.warnings.iter().any(|w| w.contains("慎用") && w.contains("floatsuite.exec")),
+            "expected explicit caution warning for exec usage, got {:?}",
+            report.warnings
+        );
     }
 }

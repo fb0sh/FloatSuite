@@ -54,7 +54,7 @@ FloatSuite 是以 Rust 和纯 CPU 光栅化界面库 [CPUI](https://github.com/D
 | Browser Console | 基于 Chrome DevTools Protocol（CDP）的带外浏览器控制台，直连本机 Chrome / Edge / Brave 或按需下载的轻量化 Moli 无头引擎——零页面注入、零页面内 WebSocket、零改写 CSP；提供控制台模式（实时 V8 补全、可折叠对象树、历史回放）与分栏模式（Winc JS 编辑器 + Output/History + 工作区前置签名钩子） |
 | Browser Tunnel | 独立本地隧道端口（`127.0.0.1:8081`）或主代理触发头（`X-FloatSuite-Browser: fetch\|xhr`），将外部 `curl`、Python 或 CLI 发出的 HTTP/HTTPS 请求直接转交真实浏览器原生 `window.fetch` / `XMLHttpRequest` 执行，自动复用登录态、TLS 指纹与前置签名逻辑 |
 | AI Agent | 兼容 OpenAI / Anthropic / DeepSeek 接口的侧栏 AI 助手，支持流式思维链滚动条、校准 `tok/s` 速率与提示词缓存命中率统计；内置 22 个工具（工作区文件读写、跨平台 `run_shell`、流量检索、Repeater/Fuzzer/Proxy/Browser Console 联动、`check_plugin`），支持 Skills、`AGENTS.md` 与 stdio / Streamable HTTP MCP |
-| 插件系统 | 嵌入式 QuickJS-NG 引擎（SDK v2.8，零 Node.js 依赖），支持 `onRequest` / `onResponse` / `onAction` / 后台任务、声明式原生 UI（`ui.table` / `ui.drawer` / `ui.dialog` / `ui.split` / 表单）、插件隔离 SQLite 及 `fs.crypto` / `http` / `browser` / `ai` / `workspace` 原生 API；开箱内置 4 款插件（`codec`、`framework-fingerprint`、`vuln-scan`、`js-backend-mapper`） |
+| 插件系统 | 嵌入式 QuickJS-NG 引擎（零 Node.js 依赖），支持 `onRequest` / `onResponse` / `onAction` / 后台任务、声明式原生 UI（`ui.table` / `ui.drawer` / `ui.dialog` / `ui.split` / 表单）、项目隔离 `floatsuite.data` 与跨工作区插件家目录 `floatsuite.home`（均支持独立 SQLite）、`fs.crypto` / `http` / `browser` / `ai` / `workspace` 以及故意开放并标记「慎用」可热开关管控的 `floatsuite.exec` / `shell` 原生 API；开箱内置 4 款插件（`codec`、`framework-fingerprint`、`vuln-scan`、`js-backend-mapper`） |
 | 编辑器与检视 | Winc 无边框代码编辑器（多语言语法高亮、查找替换、撤销重做）、`.toml` 双向可视化表单/源码编辑器、只读 SQLite 浏览器（`TabKind::Database`），以及图片、CSV、Markdown、二进制 Hex 预览 |
 | 终端 | 基于 `portable-pty` + `vt100` 的集成终端，同时支持可折叠底部停靠面板与右侧主区多标签页，支持最大化/提升为标签页与快捷键仲裁 |
 | 界面与键位 | Winc 风格浅色与深色主题、支持拖拽重排与固定的扁平标签栏、`6px` 隐形折叠分隔条、统一设置页，以及 VS Code / IntelliJ IDEA 双键位预设 |
@@ -176,7 +176,7 @@ export function render(ctx) {
 }
 ```
 
-- **原生宿主能力**：支持 `onRequest` / `onResponse` / `onAction`（右键菜单）/ `onTask`（后台任务）/ `onEvent` / `render(ctx)`（声明式原生 Winc 组件），开箱提供 `floatsuite.data.sqlite`（插件隔离 SQLite）、`floatsuite.http`、`floatsuite.browser`（CDP 联动）、`floatsuite.ai`、`floatsuite.crypto`、`floatsuite.workspace` 等原生加速 API。完整文档会在首次启动时自动同步至 `~/.floatsuite/docs/PLUGIN_SDK.md` 与 `PLUGIN_UI_DESIGN.md`。
+- **原生宿主能力**：支持 `onRequest` / `onResponse` / `onAction`（右键菜单）/ `onTask`（后台任务）/ `onEvent` / `render(ctx)`（声明式原生 Winc 组件），开箱提供 `floatsuite.data`（项目级数据与 SQLite）、`floatsuite.home`（跨工作区持久化插件家目录 `~/.floatsuite/plugin-home/<id>/`）、`floatsuite.http`、`floatsuite.browser`（CDP 联动）、`floatsuite.ai`、`floatsuite.crypto`、`floatsuite.workspace`，以及**故意开放且标记「慎用」**的 `floatsuite.exec` / `floatsuite.shell`（可在设置页 `runtime.allow_exec` 一键开关，商店自动标注红色风险徽章）。完整文档会在首次启动时自动同步至 `~/.floatsuite/docs/PLUGIN_SDK.md` 与 `PLUGIN_UI_DESIGN.md`。
 - **插件商店（1 Repo = 1 插件 · 独立 [`registry`](https://github.com/fb0sh/FloatSuite/tree/registry) 分支）**：
   - 在应用内打开 `Plugins` → **`插件商店`** 即可浏览、搜索、一键安装/更新/卸载社区插件，或点击 **「从 GitHub 安装」** 直接填入 `owner/repo[@ref]`。
   - 商店 PR 与桌面端安装共用同一套 **5 层有效性验真器**（锁定 40 位 commit SHA、归档安全边界、manifest 一致性、确定性内容 `sha256`、QuickJS-NG 真实沙箱编译与 `render(ctx)` 实测）。

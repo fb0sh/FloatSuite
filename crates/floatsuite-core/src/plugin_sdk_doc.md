@@ -510,9 +510,10 @@ export function onSearch(query, ctx) {
     - `appendText(relPath, content)`（别名 `append`） / `mkdir(relDir)` / `remove(relPath, { recursive?: false }?)`（别名 `delete`）
     - `list(relDir?, { recursive?: false, maxDepth?: 6, maxEntries?: 500 }?)` → `Array<{ name, path, relativePath, isFile, isDir, size, modifiedAt }>`（递归时自动跳过 `.git` / `node_modules` / `target`）
     - `open(relPath)` → 刷新侧栏文件树并立即在 FloatSuite 编辑器标签页中打开该工作区文件（如写入 `reports/api-map.md` 后直接 `floatsuite.workspace.open("reports/api-map.md")`）。
-  - `floatsuite.exec(program, args?, { cwd?, env?, stdin?, timeoutMs?, maxOutputBytes? })`、`floatsuite.shell(command, opts?)`
+  - `floatsuite.exec(program, args?, opts?)`、`floatsuite.shell(command, opts?)`（**⚠️ 慎用 · 故意开放**，完整参数、安全管控与示例见 **§6.7**）
+  - `floatsuite.home.*`（**跨工作区插件家目录** `~/.floatsuite/plugin-home/<plugin-id>/`，完整 API 与与 `floatsuite.data` 区别见 **§6.8**）
   - `floatsuite.file.{readText, readBytes, readLines, readJson, writeText, writeBytes, appendText, exists, stat, list, mkdir, remove}`（自由本机文件 IO，单文件上限 `64 MiB`）
-  - `floatsuite.env.{get, all, workspaceDir, pluginDir, proxyAddr, os, arch}`
+  - `floatsuite.env.{get, all, workspaceDir, pluginDir, pluginHomeDir, proxyAddr, os, arch}`
   - `floatsuite.bundle.{readText, readBytes, readJson, exists, list, writeText, writeBytes}`（沙箱限当前 `.plugin/` 内，单文件上限 `16 MiB`，禁止覆写入口 `index.js`）
 - **加解密、编解码、压缩、HTTP 工具与日志**（输入均支持 `string | Uint8Array | ArrayBuffer`）：
   - `floatsuite.crypto`：`md5` / `sha1` / `sha256` / `sha512`（hex）、`md5Bytes` / `sha1Bytes` / `sha256Bytes` / `sha512Bytes`（`Uint8Array`）、`murmur3(data, seed?)`、`hmacSha1` / `hmacSha256` / `hmacSha512(key, data)`、`pbkdf2Sha256(password, salt, iterations, keyLen)`、`aesCbcEncrypt` / `aesCbcDecrypt`、`aesEcbEncrypt` / `aesEcbDecrypt`、`aesGcmEncrypt` / `aesGcmDecrypt`、`randomBytes(n)`、`uuid()`、`randomString(len, charset?)`
@@ -628,3 +629,68 @@ export function onSearch(query, ctx) {
 - **拉起本机可视化代理浏览器（`floatsuite.browser.openGui(url?, { browser?, useProxy? }?)` / 别名 `open`）**：
   - 以独立临时 Profile 拉起用户指定（或默认）的本机 Chrome / Edge / Brave / Chromium 窗口，自动挂载 FloatSuite 代理并自动开启回环 CDP 附着到 `console.browser`。
 - **离线校验（`check_plugin`）**：在 `DryRun` 沙箱中 `floatsuite.browser.session()` 返回确定性离线桩会话，配合 `test_browser: [{ url?, status?, finalUrl?, title?, content?, html?, network?, screenshotBase64?, error? }]` 可离线回归 `browser.fetch` 与 `browser.session`。
+
+### 6.7 本机命令执行（`floatsuite.exec` / `floatsuite.shell` · ⚠️ 慎用 / 故意开放）
+
+> **⚠️ 高风险能力声明（慎用 · 故意开放）**：FloatSuite **故意**向受信任工作区的插件开放本机进程执行能力，方便插件无缝调用用户本机已安装的外部 CLI / 工具链（如 `java -jar`、`python3`、`nuclei`、`sqlmap`、`openssl` 等），而无需把不透明二进制文件塞进插件包。
+> - **全局热开关**：由 `~/.floatsuite/config/plugins.toml` 的 `[runtime].allow_exec` 控制（默认 `true`），用户可随时在 **设置 → 插件控制 → 高危宿主能力开关** 一键关闭，保存后即刻生效无需重启；
+> - **透明标识**：调用 `floatsuite.exec` / `floatsuite.shell` 的插件在插件商店与 5 层验真报告中会自动标注红色 **`本机命令 · 慎用`** 能力徽章与风险提示；
+> - **防注入原则**：优先使用 `floatsuite.exec(program, args, opts)` 以参数数组直传（不经 Shell 解析），仅在确实需要管道/重定向时再使用 `floatsuite.shell(command, opts)`，且严禁把不可信流量字段直接拼进 Shell 字符串。
+
+- **状态检查与工具探测**：
+  - `floatsuite.exec.isAllowed()`（别名 `floatsuite.shell.isAllowed()`）→ `boolean`（纯内存只读查询，**允许在 `render(ctx)` 中调用**，用于检测用户是否开启了 `runtime.allow_exec`，关闭时在 UI 中给出清晰引导）
+  - `floatsuite.exec.which(program)` → `string | null`（跨平台在 `PATH` 与 Windows `PATHEXT` 中查找可执行文件完整路径，亦支持绝对/`~/` 路径；禁止在 `render` / `onSearch` 中调用；`DryRun` 下返回 `"/dry-run/bin/<program>"`）
+- **命令执行 API（禁止在 `render` / `onSearch` / `onRequest` / `onResponse` / 模块顶层调用；强烈推荐在 `onTask` 中执行，亦可短时在 `onEvent` / `onAction` 调用）**：
+  - `floatsuite.exec(program, args?, opts?)`：`args` 为字符串/数字参数数组（可选省略直接传 `opts`）。
+  - `floatsuite.shell(command, opts?)`：Unix 下经 `sh -c <command>`、Windows 下经 `cmd /C <command>` 执行（Windows 自动加 `CREATE_NO_WINDOW` 不弹黑框）。
+  - **可选参数 `opts`**：
+    - `cwd?: string`：工作目录（支持绝对路径、`~/` 或相对当前工作区路径；可传 `floatsuite.home.dir()`；默认当前工作区根目录）
+    - `env?: Record<string, string>`：附加环境变量
+    - `stdin?: string | Uint8Array | ArrayBuffer`：写入子进程标准输入后自动关闭
+    - `timeoutMs?: number`：超时毫秒数（默认 `30_000`，范围 `20..1_800_000`，同时受当前钩子/任务剩余预算约束）
+    - `maxOutputBytes?: number`：`stdout` / `stderr` 各自捕获上限（默认 `8 MiB`，硬上限 `64 MiB`）
+  - **返回对象**：
+    - `{ ok: boolean, code: number, stdout: string, stderr: string, stdoutBytes: Uint8Array, durationMs: number, timedOut: boolean, cancelled: boolean, dryRun?: boolean }`
+    - 超时或任务被取消（`task.cancel()` / 重载 / 切工作区）时，宿主自动按进程组（Unix `kill -9 -pgid`）或进程树（Windows `taskkill /PID ... /T /F`）彻底清理孙进程，防止孤儿进程驻留。
+- **典型用法（配合 `floatsuite.home` 存放用户自带 JAR / 工具）**：
+  ```js
+  export function onTask(name, payload, task) {
+    if (!floatsuite.exec.isAllowed()) {
+      throw new Error("请在「设置 → 插件控制」开启 runtime.allow_exec");
+    }
+    const javaBin = floatsuite.exec.which("java");
+    if (!javaBin) throw new Error("未在 PATH 中找到 java，请先安装 JDK");
+
+    const jarPath = floatsuite.home.path("tools/helper.jar");
+    if (!floatsuite.home.exists("tools/helper.jar")) {
+      throw new Error(`请将 helper.jar 放入插件家目录: ${floatsuite.home.dir()}/tools/`);
+    }
+    const res = floatsuite.exec(javaBin, ["-jar", jarPath, "--target", payload.url], {
+      cwd: floatsuite.home.dir(),
+      timeoutMs: 60_000,
+    });
+    if (!res.ok) throw new Error(res.stderr || `exit=${res.code}`);
+    return { output: res.stdout };
+  }
+  ```
+- **离线校验（`check_plugin`）**：在 `DryRun` 沙箱中 `floatsuite.exec` / `floatsuite.shell` **永远不会真正拉起本机进程**；默认返回 `{ ok: true, code: 0, stdout: "", stderr: "", dryRun: true }`，传入 `test_exec: [{ program?, match?, code?, stdout?, stderr?, timedOut?, error? }]`（按 FIFO 顺序消费）即可离线回归完整命令解析与错误分支。
+
+### 6.8 插件家目录（`floatsuite.home.*` · 跨工作区持久化目录）
+
+> **与 `floatsuite.data` / `floatsuite.bundle` 的职责区分**：
+> | API | 物理路径 | 生命周期与作用域 | 典型用途 |
+> | --- | --- | --- | --- |
+> | `floatsuite.bundle` | `<plugin>.plugin/` | 随插件安装/更新覆写 | 插件源码与自带静态字典/模板 |
+> | `floatsuite.data` | `<workspace>/.floatsuite/data/<plugin-id>/` | **按工作区/项目隔离** | 当前项目的扫描结果、SQLite 成果库 |
+> | **`floatsuite.home`** | **`~/.floatsuite/plugin-home/<plugin-id>/`** | **跨工作区全局持久，升级插件不丢失** | **用户自行放置的外部工具/JAR、跨项目通用字典、全局配置、共享 SQLite 与缓存** |
+
+- 严格沙箱限制在当前插件专属的 `~/.floatsuite/plugin-home/<plugin-id>/` 内（拒绝 `..`、外部绝对路径与符号链接逃逸，单文件读写上限 `16 MiB`；在 `Plugins` 管理页选中插件可直接点击 **「打开家目录」** 一键定位，亦挂载在侧栏 `~/.floatsuite/plugin-home/` 下）；`check_plugin` 沙箱自动挂载独立临时目录，绝不污染真实家目录。
+- **路径与目录管理**：
+  - `floatsuite.home.dir()`（别名 `root()`）→ 绝对路径字符串 `~/.floatsuite/plugin-home/<plugin-id>`（纯路径计算，**允许在 `render(ctx)` 中直接调用**；亦可通过 `floatsuite.env.pluginHomeDir()` 获取）
+  - `floatsuite.home.path(relPath?)` → 沙箱校验后的绝对路径字符串（允许在 `render(ctx)` 中调用，适合拼装路径后传给 `floatsuite.exec`）
+  - `floatsuite.home.ensure()` → 确保该插件家目录已在磁盘创建并返回其绝对路径（禁止在 `render` 中调用）
+  - `floatsuite.home.exists(relPath?)` / `stat(relPath?)` / `list(relDir?)` / `mkdir(relDir)` / `remove(relPath)`（别名 `delete`）/ `clear()`
+- **文件、JSON/JSONL 与跨工作区 SQLite（与 `floatsuite.data.*` 完全同构）**：
+  - `readText(relPath)`（别名 `read`）/ `readBytes(relPath)` / `writeText(relPath, text)`（别名 `write`）/ `writeBytes(relPath, bytes)` / `appendText(relPath, text)`（别名 `append`）
+  - `readJson(relPath, defaultValue?)` / `writeJson(relPath, value, { pretty?, space? }?)` / `appendJsonl(relPath, value)` / `readJsonl(relPath, { limit?, offset?, reverse? }?)`
+  - `floatsuite.home.sqlite(relPath = "home.db")` → 在插件家目录内打开 WAL 模式跨工作区 SQLite 数据库，返回 `{ path, exec(sql, params?), query(sql, params?), queryOne(sql, params?), tables(), transaction(fn) }`。

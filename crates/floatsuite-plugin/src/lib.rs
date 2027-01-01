@@ -26,10 +26,10 @@ pub mod util_api;
 pub mod verify;
 
 pub use host_api::{
-    ClipboardProvider, DryRunAiMock, DryRunAiToolCall, DryRunBrowserMock, DryRunHttpMock,
-    HostEventSink, MAX_PLUGIN_BUNDLE_FILE_BYTES, MemoryClipboardProvider, PluginAiHostConfig,
-    PluginBrowserHostConfig, PluginHostEvent, PluginHostMode, PluginStateStore, StateChangeSink,
-    SystemClipboardProvider,
+    ClipboardProvider, DryRunAiMock, DryRunAiToolCall, DryRunBrowserMock, DryRunExecMock,
+    DryRunHttpMock, HostEventSink, MAX_PLUGIN_BUNDLE_FILE_BYTES, MemoryClipboardProvider,
+    PluginAiHostConfig, PluginBrowserHostConfig, PluginHostEvent, PluginHostMode, PluginStateStore,
+    StateChangeSink, SystemClipboardProvider,
 };
 pub use manager::{PluginManager, apply_header_edit};
 pub use pool::QuickJsWorkerPool;
@@ -53,10 +53,10 @@ pub use templates::{
 pub use verify::{
     ActionCheckSummary, EventCheckSummary, HookCheckSummary, PageMountCheckSummary,
     PluginCheckAction, PluginCheckAiMock, PluginCheckAiToolCall, PluginCheckBrowserMock,
-    PluginCheckEvent, PluginCheckHttpMock, PluginCheckHttpRequest, PluginCheckHttpResponse,
-    PluginCheckLogEntry, PluginCheckOptions, PluginCheckReport, PluginCheckTask,
-    PluginHooksSummary, PluginManifestSummary, RenderCheckSummary, SearchCheckSummary,
-    TaskCheckSummary, check_plugin_source,
+    PluginCheckEvent, PluginCheckExecMock, PluginCheckHttpMock, PluginCheckHttpRequest,
+    PluginCheckHttpResponse, PluginCheckLogEntry, PluginCheckOptions, PluginCheckReport,
+    PluginCheckTask, PluginHooksSummary, PluginManifestSummary, RenderCheckSummary,
+    SearchCheckSummary, TaskCheckSummary, check_plugin_source,
 };
 pub use types::{
     ActionContext, ActionEffects, ActionFileData, ActionFolderData, ActionHistoryData,

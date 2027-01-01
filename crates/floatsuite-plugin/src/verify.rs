@@ -13,8 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::host_api::{
-    DryRunAiMock, DryRunAiToolCall, DryRunBrowserMock, DryRunHttpMock, MemoryClipboardProvider,
-    PluginHostMode, PluginStateStore,
+    DryRunAiMock, DryRunAiToolCall, DryRunBrowserMock, DryRunExecMock, DryRunHttpMock,
+    MemoryClipboardProvider, PluginHostMode, PluginStateStore,
 };
 use crate::quickjs::{WorkerVm, inspect_esm_plugin};
 use crate::runtime::{LogSink, PluginError};
@@ -124,11 +124,32 @@ pub struct PluginCheckOptions {
     pub test_http: Vec<PluginCheckHttpMock>,
     pub test_ai: Vec<PluginCheckAiMock>,
     pub test_browser: Vec<PluginCheckBrowserMock>,
+    pub test_exec: Vec<PluginCheckExecMock>,
     pub test_event: Option<PluginCheckEvent>,
     pub test_events: Vec<PluginCheckEvent>,
     pub test_page_mount: bool,
     pub test_task: Option<PluginCheckTask>,
     pub initial_values: HashMap<String, serde_json::Value>,
+}
+
+/// Synthetic local command execution stub injected into `floatsuite.exec` / `floatsuite.shell`
+/// during `check_plugin` dry-runs (`test_exec`), consumed in FIFO order.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PluginCheckExecMock {
+    #[serde(default)]
+    pub program: Option<String>,
+    #[serde(default, alias = "match")]
+    pub match_text: Option<String>,
+    #[serde(default)]
+    pub code: Option<i32>,
+    #[serde(default)]
+    pub stdout: Option<String>,
+    #[serde(default)]
+    pub stderr: Option<String>,
+    #[serde(default, alias = "timedOut")]
+    pub timed_out: bool,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 /// Synthetic tool call returned by a [`PluginCheckAiMock`] during `check_plugin` dry-runs.
@@ -430,6 +451,22 @@ pub fn check_plugin_source(
             .collect();
         state_store.set_dry_run_browser_mocks(b_mocks);
     }
+    if !opts.test_exec.is_empty() {
+        let e_mocks = opts
+            .test_exec
+            .iter()
+            .map(|m| DryRunExecMock {
+                program: m.program.clone(),
+                match_text: m.match_text.clone(),
+                code: m.code,
+                stdout: m.stdout.clone(),
+                stderr: m.stderr.clone(),
+                timed_out: m.timed_out,
+                error: m.error.clone(),
+            })
+            .collect();
+        state_store.set_dry_run_exec_mocks(e_mocks);
+    }
     state_store.set_clipboard_provider(Arc::new(MemoryClipboardProvider::default()));
     state_store.enable_sandbox_bundle_overlay();
     let dry_tasks = PluginTaskManager::new_dry_run(state_store.clone());
@@ -437,6 +474,10 @@ pub fn check_plugin_source(
     let _dry_data_tmp = tempfile::tempdir().ok();
     if let Some(tmp) = _dry_data_tmp.as_ref() {
         state_store.attach_workspace_data_dir(Some(tmp.path().to_path_buf()));
+    }
+    let _dry_home_tmp = tempfile::tempdir().ok();
+    if let Some(home_tmp) = _dry_home_tmp.as_ref() {
+        state_store.attach_plugin_home_dir(Some(home_tmp.path().to_path_buf()));
     }
     let _dry_ws_tmp = tempfile::tempdir().ok();
     if let Some(ws_tmp) = _dry_ws_tmp.as_ref() {
@@ -4381,5 +4422,67 @@ export function onEvent() { return {}; }
             PluginCheckOptions::default(),
         );
         assert!(rep.ok, "numeric control empty-string guard test failed: {rep:?}");
+    }
+
+    #[test]
+    fn check_plugin_supports_test_exec_mocks_and_isolated_plugin_home() {
+        let src = r#"
+const ui = floatsuite.ui;
+export const manifest = { id: "exec-home-probe", name: "Exec & Home Probe" };
+export function onTask(name, payload, task) {
+  if (!floatsuite.exec.isAllowed()) throw new Error("expected allow_exec true in dryRun");
+  const javaBin = floatsuite.exec.which("java");
+  if (!javaBin) throw new Error("expected dryRun which stub");
+  const jarPath = floatsuite.home.path("tools/probe.jar");
+  floatsuite.home.writeJson("last-jar.json", { javaBin, jarPath });
+  const r1 = floatsuite.exec(javaBin, ["-jar", jarPath, "--version"]);
+  if (!r1.ok || !r1.dryRun || !r1.stdout.includes("probe-v2.1")) {
+    throw new Error("unexpected mocked exec r1: " + JSON.stringify(r1));
+  }
+  const r2 = floatsuite.shell("custom-cli --fail");
+  if (r2.ok || r2.code !== 2 || !r2.stderr.includes("bad flag")) {
+    throw new Error("unexpected mocked shell r2: " + JSON.stringify(r2));
+  }
+  return { ver: r1.stdout.trim(), failCode: r2.code };
+}
+export function render() {
+  const saved = floatsuite.home.readJson("last-jar.json", null);
+  return ui.page({
+    title: "Exec & Home Probe",
+    body: [ui.text(saved ? saved.jarPath : floatsuite.home.dir())],
+  });
+}
+"#;
+        let rep = check_plugin_source(
+            PathBuf::from("exec-home-probe.plugin/index.js"),
+            src.to_owned(),
+            PluginCheckOptions {
+                test_task: Some(PluginCheckTask {
+                    name: "run".to_owned(),
+                    payload: serde_json::json!({}),
+                    title: None,
+                    task_ref: None,
+                }),
+                test_exec: vec![
+                    PluginCheckExecMock {
+                        program: Some("java".to_owned()),
+                        match_text: Some("--version".to_owned()),
+                        code: Some(0),
+                        stdout: Some("probe-v2.1\n".to_owned()),
+                        ..Default::default()
+                    },
+                    PluginCheckExecMock {
+                        match_text: Some("custom-cli".to_owned()),
+                        code: Some(2),
+                        stderr: Some("bad flag".to_owned()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        assert!(rep.ok, "test_exec + isolated home dry-run must pass: {rep:?}");
+        assert_eq!(rep.task_checks.len(), 1);
+        assert!(rep.task_checks[0].ok);
     }
 }

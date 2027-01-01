@@ -15,9 +15,10 @@ static ATOMIC_WRITE_COUNTER: AtomicU64 = AtomicU64::new(1);
 use base64::Engine as _;
 use floatsuite_plugin::{
     PluginCheckAction, PluginCheckAiMock, PluginCheckBrowserMock, PluginCheckEvent,
-    PluginCheckHttpMock, PluginCheckHttpRequest, PluginCheckHttpResponse, PluginCheckOptions,
-    PluginCheckTask, PluginLogLevel, PluginManager, PluginStatus, bundle_dir_for_entry,
-    bundle_dir_for_path, check_plugin_source, is_plugin_bundle_dir, resolve_plugin_bundle_entry,
+    PluginCheckExecMock, PluginCheckHttpMock, PluginCheckHttpRequest, PluginCheckHttpResponse,
+    PluginCheckOptions, PluginCheckTask, PluginLogLevel, PluginManager, PluginStatus,
+    bundle_dir_for_entry, bundle_dir_for_path, check_plugin_source, is_plugin_bundle_dir,
+    resolve_plugin_bundle_entry,
 };
 
 /// User decision returned by the global-plugin write confirmation dialog.
@@ -563,6 +564,22 @@ pub fn tool_definitions_json() -> serde_json::Value {
                                     "html": { "type": "string" },
                                     "network": {},
                                     "screenshotBase64": { "type": "string" },
+                                    "error": { "type": "string" }
+                                }
+                            }
+                        },
+                        "test_exec": {
+                            "type": "array",
+                            "description": "可选，为沙箱内 floatsuite.exec / floatsuite.shell 注入按 FIFO 顺序消费的模拟本机命令返回（program 与 match 支持不区分大小写子串匹配，省略或 '*' 匹配全部）",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "program": { "type": "string" },
+                                    "match": { "type": "string" },
+                                    "code": { "type": "integer" },
+                                    "stdout": { "type": "string" },
+                                    "stderr": { "type": "string" },
+                                    "timedOut": { "type": "boolean" },
                                     "error": { "type": "string" }
                                 }
                             }
@@ -4264,6 +4281,22 @@ fn tool_check_plugin(
         },
         _ => Vec::new(),
     };
+    let test_exec: Vec<PluginCheckExecMock> = match args.get("test_exec") {
+        Some(v) if !v.is_null() => match serde_json::from_value(v.clone()) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                let err = format!("invalid test_exec parameter: {e}");
+                return AiToolOutcome {
+                    ok: false,
+                    summary,
+                    output_preview: err.clone(),
+                    tool_result: format!("Error: {err}"),
+                    mutated_path: None,
+                };
+            }
+        },
+        _ => Vec::new(),
+    };
     let test_event: Option<PluginCheckEvent> = match args.get("test_event") {
         Some(v) if !v.is_null() => match serde_json::from_value(v.clone()) {
             Ok(parsed) => Some(parsed),
@@ -4333,6 +4366,7 @@ fn tool_check_plugin(
             test_http,
             test_ai,
             test_browser,
+            test_exec,
             test_event,
             test_events,
             test_page_mount,

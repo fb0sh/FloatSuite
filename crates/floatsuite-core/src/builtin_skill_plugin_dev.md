@@ -26,11 +26,15 @@ description: Build, architect, debug, and verify production-grade FloatSuite Qui
 - FloatSuite 的 `render(ctx)` / `onSearch` 运行在 **Fast 池**，`onRequest` / `onResponse` / `onEvent` / `onTask` 运行在独立执行池——**严禁用 JS 模块级全局变量跨钩子/跨渲染传状态**。
 - 三层数据各司其职：
   1. **页面瞬态交互态**（搜索框、Tab、当前选中项 `sel`）：放在 `ctx.values`（通过 `onEvent` 返回 `{ setValues: { ... } }` 写回）或控件 `stateKey` 自动持久化；
-  2. **结构化记录 / 列表 / 检索**：使用工作区隔离的 `floatsuite.data.sqlite("store.db")` 或 `floatsuite.data.writeJson`（存放在 `.floatsuite/data/<plugin-id>/`）；
-  3. **导出/保存到用户工作区文件**（如 Markdown 报告、JSON 清单、`.http` 请求）：优先使用工作区沙箱 SDK `floatsuite.workspace.{writeText, writeJson, readText, list, open}`（写完可调 `floatsuite.workspace.open(relPath)` 直接在工作台打开）。
+  2. **项目级结构化记录 / 列表 / 检索**：使用工作区隔离的 `floatsuite.data.sqlite("store.db")` 或 `floatsuite.data.writeJson`（存放在 `<workspace>/.floatsuite/data/<plugin-id>/`）；
+  3. **跨工作区持久化资产 / 外部工具 / 全局配置**：使用插件家目录 `floatsuite.home`（存放在 `~/.floatsuite/plugin-home/<plugin-id>/`，升级插件或切换工作区均不丢失；支持 `dir()` / `path(rel)` / `ensure()` / `readJson` / `writeJson` / `sqlite("home.db")`）；
+  4. **导出/保存到用户工作区文件**（如 Markdown 报告、JSON 清单、`.http` 请求）：优先使用工作区沙箱 SDK `floatsuite.workspace.{writeText, writeJson, readText, list, open}`（写完可调 `floatsuite.workspace.open(relPath)` 直接在工作台打开）。
 
 ## 4. 钩子职责、后台任务与通知联动
-- **`render(ctx)` / `onSearch` 必须纯只读、快返回**：禁止发起网络请求、调用 `sleep`/`exec` 或执行写盘操作。
+- **`render(ctx)` / `onSearch` 必须纯只读、快返回**：禁止发起网络请求、调用 `sleep`/`exec`/`shell` 或执行写盘操作；`onRequest` / `onResponse` 热路径同样禁止调用 `exec`/`shell`（请 `task.spawn` 到后台执行）。
+- **本机命令执行（`floatsuite.exec` / `floatsuite.shell`，⚠️ 慎用 · 故意开放）**：
+  - 故意开放用于集成用户本机 CLI / `java -jar` / `python3` 等工具（外部工具包推荐引导用户放入 `floatsuite.home.dir()` 而非打包进 `.plugin/`）；
+  - 优先用参数数组形式 `floatsuite.exec(program, args, opts)` 避免 Shell 注入；调用前在 UI/任务中检查 `floatsuite.exec.isAllowed()`（受 `plugins.toml` `runtime.allow_exec` 管控）与 `floatsuite.exec.which(program)`；离线校验配合 `check_plugin` 的 `test_exec` 桩。
 - **耗时扫描 / 主动发包 / AI 推理一律走 `onTask`**：在 `onEvent` / `onAction` / 匹配命中时调用 `floatsuite.task.spawn(name, payload, { title, ref })`，在 `onTask` 内轮询 `task.isCancelled()` 并上报 `task.progress(done, total, msg)`；网络请求与 AI 调用统一设置合理 `timeoutMs`，避免拖死任务池。
 - **使用宿主 AI 能力（`floatsuite.ai.*`）时借用用户配置、严禁自存 Key**：
   - 在设置页用 `ui.select("ai_model", floatsuite.ai.modelOptions(), { stateKey: "ai_model" })` 与 `floatsuite.ai.reasoningOptions(selectedModel)` 让用户选择已有模型与思考档位（默认值 `""` 表示跟随 FloatSuite 全局默认）；
@@ -49,5 +53,5 @@ description: Build, architect, debug, and verify production-grade FloatSuite Qui
 1. 有 `onRequest` / `onResponse`：传入贴近真实场景的 `test_request` / `test_response`，检查写入数据后的 `post_hook_render_check`；
 2. 有 `onAction` 或主动 HTTP 探测（`floatsuite.http.*` / `onTask`）：传入 `test_action` 与 `test_http` 模拟响应桩，一次验证右键触发 → 后台发包命中 → 写库 → 重渲染全链路；
 3. 有 `onEvent` / `ui.drawer` / `ui.dialog`：传入多步 `test_events`（例如 打开 → 关闭 → 同 `id` 再打开）并设置 **`test_page_mount: true`**，核对每步 `render_summary`（`node_count` / `table_count` / `open_overlays`）及重挂后 `open_overlays_after_remount` 为空；
-4. 有 `onTask`：传入 `test_task`（可配合 `test_http` 与 `test_ai` 模拟 AI 工具循环与结构化返回）覆盖任务路径；
+4. 有 `onTask`：传入 `test_task`（可配合 `test_http`、`test_ai`、`test_browser` 与 `test_exec` 模拟网络/AI/浏览器/本机命令返回）覆盖任务路径；
 5. 确认 `ok: true`、`logs` 中无被 `try/catch` 吞掉的 `error`、清理合理的 UI 布局/设计警告后再回复用户。
