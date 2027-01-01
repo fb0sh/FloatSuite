@@ -1409,7 +1409,7 @@ dependencies = [
 
 [[package]]
 name = "floatsuite-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arboard",
  "base64",
@@ -1435,7 +1435,7 @@ dependencies = [
 
 [[package]]
 name = "floatsuite-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "brotli",
@@ -1463,7 +1463,7 @@ dependencies = [
 
 [[package]]
 name = "floatsuite-plugin"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1494,7 +1494,7 @@ dependencies = [
 
 [[package]]
 name = "floatsuite-proxy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "crossbeam-channel",
@@ -1509,7 +1509,7 @@ dependencies = [
 
 [[package]]
 name = "floatsuite-terminal"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "portable-pty",
  "tempfile",

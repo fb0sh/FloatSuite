@@ -1,5 +1,29 @@
 # Changelog
 
+<!-- semifold:release version=0.2.0 -->
+## v0.2.0
+
+### Bug Fixes
+
+- **R6 协议健壮性与交互边界修复**：加固 WebSocket 分片/控制帧与 SSE 边界解析，后端接入可取消的 SQLite WebSocket 历史查询避免筛选阻塞，并修复表格列宽、焦点切换与流式状态同步问题。
+
+### New Features
+
+- **原生 SSE（Server-Sent Events）流式调试全链路支持**：Proxy、History 与 Repeater 原生识别 `text/event-stream` 长连接并实时逐事件流式渲染，内置事件时间线、结构化字段查看、JSON 格式化与 LLM Delta 聚合视图（兼容 OpenAI / Anthropic / Gemini 等流式接口）。
+- **Burp 风格 WebSocket MITM 拦截、历史检索与 `.ws` Repeater**：完整支持 `ws://` 与 `wss://` 升级代理及双向帧级拦截（放行 / 实时修改 / 丢弃 / 主动注入）；`history.flow` 新增 WebSocket History 独立视图与 SQLite FTS5 全文检索；推出文件优先的 `.floatsuite/requests/*.ws` WebSocket Repeater，支持实时双向收发与历史帧一键回放。
+
+### Performance Improvements
+
+- **R6 全栈性能优化与 UI 体验打磨**：引入 SWAR `u64` WebSocket 帧掩码与非掩码零拷贝直写、O(N) 增量 SSE 解析器、批量事务 WebSocket SQLite 写入器，以及零分配 SSE/WS UI 渲染缓存，全面消除高频实时流下的每帧分配与卡顿。
+
+### Dependencies
+
+- Update floatsuite-core to 0.2.0.
+- Update floatsuite-plugin to 0.2.0.
+- Update floatsuite-proxy to 0.2.0.
+- Update floatsuite-terminal to 0.2.0.
+<!-- semifold:release:end -->
+
 <!-- semifold:release version=0.1.0 -->
 ## v0.1.0
 
