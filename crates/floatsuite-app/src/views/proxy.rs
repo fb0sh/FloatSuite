@@ -1384,9 +1384,6 @@ pub(crate) fn show_proxy_intercept_rules_slot(
     let mut intercept_ws_c2s = proxy.rules.intercept.intercept_ws_client_to_server;
     let mut intercept_ws_s2c = proxy.rules.intercept.intercept_ws_server_to_client;
     let mut strip_ws_deflate = proxy.rules.intercept.strip_ws_permessage_deflate;
-    let include_hosts = proxy.rules.intercept.include_hosts.clone();
-    let exclude_hosts = proxy.rules.intercept.exclude_hosts.clone();
-    let exclude_exts = proxy.rules.intercept.exclude_extensions.clone();
 
     ui.column().w_fill().gap(10).children(|ui| {
         ui.flow().w_fill().gap(16).items_center().children(|ui| {
@@ -1433,6 +1430,10 @@ pub(crate) fn show_proxy_intercept_rules_slot(
         });
 
         ui.separator();
+
+        let include_hosts = &proxy.rules.intercept.include_hosts;
+        let exclude_hosts = &proxy.rules.intercept.exclude_hosts;
+        let exclude_exts = &proxy.rules.intercept.exclude_extensions;
 
         // Scope whitelist
         ui.column().w_fill().gap(6).children(|ui| {
@@ -1623,7 +1624,7 @@ pub(crate) fn show_proxy_upstream_slot(
     action: &mut Option<ProxySettingsAction>,
 ) {
     let t = ui.theme();
-    let upstream_rules = proxy.rules.upstream_proxies.clone();
+    let upstream_rules = &proxy.rules.upstream_proxies;
 
     ui.column().w_fill().gap(10).children(|ui| {
         ui.text("全局生效：Proxy、Request、AI 助手与插件的所有出站请求均按顺序首条命中路由（可配 Direct 放行本机/内网直连，即时生效）。")
@@ -1923,14 +1924,13 @@ pub(crate) fn show_proxy_downstreams_slot(
     action: &mut Option<ProxySettingsAction>,
 ) {
     let t = ui.theme();
-    let downstreams = proxy.rules.downstreams.clone();
+    let downstreams = &proxy.rules.downstreams;
     let current_default = proxy
         .rules
         .default_downstream
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+        .filter(|s| !s.is_empty());
 
     ui.column().w_fill().gap(10).children(|ui| {
         ui.text("按需流转：不会自动镜像主代理流量，仅在报文右键「发送到下游」或插件调用 floatsuite.downstream.* 时转发到 Xray / Burp / Yak 等外部工具。")
@@ -1942,7 +1942,7 @@ pub(crate) fn show_proxy_downstreams_slot(
             const NONE_KEY: &str = "__none__";
             let mut option_pairs: Vec<(String, String)> =
                 vec![(NONE_KEY.to_owned(), "无（不默认流转）".to_owned())];
-            for rule in &downstreams {
+            for rule in downstreams {
                 if rule.is_valid() {
                     let label = if rule.enabled {
                         format!("{} · {}", rule.name, rule.display_addr())
@@ -1953,7 +1953,6 @@ pub(crate) fn show_proxy_downstreams_slot(
                 }
             }
             let active_key = current_default
-                .as_deref()
                 .and_then(|d| {
                     option_pairs
                         .iter()
@@ -2003,7 +2002,6 @@ pub(crate) fn show_proxy_downstreams_slot(
             for (idx, rule) in downstreams.iter().enumerate() {
                 let mut en = rule.enabled;
                 let is_default = current_default
-                    .as_deref()
                     .is_some_and(|d| d.eq_ignore_ascii_case(&rule.name));
                 let addr = rule.display_addr();
                 ui.key(("downstream_rule", rule.name.as_str(), idx), |ui| {
@@ -2234,7 +2232,7 @@ pub(crate) fn show_proxy_match_replace_slot(
     action: &mut Option<ProxySettingsAction>,
 ) {
     let t = ui.theme();
-    let mr_rules = proxy.rules.match_replace.clone();
+    let mr_rules = &proxy.rules.match_replace;
 
     ui.column().w_fill().gap(10).children(|ui| {
         ui.text("支持 * 通配；Header 规则 Match 留空=新增 Header，Replace 留空=删除匹配 Header。")
@@ -2460,7 +2458,7 @@ pub(crate) fn show_proxy_tls_passthrough_slot(
     action: &mut Option<ProxySettingsAction>,
 ) {
     let t = ui.theme();
-    let tls_passthrough = proxy.rules.tls_passthrough.clone();
+    let tls_passthrough = &proxy.rules.tls_passthrough;
 
     ui.column().w_fill().gap(6).children(|ui| {
         ui.text("TLS Pass-Through（SSL Pinning 直接透传，支持 *.apple.com 或 host:port）")
@@ -2529,7 +2527,7 @@ pub(crate) fn show_proxy_host_overrides_slot(
     action: &mut Option<ProxySettingsAction>,
 ) {
     let t = ui.theme();
-    let host_overrides = proxy.rules.host_overrides.clone();
+    let host_overrides = &proxy.rules.host_overrides;
 
     ui.column().w_fill().gap(8).children(|ui| {
         ui.text("全局生效：不修改系统 /etc/hosts，Proxy、Request、AI 与插件直连均解析到指定 IP（保留 TLS SNI）")

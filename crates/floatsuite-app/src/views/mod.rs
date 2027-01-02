@@ -352,7 +352,6 @@ enum TabBarAction {
 
 /// Renders the entire Winc-style FloatSuite workbench (floating sidebar + main card + shell footer).
 pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
-    app.tick_status_message_timeout();
     app.preview_webview_slot = None;
     app.preview_webview_obscured = false;
     if let Some(curl) = app.history.pending_curl_clipboard.take() {
@@ -408,6 +407,11 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         if ui.take_key(Key::Escape) {
             ui.close_dialog("plugin_diff_modal");
             app.plugin_diff_modal = None;
+        }
+    } else if ui.is_dialog_open("plugin_store_github_install_modal") {
+        if ui.take_key(Key::Escape) {
+            ui.close_dialog("plugin_store_github_install_modal");
+            app.plugins.store.github_dialog_open = false;
         }
     } else if ui.is_dialog_open("workspace_trust_modal") {
         if ui.take_key(Key::Escape) {
@@ -756,6 +760,10 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         || app.notices.panel_open
         || app.trust_prompt_pending
         || ui.is_dialog_open("workspace_trust_modal")
+        || app.plugin_diff_modal.is_some()
+        || ui.is_dialog_open("plugin_diff_modal")
+        || app.plugins.store.github_dialog_open
+        || ui.is_dialog_open("plugin_store_github_install_modal")
         || app.ai.pending_write_approval.is_some()
         || ui.is_dialog_open("ai_global_write_approval_modal")
         || app.pending_tab_close.is_some()
@@ -917,38 +925,8 @@ fn dispatch_actions(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 }
 
 fn handle_file_dialogs(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
-    if let Some((tab_id, suggested_name)) = app.pending_save_scratch_dialog.take() {
-        app.pending_save_scratch_tab_id = Some(tab_id);
-        let dialog = FileDialog::save_file()
-            .title("保存缓冲区")
-            .file_name(&suggested_name);
-        app.show_file_dialog(ui, DialogPurpose::SaveScratchFile, dialog);
-    }
-    if app.pending_plugin_dialog.is_none()
-        && let Some(req_item) = app.backend.try_recv_plugin_dialog()
-    {
-        let mut dialog = match req_item.request.kind {
-            floatsuite_plugin::PluginDialogKind::OpenFile => FileDialog::open_file(),
-            floatsuite_plugin::PluginDialogKind::OpenFiles => FileDialog::open_files(),
-            floatsuite_plugin::PluginDialogKind::OpenFolder => FileDialog::open_folder(),
-            floatsuite_plugin::PluginDialogKind::SaveFile => FileDialog::save_file(),
-        };
-        if let Some(title) = req_item.request.title.as_deref() {
-            dialog = dialog.title(title);
-        }
-        if let Some(dir) = req_item.request.default_dir.as_ref() {
-            dialog = dialog.directory(dir);
-        }
-        if let Some(name) = req_item.request.default_name.as_deref() {
-            dialog = dialog.file_name(name);
-        }
-        for flt in &req_item.request.filters {
-            let exts: Vec<&str> = flt.extensions.iter().map(String::as_str).collect();
-            dialog = dialog.filter(&flt.name, &exts);
-        }
-        app.pending_plugin_dialog = Some(req_item);
-        app.show_file_dialog(ui, DialogPurpose::PluginPick, dialog);
-    }
+    // Poll completed outcomes first so finishing a plugin dialog can immediately dequeue the
+    // next waiting plugin dialog on the same frame without stalling until an external event.
     for result in file_dialog::poll_results(ui, &app.file_dialogs) {
         if result.purpose == DialogPurpose::PluginPick {
             if let Some(pending) = app.pending_plugin_dialog.take() {
@@ -963,8 +941,23 @@ fn handle_file_dialogs(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             }
             continue;
         }
-        if result.unavailable {
-            app.status_message = Some("无法打开系统文件对话框，可直接将文件夹拖入窗口".to_owned());
+        if result.unavailable || result.cancelled {
+            match result.purpose {
+                DialogPurpose::ExportCa => {
+                    app.pending_ca_export_format = None;
+                }
+                DialogPurpose::SaveScratchFile => {
+                    app.pending_save_scratch_tab_id = None;
+                }
+                DialogPurpose::PickFuzzWordlist => {
+                    app.pending_fuzz_wordlist_target = None;
+                }
+                _ => {}
+            }
+            if result.unavailable {
+                app.status_message =
+                    Some("无法打开系统文件对话框，可直接将文件夹拖入窗口".to_owned());
+            }
             continue;
         }
         let Some(path) = result.path else {
@@ -1008,6 +1001,39 @@ fn handle_file_dialogs(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 }
             }
         }
+    }
+
+    if let Some((tab_id, suggested_name)) = app.pending_save_scratch_dialog.take() {
+        app.pending_save_scratch_tab_id = Some(tab_id);
+        let dialog = FileDialog::save_file()
+            .title("保存缓冲区")
+            .file_name(&suggested_name);
+        app.show_file_dialog(ui, DialogPurpose::SaveScratchFile, dialog);
+    }
+    if app.pending_plugin_dialog.is_none()
+        && let Some(req_item) = app.backend.try_recv_plugin_dialog()
+    {
+        let mut dialog = match req_item.request.kind {
+            floatsuite_plugin::PluginDialogKind::OpenFile => FileDialog::open_file(),
+            floatsuite_plugin::PluginDialogKind::OpenFiles => FileDialog::open_files(),
+            floatsuite_plugin::PluginDialogKind::OpenFolder => FileDialog::open_folder(),
+            floatsuite_plugin::PluginDialogKind::SaveFile => FileDialog::save_file(),
+        };
+        if let Some(title) = req_item.request.title.as_deref() {
+            dialog = dialog.title(title);
+        }
+        if let Some(dir) = req_item.request.default_dir.as_ref() {
+            dialog = dialog.directory(dir);
+        }
+        if let Some(name) = req_item.request.default_name.as_deref() {
+            dialog = dialog.file_name(name);
+        }
+        for flt in &req_item.request.filters {
+            let exts: Vec<&str> = flt.extensions.iter().map(String::as_str).collect();
+            dialog = dialog.filter(&flt.name, &exts);
+        }
+        app.pending_plugin_dialog = Some(req_item);
+        app.show_file_dialog(ui, DialogPurpose::PluginPick, dialog);
     }
 }
 
@@ -1219,16 +1245,15 @@ fn show_workspace_trust_modal(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         ui.open_dialog("workspace_trust_modal");
     }
 
-    let ws_name = ws.name.clone();
-    let ws_path = ws.root.display().to_string();
     let t = ui.theme();
+    let modal_w = (ui.window_size().0 - 64.0).clamp(280.0, 440.0);
     let mut trust_now = false;
     let mut stay_restricted = false;
 
     ui.dialog("workspace_trust_modal")
         .title("是否信任此工作区中的插件？")
         .children(|ui| {
-            ui.column().w(440).gap(12).children(|ui| {
+            ui.column().w(modal_w).gap(12).children(|ui| {
                 ui.row()
                     .w_fill()
                     .p(10)
@@ -1242,8 +1267,8 @@ fn show_workspace_trust_modal(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             .size(18)
                             .text_color(t.warning);
                         ui.column().w_fill().min_w(0).gap(2).children(|ui| {
-                            ui.text(format_args!("{ws_name}")).text_sm();
-                            ui.text(format_args!("{ws_path}"))
+                            ui.text(ws.name.as_str()).text_sm();
+                            ui.text(format_args!("{}", ws.root.display()))
                                 .text_size(11.0)
                                 .mono()
                                 .muted()
@@ -1291,59 +1316,61 @@ fn show_workspace_trust_modal(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
 fn show_plugin_diff_modal(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     const MODAL_ID: &str = "plugin_diff_modal";
-    let Some(spec) = app.plugin_diff_modal.as_ref() else {
+    if app.plugin_diff_modal.is_none() {
         app.plugin_diff_modal_open_pending = false;
         if ui.is_dialog_open(MODAL_ID) {
             ui.close_dialog(MODAL_ID);
         }
         return;
-    };
+    }
     if app.plugin_diff_modal_open_pending {
         app.plugin_diff_modal_open_pending = false;
         ui.open_dialog(MODAL_ID);
     }
     let is_dark = ui.theme().is_dark();
-    let title = spec
-        .title
-        .as_deref()
-        .unwrap_or("差异对比")
-        .to_owned();
-    let left_title = spec.left_title.clone();
-    let right_title = spec.right_title.clone();
-    let left = spec.left.clone();
-    let right = spec.right.clone();
+    let (win_w, win_h) = ui.window_size();
+    let modal_w = (win_w - 64.0).clamp(320.0, 760.0);
+    let diff_max_h = (win_h - 180.0).clamp(180.0, 460.0);
     let seq = app.plugin_diff_modal_seq;
     let mut close_now = false;
 
-    ui.dialog(MODAL_ID).title(&title).children(|ui| {
-        ui.column().w(760).gap(10).children(|ui| {
-            plugin_page::render_plugin_diff_node(
-                "__workbench_diff__",
-                seq,
-                seq,
-                None,
-                left_title.as_deref(),
-                right_title.as_deref(),
-                &left,
-                &right,
-                Some(460.0),
-                is_dark,
-                ui,
-            );
-            ui.row().w_fill().items_center().children(|ui| {
-                ui.spacer();
-                if ui
-                    .button("关闭")
-                    .small()
-                    .primary()
-                    .aria_label("关闭差异对比弹窗")
-                    .clicked()
-                {
-                    close_now = true;
-                }
+    if let Some(spec) = app.plugin_diff_modal.as_ref() {
+        let title = spec
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("差异对比");
+        ui.dialog(MODAL_ID).title(title).children(|ui| {
+            ui.column().w(modal_w).gap(10).children(|ui| {
+                plugin_page::render_plugin_diff_node(
+                    "__workbench_diff__",
+                    seq,
+                    seq,
+                    Some(""),
+                    spec.left_title.as_deref(),
+                    spec.right_title.as_deref(),
+                    &spec.left,
+                    &spec.right,
+                    Some(diff_max_h),
+                    is_dark,
+                    ui,
+                );
+                ui.row().w_fill().items_center().children(|ui| {
+                    ui.spacer();
+                    if ui
+                        .button("关闭")
+                        .small()
+                        .primary()
+                        .aria_label("关闭差异对比弹窗")
+                        .clicked()
+                    {
+                        close_now = true;
+                    }
+                });
             });
         });
-    });
+    }
 
     if close_now || !ui.is_dialog_open(MODAL_ID) {
         ui.close_dialog(MODAL_ID);
@@ -1367,127 +1394,125 @@ fn show_ai_write_approval_modal(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         ui.open_dialog("ai_global_write_approval_modal");
     }
 
-    let req = app
-        .ai
-        .pending_write_approval
-        .as_ref()
-        .expect("checked pending_write_approval")
-        .request
-        .clone();
-    let (dialog_title, description, icon, deny_aria, once_aria, session_aria) = match req.kind {
-        AiApprovalKind::ExternalRead => (
-            "确认读取工作区外路径？",
-            "默认仅当前工作区、全局插件与只读文档允许 AI 直接读取。授权后仅开放只读访问，不会修改工作区外文件。",
-            IconName::FolderOpen,
-            "拒绝读取工作区外路径",
-            "仅允许本次读取工作区外路径",
-            "本会话允许读取工作区外路径",
-        ),
-        AiApprovalKind::ShellCommand => (
-            "确认执行本地 Shell 命令？",
-            "AI 请求在本机终端环境中执行以下命令。请核对命令内容与工作目录；授权「本会话允许」后，当前会话后续命令将直接执行。",
-            IconName::Terminal,
-            "拒绝执行 Shell 命令",
-            "仅允许本次执行 Shell 命令",
-            "本会话允许执行 Shell 命令",
-        ),
-        AiApprovalKind::GlobalPluginWrite => (
-            "确认修改全局插件？",
-            "默认仅当前工作区允许 AI 直接读写，全局插件库默认只读。修改全局插件会影响所有启用它的工作区。",
-            IconName::Shield,
-            "拒绝写入全局插件",
-            "仅允许本次写入全局插件",
-            "本会话允许写入全局插件",
-        ),
-    };
     let t = ui.theme();
+    let modal_w = (ui.window_size().0 - 64.0).clamp(300.0, 480.0);
     let mut chosen: Option<AiWriteApprovalDecision> = None;
 
-    ui.dialog("ai_global_write_approval_modal")
-        .title(dialog_title)
-        .children(|ui| {
-            ui.column().w(480).gap(12).children(|ui| {
-                ui.row()
-                    .w_fill()
-                    .p(10)
-                    .gap(8)
-                    .rounded(7)
-                    .bg(t.surface)
-                    .border(1.0, t.border)
-                    .items_center()
-                    .children(|ui| {
-                        ui.icon(icon)
-                            .size(18)
-                            .text_color(t.warning);
-                        ui.column().w_fill().min_w(0).gap(2).children(|ui| {
-                            ui.text(format_args!(
-                                "AI 请求执行 {} · {}",
-                                req.tool_name, req.action_summary
-                            ))
-                            .text_sm();
-                            ui.text(format_args!("{}", req.display_path))
-                                .text_size(11.0)
-                                .mono()
-                                .muted()
-                                .truncate();
-                            if req.via_workspace_symlink {
-                                ui.text("该路径通过工作区软链接指向全局插件库 ~/.floatsuite/plugins/")
-                                    .text_size(11.0)
-                                    .text_color(t.warning);
-                            }
-                        });
-                    });
+    if let Some(pending) = app.ai.pending_write_approval.as_ref() {
+        let req = &pending.request;
+        let (dialog_title, description, icon, deny_aria, once_aria, session_aria) = match req.kind {
+            AiApprovalKind::ExternalRead => (
+                "确认读取工作区外路径？",
+                "默认仅当前工作区、全局插件与只读文档允许 AI 直接读取。授权后仅开放只读访问，不会修改工作区外文件。",
+                IconName::FolderOpen,
+                "拒绝读取工作区外路径",
+                "仅允许本次读取工作区外路径",
+                "本会话允许读取工作区外路径",
+            ),
+            AiApprovalKind::ShellCommand => (
+                "确认执行本地 Shell 命令？",
+                "AI 请求在本机终端环境中执行以下命令。请核对命令内容与工作目录；授权「本会话允许」后，当前会话后续命令将直接执行。",
+                IconName::Terminal,
+                "拒绝执行 Shell 命令",
+                "仅允许本次执行 Shell 命令",
+                "本会话允许执行 Shell 命令",
+            ),
+            AiApprovalKind::GlobalPluginWrite => (
+                "确认修改全局插件？",
+                "默认仅当前工作区允许 AI 直接读写，全局插件库默认只读。修改全局插件会影响所有启用它的工作区。",
+                IconName::Shield,
+                "拒绝写入全局插件",
+                "仅允许本次写入全局插件",
+                "本会话允许写入全局插件",
+            ),
+        };
 
-                ui.text(description).text_size(12.0).muted();
-
-                if !req.preview.trim().is_empty() {
-                    ui.scroll()
+        ui.dialog("ai_global_write_approval_modal")
+            .title(dialog_title)
+            .children(|ui| {
+                ui.column().w(modal_w).gap(12).children(|ui| {
+                    ui.row()
                         .w_fill()
-                        .max_h(140)
-                        .p(8)
+                        .p(10)
+                        .gap(8)
                         .rounded(7)
                         .bg(t.surface)
                         .border(1.0, t.border)
+                        .items_center()
                         .children(|ui| {
-                            ui.text(format_args!("{}", req.preview))
-                                .text_size(11.0)
-                                .mono()
-                                .muted();
+                            ui.icon(icon)
+                                .size(18)
+                                .text_color(t.warning);
+                            ui.column().w_fill().min_w(0).gap(2).children(|ui| {
+                                ui.text(format_args!(
+                                    "AI 请求执行 {} · {}",
+                                    req.tool_name, req.action_summary
+                                ))
+                                .text_sm();
+                                ui.text(format_args!("{}", req.display_path))
+                                    .text_size(11.0)
+                                    .mono()
+                                    .muted()
+                                    .truncate();
+                                if req.via_workspace_symlink {
+                                    ui.text("该路径通过工作区软链接指向全局插件库 ~/.floatsuite/plugins/")
+                                        .text_size(11.0)
+                                        .text_color(t.warning);
+                                }
+                            });
                         });
-                }
 
-                ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                    if ui
-                        .button("拒绝")
-                        .small()
-                        .outline()
-                        .aria_label(deny_aria)
-                        .clicked()
-                    {
-                        chosen = Some(AiWriteApprovalDecision::Deny);
+                    ui.text(description).text_size(12.0).muted();
+
+                    if !req.preview.trim().is_empty() {
+                        ui.scroll()
+                            .w_fill()
+                            .max_h(140)
+                            .p(8)
+                            .rounded(7)
+                            .bg(t.surface)
+                            .border(1.0, t.border)
+                            .children(|ui| {
+                                ui.text(format_args!("{}", req.preview))
+                                    .text_size(11.0)
+                                    .mono()
+                                    .muted();
+                            });
                     }
-                    if ui
-                        .button("仅允许本次")
-                        .small()
-                        .outline()
-                        .aria_label(once_aria)
-                        .clicked()
-                    {
-                        chosen = Some(AiWriteApprovalDecision::AllowOnce);
-                    }
-                    if ui
-                        .button("本会话允许")
-                        .icon(IconName::Shield)
-                        .small()
-                        .primary()
-                        .aria_label(session_aria)
-                        .clicked()
-                    {
-                        chosen = Some(AiWriteApprovalDecision::AllowSession);
-                    }
+
+                    ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                        if ui
+                            .button("拒绝")
+                            .small()
+                            .outline()
+                            .aria_label(deny_aria)
+                            .clicked()
+                        {
+                            chosen = Some(AiWriteApprovalDecision::Deny);
+                        }
+                        if ui
+                            .button("仅允许本次")
+                            .small()
+                            .outline()
+                            .aria_label(once_aria)
+                            .clicked()
+                        {
+                            chosen = Some(AiWriteApprovalDecision::AllowOnce);
+                        }
+                        if ui
+                            .button("本会话允许")
+                            .icon(IconName::Shield)
+                            .small()
+                            .primary()
+                            .aria_label(session_aria)
+                            .clicked()
+                        {
+                            chosen = Some(AiWriteApprovalDecision::AllowSession);
+                        }
+                    });
                 });
             });
-        });
+    }
 
     if let Some(decision) = chosen {
         ui.close_dialog("ai_global_write_approval_modal");
@@ -1651,15 +1676,7 @@ fn show_tab_bar(
     let tab_active_fill = active_tab_bg(is_dark);
     let active_id = app.active_tab_id;
     let queue_len = app.proxy.queue.len();
-    let need_history_db = app
-        .tabs
-        .iter()
-        .any(|tab| matches!(tab.kind, TabKind::Repeater(_) | TabKind::File(_)));
-    let ws_history_db = if need_history_db {
-        app.workspace.as_ref().map(|ws| ws.history_db_path())
-    } else {
-        None
-    };
+    let ws_history_db = app.cached_ws_history_db.as_deref();
     let mut action: Option<TabBarAction> = None;
     let mut menu_open = false;
 
@@ -1769,7 +1786,7 @@ fn show_tab_bar(
                                     .get(&id)
                                     .and_then(|r| r.path.as_deref())
                                     .map(|p| {
-                                        crate::views::sidebar::icon_for_file(p, ws_history_db.as_deref())
+                                        crate::views::sidebar::icon_for_file(p, ws_history_db)
                                     })
                                     .unwrap_or(IconName::Send),
                                 TabKind::WsRepeater(_) => IconName::Globe,
@@ -1779,7 +1796,7 @@ fn show_tab_bar(
                                     .map(|f| {
                                         crate::views::sidebar::icon_for_file(
                                             &f.path,
-                                            ws_history_db.as_deref(),
+                                            ws_history_db,
                                         )
                                     })
                                     .unwrap_or(IconName::FileText),
@@ -4313,32 +4330,44 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
                 // Winc-style unobtrusive app update pill: completely hidden until a newer version
                 // is discovered, then advances in place: 更新 vX.Y.Z -> 下载中 xx% -> 重启以更新.
+                // Uses matching semantic foreground colors + zero per-frame String allocations.
                 match &app.updater.status {
                     crate::state::AppUpdateStatus::Available(rel) => {
-                        let ver = rel.version.clone();
-                        let html_url = rel.html_url.clone();
+                        let ver = rel.version.as_str();
+                        let html_url = rel.html_url.as_str();
                         let can_self = app.updater.delivery.can_self_replace()
                             && !rel.asset_sha256.is_empty();
-                        let tip = if can_self {
-                            format!("发现新版本 FloatSuite v{ver}，点击开始下载并校验更新")
-                        } else {
-                            format!("发现新版本 FloatSuite v{ver}，点击打开 GitHub Releases 下载页")
-                        };
+                        let hover_bg = t.accent.alpha(if is_dark { 0.30 } else { 0.20 });
                         let up_btn = ui
                             .row()
                             .h(22)
                             .items_center()
                             .rounded(5)
                             .bg(t.accent.alpha(if is_dark { 0.22 } else { 0.13 }))
+                            .hover(|s| s.bg(hover_bg))
                             .children(|ui| {
-                                ui.with_theme(active_footer_theme, |ui| {
-                                    ui.button(format_args!("更新 v{ver}"))
+                                ui.with_theme(active_pill_btn_theme, |ui| {
+                                    let btn = if compact_pills {
+                                        ui.button("更新")
+                                    } else {
+                                        ui.button(format_args!("更新 v{ver}"))
+                                    };
+                                    let btn = btn
                                         .icon(IconName::Download)
                                         .ghost()
                                         .small()
-                                        .aria_label("状态栏更新按钮")
-                                        .tooltip(tip)
+                                        .aria_label("状态栏更新按钮");
+                                    if can_self {
+                                        btn.tooltip(format_args!(
+                                            "发现新版本 FloatSuite v{ver}，点击开始下载并校验更新"
+                                        ))
                                         .response()
+                                    } else {
+                                        btn.tooltip(format_args!(
+                                            "发现新版本 FloatSuite v{ver}，点击打开 GitHub Releases 下载页"
+                                        ))
+                                        .response()
+                                    }
                                 })
                             });
                         if up_btn.clicked() {
@@ -4347,12 +4376,16 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         ui.context_menu(&up_btn).children(|ui| {
                             status_menu_open = true;
                             ui.with_theme(t, |ui| {
-                                let primary_lbl = if can_self {
-                                    format!("下载并更新至 v{ver}")
+                                let primary_clicked = if can_self {
+                                    ui.menu_item(format_args!("下载并更新至 v{ver}"))
+                                        .icon(IconName::Download)
+                                        .clicked()
                                 } else {
-                                    format!("打开 v{ver} 下载页")
+                                    ui.menu_item(format_args!("打开 v{ver} 下载页"))
+                                        .icon(IconName::Download)
+                                        .clicked()
                                 };
-                                if ui.menu_item(primary_lbl).icon(IconName::Download).clicked() {
+                                if primary_clicked {
                                     action = Some(StatusBarAction::UpdatePrimaryAction);
                                 }
                                 if ui
@@ -4360,7 +4393,9 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                     .icon(IconName::ExternalLink)
                                     .clicked()
                                 {
-                                    action = Some(StatusBarAction::OpenUpdateReleasePage(html_url));
+                                    action = Some(StatusBarAction::OpenUpdateReleasePage(
+                                        html_url.to_owned(),
+                                    ));
                                 }
                                 ui.menu_separator();
                                 if ui.menu_item("关于与更新设置").icon(IconName::Settings).clicked() {
@@ -4371,27 +4406,32 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         });
                     }
                     crate::state::AppUpdateStatus::Downloading { release, stage, .. } => {
-                        let ver = release.version.clone();
-                        let label = match app.updater.download_percent() {
-                            Some(pct) => format!("下载中 {pct}%"),
-                            None => "下载中...".to_owned(),
-                        };
-                        let tip = format!("正在更新至 v{ver}：{stage}（点击查看详情，右键可取消）");
+                        let ver = release.version.as_str();
+                        let pct = app.updater.download_percent();
+                        let hover_bg = t.accent.alpha(if is_dark { 0.26 } else { 0.18 });
                         let up_btn = ui
                             .row()
                             .h(22)
                             .items_center()
                             .rounded(5)
                             .bg(t.accent.alpha(if is_dark { 0.18 } else { 0.10 }))
+                            .hover(|s| s.bg(hover_bg))
                             .tabular_nums(true)
                             .children(|ui| {
-                                ui.with_theme(active_footer_theme, |ui| {
-                                    ui.button(label)
-                                        .icon(IconName::Download)
+                                ui.with_theme(active_pill_btn_theme, |ui| {
+                                    let btn = match (compact_pills, pct) {
+                                        (true, Some(p)) => ui.button(format_args!("{p}%")),
+                                        (true, None) => ui.button("下载中"),
+                                        (false, Some(p)) => ui.button(format_args!("下载中 {p}%")),
+                                        (false, None) => ui.button("下载中..."),
+                                    };
+                                    btn.icon(IconName::Download)
                                         .ghost()
                                         .small()
                                         .aria_label("状态栏更新按钮")
-                                        .tooltip(tip)
+                                        .tooltip(format_args!(
+                                            "正在更新至 v{ver}：{stage}（点击查看详情，右键可取消）"
+                                        ))
                                         .response()
                                 })
                             });
@@ -4412,17 +4452,25 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         });
                     }
                     crate::state::AppUpdateStatus::ReadyToRestart { release, .. } => {
-                        let ver = release.version.clone();
+                        let ver = release.version.as_str();
+                        let mut success_pill_theme = active_pill_btn_theme;
+                        success_pill_theme.foreground = t.success;
+                        let hover_bg = t.success.alpha(if is_dark { 0.32 } else { 0.22 });
                         let up_btn = ui
                             .row()
                             .h(22)
                             .items_center()
                             .rounded(5)
                             .bg(t.success.alpha(if is_dark { 0.24 } else { 0.15 }))
+                            .hover(|s| s.bg(hover_bg))
                             .children(|ui| {
-                                ui.with_theme(active_footer_theme, |ui| {
-                                    ui.button("重启以更新")
-                                        .icon(IconName::Refresh)
+                                ui.with_theme(success_pill_theme, |ui| {
+                                    let btn = if compact_pills {
+                                        ui.button("重启")
+                                    } else {
+                                        ui.button("重启以更新")
+                                    };
+                                    btn.icon(IconName::Refresh)
                                         .ghost()
                                         .small()
                                         .aria_label("状态栏更新按钮")
@@ -4453,22 +4501,31 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         });
                     }
                     crate::state::AppUpdateStatus::Failed { release, error, .. } => {
-                        let ver = release.version.clone();
-                        let tip = format!("更新至 v{ver} 失败：{error}（点击重试）");
+                        let ver = release.version.as_str();
+                        let mut danger_pill_theme = active_pill_btn_theme;
+                        danger_pill_theme.foreground = t.danger;
+                        let hover_bg = t.danger.alpha(if is_dark { 0.30 } else { 0.20 });
                         let up_btn = ui
                             .row()
                             .h(22)
                             .items_center()
                             .rounded(5)
                             .bg(t.danger.alpha(if is_dark { 0.22 } else { 0.13 }))
+                            .hover(|s| s.bg(hover_bg))
                             .children(|ui| {
-                                ui.with_theme(active_footer_theme, |ui| {
-                                    ui.button("更新失败 · 重试")
-                                        .icon(IconName::Refresh)
+                                ui.with_theme(danger_pill_theme, |ui| {
+                                    let btn = if compact_pills {
+                                        ui.button("重试")
+                                    } else {
+                                        ui.button("更新失败 · 重试")
+                                    };
+                                    btn.icon(IconName::Refresh)
                                         .ghost()
                                         .small()
                                         .aria_label("状态栏更新按钮")
-                                        .tooltip(tip)
+                                        .tooltip(format_args!(
+                                            "更新至 v{ver} 失败：{error}（点击重试）"
+                                        ))
                                         .response()
                                 })
                             });

@@ -1127,6 +1127,12 @@ pub struct AppUpdaterState {
     pub next_auto_check_at: Option<Instant>,
     pub startup_check_pending: bool,
     pub pending_quit: bool,
+    /// In-memory cache of persisted check timestamps (loaded once on startup; saved asynchronously)
+    /// so `poll_scheduled_update_check` never performs disk IO on the UI thread.
+    pub check_state: floatsuite_core::updater::UpdateCheckState,
+    /// Preserves a previously discovered `Available` release across silent background re-checks
+    /// so a transient offline error does not wipe the status bar update pill.
+    prev_available: Option<Box<floatsuite_core::updater::ReleaseInfo>>,
 }
 
 impl Default for AppUpdaterState {
@@ -1142,6 +1148,8 @@ impl Default for AppUpdaterState {
             next_auto_check_at: None,
             startup_check_pending: false,
             pending_quit: false,
+            check_state: floatsuite_core::updater::UpdateCheckState::default(),
+            prev_available: None,
         }
     }
 }
@@ -5372,6 +5380,7 @@ pub struct FloatSuiteApp {
     last_session_fp_check_at: Option<Duration>,
     scratch_seq: u64,
     pub ca_cert_display: String,
+    pub cached_ws_history_db: Option<PathBuf>,
     pub backend: BackendBridge,
     pub clipboard: Clipboard,
     pub file_dialogs: FileDialogChannel,
@@ -5686,6 +5695,7 @@ impl FloatSuiteApp {
             last_session_fp_check_at: None,
             scratch_seq: 0,
             ca_cert_display,
+            cached_ws_history_db: None,
             backend,
             clipboard,
             file_dialogs: FileDialogChannel::new(),
@@ -6046,6 +6056,7 @@ impl FloatSuiteApp {
                 })
                 .collect();
 
+        self.cached_ws_history_db = Some(ws.history_db_path());
         self.workspace = Some(ws);
         self.refresh_browser_console_file();
         if let Ok(g_tree) = self.global_dir.scan_tree() {
@@ -10210,6 +10221,8 @@ impl FloatSuiteApp {
         } else {
             self.updater.delivery = floatsuite_core::updater::detect_current_delivery();
         }
+        self.updater.check_state =
+            floatsuite_core::updater::UpdateCheckState::load(self.backend.config_dir());
         if self.global_dir.config.updates.auto_check {
             self.updater.startup_check_pending = true;
             self.updater.next_auto_check_at =
@@ -10219,7 +10232,7 @@ impl FloatSuiteApp {
         }
     }
 
-    /// Periodically driven from `process_backend_events` (zero polling in `App::ui`):
+    /// Periodically driven from `process_backend_events` (zero disk IO / zero polling in `App::ui`):
     /// fires the initial 5s delayed check and subsequent interval checks (clamped to 10-minute
     /// sleep-resume checks matching Winc's `CHECK_POLL`).
     pub fn poll_scheduled_update_check(&mut self) {
@@ -10234,7 +10247,6 @@ impl FloatSuiteApp {
             return;
         }
         let interval_secs = self.global_dir.config.updates.interval_secs();
-        let persisted = floatsuite_core::updater::UpdateCheckState::load(self.backend.config_dir());
         let is_busy = matches!(
             self.updater.status,
             AppUpdateStatus::Checking { .. }
@@ -10243,7 +10255,7 @@ impl FloatSuiteApp {
         );
         self.updater.startup_check_pending = false;
 
-        if !is_busy && persisted.is_check_due(interval_secs) {
+        if !is_busy && self.updater.check_state.is_check_due(interval_secs) {
             self.start_update_check(false);
         }
 
@@ -10257,32 +10269,44 @@ impl FloatSuiteApp {
     pub fn start_update_check(&mut self, manual: bool) {
         if matches!(
             self.updater.status,
-            AppUpdateStatus::Checking { .. } | AppUpdateStatus::Downloading { .. }
+            AppUpdateStatus::Checking { .. }
+                | AppUpdateStatus::Downloading { .. }
+                | AppUpdateStatus::ReadyToRestart { .. }
         ) {
             return;
         }
         let cfg = self.global_dir.config.updates.normalized();
         if let Err(err) = floatsuite_core::updater::validate_mirror_url(&cfg.mirror_url) {
-            self.updater.status = AppUpdateStatus::CheckFailed(err.clone());
             if manual {
+                self.updater.status = AppUpdateStatus::CheckFailed(err.clone());
                 self.set_status_message(err);
             }
             return;
         }
         if let Err(err) = floatsuite_core::updater::validate_update_proxy(&cfg.update_proxy) {
-            self.updater.status = AppUpdateStatus::CheckFailed(err.clone());
             if manual {
+                self.updater.status = AppUpdateStatus::CheckFailed(err.clone());
                 self.set_status_message(err);
             }
             return;
         }
-        if matches!(
-            self.updater.delivery,
-            floatsuite_core::updater::UpdateDelivery::DownloadOnly { ref reason }
-            if reason == "尚未检测安装方式"
-        ) {
+        if !self.headless_test
+            && matches!(
+                self.updater.delivery,
+                floatsuite_core::updater::UpdateDelivery::DownloadOnly { ref reason }
+                if reason == "尚未检测安装方式"
+            )
+        {
             self.updater.delivery = floatsuite_core::updater::detect_current_delivery();
         }
+        self.updater.prev_available = if !manual {
+            match std::mem::take(&mut self.updater.status) {
+                AppUpdateStatus::Available(rel) => Some(rel),
+                _ => None,
+            }
+        } else {
+            None
+        };
         self.updater.check_seq = self.updater.check_seq.wrapping_add(1);
         let check_id = self.updater.check_seq;
         self.updater.status = AppUpdateStatus::Checking { manual };
@@ -10301,17 +10325,19 @@ impl FloatSuiteApp {
         manual: bool,
         result: Result<Option<floatsuite_core::updater::ReleaseInfo>, String>,
     ) {
+        let prev_available = self.updater.prev_available.take();
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
         match result {
             Ok(Some(release)) => {
-                let mut persisted =
-                    floatsuite_core::updater::UpdateCheckState::load(self.backend.config_dir());
-                persisted.last_check_epoch_secs = now_secs;
-                persisted.last_seen_remote_version = Some(release.version.clone());
-                let _ = persisted.save(self.backend.config_dir());
+                self.updater.check_state.last_check_epoch_secs = now_secs;
+                self.updater.check_state.last_seen_remote_version = Some(release.version.clone());
+                if !self.headless_test {
+                    self.backend
+                        .save_update_check_state(self.updater.check_state.clone());
+                }
 
                 let ver = release.version.clone();
                 let auto_dl = !manual
@@ -10327,10 +10353,11 @@ impl FloatSuiteApp {
                 }
             }
             Ok(None) => {
-                let mut persisted =
-                    floatsuite_core::updater::UpdateCheckState::load(self.backend.config_dir());
-                persisted.last_check_epoch_secs = now_secs;
-                let _ = persisted.save(self.backend.config_dir());
+                self.updater.check_state.last_check_epoch_secs = now_secs;
+                if !self.headless_test {
+                    self.backend
+                        .save_update_check_state(self.updater.check_state.clone());
+                }
                 self.updater.status = AppUpdateStatus::UpToDate;
                 if manual {
                     self.set_status_message(format!(
@@ -10343,6 +10370,9 @@ impl FloatSuiteApp {
                 if manual {
                     self.updater.status = AppUpdateStatus::CheckFailed(err.clone());
                     self.set_status_message(format!("检查更新失败：{err}"));
+                } else if let Some(prev) = prev_available {
+                    // Preserve previously discovered release across transient background check errors.
+                    self.updater.status = AppUpdateStatus::Available(prev);
                 } else {
                     // Silent background check failure stays unobtrusive (Winc pattern).
                     self.updater.status = AppUpdateStatus::Idle;
@@ -10400,7 +10430,10 @@ impl FloatSuiteApp {
         if let Some(flag) = self.updater.download_cancel.take() {
             flag.store(true, Ordering::Release);
         }
-        if let AppUpdateStatus::Downloading { release, .. } = self.updater.status.clone() {
+        // Bump sequence immediately so late in-flight progress/completion events are ignored.
+        self.updater.download_seq = self.updater.download_seq.wrapping_add(1);
+        if let AppUpdateStatus::Downloading { release, .. } = std::mem::take(&mut self.updater.status)
+        {
             self.updater.status = AppUpdateStatus::Available(release);
             self.set_status_message("已取消更新下载");
         }
@@ -10466,6 +10499,9 @@ impl FloatSuiteApp {
                     "正在重启以应用 FloatSuite v{}...",
                     release.version
                 ));
+                // Wake `App::update` immediately so `app.quit()` fires while the detached
+                // relaunch helper is waiting on our PID.
+                self.backend.notify_wake();
             }
             Err(err) => {
                 self.updater.status = AppUpdateStatus::Failed {
@@ -11347,13 +11383,20 @@ impl FloatSuiteApp {
             self.backend
                 .apply_plugin_runtime_config(next.plugin_runtime.clone());
         }
-        if prev.updates != next.updates && !self.headless_test {
-            if next.updates.auto_check {
-                let wait = Duration::from_secs(next.updates.interval_secs().min(600));
-                self.updater.next_auto_check_at = Some(Instant::now() + wait);
-                self.backend.schedule_wake_after(wait);
-            } else {
-                self.updater.next_auto_check_at = None;
+        if prev.updates != next.updates {
+            if prev.updates.channel != next.updates.channel
+                && matches!(self.updater.status, AppUpdateStatus::UpToDate)
+            {
+                self.updater.status = AppUpdateStatus::Idle;
+            }
+            if !self.headless_test {
+                if next.updates.auto_check {
+                    let wait = Duration::from_secs(next.updates.interval_secs().min(600));
+                    self.updater.next_auto_check_at = Some(Instant::now() + wait);
+                    self.backend.schedule_wake_after(wait);
+                } else {
+                    self.updater.next_auto_check_at = None;
+                }
             }
         }
         let default_bc = floatsuite_core::workspace::BrowserConsoleWorkspaceFile::default();
@@ -12618,25 +12661,8 @@ impl FloatSuiteApp {
         };
         let mut cache = self.ai.token_cache.borrow_mut();
 
-        let active_indices: Vec<usize> = match self.latest_compact_index() {
-            Some(cidx) => {
-                let tail_start = (cidx + 1).max(self.ai.messages.len().saturating_sub(24));
-                let mut indices = Vec::with_capacity(1 + self.ai.messages.len() - tail_start);
-                indices.push(cidx);
-                for (offset, msg) in self.ai.messages[tail_start..].iter().enumerate() {
-                    if msg.role != AiRole::Compact {
-                        indices.push(tail_start + offset);
-                    }
-                }
-                indices
-            }
-            None => {
-                let start = self.ai.messages.len().saturating_sub(24);
-                (start..self.ai.messages.len()).collect()
-            }
-        };
         let mut history_tokens = 0u64;
-        for idx in active_indices {
+        let mut accumulate_msg = |idx: usize| {
             let msg = &self.ai.messages[idx];
             let body = if msg.role == AiRole::User && !msg.wire_content.is_empty() {
                 msg.wire_content.as_str()
@@ -12658,6 +12684,23 @@ impl FloatSuiteApp {
             };
             history_tokens +=
                 text_tok + (msg.images.len() as u64) * ESTIMATED_TOKENS_PER_IMAGE + 4;
+        };
+        match self.latest_compact_index() {
+            Some(cidx) => {
+                accumulate_msg(cidx);
+                let tail_start = (cidx + 1).max(self.ai.messages.len().saturating_sub(24));
+                for idx in tail_start..self.ai.messages.len() {
+                    if self.ai.messages[idx].role != AiRole::Compact {
+                        accumulate_msg(idx);
+                    }
+                }
+            }
+            None => {
+                let start = self.ai.messages.len().saturating_sub(24);
+                for idx in start..self.ai.messages.len() {
+                    accumulate_msg(idx);
+                }
+            }
         }
         let attached_text_tokens = match self.ai.attached_context.as_ref() {
             Some(c) => {
@@ -16480,7 +16523,13 @@ impl FloatSuiteApp {
         let raw_url = if spec.url.trim().is_empty() {
             "wss://echo.websocket.events/".to_owned()
         } else {
-            spec.url.trim().to_owned()
+            spec.url
+                .trim()
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_owned()
         };
         let (ws_scheme, rest) = if let Some((s, r)) = raw_url.split_once("://") {
             let normalized = match s.to_ascii_lowercase().as_str() {
@@ -16492,7 +16541,7 @@ impl FloatSuiteApp {
             ("wss".to_owned(), raw_url.as_str())
         };
         let default_port = if ws_scheme == "wss" { 443 } else { 80 };
-        let (authority, path_and_query) = match rest.find(['/', '?']) {
+        let (authority, raw_pq) = match rest.find(['/', '?']) {
             Some(idx) => {
                 let tail = &rest[idx..];
                 let pq = if tail.starts_with('/') {
@@ -16504,8 +16553,24 @@ impl FloatSuiteApp {
             }
             None => (rest, "/".to_owned()),
         };
-        let authority = authority.trim();
-        let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        // Strip CR/LF/control chars and percent-encode spaces so request-line injection is impossible.
+        let path_and_query: String = raw_pq
+            .chars()
+            .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+            .map(|c| if c == ' ' { "%20".to_owned() } else { c.to_string() })
+            .collect();
+        let path_and_query = if path_and_query.is_empty() {
+            "/".to_owned()
+        } else {
+            path_and_query
+        };
+        let authority = authority
+            .trim()
+            .rsplit('@')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let (raw_host, port) = if let Some(after_open) = authority.strip_prefix('[') {
             if let Some((h, tail)) = after_open.split_once(']') {
                 let p = tail
                     .strip_prefix(':')
@@ -16526,10 +16591,23 @@ impl FloatSuiteApp {
         } else {
             (authority.to_owned(), default_port)
         };
-        let host_header = if port == default_port {
+        let host: String = raw_host
+            .chars()
+            .filter(|c| !c.is_control() && !c.is_whitespace())
+            .collect();
+        let host = if host.is_empty() {
+            "echo.websocket.events".to_owned()
+        } else {
+            host
+        };
+        let host_header = if host.contains(':') {
+            if port == default_port {
+                format!("[{host}]")
+            } else {
+                format!("[{host}]:{port}")
+            }
+        } else if port == default_port {
             host.clone()
-        } else if host.contains(':') {
-            format!("[{host}]:{port}")
         } else {
             format!("{host}:{port}")
         };
@@ -16568,7 +16646,13 @@ impl FloatSuiteApp {
                 lines.push(format!("{k}: {}", v.trim()));
             }
         }
-        if !spec.subprotocols.is_empty()
+        let clean_subprotocols: Vec<&str> = spec
+            .subprotocols
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && !s.contains(['\r', '\n']))
+            .collect();
+        if !clean_subprotocols.is_empty()
             && !spec
                 .headers
                 .iter()
@@ -16576,7 +16660,7 @@ impl FloatSuiteApp {
         {
             lines.push(format!(
                 "Sec-WebSocket-Protocol: {}",
-                spec.subprotocols.join(", ")
+                clean_subprotocols.join(", ")
             ));
         }
         let doc = floatsuite_core::ws_file::WsFileDoc {
@@ -16594,33 +16678,43 @@ impl FloatSuiteApp {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("plugin-ws");
-        let safe_slug: String = slug
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                    c
-                } else {
-                    '-'
-                }
-            })
-            .take(40)
-            .collect();
+        let mut safe_slug = String::with_capacity(slug.len().min(40));
+        let mut prev_dash = false;
+        for c in slug.chars() {
+            if safe_slug.len() >= 40 {
+                break;
+            }
+            if c.is_ascii_alphanumeric() || c == '_' {
+                safe_slug.push(c);
+                prev_dash = false;
+            } else if !prev_dash && !safe_slug.is_empty() {
+                safe_slug.push('-');
+                prev_dash = true;
+            }
+        }
+        while safe_slug.ends_with('-') {
+            safe_slug.pop();
+        }
+        let slug_part = if safe_slug.is_empty() {
+            "ws"
+        } else {
+            safe_slug.as_str()
+        };
         let dir = ws.repeater_dir();
         if let Err(err) = fs::create_dir_all(&dir) {
             self.set_status_message(format!("创建 requests 目录失败: {err}"));
             return;
         }
-        let mut seq = 1u32;
-        let target_path = loop {
-            let cand = dir.join(format!(
-                "{seq:03}-{}.ws",
-                if safe_slug.is_empty() { "ws" } else { &safe_slug }
-            ));
-            if !cand.exists() {
-                break cand;
-            }
-            seq = seq.saturating_add(1);
-        };
+        let target_path = (1u32..=9999)
+            .map(|seq| dir.join(format!("{seq:03}-{slug_part}.ws")))
+            .find(|cand| !cand.exists())
+            .unwrap_or_else(|| {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                dir.join(format!("{ts}-{slug_part}.ws"))
+            });
         let raw = floatsuite_core::ws_file::serialize_ws_file(&doc);
         if let Err(err) = fs::write(&target_path, raw) {
             self.set_status_message(format!("写入 .ws 文件失败: {err}"));
@@ -18880,6 +18974,20 @@ impl FloatSuiteApp {
         if !self.proxy.intercept_enabled {
             self.proxy.queue.clear();
             self.proxy.clear_editor();
+        }
+        if self.workspace_trusted {
+            let listen_addr = self
+                .proxy
+                .bound_addr
+                .clone()
+                .unwrap_or_else(|| self.proxy.listen_addr_input.clone());
+            self.backend.dispatch_plugin_proxy_state(
+                floatsuite_plugin::LifecycleProxyState {
+                    running: self.proxy.running,
+                    listen_addr,
+                    intercept_enabled: self.proxy.intercept_enabled,
+                },
+            );
         }
     }
 
@@ -25923,21 +26031,6 @@ impl FloatSuiteApp {
                         entry.prune_and_cap_maps();
                     }
                     self.ensure_active_plugin_page_fresh();
-                    if self.workspace_trusted
-                        && let Some(ws) = self.workspace.as_ref()
-                    {
-                        let name = ws
-                            .root
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        self.backend.dispatch_plugin_workspace_open(
-                            floatsuite_plugin::LifecycleWorkspaceInfo {
-                                root: ws.root.display().to_string(),
-                                name,
-                            },
-                        );
-                    }
                 }
                 BackendEvent::PluginPageEventFinished {
                     workspace_gen,
@@ -26000,21 +26093,6 @@ impl FloatSuiteApp {
                         );
                     }
                     self.ensure_active_plugin_page_fresh();
-                    if self.workspace_trusted
-                        && let Some(ws) = self.workspace.as_ref()
-                    {
-                        let name = ws
-                            .root
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        self.backend.dispatch_plugin_workspace_open(
-                            floatsuite_plugin::LifecycleWorkspaceInfo {
-                                root: ws.root.display().to_string(),
-                                name,
-                            },
-                        );
-                    }
                 }
                 BackendEvent::PluginStateChanged {
                     workspace_gen,
@@ -26027,21 +26105,6 @@ impl FloatSuiteApp {
                     let entry = self.plugin_pages.entry(plugin_id).or_default();
                     entry.latest_state_rev = entry.latest_state_rev.max(revision);
                     self.ensure_active_plugin_page_fresh();
-                    if self.workspace_trusted
-                        && let Some(ws) = self.workspace.as_ref()
-                    {
-                        let name = ws
-                            .root
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        self.backend.dispatch_plugin_workspace_open(
-                            floatsuite_plugin::LifecycleWorkspaceInfo {
-                                root: ws.root.display().to_string(),
-                                name,
-                            },
-                        );
-                    }
                 }
                 BackendEvent::PluginHost {
                     workspace_gen,
@@ -26451,6 +26514,9 @@ impl App for FloatSuiteApp {
         }
         views::show_workbench(self, ui);
         self.tick_workspace_session_autosave(ui);
+        if self.updater.pending_quit {
+            ui.waker().wake();
+        }
     }
 }
 
@@ -29118,5 +29184,60 @@ mod tests {
             .effective_ai_model_info_arc()
             .expect("profile-overlaid model info");
         assert_eq!(fourth.limit_context, Some(512_000));
+    }
+
+    #[test]
+    fn background_update_check_error_preserves_available_release_and_state_change_does_not_loop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+        app.trust_current_workspace();
+
+        let release = floatsuite_core::updater::ReleaseInfo {
+            version: "9.9.9".to_owned(),
+            tag: "v9.9.9".to_owned(),
+            prerelease: false,
+            notes: "notes".to_owned(),
+            html_url: "https://github.com/fb0sh/FloatSuite/releases/tag/v9.9.9".to_owned(),
+            asset_name: "floatsuite.tar.gz".to_owned(),
+            asset_url: "https://github.com/fb0sh/FloatSuite/releases/download/v9.9.9/floatsuite.tar.gz".to_owned(),
+            asset_sha256: "c".repeat(64),
+            asset_size: Some(1_000),
+            published_at: None,
+        };
+        app.updater.status = AppUpdateStatus::Available(Box::new(release));
+        app.start_update_check(false);
+        assert!(matches!(
+            app.updater.status,
+            AppUpdateStatus::Checking { manual: false }
+        ));
+        let check_id = app.updater.check_seq;
+        app.backend
+            .inject_event_for_test(BackendEvent::AppUpdateCheckFinished {
+                check_id,
+                manual: false,
+                result: Err("temporary network offline".to_owned()),
+            });
+        app.poll_backend();
+        match &app.updater.status {
+            AppUpdateStatus::Available(rel) => assert_eq!(rel.version, "9.9.9"),
+            other => panic!(
+                "transient background check failure must preserve previously discovered Available release, got {other:?}"
+            ),
+        }
+
+        // PluginStateChanged must update latest_state_rev without triggering spurious errors or loops.
+        app.backend
+            .inject_event_for_test(BackendEvent::PluginStateChanged {
+                workspace_gen: app.workspace_gen,
+                plugin_id: "demo-plugin".to_owned(),
+                revision: 7,
+            });
+        app.poll_backend();
+        assert_eq!(
+            app.plugin_pages
+                .get("demo-plugin")
+                .map(|p| p.latest_state_rev),
+            Some(7)
+        );
     }
 }

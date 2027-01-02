@@ -1638,11 +1638,12 @@ fn show_github_install_dialog(
     }
     let t = ui.theme();
     let busy = app.plugins.store.busy_key.is_some();
+    let modal_w = (ui.window_size().0 - 64.0).clamp(300.0, 500.0);
 
     ui.dialog(MODAL_ID)
         .title("从 GitHub 仓库安装插件")
         .children(|ui| {
-            ui.column().w(500).gap(10).children(|ui| {
+            ui.column().w(modal_w).gap(10).children(|ui| {
                 ui.text(
                     "1 Repo = 1 插件：输入仓库地址后将拉取归档并在本地 QuickJS-NG 沙箱完成 5 层有效性验真",
                 )

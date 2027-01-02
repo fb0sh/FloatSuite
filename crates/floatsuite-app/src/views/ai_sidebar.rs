@@ -564,7 +564,7 @@ fn show_ai_surface(
         Some((_, q)) => get_or_collect_mention_candidates_cached(ui, is_main_tab, app, q, 10),
         None => Arc::new(Vec::new()),
     };
-    let ws_history_db = app.workspace.as_ref().map(|ws| ws.history_db_path());
+    let ws_history_db = app.cached_ws_history_db.as_deref();
     let active_tab_is_ai_chat = app
         .active_tab_id
         .and_then(|id| app.tabs.iter().find(|t| t.id == id))
@@ -572,7 +572,7 @@ fn show_ai_surface(
     let dual_ai_surfaces = app.ai_panel_visible && active_tab_is_ai_chat;
     let has_active_ctx = has_workspace && app.ai.messages.is_empty() && app.has_active_ai_context();
     let ctx_usage = app.ai_context_usage();
-    let effective_model_info = app.effective_ai_model_info();
+    let effective_model_info = app.effective_ai_model_info_arc();
     let model_supports_image = app.active_ai_model_supports_image();
     let cfg = &app.global_dir.config;
     let base_url = cfg.ai_base_url.as_str();
@@ -648,7 +648,7 @@ fn show_ai_surface(
     let last_error = ai.last_error.as_deref();
     let models = &ai.models;
     let models_error = ai.models_error.as_deref();
-    let model_info = effective_model_info.as_ref();
+    let model_info = effective_model_info.as_deref();
     let model_info_error = ai.model_info_error.as_deref();
     let attached_label = ai.attached_context.as_ref().map(|c| c.label.as_str());
     let ai_input = &mut ai.input;
@@ -2419,7 +2419,7 @@ fn show_ai_surface(
                                     } else {
                                         icon_for_file(
                                             &cand.full_path,
-                                            ws_history_db.as_deref(),
+                                            ws_history_db,
                                         )
                                     };
                                     ui.key(("ai_mention_row", &cand.insert_path), |ui| {
@@ -2965,7 +2965,7 @@ fn show_ai_surface(
                                             } else {
                                                 icon_for_file(
                                                     FsPath::new(mpath),
-                                                    ws_history_db.as_deref(),
+                                                    ws_history_db,
                                                 )
                                             };
                                             ui.key(("ai_mchip", mpath.as_str()), |ui| {
@@ -3554,22 +3554,6 @@ fn show_ai_surface(
                                             t.accent
                                         };
                                     let track_color = t.border_strong;
-                                    let ctx_tip = if let Some(limit) = ctx_usage.limit_tokens {
-                                        let pct = (ctx_usage.total_tokens as f64
-                                            / limit.max(1) as f64)
-                                            * 100.0;
-                                        format!(
-                                            "上下文占用: {} / {} ({pct:.1}%)",
-                                            format_compact_tokens(ctx_usage.total_tokens),
-                                            format_token_count(limit)
-                                        )
-                                    } else {
-                                        format!(
-                                            "当前上下文约 {} tokens（模型上限未知）",
-                                            format_compact_tokens(ctx_usage.total_tokens)
-                                        )
-                                    };
-
                                     let ctx_trig = ui
                                         .row()
                                         .px(5)
@@ -3579,28 +3563,41 @@ fn show_ai_surface(
                                         .items_center()
                                         .hover(|s| s.bg(t.muted))
                                         .children_with_response(|ui| {
-                                            ui.canvas(14, 14)
-                                                .pointer_events_none()
-                                                .aria_label(ctx_tip.as_str())
-                                                .paint(|p| {
-                                                    p.circle((7.0, 7.0), 5.0, 1.6, track_color);
-                                                    if animated_ratio > 0.002 {
-                                                        let sweep = (animated_ratio * TAU).max(0.22);
-                                                        let mut arc = Path::new();
-                                                        arc.arc(
-                                                            (7.0, 7.0),
-                                                            5.0,
-                                                            -FRAC_PI_2,
-                                                            -FRAC_PI_2 + sweep,
-                                                        );
-                                                        p.stroke_path(
-                                                            &arc,
-                                                            StrokeStyle::new(1.6)
-                                                                .cap(LineCap::Round),
-                                                            ring_color,
-                                                        );
-                                                    }
-                                                });
+                                            let canvas = ui.canvas(14, 14).pointer_events_none();
+                                            let canvas = if let Some(limit) = ctx_usage.limit_tokens {
+                                                let pct = (ctx_usage.total_tokens as f64
+                                                    / limit.max(1) as f64)
+                                                    * 100.0;
+                                                canvas.aria_label(format_args!(
+                                                    "上下文占用: {} / {} ({pct:.1}%)",
+                                                    format_compact_tokens(ctx_usage.total_tokens),
+                                                    format_token_count(limit)
+                                                ))
+                                            } else {
+                                                canvas.aria_label(format_args!(
+                                                    "当前上下文约 {} tokens（模型上限未知）",
+                                                    format_compact_tokens(ctx_usage.total_tokens)
+                                                ))
+                                            };
+                                            canvas.paint(|p| {
+                                                p.circle((7.0, 7.0), 5.0, 1.6, track_color);
+                                                if animated_ratio > 0.002 {
+                                                    let sweep = (animated_ratio * TAU).max(0.22);
+                                                    let mut arc = Path::new();
+                                                    arc.arc(
+                                                        (7.0, 7.0),
+                                                        5.0,
+                                                        -FRAC_PI_2,
+                                                        -FRAC_PI_2 + sweep,
+                                                    );
+                                                    p.stroke_path(
+                                                        &arc,
+                                                        StrokeStyle::new(1.6)
+                                                            .cap(LineCap::Round),
+                                                        ring_color,
+                                                    );
+                                                }
+                                            });
                                             if show_token_text {
                                                 ui.text(format_args!("{stat_text}"))
                                                     .text_size(11.0)
@@ -3615,6 +3612,26 @@ fn show_ai_surface(
                                             .align(Align::End)
                                             .children(|ui| {
                                                 *any_popover_open = true;
+                                                let ctx_tip =
+                                                    if let Some(limit) = ctx_usage.limit_tokens {
+                                                        let pct = (ctx_usage.total_tokens as f64
+                                                            / limit.max(1) as f64)
+                                                            * 100.0;
+                                                        format!(
+                                                            "上下文占用: {} / {} ({pct:.1}%)",
+                                                            format_compact_tokens(
+                                                                ctx_usage.total_tokens
+                                                            ),
+                                                            format_token_count(limit)
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "当前上下文约 {} tokens（模型上限未知）",
+                                                            format_compact_tokens(
+                                                                ctx_usage.total_tokens
+                                                            )
+                                                        )
+                                                    };
                                                 ui.with_theme(t, |ui| {
                                                     show_context_usage_popover(
                                                         ui,
@@ -3698,26 +3715,25 @@ fn show_ai_surface(
                                         .children(|ui| {
                                             let img_disabled = !model_supports_image
                                                 || pending_images.len() >= MAX_AI_MESSAGE_IMAGES;
-                                            let img_tip = if !model_supports_image {
-                                                "当前模型未启用图片输入（可在 AI 设置 → 自定义模型能力配置 中开启）"
-                                                    .to_owned()
-                                            } else {
-                                                format!(
-                                                    "附带图片（最多 {MAX_AI_MESSAGE_IMAGES} 张，也可直接 {mod_key}V 粘贴截图）"
-                                                )
-                                            };
                                             let show_btn = |ui: &mut Ui<'_>| {
-                                                if ui
+                                                let btn = ui
                                                     .button("添加图片")
                                                     .icon(IconName::FileImage)
                                                     .icon_only()
                                                     .small()
                                                     .ghost()
                                                     .disabled(img_disabled)
-                                                    .aria_label("添加图片")
-                                                    .tooltip(img_tip.as_str())
+                                                    .aria_label("添加图片");
+                                                let clicked = if !model_supports_image {
+                                                    btn.tooltip("当前模型未启用图片输入（可在 AI 设置 → 自定义模型能力配置 中开启）")
+                                                        .clicked()
+                                                } else {
+                                                    btn.tooltip(format_args!(
+                                                        "附带图片（最多 {MAX_AI_MESSAGE_IMAGES} 张，也可直接 {mod_key}V 粘贴截图）"
+                                                    ))
                                                     .clicked()
-                                                {
+                                                };
+                                                if clicked {
                                                     *action = Some(AiSidebarAction::PickImage);
                                                 }
                                             };

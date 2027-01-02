@@ -1202,6 +1202,15 @@ fn show_default_plugin_overview(
                     if info.has_action_hook {
                         hooks.push("onAction");
                     }
+                    if info.has_render_hook {
+                        hooks.push("render");
+                    }
+                    if info.has_event_hook {
+                        hooks.push("onEvent");
+                    }
+                    if info.has_search_hook {
+                        hooks.push("onSearch");
+                    }
                     ui.row()
                         .w_fill()
                         .min_w(0)
@@ -7625,13 +7634,14 @@ fn compute_line_diff<'a>(left: &'a str, right: &'a str) -> Vec<(DiffKind, &'a st
     let b: Vec<&str> = right.lines().take(MAX_DIFF_LINES).collect();
     let n = a.len();
     let m = b.len();
-    let mut dp = vec![vec![0u32; m + 1]; n + 1];
+    let stride = m + 1;
+    let mut dp = vec![0u32; (n + 1) * stride];
     for i in (0..n).rev() {
         for j in (0..m).rev() {
-            dp[i][j] = if a[i] == b[j] {
-                dp[i + 1][j + 1] + 1
+            dp[i * stride + j] = if a[i] == b[j] {
+                dp[(i + 1) * stride + j + 1] + 1
             } else {
-                dp[i + 1][j].max(dp[i][j + 1])
+                dp[(i + 1) * stride + j].max(dp[i * stride + j + 1])
             };
         }
     }
@@ -7642,7 +7652,7 @@ fn compute_line_diff<'a>(left: &'a str, right: &'a str) -> Vec<(DiffKind, &'a st
             out.push((DiffKind::Same, a[i]));
             i += 1;
             j += 1;
-        } else if dp[i + 1][j] >= dp[i][j + 1] {
+        } else if dp[(i + 1) * stride + j] >= dp[i * stride + j + 1] {
             out.push((DiffKind::Removed, a[i]));
             i += 1;
         } else {
@@ -7732,7 +7742,9 @@ pub(crate) fn render_plugin_diff_node(
                         .size(13)
                         .text_color(t.muted_foreground);
                     let hdr = title.unwrap_or("差异对比");
-                    ui.text(hdr).text_size(12.0).font_semibold();
+                    if !hdr.is_empty() {
+                        ui.text(hdr).text_size(12.0).font_semibold();
+                    }
                     match (
                         left_title.map(str::trim).filter(|s| !s.is_empty()),
                         right_title.map(str::trim).filter(|s| !s.is_empty()),

@@ -125,7 +125,13 @@ pub fn poll_results(ui: &Ui<'_>, channel: &FileDialogChannel) -> Vec<DialogResul
                 });
             }
             Some(FileDialogOutcome::Cancelled) => {
-                if purpose == DialogPurpose::PluginPick {
+                if matches!(
+                    purpose,
+                    DialogPurpose::PluginPick
+                        | DialogPurpose::ExportCa
+                        | DialogPurpose::SaveScratchFile
+                        | DialogPurpose::PickFuzzWordlist
+                ) {
                     results.push(DialogResult {
                         purpose,
                         path: None,
@@ -359,6 +365,19 @@ mod win32 {
         };
         let main = MainWindow(win32.hwnd.get());
         if !begin_file_dialog(main) {
+            // Another native modal dialog is already open. Immediately resolve `PluginPick` as
+            // cancelled so `app.pending_plugin_dialog` never stalls forever waiting on a result
+            // that will not arrive.
+            if purpose == DialogPurpose::PluginPick {
+                let _ = tx.send(DialogResult {
+                    purpose,
+                    path: None,
+                    paths: Vec::new(),
+                    cancelled: true,
+                    unavailable: false,
+                });
+                ui.waker().wake();
+            }
             return true;
         }
 

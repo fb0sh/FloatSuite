@@ -175,13 +175,8 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     ];
 
     let ws_count = app.history.ws_total_count;
-    let ws_mode_label = if ws_count > 0 {
-        format!("WebSocket ({ws_count})")
-    } else {
-        "WebSocket".to_owned()
-    };
     if app.history.mode == HistoryMode::WebSocket {
-        show_ws_history_view(app, &ws_mode_label, ui);
+        show_ws_history_view(app, ws_count, ui);
         return;
     }
 
@@ -209,13 +204,20 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         {
                             app.history.mode = HistoryMode::Http;
                         }
-                        if ui
-                            .button(ws_mode_label.as_str())
-                            .small()
-                            .ghost()
-                            .aria_label("切换到 WebSocket 历史")
-                            .clicked()
-                        {
+                        let ws_clicked = if ws_count > 0 {
+                            ui.button(format_args!("WebSocket ({ws_count})"))
+                                .small()
+                                .ghost()
+                                .aria_label("切换到 WebSocket 历史")
+                                .clicked()
+                        } else {
+                            ui.button("WebSocket")
+                                .small()
+                                .ghost()
+                                .aria_label("切换到 WebSocket 历史")
+                                .clicked()
+                        };
+                        if ws_clicked {
                             app.history.mode = HistoryMode::WebSocket;
                             switched_to_ws = true;
                         }
@@ -397,8 +399,9 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             let row_id = item.id;
                             let resp = row.response();
                             row.text(format_args!("{}", item.id)).tabular_nums(true).muted();
-                            let host_port = format_host_port(&item.host, item.port);
-                            row.text(host_port.as_str()).mono().truncate();
+                            row.text(HostPortDisplay(&item.host, item.port))
+                                .mono()
+                                .truncate();
                             row.text(format_args!("{}", item.method)).mono();
                             row.cell(|ui| {
                                 ui.row()
@@ -704,13 +707,31 @@ fn render_row_context_menu(
     });
 }
 
-fn format_byte_size(bytes: usize) -> String {
-    if bytes >= 1024 * 1024 {
-        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
-    } else if bytes >= 1024 {
-        format!("{:.1} KiB", bytes as f64 / 1024.0)
-    } else {
-        format!("{bytes} B")
+/// Zero-allocation `Display` wrapper for formatting byte sizes in table/header cells.
+struct ByteSizeDisplay(usize);
+
+impl std::fmt::Display for ByteSizeDisplay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0 >= 1024 * 1024 {
+            write!(f, "{:.1} MiB", self.0 as f64 / (1024.0 * 1024.0))
+        } else if self.0 >= 1024 {
+            write!(f, "{:.1} KiB", self.0 as f64 / 1024.0)
+        } else {
+            write!(f, "{} B", self.0)
+        }
+    }
+}
+
+/// Zero-allocation `Display` wrapper for formatting `host:port` (bracketing IPv6 literals).
+struct HostPortDisplay<'a>(&'a str, u16);
+
+impl std::fmt::Display for HostPortDisplay<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.contains(':') && !(self.0.starts_with('[') && self.0.ends_with(']')) {
+            write!(f, "[{}]:{}", self.0, self.1)
+        } else {
+            write!(f, "{}:{}", self.0, self.1)
+        }
     }
 }
 
@@ -744,10 +765,8 @@ fn show_inspector(
     let selected_id = detail.summary.id;
     let status_code = detail.summary.status_code;
     let duration_ms = detail.summary.duration_ms;
-    let tags = detail.summary.tags.clone();
     let req_bytes = detail.request_raw.len();
     let resp_bytes = detail.response_raw.len();
-    let base_url = app.history.selected_url_display.clone();
     let native_webview_available = app.preview_webview.is_available(ui);
     let allow_external = app.preview_allow_external;
     let mut webview_slot = None;
@@ -774,19 +793,20 @@ fn show_inspector(
             .bg(t.background)
             .children(|ui| {
                 ui.text("Note").text_size(11.5).muted();
-                if let Some(detail_mut) = history.selected_detail.as_mut()
-                    && ui
+                if let Some(detail_mut) = history.selected_detail.as_mut() {
+                    if ui
                         .text_input(&mut detail_mut.summary.note)
                         .placeholder("添加 Note 备注…（插件可通过 floatsuite.history.setNote 读写）")
                         .small()
                         .w(note_w)
                         .aria_label("History 报文 Note 备注")
                         .changed()
-                {
-                    note_edited_text = Some(detail_mut.summary.note.clone());
-                }
-                for tag in &tags {
-                    ui.badge(format_args!("{tag}")).tone(Tone::Warning);
+                    {
+                        note_edited_text = Some(detail_mut.summary.note.clone());
+                    }
+                    for tag in &detail_mut.summary.tags {
+                        ui.badge(format_args!("{tag}")).tone(Tone::Warning);
+                    }
                 }
             });
         ui.separator();
@@ -802,7 +822,7 @@ fn show_inspector(
                     let mut render_req_hdr = |ui: &mut Ui<'_>, use_spacer: bool| {
                         ui.text("Request").text_size(12.0);
                         if req_w >= 340.0 {
-                            ui.text(format_byte_size(req_bytes))
+                            ui.text(ByteSizeDisplay(req_bytes))
                                 .text_size(11.0)
                                 .muted()
                                 .tabular_nums(true);
@@ -939,7 +959,7 @@ fn show_inspector(
                             if resp_w >= 435.0 {
                                 ui.text(format_args!(
                                     "{duration_ms}ms · {}",
-                                    format_byte_size(resp_bytes)
+                                    ByteSizeDisplay(resp_bytes)
                                 ))
                                 .text_size(11.0)
                                 .muted()
@@ -1028,7 +1048,8 @@ fn show_inspector(
                             let outcome = show_rendered_response(
                                 rendered,
                                 RenderViewConfig {
-                                    base_url: (!base_url.is_empty()).then_some(base_url.as_str()),
+                                    base_url: (!history.selected_url_display.is_empty())
+                                        .then_some(history.selected_url_display.as_str()),
                                     allow_external,
                                     native_webview_available,
                                     content_key_salt: 0x4849_5354_u64 ^ (selected_id as u64),
@@ -1159,14 +1180,6 @@ fn show_inspector(
     }
 }
 
-fn format_host_port(host: &str, port: u16) -> String {
-    if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
-}
-
 fn status_color(code: u16, t: &Theme) -> cpui::Color {
     if (200..300).contains(&code) {
         t.success
@@ -1191,7 +1204,7 @@ enum WsHistoryAction {
     CopyText(String, &'static str),
 }
 
-fn show_ws_history_view(app: &mut FloatSuiteApp, ws_mode_label: &str, ui: &mut Ui<'_>) {
+fn show_ws_history_view(app: &mut FloatSuiteApp, ws_count: usize, ui: &mut Ui<'_>) {
     let t = ui.theme();
     let mut act: Option<WsHistoryAction> = None;
     let mut ws_search_due_fired = false;
@@ -1232,13 +1245,20 @@ fn show_ws_history_view(app: &mut FloatSuiteApp, ws_mode_label: &str, ui: &mut U
                             {
                                 app.history.mode = HistoryMode::Http;
                             }
-                            if ui
-                                .button(ws_mode_label)
-                                .small()
-                                .outline()
-                                .aria_label("切换到 WebSocket 历史")
-                                .clicked()
-                            {
+                            let ws_clicked = if ws_count > 0 {
+                                ui.button(format_args!("WebSocket ({ws_count})"))
+                                    .small()
+                                    .outline()
+                                    .aria_label("切换到 WebSocket 历史")
+                                    .clicked()
+                            } else {
+                                ui.button("WebSocket")
+                                    .small()
+                                    .outline()
+                                    .aria_label("切换到 WebSocket 历史")
+                                    .clicked()
+                            };
+                            if ws_clicked {
                                 app.history.mode = HistoryMode::WebSocket;
                             }
                         });
@@ -1389,8 +1409,9 @@ fn show_ws_history_view(app: &mut FloatSuiteApp, ws_mode_label: &str, ui: &mut U
                                     .text_size(11.5)
                                     .text_color(dir_col);
                             });
-                            let host_port = format_host_port(&item.host, item.port);
-                            row.text(host_port.as_str()).mono().truncate();
+                            row.text(HostPortDisplay(&item.host, item.port))
+                                .mono()
+                                .truncate();
                             row.text(item.path.as_str()).mono().truncate();
                             row.text(item.opcode.label()).mono().muted();
                             row.text(format_args!("{}B", item.payload_len))
@@ -1496,7 +1517,6 @@ fn show_ws_history_view(app: &mut FloatSuiteApp, ws_mode_label: &str, ui: &mut U
                                     ui.badge(direction.short_label()).tone(dir_tone);
                                     ui.badge(opcode.label()).tone(Tone::Neutral);
                                     if let Some(d) = app.history.ws_selected_detail.as_ref() {
-                                        let host_port = format_host_port(&d.connection.host, port);
                                         ui.row()
                                             .when(use_spacer, |r| r.w_fill())
                                             .min_w(0)
@@ -1506,7 +1526,7 @@ fn show_ws_history_view(app: &mut FloatSuiteApp, ws_mode_label: &str, ui: &mut U
                                                 ui.text(format_args!(
                                                     "{}://{}{} · Conn #{conn_id} · {payload_len}B",
                                                     d.connection.scheme,
-                                                    host_port,
+                                                    HostPortDisplay(&d.connection.host, port),
                                                     d.connection.path,
                                                 ))
                                                 .mono()

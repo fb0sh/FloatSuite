@@ -2361,3 +2361,221 @@ fn winc_magpie_updater_status_bar_about_settings_and_state_transitions() {
         "ReadyToRestart must keep status bar restart pill visible"
     );
 }
+
+#[test]
+fn plugin_diff_modal_narrow_window_escape_and_no_duplicate_heading() {
+    use floatsuite_plugin::{OpenDiffSpec, PluginHostEvent};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("ws");
+    fs::create_dir_all(&root).expect("mkdir ws");
+
+    // Narrow 520x500 window must clamp modal width/height so controls never clip off-screen.
+    let mut h = Harness::with(
+        Setup::new().size(520, 500),
+        FloatSuiteApp::new_headless_for_test(Some(root)),
+    );
+    h.app.trust_current_workspace();
+    h.frame();
+
+    h.app.apply_plugin_host_event(PluginHostEvent::OpenDiff(OpenDiffSpec {
+        title: None,
+        left_title: Some("Before".to_owned()),
+        right_title: Some("After".to_owned()),
+        left: "line-1\nline-2\n".to_owned(),
+        right: "line-1\nline-2-changed\n".to_owned(),
+    }));
+    h.frame();
+
+    let close_rect = h
+        .find(Role::Button, "关闭差异对比弹窗")
+        .expect("close button must render on narrow window")
+        .rect();
+    assert!(
+        close_rect.x + close_rect.w <= 520.5 && close_rect.y + close_rect.h <= 500.5,
+        "plugin_diff_modal close button must stay within 520x500 viewport, got {close_rect:?}"
+    );
+    // Title must NOT be duplicated as a second inner "差异对比" label inside the diff box.
+    assert!(
+        h.find(Role::Label, "差异对比").is_none(),
+        "plugin_diff_modal must not render a duplicate inner '差异对比' label beneath the dialog title"
+    );
+
+    // Pressing Escape must dismiss plugin_diff_modal cleanly.
+    h.key(cpui::Key::Escape);
+    h.frame();
+    assert!(
+        h.app.plugin_diff_modal.is_none(),
+        "Escape must close plugin_diff_modal and clear state"
+    );
+}
+
+#[test]
+fn open_ws_repeater_from_plugin_handles_ipv6_fragments_crlf_and_non_ascii_slug() {
+    use floatsuite_plugin::{NewWsRepeaterSpec, PluginHostEvent};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("ws");
+    fs::create_dir_all(&root).expect("mkdir ws");
+
+    let mut h = Harness::with(
+        Setup::new().size(1100, 760),
+        FloatSuiteApp::new_headless_for_test(Some(root.clone())),
+    );
+    h.app.trust_current_workspace();
+    h.frame();
+
+    // IPv6 literal at default port + URL fragment + spaces/CRLF in URL & subprotocol + Chinese slug.
+    h.app
+        .apply_plugin_host_event(PluginHostEvent::OpenWsRepeater(NewWsRepeaterSpec {
+            url: "wss://[::1]/chat room?a=1#ignored-frag".to_owned(),
+            headers: vec![("X-Test".to_owned(), "ok".to_owned())],
+            subprotocols: vec!["chat".to_owned(), "bad\r\nInjected: 1".to_owned()],
+            name: Some("测试连接".to_owned()),
+        }));
+    h.frame();
+
+    let ws_path = root.join(".floatsuite/requests/001-ws.ws");
+    assert!(
+        ws_path.is_file(),
+        "non-ASCII slug must normalize cleanly to 001-ws.ws, not dashes"
+    );
+    let raw_ws = fs::read_to_string(&ws_path).expect("read .ws");
+    let parsed = floatsuite_core::ws_file::parse_ws_file(&raw_ws).expect("parse .ws");
+    assert_eq!(parsed.target.scheme, "wss");
+    assert_eq!(parsed.target.host, "::1");
+    assert_eq!(parsed.target.port, 443);
+    assert!(
+        parsed.head_text.contains("GET /chat%20room?a=1 HTTP/1.1"),
+        "fragment must be stripped and space percent-encoded, got:\n{}",
+        parsed.head_text
+    );
+    assert!(
+        parsed.head_text.contains("Host: [::1]"),
+        "IPv6 literal at default port must remain bracketed in Host header, got:\n{}",
+        parsed.head_text
+    );
+    assert!(
+        !parsed.head_text.contains("Injected:"),
+        "CRLF-bearing subprotocol must be rejected, got:\n{}",
+        parsed.head_text
+    );
+    assert!(
+        parsed.head_text.contains("Sec-WebSocket-Protocol: chat"),
+        "valid subprotocol must be preserved, got:\n{}",
+        parsed.head_text
+    );
+}
+
+#[test]
+fn updater_guards_ready_to_restart_silent_bg_errors_cancel_seq_and_narrow_pill() {
+    use floatsuite_app::state::{AppUpdateStatus, SettingsSection};
+    use floatsuite_core::updater::{InstallTarget, ReleaseInfo, StagedUpdate, UpdateDelivery};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("ws");
+    fs::create_dir_all(&root).expect("mkdir ws");
+
+    let mut h = Harness::with(
+        Setup::new().size(860, 640),
+        FloatSuiteApp::new_headless_for_test(Some(root)),
+    );
+    h.app.trust_current_workspace();
+    h.frame();
+
+    let fake_bin = tmp.path().join("floatsuite");
+    fs::write(&fake_bin, b"old").unwrap();
+    h.app.updater.delivery =
+        UpdateDelivery::SelfReplace(InstallTarget::StandaloneBinary(fake_bin.clone()));
+
+    let long_notes: String = (1..=16)
+        .map(|i| format!("- Change item {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let release = ReleaseInfo {
+        version: "9.9.9".to_owned(),
+        tag: "v9.9.9".to_owned(),
+        prerelease: false,
+        notes: long_notes,
+        html_url: "https://github.com/fb0sh/FloatSuite/releases/tag/v9.9.9".to_owned(),
+        asset_name: "floatsuite-linux-x86_64.tar.gz".to_owned(),
+        asset_url: "https://github.com/fb0sh/FloatSuite/releases/download/v9.9.9/floatsuite-linux-x86_64.tar.gz".to_owned(),
+        asset_sha256: "b".repeat(64),
+        asset_size: Some(20_000_000),
+        published_at: None,
+    };
+
+    // 1) Background check with invalid mirror must NOT clobber Idle into CheckFailed,
+    //    while manual check surfaces CheckFailed.
+    h.app.global_dir.config.updates.mirror_url = "ftp://invalid.mirror".to_owned();
+    h.app.start_update_check(false);
+    assert_eq!(
+        h.app.updater.status,
+        AppUpdateStatus::Idle,
+        "background auto-check validation error must stay unobtrusive"
+    );
+    h.app.start_update_check(true);
+    assert!(
+        matches!(h.app.updater.status, AppUpdateStatus::CheckFailed(_)),
+        "manual check validation error must surface CheckFailed"
+    );
+    h.app.global_dir.config.updates.mirror_url.clear();
+
+    // 2) cancel_update_download must increment download_seq so stale progress/finish events drop.
+    let seq_before = h.app.updater.download_seq;
+    h.app.updater.status = AppUpdateStatus::Downloading {
+        release: Box::new(release.clone()),
+        downloaded: 5_000_000,
+        total: Some(20_000_000),
+        stage: "正在下载...".to_owned(),
+    };
+    h.app.cancel_update_download();
+    assert_ne!(
+        h.app.updater.download_seq, seq_before,
+        "cancel_update_download must advance download_seq"
+    );
+    assert!(matches!(h.app.updater.status, AppUpdateStatus::Available(_)));
+
+    // 3) >12-line release notes show truncation indicator in Settings -> 关于与更新,
+    //    and narrow 860px status bar pill stays inside viewport across all active update states.
+    h.app.open_settings_tab(SettingsSection::Updates);
+    h.frame();
+    assert!(
+        h.find(Role::Label, "…（点击「发布页」查看完整更新说明）")
+            .is_some(),
+        "notes longer than 12 lines must display explicit truncation indicator"
+    );
+    let pill_avail = h
+        .find(Role::Button, "状态栏更新按钮")
+        .expect("narrow status bar Available pill")
+        .rect();
+    assert!(
+        pill_avail.x + pill_avail.w <= 860.5,
+        "Available pill must fit inside 860px window: {pill_avail:?}"
+    );
+
+    // 4) ReadyToRestart must NOT be overwritten by start_update_check.
+    h.app.updater.status = AppUpdateStatus::ReadyToRestart {
+        release: Box::new(release),
+        staged: Box::new(StagedUpdate {
+            version: "9.9.9".to_owned(),
+            target: InstallTarget::StandaloneBinary(fake_bin),
+            staging_dir: tmp.path().join(".floatsuite-update"),
+            staged_payload: tmp.path().join(".floatsuite-update/floatsuite.new"),
+        }),
+    };
+    h.app.start_update_check(true);
+    assert!(
+        matches!(h.app.updater.status, AppUpdateStatus::ReadyToRestart { .. }),
+        "start_update_check must never discard a verified ReadyToRestart staged update"
+    );
+    h.frame();
+    let pill_ready = h
+        .find(Role::Button, "状态栏更新按钮")
+        .expect("narrow status bar ReadyToRestart pill")
+        .rect();
+    assert!(
+        pill_ready.x + pill_ready.w <= 860.5,
+        "ReadyToRestart pill must fit inside 860px window: {pill_ready:?}"
+    );
+}

@@ -51,8 +51,6 @@ pub(crate) struct CachedTomlDoc {
     pub has_defaults: bool,
     pub has_non_default: bool,
     pub uses_ai_models: bool,
-    pub uses_plugins_slot: bool,
-    pub uses_browser_slot: bool,
     pub top_scalar_keys: Vec<CachedTomlKeyPlan>,
     pub top_sections: Vec<(String, CachedTomlSectionPlan)>,
 }
@@ -145,20 +143,6 @@ pub(crate) fn get_or_parse_toml_cached(
                         matches!(it, LayoutItem::Slot { id, .. } if id.starts_with("ai."))
                     })
                 });
-            let uses_plugins_slot = meta.groups.iter().any(|g| {
-                g.items
-                    .iter()
-                    .any(|it| matches!(it, LayoutItem::Slot { id, .. } if id == "plugins.list"))
-            });
-            let uses_browser_slot = meta.groups.iter().any(|g| {
-                g.items.iter().any(|it| {
-                    matches!(
-                        it,
-                        LayoutItem::Slot { id, .. }
-                            if id == "browser.engines" || id == "workbench.browser"
-                    )
-                })
-            });
             let (top_scalar_keys, top_sections) = match &parsed {
                 Ok(tbl) => build_top_level_plans(tbl, &meta),
                 Err(_) => (Vec::new(), Vec::new()),
@@ -171,8 +155,6 @@ pub(crate) fn get_or_parse_toml_cached(
                 has_defaults,
                 has_non_default,
                 uses_ai_models,
-                uses_plugins_slot,
-                uses_browser_slot,
                 top_scalar_keys,
                 top_sections,
             }));

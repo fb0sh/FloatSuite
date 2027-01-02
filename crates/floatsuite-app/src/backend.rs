@@ -5348,6 +5348,9 @@ impl BackendBridge {
         self.runtime.spawn(async move {
             let tx_prog = event_tx.clone();
             let wake_prog = wake.clone();
+            // Coalesce high-frequency byte-chunk callbacks (~13 Hz) while always forwarding
+            // stage transitions and completion immediately.
+            let throttle = std::sync::Mutex::new((None::<std::time::Instant>, String::new()));
             let result = floatsuite_core::updater::download_and_stage_update(
                 &release,
                 &target,
@@ -5356,15 +5359,37 @@ impl BackendBridge {
                 bypass_mirror,
                 cancel,
                 move |downloaded, total, stage| {
-                    let _ = tx_prog.send(RawBackendEvent::Other(
-                        BackendEvent::AppUpdateDownloadProgress {
-                            download_id,
-                            downloaded,
-                            total,
-                            stage: stage.to_owned(),
-                        },
-                    ));
-                    wake_prog();
+                    let should_emit = if let Ok(mut guard) = throttle.lock() {
+                        let now = std::time::Instant::now();
+                        let stage_changed = guard.1 != stage;
+                        let finished = total.is_some_and(|t| t > 0 && downloaded >= t);
+                        let due = guard
+                            .0
+                            .is_none_or(|prev| now.duration_since(prev) >= Duration::from_millis(75));
+                        if stage_changed || finished || due {
+                            guard.0 = Some(now);
+                            if stage_changed {
+                                guard.1.clear();
+                                guard.1.push_str(stage);
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    };
+                    if should_emit {
+                        let _ = tx_prog.send(RawBackendEvent::Other(
+                            BackendEvent::AppUpdateDownloadProgress {
+                                download_id,
+                                downloaded,
+                                total,
+                                stage: stage.to_owned(),
+                            },
+                        ));
+                        wake_prog();
+                    }
                 },
             )
             .await;
@@ -5375,6 +5400,15 @@ impl BackendBridge {
                 },
             ));
             wake();
+        });
+    }
+
+    /// Persists `UpdateCheckState` on the blocking pool so `App::update` / `App::ui` never do
+    /// synchronous disk writes after an update check completes.
+    pub fn save_update_check_state(&self, state: floatsuite_core::updater::UpdateCheckState) {
+        let dir = self.config_dir.clone();
+        self.runtime.spawn_blocking(move || {
+            let _ = state.save(&dir);
         });
     }
 

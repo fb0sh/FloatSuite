@@ -1,5 +1,6 @@
 //! Repeater view: target controls, send/cancel/save, session history stepper, and split editor.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -323,13 +324,17 @@ pub(crate) fn show_browser_target_menu_items(
     out
 }
 
-fn format_response_bytes(bytes: usize) -> String {
-    if bytes >= 1024 * 1024 {
-        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
-    } else if bytes >= 1024 {
-        format!("{:.1} KiB", bytes as f64 / 1024.0)
-    } else {
-        format!("{bytes} B")
+struct ResponseBytesDisplay(usize);
+
+impl std::fmt::Display for ResponseBytesDisplay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0 >= 1024 * 1024 {
+            write!(f, "{:.1} MiB", self.0 as f64 / (1024.0 * 1024.0))
+        } else if self.0 >= 1024 {
+            write!(f, "{:.1} KiB", self.0 as f64 / 1024.0)
+        } else {
+            write!(f, "{} B", self.0)
+        }
     }
 }
 
@@ -431,17 +436,19 @@ pub fn show_repeater_view(
         return;
     }
 
-    let fuzz_badge_label = if matches!(rep.fuzz.status, FuzzRunStatus::Running | FuzzRunStatus::Paused)
-        && rep.fuzz.total_requests > 0
+    let fuzz_badge_label: Cow<'static, str> = if matches!(
+        rep.fuzz.status,
+        FuzzRunStatus::Running | FuzzRunStatus::Paused
+    ) && rep.fuzz.total_requests > 0
     {
-        format!(
+        Cow::Owned(format!(
             "Fuzz {}/{}",
             rep.fuzz.completed_requests, rep.fuzz.total_requests
-        )
+        ))
     } else if !rep.fuzz.results.is_empty() {
-        format!("Fuzz ({})", rep.fuzz.results.len())
+        Cow::Owned(format!("Fuzz ({})", rep.fuzz.results.len()))
     } else {
-        "Fuzz".to_owned()
+        Cow::Borrowed("Fuzz")
     };
 
     ui.column().fill().min_w(0).bg(t.background).children(|ui| {
@@ -480,75 +487,93 @@ pub fn show_repeater_view(
                 }
 
                 // Self-explanatory single-pill transport & same-origin browser tab switcher
-                let (send_mode_label, send_mode_tone, send_mode_icon, send_mode_tip) =
-                    match rep.send_mode {
-                        RepeaterSendMode::Native => (
-                            "直连 ▾".to_owned(),
-                            None,
-                            None,
-                            "当前为直连发包（Rust HTTP）。点击可切换「经 Browser Console」复用真实浏览器 Cookie 与前端签名脚本"
-                                .to_owned(),
+                let (send_mode_label, send_mode_tone, send_mode_icon, send_mode_tip): (
+                    Cow<'static, str>,
+                    Option<Tone>,
+                    Option<IconName>,
+                    Cow<'static, str>,
+                ) = match rep.send_mode {
+                    RepeaterSendMode::Native => (
+                        Cow::Borrowed("直连 ▾"),
+                        None,
+                        None,
+                        Cow::Borrowed(
+                            "当前为直连发包（Rust HTTP）。点击可切换「经 Browser Console」复用真实浏览器 Cookie 与前端签名脚本",
                         ),
-                        RepeaterSendMode::BrowserConsole | RepeaterSendMode::BrowserConsoleXhr => {
-                            let prefix = if rep.send_mode == RepeaterSendMode::BrowserConsoleXhr {
-                                "浏览器 XHR"
-                            } else {
-                                "浏览器"
-                            };
-                            if !resolved_browser.connected {
-                                (
-                                    format!("{prefix} · 未连接 ▾"),
-                                    None,
-                                    Some(IconName::Globe),
-                                    "已选 Browser Console 发包，但尚未连接浏览器。点击下拉打开 console.browser 启动浏览器"
-                                        .to_owned(),
-                                )
-                            } else if resolved_browser.origin_matched {
-                                let tab_name = resolved_browser
-                                    .target
-                                    .as_ref()
-                                    .map(|tg| short_target_display_name(tg, 14))
-                                    .unwrap_or_else(|| "已匹配".to_owned());
-                                (
-                                    format!("{prefix} · {tab_name} ▾"),
-                                    Some(Tone::Success),
-                                    Some(IconName::Globe),
-                                    format!(
-                                        "经 {prefix} 发包（已匹配同源：{} · 前置签名: {}）",
-                                        resolved_browser
-                                            .target
-                                            .as_ref()
-                                            .map(|tg| tg.url.as_str())
-                                            .unwrap_or(""),
-                                        if browser_snap.pre_enabled {
-                                            "已开启"
-                                        } else {
-                                            "未开启"
-                                        }
-                                    ),
-                                )
-                            } else {
-                                (
-                                    format!("{prefix} · 跨源 ▾"),
-                                    Some(Tone::Warning),
-                                    Some(IconName::Globe),
-                                    format!(
-                                        "当前浏览器未命中同源标签页（目标 {}），发包可能触发 CORS / 混合内容拦截。点击下拉可一键在浏览器打开同源页或切换标签页",
-                                        req_origin.as_deref().unwrap_or("未知")
-                                    ),
-                                )
-                            }
+                    ),
+                    RepeaterSendMode::BrowserConsole | RepeaterSendMode::BrowserConsoleXhr => {
+                        let prefix = if rep.send_mode == RepeaterSendMode::BrowserConsoleXhr {
+                            "浏览器 XHR"
+                        } else {
+                            "浏览器"
+                        };
+                        if !resolved_browser.connected {
+                            (
+                                Cow::Borrowed(
+                                    if rep.send_mode == RepeaterSendMode::BrowserConsoleXhr {
+                                        "浏览器 XHR · 未连接 ▾"
+                                    } else {
+                                        "浏览器 · 未连接 ▾"
+                                    },
+                                ),
+                                None,
+                                Some(IconName::Globe),
+                                Cow::Borrowed(
+                                    "已选 Browser Console 发包，但尚未连接浏览器。点击下拉打开 console.browser 启动浏览器",
+                                ),
+                            )
+                        } else if resolved_browser.origin_matched {
+                            let tab_name = resolved_browser
+                                .target
+                                .as_ref()
+                                .map(|tg| short_target_display_name(tg, 14))
+                                .unwrap_or_else(|| "已匹配".to_owned());
+                            (
+                                Cow::Owned(format!("{prefix} · {tab_name} ▾")),
+                                Some(Tone::Success),
+                                Some(IconName::Globe),
+                                Cow::Owned(format!(
+                                    "经 {prefix} 发包（已匹配同源：{} · 前置签名: {}）",
+                                    resolved_browser
+                                        .target
+                                        .as_ref()
+                                        .map(|tg| tg.url.as_str())
+                                        .unwrap_or(""),
+                                    if browser_snap.pre_enabled {
+                                        "已开启"
+                                    } else {
+                                        "未开启"
+                                    }
+                                )),
+                            )
+                        } else {
+                            (
+                                Cow::Borrowed(
+                                    if rep.send_mode == RepeaterSendMode::BrowserConsoleXhr {
+                                        "浏览器 XHR · 跨源 ▾"
+                                    } else {
+                                        "浏览器 · 跨源 ▾"
+                                    },
+                                ),
+                                Some(Tone::Warning),
+                                Some(IconName::Globe),
+                                Cow::Owned(format!(
+                                    "当前浏览器未命中同源标签页（目标 {}），发包可能触发 CORS / 混合内容拦截。点击下拉可一键在浏览器打开同源页或切换标签页",
+                                    req_origin.as_deref().unwrap_or("未知")
+                                )),
+                            )
                         }
-                    };
+                    }
+                };
                 let mode_theme = tinted_outline_theme(&t, send_mode_tone);
                 let mode_btn = ui.with_theme(mode_theme, |ui| {
                     let mut b = ui
-                        .button(send_mode_label)
+                        .button(send_mode_label.as_ref())
                         .small()
                         .outline()
                         .disabled(sending)
                         .aria_label("切换 Repeater 发包通道")
-                        .tooltip(send_mode_tip);
+                        .tooltip(send_mode_tip.as_ref());
                     if let Some(ic) = send_mode_icon {
                         b = b.icon(ic);
                     }
@@ -739,7 +764,7 @@ pub fn show_repeater_view(
                     .aria_label("请求工作模式")
                     .children(|g| {
                         g.item(RepeaterMode::Repeater, "重放");
-                        g.item(RepeaterMode::Fuzzer, fuzz_badge_label.as_str());
+                        g.item(RepeaterMode::Fuzzer, fuzz_badge_label.as_ref());
                     });
             });
 
@@ -961,7 +986,7 @@ pub fn show_repeater_view(
                             if resp_w >= 405.0 {
                                 ui.text(format_args!(
                                     "{duration_ms}ms · {}",
-                                    format_response_bytes(response_len)
+                                    ResponseBytesDisplay(response_len)
                                 ))
                                 .text_size(11.0)
                                 .muted()

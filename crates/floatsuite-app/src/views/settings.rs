@@ -41,41 +41,50 @@ fn hash_path(p: &Path) -> u64 {
 }
 
 /// Read-only host snapshot captured before borrowing `&mut FileTabState` for `TomlHostBridge`.
-struct HostSlotSnapshot {
+/// Borrows directly from disjoint fields of `FloatSuiteApp` (`updater`, `global_dir`, `ai`,
+/// `browser`, `plugins`, `ca_cert_display`) so steady Settings frames do zero deep clones.
+struct HostSlotSnapshot<'a> {
     doc_path_hash: u64,
     is_standalone: bool,
     is_dark: bool,
-    ca_cert_path: String,
+    ca_cert_path: &'a str,
     theme_mode: ThemeMode,
-    ai_test_status: AiConnectionTestStatus,
-    ai_active_model: String,
-    ai_model_profiles: Vec<AiModelProfile>,
+    ai_test_status: &'a AiConnectionTestStatus,
+    ai_active_model: &'a str,
+    ai_model_profiles: &'a [AiModelProfile],
     ai_model_info: Option<Arc<crate::backend::AiModelInfo>>,
     ai_model_info_loading: bool,
     ai_models: Arc<Vec<String>>,
     ai_models_loading: bool,
-    ai_save_notice: Option<String>,
+    ai_save_notice: Option<&'a str>,
     doc_dirty: bool,
     doc_is_ai: bool,
     has_workspace: bool,
     workspace_trusted: bool,
-    plugins: Vec<(String, String, String, bool)>,
+    plugins: &'a [floatsuite_plugin::PluginInfo],
     global_catalog_count: usize,
-    detected_browsers: Vec<floatsuite_core::browser::DetectedBrowser>,
+    detected_browsers: &'a [floatsuite_core::browser::DetectedBrowser],
     browser_scanning: bool,
-    preferred_browser: String,
-    custom_browser_path: String,
-    moli_path: String,
-    moli_release_base_url: String,
+    preferred_browser: &'a str,
+    custom_browser_path: &'a str,
+    moli_path: &'a str,
+    moli_release_base_url: &'a str,
     moli_downloading: bool,
     moli_download_bytes: u64,
     moli_download_total: Option<u64>,
-    moli_download_stage: String,
-    browser_status_notice: Option<String>,
-    browser_last_error: Option<String>,
-    update_status: crate::state::AppUpdateStatus,
-    update_delivery: floatsuite_core::updater::UpdateDelivery,
+    moli_download_stage: &'a str,
+    browser_status_notice: Option<&'a str>,
+    browser_last_error: Option<&'a str>,
+    update_status: &'a crate::state::AppUpdateStatus,
+    update_delivery: &'a floatsuite_core::updater::UpdateDelivery,
     update_percent: Option<u8>,
+}
+
+#[derive(Default)]
+struct CachedUpdateNotesPreview {
+    key: Option<(usize, usize, u64)>,
+    preview: Arc<str>,
+    truncated: bool,
 }
 
 enum UpdatesSettingsAction {
@@ -183,29 +192,30 @@ fn cached_merged_ai_models(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn capture_host_snapshot(
-    app: &FloatSuiteApp,
+fn capture_host_snapshot<'a>(
+    ca_cert_path: &'a str,
+    theme_mode: ThemeMode,
+    doc_section: Option<SettingsSection>,
     doc_path: &Path,
     is_standalone: bool,
     doc_dirty: bool,
     is_dark: bool,
     need_ai: bool,
-    need_plugins: bool,
-    need_browser: bool,
+    has_workspace: bool,
+    workspace_trusted: bool,
+    global_cfg: &'a floatsuite_core::workspace::WorkspaceConfig,
+    ai: &'a crate::state::AiState,
+    ai_model_info: Option<Arc<crate::backend::AiModelInfo>>,
+    plugins: &'a crate::state::PluginsState,
+    browser: &'a crate::state::BrowserState,
+    updater: &'a crate::state::AppUpdaterState,
     ui: &mut Ui<'_>,
-) -> HostSlotSnapshot {
-    let doc_section = app.settings_section_for_path(doc_path);
+) -> HostSlotSnapshot<'a> {
     let doc_is_ai = doc_section == Some(SettingsSection::Ai);
     let include_ai = need_ai || doc_is_ai;
-    let include_browser = need_browser || doc_section == Some(SettingsSection::Browser);
     let doc_path_hash = hash_path(doc_path);
     let ai_models = if include_ai {
-        cached_merged_ai_models(
-            ui,
-            doc_path_hash,
-            &app.ai.models,
-            &app.global_dir.config.ai_models,
-        )
+        cached_merged_ai_models(ui, doc_path_hash, &ai.models, &global_cfg.ai_models)
     } else {
         Arc::new(Vec::new())
     };
@@ -213,126 +223,37 @@ fn capture_host_snapshot(
         doc_path_hash,
         is_standalone,
         is_dark,
-        ca_cert_path: app.backend.ca_cert_path().display().to_string(),
-        theme_mode: app.theme_mode,
-        ai_test_status: if include_ai {
-            app.ai.settings_draft.test_status.clone()
-        } else {
-            AiConnectionTestStatus::Idle
-        },
-        ai_active_model: if include_ai {
-            app.global_dir.config.ai_model.clone()
-        } else {
-            String::new()
-        },
-        ai_model_profiles: if include_ai {
-            app.global_dir.config.ai_models.clone()
-        } else {
-            Vec::new()
-        },
-        ai_model_info: if include_ai {
-            app.effective_ai_model_info_arc()
-        } else {
-            None
-        },
-        ai_model_info_loading: include_ai && app.ai.model_info_loading,
+        ca_cert_path,
+        theme_mode,
+        ai_test_status: &ai.settings_draft.test_status,
+        ai_active_model: global_cfg.ai_model.as_str(),
+        ai_model_profiles: global_cfg.ai_models.as_slice(),
+        ai_model_info: if include_ai { ai_model_info } else { None },
+        ai_model_info_loading: include_ai && ai.model_info_loading,
         ai_models,
-        ai_models_loading: include_ai && app.ai.models_loading,
-        ai_save_notice: if include_ai {
-            app.ai.settings_draft.save_notice.clone()
-        } else {
-            None
-        },
+        ai_models_loading: include_ai && ai.models_loading,
+        ai_save_notice: ai.settings_draft.save_notice.as_deref(),
         doc_dirty,
         doc_is_ai,
-        has_workspace: app.workspace.is_some(),
-        workspace_trusted: app.workspace_trusted,
-        plugins: if need_plugins {
-            app.plugins
-                .list
-                .iter()
-                .map(|p| {
-                    (
-                        p.manifest.id.clone(),
-                        p.manifest.name.clone(),
-                        p.manifest.description.clone(),
-                        p.enabled,
-                    )
-                })
-                .collect()
-        } else {
-            Vec::new()
-        },
-        global_catalog_count: app.plugins.global_catalog.len(),
-        detected_browsers: if include_browser {
-            app.browser.detected.clone()
-        } else {
-            Vec::new()
-        },
-        browser_scanning: include_browser && app.browser.scanning,
-        preferred_browser: if include_browser {
-            app.global_dir.config.browser.preferred_browser.clone()
-        } else {
-            String::new()
-        },
-        custom_browser_path: if include_browser {
-            app.global_dir.config.browser.custom_browser_path.clone()
-        } else {
-            String::new()
-        },
-        moli_path: if include_browser {
-            app.global_dir.config.browser.moli_path.clone()
-        } else {
-            String::new()
-        },
-        moli_release_base_url: if include_browser {
-            app.global_dir.config.browser.moli_release_base_url.clone()
-        } else {
-            String::new()
-        },
-        moli_downloading: include_browser && app.browser.downloading_moli,
-        moli_download_bytes: if include_browser {
-            app.browser.download_bytes
-        } else {
-            0
-        },
-        moli_download_total: if include_browser {
-            app.browser.download_total
-        } else {
-            None
-        },
-        moli_download_stage: if include_browser {
-            app.browser.download_stage.clone()
-        } else {
-            String::new()
-        },
-        browser_status_notice: if include_browser {
-            app.browser.status_notice.clone()
-        } else {
-            None
-        },
-        browser_last_error: if include_browser {
-            app.browser.last_error.clone()
-        } else {
-            None
-        },
-        update_status: if doc_section == Some(SettingsSection::Updates) {
-            app.updater.status.clone()
-        } else {
-            crate::state::AppUpdateStatus::Idle
-        },
-        update_delivery: if doc_section == Some(SettingsSection::Updates) {
-            app.updater.delivery.clone()
-        } else {
-            floatsuite_core::updater::UpdateDelivery::DownloadOnly {
-                reason: String::new(),
-            }
-        },
-        update_percent: if doc_section == Some(SettingsSection::Updates) {
-            app.updater.download_percent()
-        } else {
-            None
-        },
+        has_workspace,
+        workspace_trusted,
+        plugins: plugins.list.as_slice(),
+        global_catalog_count: plugins.global_catalog.len(),
+        detected_browsers: browser.detected.as_slice(),
+        browser_scanning: browser.scanning,
+        preferred_browser: global_cfg.browser.preferred_browser.as_str(),
+        custom_browser_path: global_cfg.browser.custom_browser_path.as_str(),
+        moli_path: global_cfg.browser.moli_path.as_str(),
+        moli_release_base_url: global_cfg.browser.moli_release_base_url.as_str(),
+        moli_downloading: browser.downloading_moli,
+        moli_download_bytes: browser.download_bytes,
+        moli_download_total: browser.download_total,
+        moli_download_stage: browser.download_stage.as_str(),
+        browser_status_notice: browser.status_notice.as_deref(),
+        browser_last_error: browser.last_error.as_deref(),
+        update_status: &updater.status,
+        update_delivery: &updater.delivery,
+        update_percent: updater.download_percent(),
     }
 }
 
@@ -340,7 +261,7 @@ fn render_host_slot(
     slot_id: &str,
     _label: Option<&str>,
     _description: Option<&str>,
-    snap: &HostSlotSnapshot,
+    snap: &HostSlotSnapshot<'_>,
     proxy: &mut ProxyState,
     events: &mut HostSlotEvents,
     ui: &mut Ui<'_>,
@@ -374,7 +295,7 @@ fn render_host_slot(
                 match &snap.ai_test_status {
                     AiConnectionTestStatus::Idle => {
                         if !snap.doc_dirty
-                            && let Some(notice) = snap.ai_save_notice.as_deref()
+                            && let Some(notice) = snap.ai_save_notice
                         {
                             ui.text(format_args!("{notice}")).text_size(11.0).muted();
                         }
@@ -561,24 +482,24 @@ fn render_host_slot(
                 |d| {
                     if !d.initialized {
                         d.initialized = true;
-                        d.custom_path = snap.custom_browser_path.clone();
-                        d.synced_custom_path = snap.custom_browser_path.clone();
-                        d.moli_path = snap.moli_path.clone();
-                        d.synced_moli_path = snap.moli_path.clone();
-                        d.release_url = snap.moli_release_base_url.clone();
-                        d.synced_release_url = snap.moli_release_base_url.clone();
+                        d.custom_path = snap.custom_browser_path.to_owned();
+                        d.synced_custom_path = snap.custom_browser_path.to_owned();
+                        d.moli_path = snap.moli_path.to_owned();
+                        d.synced_moli_path = snap.moli_path.to_owned();
+                        d.release_url = snap.moli_release_base_url.to_owned();
+                        d.synced_release_url = snap.moli_release_base_url.to_owned();
                     } else {
                         if d.synced_custom_path != snap.custom_browser_path {
-                            d.synced_custom_path = snap.custom_browser_path.clone();
-                            d.custom_path = snap.custom_browser_path.clone();
+                            d.synced_custom_path = snap.custom_browser_path.to_owned();
+                            d.custom_path = snap.custom_browser_path.to_owned();
                         }
                         if d.synced_moli_path != snap.moli_path {
-                            d.synced_moli_path = snap.moli_path.clone();
-                            d.moli_path = snap.moli_path.clone();
+                            d.synced_moli_path = snap.moli_path.to_owned();
+                            d.moli_path = snap.moli_path.to_owned();
                         }
                         if d.synced_release_url != snap.moli_release_base_url {
-                            d.synced_release_url = snap.moli_release_base_url.clone();
-                            d.release_url = snap.moli_release_base_url.clone();
+                            d.synced_release_url = snap.moli_release_base_url.to_owned();
+                            d.release_url = snap.moli_release_base_url.to_owned();
                         }
                     }
                     (
@@ -837,9 +758,9 @@ fn render_host_slot(
                     });
                 });
 
-                if let Some(err) = snap.browser_last_error.as_deref() {
+                if let Some(err) = snap.browser_last_error {
                     ui.alert(err).danger();
-                } else if let Some(notice) = snap.browser_status_notice.as_deref() {
+                } else if let Some(notice) = snap.browser_status_notice {
                     ui.alert(notice);
                 }
             });
@@ -925,12 +846,15 @@ fn render_host_slot(
                 ui.text(format_args!("{hint}")).text_size(12.0).muted();
             } else {
                 ui.column().w_fill().gap(10).children(|ui| {
-                    for (idx, (id, name, desc, enabled)) in snap.plugins.iter().enumerate() {
-                        ui.key(("settings_plugin", id.as_str()), |ui| {
+                    for (idx, p) in snap.plugins.iter().enumerate() {
+                        let id = p.manifest.id.as_str();
+                        let name = p.manifest.name.as_str();
+                        let desc = p.manifest.description.as_str();
+                        ui.key(("settings_plugin", id), |ui| {
                             if idx > 0 {
                                 ui.separator();
                             }
-                            let mut cur_enabled = *enabled;
+                            let mut cur_enabled = p.enabled;
                             ui.row()
                                 .w_fill()
                                 .items_center()
@@ -939,14 +863,14 @@ fn render_host_slot(
                                 .children(|ui| {
                                     ui.column().gap(2).w_fill().children(|ui| {
                                         ui.row().gap(6).items_center().children(|ui| {
-                                            ui.text(name.as_str()).text_sm();
+                                            ui.text(name).text_sm();
                                             ui.text(format_args!("({id})"))
                                                 .mono()
                                                 .text_size(11.0)
                                                 .muted();
                                         });
                                         if !desc.is_empty() {
-                                            ui.text(desc.as_str()).text_size(11.5).muted();
+                                            ui.text(desc).text_size(11.5).muted();
                                         }
                                     });
                                     if ui
@@ -954,7 +878,7 @@ fn render_host_slot(
                                         .aria_label(format_args!("启用插件 {id}"))
                                         .changed()
                                     {
-                                        events.toggle_plugin = Some(id.clone());
+                                        events.toggle_plugin = Some(id.to_owned());
                                     }
                                 });
                         });
@@ -970,7 +894,7 @@ fn render_host_slot(
 }
 
 fn show_updates_about_slot(
-    snap: &HostSlotSnapshot,
+    snap: &HostSlotSnapshot<'_>,
     events: &mut HostSlotEvents,
     ui: &mut Ui<'_>,
 ) {
@@ -999,18 +923,23 @@ fn show_updates_about_slot(
                             .text_color(t.foreground);
                         ui.badge(format_args!("v{cur_ver}"));
                     });
-                    let delivery_hint = match &snap.update_delivery {
+                    match snap.update_delivery {
                         floatsuite_core::updater::UpdateDelivery::SelfReplace(target) => {
-                            format!("{os}/{arch} · 支持应用内原子更新（{}）", target.path().display())
+                            ui.text(format_args!(
+                                "{os}/{arch} · 支持应用内原子更新（{}）",
+                                target.path().display()
+                            ))
+                            .text_size(11.5)
+                            .muted()
+                            .truncate();
                         }
                         floatsuite_core::updater::UpdateDelivery::DownloadOnly { reason } => {
-                            format!("{os}/{arch} · {reason}")
+                            ui.text(format_args!("{os}/{arch} · {reason}"))
+                                .text_size(11.5)
+                                .muted()
+                                .truncate();
                         }
-                    };
-                    ui.text(delivery_hint)
-                        .text_size(11.5)
-                        .muted()
-                        .truncate();
+                    }
                 });
                 ui.row().gap(6).items_center().children(|ui| {
                     if ui
@@ -1048,7 +977,7 @@ fn show_updates_about_slot(
             .flex_wrap()
             .children(|ui| {
                 ui.column().w_fill().min_w(220).gap(4).children(|ui| {
-                    match &snap.update_status {
+                    match snap.update_status {
                         AppUpdateStatus::Idle => {
                             ui.text("软件更新")
                                 .text_size(13)
@@ -1089,15 +1018,21 @@ fn show_updates_about_slot(
                                 .text_size(13)
                                 .font_semibold()
                                 .text_color(t.accent);
-                            let sub = if can_self_replace && !rel.asset_sha256.is_empty() {
-                                format!(
+                            if can_self_replace && !rel.asset_sha256.is_empty() {
+                                ui.text(format_args!(
                                     "更新包：{} · 支持断点续传与 SHA-256 校验",
                                     rel.asset_name
-                                )
+                                ))
+                                .text_size(11.5)
+                                .muted();
                             } else {
-                                format!("点击右侧按钮在浏览器中打开发布页下载 v{}", rel.version)
-                            };
-                            ui.text(sub).text_size(11.5).muted();
+                                ui.text(format_args!(
+                                    "点击右侧按钮在浏览器中打开发布页下载 v{}",
+                                    rel.version
+                                ))
+                                .text_size(11.5)
+                                .muted();
+                            }
                         }
                         AppUpdateStatus::Downloading {
                             release,
@@ -1105,29 +1040,36 @@ fn show_updates_about_slot(
                             total,
                             stage,
                         } => {
-                            let pct_str = snap
-                                .update_percent
-                                .map(|p| format!(" {p}%"))
-                                .unwrap_or_default();
-                            ui.text(format_args!("正在更新至 v{}{pct_str}", release.version))
-                                .text_size(13)
-                                .font_semibold()
-                                .text_color(t.accent);
-                            let size_label = match total {
-                                Some(tot) if *tot > 0 => format!(
-                                    "{stage}（{:.1} MB / {:.1} MB）",
-                                    *downloaded as f64 / (1024.0 * 1024.0),
-                                    *tot as f64 / (1024.0 * 1024.0)
-                                ),
-                                _ => format!(
-                                    "{stage}（已下载 {:.1} MB）",
-                                    *downloaded as f64 / (1024.0 * 1024.0)
-                                ),
-                            };
-                            ui.text(size_label)
-                                .text_size(11.5)
-                                .muted()
-                                .tabular_nums(true);
+                            if let Some(p) = snap.update_percent {
+                                ui.text(format_args!("正在更新至 v{} {p}%", release.version))
+                                    .text_size(13)
+                                    .font_semibold()
+                                    .text_color(t.accent)
+                                    .tabular_nums(true);
+                            } else {
+                                ui.text(format_args!("正在更新至 v{}", release.version))
+                                    .text_size(13)
+                                    .font_semibold()
+                                    .text_color(t.accent);
+                            }
+                            let mb_done = *downloaded as f64 / (1024.0 * 1024.0);
+                            match total {
+                                Some(tot) if *tot > 0 => {
+                                    ui.text(format_args!(
+                                        "{stage}（{mb_done:.1} MB / {:.1} MB）",
+                                        *tot as f64 / (1024.0 * 1024.0)
+                                    ))
+                                    .text_size(11.5)
+                                    .muted()
+                                    .tabular_nums(true);
+                                }
+                                _ => {
+                                    ui.text(format_args!("{stage}（已下载 {mb_done:.1} MB）"))
+                                        .text_size(11.5)
+                                        .muted()
+                                        .tabular_nums(true);
+                                }
+                            }
                             let ratio: Option<f64> = total
                                 .filter(|&tot| tot > 0)
                                 .map(|tot| (*downloaded as f64 / tot as f64).clamp(0.0, 1.0));
@@ -1151,18 +1093,21 @@ fn show_updates_about_slot(
                                 .text_size(13)
                                 .font_semibold()
                                 .text_color(t.danger);
-                            let hint = if let Some(m) = used_mirror {
-                                format!("{error}（当前经镜像 {m}，可尝试直连 GitHub）")
+                            if let Some(m) = used_mirror {
+                                ui.text(format_args!(
+                                    "{error}（当前经镜像 {m}，可尝试直连 GitHub）"
+                                ))
+                                .text_size(11.5)
+                                .muted();
                             } else {
-                                error.clone()
-                            };
-                            ui.text(hint).text_size(11.5).muted();
+                                ui.text(error.as_str()).text_size(11.5).muted();
+                            }
                         }
                     }
                 });
 
                 ui.row().gap(6).items_center().children(|ui| {
-                    match &snap.update_status {
+                    match snap.update_status {
                         AppUpdateStatus::Idle
                         | AppUpdateStatus::UpToDate
                         | AppUpdateStatus::CheckFailed(_) => {
@@ -1299,8 +1244,8 @@ fn show_updates_about_slot(
                 });
             });
 
-        // 3) Compact release-notes excerpt when a newer remote release carries Markdown notes
-        let remote_notes = match &snap.update_status {
+        // 3) Compact cached release-notes excerpt when a newer remote release carries Markdown notes
+        let remote_notes = match snap.update_status {
             AppUpdateStatus::Available(r)
             | AppUpdateStatus::Downloading { release: r, .. }
             | AppUpdateStatus::ReadyToRestart { release: r, .. }
@@ -1312,7 +1257,32 @@ fn show_updates_about_slot(
             _ => None,
         };
         if let Some((ver, notes)) = remote_notes {
-            let preview: String = notes.lines().take(12).collect::<Vec<_>>().join("\n");
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            ver.hash(&mut h);
+            notes.len().hash(&mut h);
+            let sample = &notes.as_bytes()[..notes.len().min(64)];
+            sample.hash(&mut h);
+            let cache_key = (notes.as_ptr() as usize, notes.len(), h.finish());
+            let (preview, truncated): (Arc<str>, bool) = ui.local_mut(
+                ("update_notes_preview", snap.doc_path_hash),
+                CachedUpdateNotesPreview::default,
+                |slot| {
+                    if slot.key != Some(cache_key) {
+                        let mut lines = notes.lines();
+                        let mut buf = String::new();
+                        for (count, line) in lines.by_ref().take(12).enumerate() {
+                            if count > 0 {
+                                buf.push('\n');
+                            }
+                            buf.push_str(line);
+                        }
+                        slot.truncated = lines.next().is_some();
+                        slot.preview = Arc::from(buf);
+                        slot.key = Some(cache_key);
+                    }
+                    (Arc::clone(&slot.preview), slot.truncated)
+                },
+            );
             ui.column()
                 .w_fill()
                 .p(10)
@@ -1324,7 +1294,12 @@ fn show_updates_about_slot(
                         .text_size(12)
                         .font_semibold()
                         .text_color(t.foreground);
-                    ui.text(preview).text_size(11.5).muted();
+                    ui.text(preview.as_ref()).text_size(11.5).muted();
+                    if truncated {
+                        ui.text("…（点击「发布页」查看完整更新说明）")
+                            .text_size(11.0)
+                            .muted();
+                    }
                 });
         }
     });
@@ -1503,12 +1478,12 @@ struct ModelProfileCardDraft {
 }
 
 fn show_ai_model_profiles_slot(
-    snap: &HostSlotSnapshot,
+    snap: &HostSlotSnapshot<'_>,
     events: &mut HostSlotEvents,
     ui: &mut Ui<'_>,
 ) {
     let t = ui.theme();
-    let mut profiles = snap.ai_model_profiles.clone();
+    let mut profiles = snap.ai_model_profiles.to_vec();
     let mut changed = false;
     let active_id = snap.ai_active_model.trim();
     let active_already_added = !active_id.is_empty()
@@ -2288,17 +2263,30 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     });
                 } else {
                     let need_ai = active_cached.as_ref().is_some_and(|c| c.uses_ai_models);
-                    let need_plugins = active_cached.as_ref().is_some_and(|c| c.uses_plugins_slot);
-                    let need_browser = active_cached.as_ref().is_some_and(|c| c.uses_browser_slot);
+                    let doc_section = app.settings_section_for_path(path);
+                    let ai_model_info = if need_ai || doc_section == Some(SettingsSection::Ai) {
+                        app.effective_ai_model_info_arc()
+                    } else {
+                        None
+                    };
+                    let has_workspace = app.workspace.is_some();
                     let snap = capture_host_snapshot(
-                        app,
+                        app.ca_cert_display.as_str(),
+                        app.theme_mode,
+                        doc_section,
                         path,
                         false,
                         doc_dirty,
                         is_dark,
                         need_ai,
-                        need_plugins,
-                        need_browser,
+                        has_workspace,
+                        app.workspace_trusted,
+                        &app.global_dir.config,
+                        &app.ai,
+                        ai_model_info,
+                        &app.plugins,
+                        &app.browser,
+                        &app.updater,
                         ui,
                     );
                     let mut slot_events = HostSlotEvents::default();
@@ -2403,12 +2391,11 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     if open_reset_confirm {
         ui.open_dialog("reset_settings_section_confirm");
     }
-    let reset_desc = format!(
-        "确定要将 {active_cfg_name} 恢复为默认值吗？当前分组中的自定义配置将被覆盖并立即生效。"
-    );
     if ui
         .alert_dialog("reset_settings_section_confirm", "恢复默认配置？")
-        .description(reset_desc.as_str())
+        .description(format_args!(
+            "确定要将 {active_cfg_name} 恢复为默认值吗？当前分组中的自定义配置将被覆盖并立即生效。"
+        ))
         .cancel("取消")
         .confirm("恢复默认")
         .danger()
@@ -2491,17 +2478,30 @@ pub fn show_standalone_config_toml_tab(
         .get(&file_id)
         .map(|f| get_or_parse_toml_cached(ui, hash_path(&doc_path), &f.content));
     let need_ai = cached_preview.as_ref().is_some_and(|c| c.uses_ai_models);
-    let need_plugins = cached_preview.as_ref().is_some_and(|c| c.uses_plugins_slot);
-    let need_browser = cached_preview.as_ref().is_some_and(|c| c.uses_browser_slot);
+    let doc_section = app.settings_section_for_path(&doc_path);
+    let ai_model_info = if need_ai || doc_section == Some(SettingsSection::Ai) {
+        app.effective_ai_model_info_arc()
+    } else {
+        None
+    };
+    let has_workspace = app.workspace.is_some();
     let snap = capture_host_snapshot(
-        app,
+        app.ca_cert_display.as_str(),
+        app.theme_mode,
+        doc_section,
         &doc_path,
         true,
         doc_dirty,
         is_dark,
         need_ai,
-        need_plugins,
-        need_browser,
+        has_workspace,
+        app.workspace_trusted,
+        &app.global_dir.config,
+        &app.ai,
+        ai_model_info,
+        &app.plugins,
+        &app.browser,
+        &app.updater,
         ui,
     );
     let mut slot_events = HostSlotEvents::default();
@@ -2540,12 +2540,11 @@ pub fn show_standalone_config_toml_tab(
     if outcome.reset_defaults_clicked {
         ui.open_dialog(dialog_id.as_str());
     }
-    let reset_desc = format!(
-        "确定要将 {title} 恢复为默认值吗？当前自定义配置将被覆盖并立即生效。"
-    );
     if ui
         .alert_dialog(dialog_id.as_str(), "恢复默认配置？")
-        .description(reset_desc.as_str())
+        .description(format_args!(
+            "确定要将 {title} 恢复为默认值吗？当前自定义配置将被覆盖并立即生效。"
+        ))
         .cancel("取消")
         .confirm("恢复默认")
         .danger()

@@ -4507,7 +4507,7 @@ fn tool_check_plugin(
         let mut notes = Vec::new();
         if !report.unreached_hooks.is_empty() {
             notes.push(format!(
-                "Unreached exported hooks: {} (supply test_request / test_response / test_event / test_task to exercise them).",
+                "Unreached exported hooks: {} (supply test_request / test_response / test_ws_message / test_event / test_task to exercise them).",
                 report.unreached_hooks.join(", ")
             ));
         }
