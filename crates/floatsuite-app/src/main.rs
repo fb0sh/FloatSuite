@@ -4,6 +4,10 @@ use cpui::Options;
 use floatsuite_app::{FloatSuiteApp, ThemeMode, build_keymap, build_theme};
 
 fn main() -> Result<(), cpui::Error> {
+    if let Some(code) = floatsuite_app::cli::try_run_cli_from_args(std::env::args()) {
+        std::process::exit(code);
+    }
+
     let options = Options::new("FloatSuite")
         .app_id("com.floatsuite.ide")
         .size(1280, 800)

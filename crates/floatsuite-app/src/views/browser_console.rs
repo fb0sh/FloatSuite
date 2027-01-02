@@ -3246,17 +3246,15 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         .w_fill()
                         .min_w(0)
                         .px(12)
-                        .py(4)
+                        .py(6)
                         .gap(8)
                         .items_start()
                         .bg(t.background)
                         .children(|ui| {
-                            ui.column().pt(5).children(|ui| {
-                                ui.text("›")
-                                    .font(FontKind::Mono)
-                                    .text_size(13.5)
-                                    .text_color(t.accent);
-                            });
+                            ui.text("›")
+                                .font(FontKind::Mono)
+                                .text_size(t.font_size)
+                                .text_color(t.accent);
                             ui.column()
                                 .w(Sizing::Grow(1.0))
                                 .min_w(0)

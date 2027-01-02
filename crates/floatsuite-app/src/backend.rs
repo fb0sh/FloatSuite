@@ -702,7 +702,22 @@ pub enum BackendEvent {
     /// Emitted when an active multi-round Agent loop auto-compacted older tool turns mid-flight.
     AiChatInLoopCompacted {
         request_id: u64,
+        tokens_before: u64,
+        tokens_after: u64,
         freed_tokens: u64,
+        compacted_messages: usize,
+    },
+    /// Streaming chunk for an ephemeral `/btw` side-question modal (never persisted to `.chat`).
+    AiBtwDelta {
+        request_id: u64,
+        text_delta: String,
+        reasoning_delta: String,
+    },
+    /// Ephemeral `/btw` side-question stream completed or errored.
+    AiBtwFinished {
+        request_id: u64,
+        cancelled: bool,
+        result: Result<(), String>,
     },
     /// A chat completion request to the configured OpenAI-compatible AI endpoint finished.
     AiChatFinished {
@@ -2022,9 +2037,18 @@ const AI_CHAT_STREAM_TIMEOUT_SECS: u64 = 300;
 /// Maximum automatic recovery retries per round for transient gateway/empty-reasoning errors.
 const MAX_AI_ROUND_RETRIES: usize = 3;
 /// Pi-aligned reserve token headroom for auto-compaction trigger (`contextWindow - reserveTokens`).
-const PI_COMPACT_RESERVE_TOKENS: u64 = 16_384;
-/// Pi-aligned verbatim tail token budget preserved untouched during in-loop compaction.
-const PI_COMPACT_KEEP_RECENT_TOKENS: u64 = 20_000;
+pub const PI_COMPACT_RESERVE_TOKENS: u64 = 16_384;
+/// Pi-aligned verbatim tail token budget preserved untouched during compaction.
+pub const PI_COMPACT_KEEP_RECENT_TOKENS: u64 = 20_000;
+
+/// Token and message metrics reported when mid-loop Pi compaction completes.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InLoopCompactStats {
+    pub tokens_before: u64,
+    pub tokens_after: u64,
+    pub freed_tokens: u64,
+    pub compacted_messages: usize,
+}
 
 #[derive(Debug, Clone)]
 struct AiRoundPayloadOpts {
@@ -2231,7 +2255,7 @@ fn compute_pi_compaction_cut_index(
 }
 
 /// Performs Pi-aligned in-loop context compaction over `wire_messages[1..keep_start]`, returning
-/// `Some(freed_tokens)` if compaction succeeded.
+/// `Some(InLoopCompactStats)` if compaction succeeded.
 async fn compact_wire_messages_in_loop(
     wire_messages: &mut Vec<serde_json::Value>,
     cfg: &AiChatConfig,
@@ -2239,15 +2263,16 @@ async fn compact_wire_messages_in_loop(
     force: bool,
     upstream_rules: Option<floatsuite_core::proxy_rules::ProxyRuntimeRules>,
     cancel_rx: watch::Receiver<bool>,
-) -> Option<u64> {
+) -> Option<InLoopCompactStats> {
     let keep_start = compute_pi_compaction_cut_index(wire_messages, keep_recent_tokens, force)?;
     let middle = &wire_messages[1..keep_start];
+    let compacted_messages = middle.len();
     let before_tok = estimate_json_values_tokens(middle);
     let fallback = build_local_wire_summary(middle);
     let compact_prompt = vec![
         serde_json::json!({
             "role": "system",
-            "content": "你是上下文压缩助手。请将下方较早的对话与工具执行记录压缩为简洁、结构化的中文工作记忆摘要，严格保留：1) 用户目标与约束；2) 已阅读/修改的文件与插件路径；3) 关键技术决策与发现；4) 遇到的错误及当前进展；5) 下一步计划。不要编造内容。",
+            "content": "你是上下文压缩专家（对齐 Pi 架构）。请将较早的对话与工具记录压缩为结构化中文工作记忆，供后续对话无损续接。严格按以下 6 节输出 Markdown：\n## 目标\n## 约束与偏好\n## 进展\n- 已完成\n- 进行中\n- 阻塞项\n## 关键决策\n## 下一步\n## 关键上下文与文件（列出已读取与已修改的文件/插件路径及关键发现）\n只保留事实，禁止编造。",
         }),
         serde_json::json!({
             "role": "user",
@@ -2289,7 +2314,12 @@ async fn compact_wire_messages_in_loop(
     next_wire.push(summary_msg);
     next_wire.extend_from_slice(&wire_messages[keep_start..]);
     *wire_messages = next_wire;
-    Some(freed)
+    Some(InLoopCompactStats {
+        tokens_before: before_tok,
+        tokens_after: after_tok,
+        freed_tokens: freed,
+        compacted_messages,
+    })
 }
 
 fn looks_like_transient_retryable_error(status: Option<u16>, detail: &str) -> bool {
@@ -2692,7 +2722,7 @@ where
     U: FnMut(AiUsageReport),
     T: FnMut(String, String, String, String, String, bool, bool),
     M: FnMut(PathBuf),
-    C: FnMut(u64),
+    C: FnMut(InLoopCompactStats),
 {
     let mcp_tools: Vec<serde_json::Value> = if let Some(ref mgr) = mcp_manager {
         mgr.openai_tool_definitions().await
@@ -2815,7 +2845,7 @@ where
                     } else {
                         6_000
                     };
-                    if let Some(freed) = compact_wire_messages_in_loop(
+                    if let Some(stats) = compact_wire_messages_in_loop(
                         &mut wire_messages,
                         cfg,
                         keep_budget,
@@ -2826,7 +2856,7 @@ where
                     .await
                     {
                         last_reported_tokens = None;
-                        on_in_loop_compact(freed);
+                        on_in_loop_compact(stats);
                         continue;
                     }
                     return Err((false, msg));
@@ -3250,7 +3280,7 @@ where
                 None => estimate_json_values_tokens(&wire_messages),
             };
             if current_tokens >= threshold
-                && let Some(freed) = compact_wire_messages_in_loop(
+                && let Some(stats) = compact_wire_messages_in_loop(
                     &mut wire_messages,
                     cfg,
                     PI_COMPACT_KEEP_RECENT_TOKENS,
@@ -3261,7 +3291,7 @@ where
                 .await
             {
                 last_reported_tokens = None;
-                on_in_loop_compact(freed);
+                on_in_loop_compact(stats);
             }
         }
         round = round.saturating_add(1);
@@ -3452,6 +3482,291 @@ fn normalize_model_key(s: &str) -> String {
         .collect()
 }
 
+/// Strips trailing date/build/preview/latest tags (e.g. `-20250929`, `-2025-04-14`, `-0711`,
+/// `-preview`, `-latest`, `-exp`, `-beta`, `-instruct`) from a normalized model key so dated
+/// snapshots still match their canonical catalog entry.
+fn strip_date_and_release_suffixes(norm: &str) -> String {
+    let mut parts: Vec<&str> = norm.split('-').filter(|p| !p.is_empty()).collect();
+    while parts.len() > 2 {
+        let last = *parts.last().unwrap_or(&"");
+        let is_release_tag = matches!(
+            last,
+            "preview" | "latest" | "exp" | "experimental" | "beta" | "alpha" | "instruct" | "chat"
+        );
+        let is_yyyymmdd = last.len() == 8 && last.bytes().all(|b| b.is_ascii_digit());
+        let is_mmdd = last.len() == 4
+            && last.bytes().all(|b| b.is_ascii_digit())
+            && last.starts_with(['0', '1']);
+        // `YYYY-MM-DD` at tail (3 segments)
+        let is_iso_date_tail = parts.len() >= 5 && {
+            let n = parts.len();
+            let y = parts[n - 3];
+            let m = parts[n - 2];
+            let d = parts[n - 1];
+            y.len() == 4
+                && y.starts_with("20")
+                && y.bytes().all(|b| b.is_ascii_digit())
+                && m.len() == 2
+                && m.bytes().all(|b| b.is_ascii_digit())
+                && d.len() == 2
+                && d.bytes().all(|b| b.is_ascii_digit())
+        };
+        if is_iso_date_tail {
+            parts.truncate(parts.len() - 3);
+            continue;
+        }
+        // `MM-DD` at tail (e.g. `gemini-2-5-pro-preview-06-05`)
+        let is_mm_dd_tail = parts.len() >= 4 && {
+            let n = parts.len();
+            let m = parts[n - 2];
+            let d = parts[n - 1];
+            m.len() == 2
+                && d.len() == 2
+                && m.bytes().all(|b| b.is_ascii_digit())
+                && d.bytes().all(|b| b.is_ascii_digit())
+        };
+        if is_mm_dd_tail {
+            parts.truncate(parts.len() - 2);
+            continue;
+        }
+        if is_release_tag || is_yyyymmdd || is_mmdd {
+            parts.pop();
+            continue;
+        }
+        break;
+    }
+    parts.join("-")
+}
+
+/// Built-in offline fallback metadata for mainstream LLM families so parameter recognition and
+/// auto-fill still work reliably when `models.dev` is unreachable, slow, or lags behind a new
+/// gateway/snapshot alias.
+pub fn lookup_builtin_fallback_model_info(model_id: &str) -> Option<AiModelInfo> {
+    let raw = model_id.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let (without_ctx, explicit_ctx) = split_explicit_context_suffix(raw);
+    let clean = strip_colon_tag(without_ctx).trim();
+    let leaf = clean.rsplit('/').next().unwrap_or(clean);
+    let norm = normalize_model_key(leaf);
+    let stem = strip_date_and_release_suffixes(&norm);
+
+    let make = |provider: &str,
+                name: &str,
+                ctx: u64,
+                out: u64,
+                reasoning: bool,
+                levels: &[&str],
+                vision: bool|
+     -> AiModelInfo {
+        let mut modalities_input = vec!["text".to_owned()];
+        if vision {
+            modalities_input.push("image".to_owned());
+        }
+        AiModelInfo {
+            provider: format!("{provider}（内置模型库）"),
+            id: raw.to_owned(),
+            name: name.to_owned(),
+            reasoning,
+            reasoning_options: levels.iter().map(|s| (*s).to_owned()).collect(),
+            temperature: !reasoning,
+            tool_call: true,
+            limit_context: Some(explicit_ctx.unwrap_or(ctx)),
+            limit_output: Some(out),
+            cost_input: None,
+            cost_output: None,
+            modalities_input,
+            modalities_output: vec!["text".to_owned()],
+        }
+    };
+
+    // Anthropic Claude 4.x / 3.7 / 3.5
+    if stem.starts_with("claude-opus-4-6")
+        || stem.starts_with("claude-sonnet-4-6")
+        || stem.starts_with("claude-opus-4-5")
+        || stem.starts_with("claude-sonnet-4-5")
+        || stem.starts_with("claude-opus-4")
+        || stem.starts_with("claude-sonnet-4")
+    {
+        return Some(make(
+            "Anthropic",
+            leaf,
+            200_000,
+            64_000,
+            true,
+            &["low", "medium", "high", "max"],
+            true,
+        ));
+    }
+    if stem.starts_with("claude-haiku-4") || stem.starts_with("claude-3-7-sonnet") {
+        return Some(make(
+            "Anthropic",
+            leaf,
+            200_000,
+            64_000,
+            true,
+            &["low", "medium", "high"],
+            true,
+        ));
+    }
+    if stem.starts_with("claude-3-5-") {
+        return Some(make("Anthropic", leaf, 200_000, 8_192, false, &[], true));
+    }
+
+    // OpenAI GPT-5 / GPT-4.1 / GPT-4o / o3 / o4
+    if stem.starts_with("gpt-5") {
+        return Some(make(
+            "OpenAI",
+            leaf,
+            400_000,
+            128_000,
+            true,
+            &["minimal", "low", "medium", "high", "xhigh"],
+            true,
+        ));
+    }
+    if stem.starts_with("gpt-4-1") {
+        return Some(make("OpenAI", leaf, 1_047_576, 32_768, false, &[], true));
+    }
+    if stem.starts_with("gpt-4o") {
+        return Some(make("OpenAI", leaf, 128_000, 16_384, false, &[], true));
+    }
+    if stem.starts_with("o3") || stem.starts_with("o4-mini") || stem.starts_with("o1") {
+        return Some(make(
+            "OpenAI",
+            leaf,
+            200_000,
+            100_000,
+            true,
+            &["low", "medium", "high"],
+            true,
+        ));
+    }
+
+    // Google Gemini 3 / 2.5 / 2.0
+    if stem.starts_with("gemini-3") || stem.starts_with("gemini-2-5") {
+        return Some(make(
+            "Google",
+            leaf,
+            1_048_576,
+            65_536,
+            true,
+            &["low", "medium", "high"],
+            true,
+        ));
+    }
+    if stem.starts_with("gemini-2-0") {
+        return Some(make("Google", leaf, 1_048_576, 8_192, false, &[], true));
+    }
+
+    // DeepSeek V4 / V3 / R1 / Reasoner / Chat
+    if stem.starts_with("deepseek-r1") || stem.starts_with("deepseek-reasoner") {
+        return Some(make(
+            "DeepSeek",
+            leaf,
+            128_000,
+            64_000,
+            true,
+            &["low", "medium", "high"],
+            false,
+        ));
+    }
+    if stem.starts_with("deepseek-v4") {
+        return Some(make(
+            "DeepSeek",
+            leaf,
+            1_000_000,
+            64_000,
+            true,
+            &["low", "medium", "high"],
+            false,
+        ));
+    }
+    if stem.starts_with("deepseek-v3") || stem.starts_with("deepseek-chat") {
+        return Some(make("DeepSeek", leaf, 128_000, 8_192, false, &[], false));
+    }
+
+    // Qwen 3 / Qwen 2.5 / QwQ
+    if stem.starts_with("qwen3-coder") || stem.starts_with("qwen3-") || stem == "qwen3" {
+        let reasoning = !stem.contains("instruct") && !stem.contains("coder");
+        return Some(make(
+            "Qwen",
+            leaf,
+            262_144,
+            65_536,
+            reasoning,
+            if reasoning { &["low", "medium", "high"] } else { &[] },
+            stem.contains("vl"),
+        ));
+    }
+    if stem.starts_with("qwq") {
+        return Some(make(
+            "Qwen",
+            leaf,
+            131_072,
+            16_384,
+            true,
+            &["low", "medium", "high"],
+            false,
+        ));
+    }
+    if stem.starts_with("qwen2-5") || stem.starts_with("qwen-max") || stem.starts_with("qwen-plus")
+    {
+        return Some(make(
+            "Qwen",
+            leaf,
+            131_072,
+            8_192,
+            false,
+            &[],
+            stem.contains("vl"),
+        ));
+    }
+
+    // Zhipu GLM-4.5 / 4.6 / 4.7
+    if stem.starts_with("glm-4-7") || stem.starts_with("glm-4-6") || stem.starts_with("glm-4-5") {
+        return Some(make(
+            "Zhipu",
+            leaf,
+            200_000,
+            65_536,
+            true,
+            &["low", "medium", "high"],
+            stem.contains("v"),
+        ));
+    }
+
+    // Moonshot Kimi K2
+    if stem.starts_with("kimi-k2") {
+        let reasoning = stem.contains("thinking");
+        return Some(make(
+            "Moonshot",
+            leaf,
+            256_000,
+            32_768,
+            reasoning,
+            if reasoning { &["low", "medium", "high"] } else { &[] },
+            false,
+        ));
+    }
+
+    // xAI Grok 3 / 4
+    if stem.starts_with("grok-4") || stem.starts_with("grok-3") {
+        return Some(make(
+            "xAI",
+            leaf,
+            256_000,
+            32_768,
+            true,
+            &["low", "medium", "high"],
+            true,
+        ));
+    }
+
+    None
+}
+
 /// Maps common gateway vendor prefixes (e.g. `grok` → `xai`, `gemini` → `google`) to models.dev
 /// provider ids so routed models prefer their canonical provider entry.
 fn vendor_prefix_matches_provider(prefix: &str, provider_key: &str, provider_name: &str) -> bool {
@@ -3536,6 +3851,7 @@ fn match_models_dev_model(
     };
     let leaf_lower = leaf.to_ascii_lowercase();
     let leaf_norm = normalize_model_key(leaf);
+    let leaf_stem = strip_date_and_release_suffixes(&leaf_norm);
 
     let base_host = parse_http_endpoint(base_url, "AI 接口地址")
         .ok()
@@ -3596,6 +3912,12 @@ fn match_models_dev_model(
                         .unwrap_or("");
                     let key_leaf = key.rsplit('/').next().unwrap_or(key);
                     let canon_leaf = canonical.rsplit('/').next().unwrap_or(canonical);
+                    let key_norm = normalize_model_key(key_leaf);
+                    let canon_norm = if canon_leaf.is_empty() {
+                        String::new()
+                    } else {
+                        normalize_model_key(canon_leaf)
+                    };
                     let rank = if canonical == raw_model || canonical == clean_id {
                         48
                     } else if key.eq_ignore_ascii_case(clean_id)
@@ -3608,11 +3930,18 @@ fn match_models_dev_model(
                     {
                         35
                     } else if !leaf_norm.is_empty()
-                        && (normalize_model_key(key_leaf) == leaf_norm
-                            || (!canon_leaf.is_empty()
-                                && normalize_model_key(canon_leaf) == leaf_norm))
+                        && (key_norm == leaf_norm
+                            || (!canon_norm.is_empty() && canon_norm == leaf_norm))
                     {
                         25
+                    } else if !leaf_stem.is_empty()
+                        && (key_norm == leaf_stem
+                            || strip_date_and_release_suffixes(&key_norm) == leaf_stem
+                            || (!canon_norm.is_empty()
+                                && (canon_norm == leaf_stem
+                                    || strip_date_and_release_suffixes(&canon_norm) == leaf_stem)))
+                    {
+                        20
                     } else {
                         0
                     };
@@ -3647,6 +3976,10 @@ fn match_models_dev_model(
         return Some(info);
     }
 
+    if let Some(fallback) = lookup_builtin_fallback_model_info(raw_model) {
+        return Some(fallback);
+    }
+
     // Even when a brand-new or private model is absent from models.dev, honor explicit `@500k`/`@1m`.
     explicit_ctx.map(|ctx| AiModelInfo {
         provider: "自定义".to_owned(),
@@ -3665,19 +3998,27 @@ fn match_models_dev_model(
     })
 }
 
-/// Fetches (or reuses the cached) models.dev catalog and matches the selected model.
+/// Fetches (or reuses the cached) models.dev catalog and matches the selected model, falling back
+/// cleanly to the built-in offline catalog when `models.dev` is disabled or unreachable.
 async fn lookup_ai_model_info_async(
     cache: ModelsDevCache,
     models_dev_url: &str,
     base_url: &str,
     model_id: &str,
+    force_refresh: bool,
     upstream_rules: Option<floatsuite_core::proxy_rules::ProxyRuntimeRules>,
 ) -> Result<Option<AiModelInfo>, String> {
-    let url = models_dev_url.trim();
-    if url.is_empty() || model_id.trim().is_empty() {
+    let model_trimmed = model_id.trim();
+    if model_trimmed.is_empty() {
         return Ok(None);
     }
-    let cached = {
+    let url = models_dev_url.trim();
+    if url.is_empty() {
+        return Ok(lookup_builtin_fallback_model_info(model_trimmed));
+    }
+    let cached = if force_refresh {
+        None
+    } else {
         let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
         guard
             .as_ref()
@@ -3687,38 +4028,51 @@ async fn lookup_ai_model_info_async(
     let catalog = match cached {
         Some(value) => value,
         None => {
-            let (target, endpoint, host_header) = parse_http_endpoint(url, "models.dev 地址")?;
-            let (status, text) = send_json_http(
-                &target,
-                "GET",
-                &endpoint,
-                &host_header,
-                "",
-                None,
-                30,
-                upstream_rules,
-            )
-                    .await
-                    .map_err(|err| format!("获取 models.dev 目录{err}"))?;
-            if !(200..300).contains(&status) {
-                return Err(format!(
-                    "models.dev 返回 HTTP {status}: {}",
-                    json_error_detail(&text).trim()
-                ));
-            }
-            let value: serde_json::Value = serde_json::from_str(&text).map_err(|err| {
-                format!(
-                    "解析 models.dev 目录 JSON 失败: {err}; 响应: {}",
-                    truncate_chars(&text, 300)
+            let fetch_res: Result<serde_json::Value, String> = async {
+                let (target, endpoint, host_header) = parse_http_endpoint(url, "models.dev 地址")?;
+                let (status, text) = send_json_http(
+                    &target,
+                    "GET",
+                    &endpoint,
+                    &host_header,
+                    "",
+                    None,
+                    20,
+                    upstream_rules,
                 )
-            })?;
-            let value = Arc::new(value);
-            let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
-            *guard = Some((url.to_owned(), Arc::clone(&value)));
-            value
+                .await
+                .map_err(|err| format!("获取 models.dev 目录{err}"))?;
+                if !(200..300).contains(&status) {
+                    return Err(format!(
+                        "models.dev 返回 HTTP {status}: {}",
+                        json_error_detail(&text).trim()
+                    ));
+                }
+                serde_json::from_str(&text).map_err(|err| {
+                    format!(
+                        "解析 models.dev 目录 JSON 失败: {err}; 响应: {}",
+                        truncate_chars(&text, 300)
+                    )
+                })
+            }
+            .await;
+            match fetch_res {
+                Ok(value) => {
+                    let value = Arc::new(value);
+                    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+                    *guard = Some((url.to_owned(), Arc::clone(&value)));
+                    value
+                }
+                Err(err) => {
+                    if let Some(fallback) = lookup_builtin_fallback_model_info(model_trimmed) {
+                        return Ok(Some(fallback));
+                    }
+                    return Err(err);
+                }
+            }
         }
     };
-    Ok(match_models_dev_model(&catalog, base_url, model_id))
+    Ok(match_models_dev_model(&catalog, base_url, model_trimmed))
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -4379,6 +4733,7 @@ async fn run_proxy_actor(
 
 /// Process-wide cached models.dev catalog keyed by its source URL.
 type ModelsDevCache = Arc<Mutex<Option<(String, Arc<serde_json::Value>)>>>;
+type BtwCancelSlot = Arc<Mutex<Option<(u64, watch::Sender<bool>)>>>;
 
 /// Reusable in-place file stamp tracker that scans a directory tree with zero `PathBuf` or
 /// `HashMap` reallocations on unchanged/idle ticks.
@@ -4737,6 +5092,7 @@ pub struct BackendBridge {
     global_watch_cancel: Option<Arc<AtomicBool>>,
     models_dev_cache: ModelsDevCache,
     ai_cancel_txs: Arc<Mutex<HashMap<u64, watch::Sender<bool>>>>,
+    btw_cancel_tx: BtwCancelSlot,
     mcp_manager: Arc<McpManager>,
     managed_moli: Arc<Mutex<Option<ManagedMoliServer>>>,
     browser_console_gen: Arc<AtomicU64>,
@@ -4894,6 +5250,7 @@ impl BackendBridge {
             global_watch_cancel: None,
             models_dev_cache: Arc::new(Mutex::new(None)),
             ai_cancel_txs: Arc::new(Mutex::new(HashMap::new())),
+            btw_cancel_tx: Arc::new(Mutex::new(None)),
             mcp_manager: Arc::new(McpManager::new()),
             managed_moli: Arc::new(Mutex::new(None)),
             browser_console_gen: Arc::new(AtomicU64::new(0)),
@@ -6875,11 +7232,14 @@ impl BackendBridge {
                     }));
                     mut_wake();
                 },
-                move |freed_tokens| {
+                move |stats| {
                     let _ = compact_tx.send(RawBackendEvent::Other(
                         BackendEvent::AiChatInLoopCompacted {
                             request_id,
-                            freed_tokens,
+                            tokens_before: stats.tokens_before,
+                            tokens_after: stats.tokens_after,
+                            freed_tokens: stats.freed_tokens,
+                            compacted_messages: stats.compacted_messages,
                         },
                     ));
                     compact_wake();
@@ -6914,6 +7274,81 @@ impl BackendBridge {
             }));
             wake();
         });
+    }
+
+    /// Streams a read-only ephemeral `/btw` side question using a snapshot of the current chat
+    /// context (no tool calling, no `.chat` mutation, independent cancellation from main chat).
+    pub fn ask_ai_btw(&self, request_id: u64, cfg: AiChatConfig, messages: Vec<AiWireMessage>) {
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        {
+            let mut guard = self
+                .btw_cancel_tx
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some((_, prev_tx)) = guard.replace((request_id, cancel_tx)) {
+                let _ = prev_tx.send(true);
+            }
+        }
+        let event_tx = self.event_tx.clone();
+        let delta_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        let delta_wake = self.wake_callback();
+        let cancel_slot = Arc::clone(&self.btw_cancel_tx);
+        let upstream_rules = Some(self.desired_proxy_rules.clone());
+        self.runtime.spawn(async move {
+            let wire_values: Vec<serde_json::Value> =
+                messages.iter().map(AiWireMessage::to_json).collect();
+            let opts = AiRoundPayloadOpts::for_agent_loop(false);
+            let mut on_delta = move |text_delta: String, reasoning_delta: String, _tok_s: f32| {
+                let _ = delta_tx.send(RawBackendEvent::Other(BackendEvent::AiBtwDelta {
+                    request_id,
+                    text_delta,
+                    reasoning_delta,
+                }));
+                delta_wake();
+            };
+            let mut noop_usage = |_: AiUsageReport| {};
+            let res = send_ai_chat_round_async(
+                &cfg,
+                &wire_values,
+                &opts,
+                &[],
+                0,
+                upstream_rules,
+                cancel_rx,
+                &mut on_delta,
+                &mut noop_usage,
+            )
+            .await;
+            {
+                let mut guard = cancel_slot.lock().unwrap_or_else(PoisonError::into_inner);
+                if guard.as_ref().is_some_and(|(id, _)| *id == request_id) {
+                    *guard = None;
+                }
+            }
+            let (cancelled, result) = match res {
+                Ok(_) => (false, Ok(())),
+                Err((true, _, _)) => (true, Ok(())),
+                Err((false, _, err)) => (false, Err(err)),
+            };
+            let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::AiBtwFinished {
+                request_id,
+                cancelled,
+                result,
+            }));
+            wake();
+        });
+    }
+
+    /// Cancels any active `/btw` ephemeral side-question stream.
+    pub fn cancel_ai_btw(&self) {
+        let mut guard = self
+            .btw_cancel_tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, tx)) = guard.take() {
+            let _ = tx.send(true);
+        }
     }
 
     /// Asynchronously summarizes earlier AI conversation turns via the configured OpenAI-compatible
@@ -7324,6 +7759,7 @@ impl BackendBridge {
         models_dev_url: String,
         base_url: String,
         model: String,
+        force_refresh: bool,
     ) {
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
@@ -7335,6 +7771,7 @@ impl BackendBridge {
                 &models_dev_url,
                 &base_url,
                 &model,
+                force_refresh,
                 upstream_rules,
             )
             .await;
@@ -9672,10 +10109,18 @@ impl BackendBridge {
     ) -> Result<TerminalSession, String> {
         let tx = self.event_tx.clone();
         let wake = self.wake_callback();
+        let mut env = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            env.push((
+                "FLOATSUITE_BIN".to_owned(),
+                exe.to_string_lossy().into_owned(),
+            ));
+        }
         let cfg = TerminalConfig {
             cwd,
             rows: rows.max(1),
             cols: cols.max(1),
+            env,
             ..TerminalConfig::default()
         };
         TerminalSession::spawn(
@@ -10471,6 +10916,9 @@ fn chat_messages_to_persisted(msgs: Vec<ChatFileMessage>) -> Vec<PersistedAiMess
                 tool_calls,
                 interrupted: m.interrupted,
                 compacted_count: m.compacted_count,
+                compact_tokens_before: m.compact_tokens_before,
+                compact_tokens_after: m.compact_tokens_after,
+                compact_auto: m.compact_auto,
                 created_at: m.created_at,
             }
         })
@@ -10490,6 +10938,9 @@ fn persisted_to_chat_messages(msgs: Vec<PersistedAiMessage>) -> Vec<ChatFileMess
             tools_json: serde_json::to_string(&m.tool_calls).unwrap_or_else(|_| "[]".to_owned()),
             interrupted: m.interrupted,
             compacted_count: m.compacted_count,
+            compact_tokens_before: m.compact_tokens_before,
+            compact_tokens_after: m.compact_tokens_after,
+            compact_auto: m.compact_auto,
             created_at: m.created_at,
         })
         .collect()
@@ -11056,6 +11507,9 @@ mod tests {
                 tool_calls: Vec::new(),
                 interrupted: false,
                 compacted_count: 0,
+                compact_tokens_before: 0,
+                compact_tokens_after: 0,
+                compact_auto: false,
                 created_at: None,
             }],
         );

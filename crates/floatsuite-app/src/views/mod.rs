@@ -752,6 +752,7 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     show_workspace_trust_modal(app, ui);
     show_plugin_diff_modal(app, ui);
     show_ai_write_approval_modal(app, ui);
+    show_ai_btw_modal(app, ui);
     show_close_running_tab_modal(app, ui);
 
     let webview_obscured = app.preview_webview_obscured
@@ -766,6 +767,8 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         || ui.is_dialog_open("plugin_store_github_install_modal")
         || app.ai.pending_write_approval.is_some()
         || ui.is_dialog_open("ai_global_write_approval_modal")
+        || app.ai.btw.open
+        || ui.is_dialog_open("ai_btw_modal")
         || app.pending_tab_close.is_some()
         || ui.is_dialog_open("confirm_close_running_tab")
         || ui.is_dialog_open("rename_tab_modal")
@@ -1520,6 +1523,265 @@ fn show_ai_write_approval_modal(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     } else if !ui.is_dialog_open("ai_global_write_approval_modal") {
         // User dismissed the dialog via Esc or backdrop click -> treat as Deny so worker unblocks.
         app.resolve_ai_write_approval(AiWriteApprovalDecision::Deny);
+    }
+}
+
+fn show_ai_btw_modal(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
+    use crate::views::markdown::{MarkdownAction, show_markdown_streaming};
+
+    if !app.ai.btw.open {
+        app.ai.btw.open_pending = false;
+        if ui.is_dialog_open("ai_btw_modal") {
+            ui.close_dialog("ai_btw_modal");
+        }
+        return;
+    }
+
+    if app.ai.btw.open_pending {
+        app.ai.btw.open_pending = false;
+        ui.open_dialog("ai_btw_modal");
+    }
+
+    let t = ui.theme();
+    let modal_w = (ui.window_size().0 - 64.0).clamp(380.0, 660.0);
+    let mut should_close = false;
+    let mut should_stop = false;
+    let mut copy_text: Option<String> = None;
+    let mut submit_question: Option<String> = None;
+
+    let btw_req_id = app.ai.btw.request_id;
+    let btw_loading = app.ai.btw.loading;
+    let btw_question = app.ai.btw.question.clone();
+    let btw_answer = app.ai.btw.answer.clone();
+    let btw_reasoning = app.ai.btw.reasoning.clone();
+    let btw_error = app.ai.btw.error.clone();
+    let btw_elapsed = app
+        .ai
+        .btw
+        .elapsed_secs
+        .or_else(|| app.ai.btw.started_at.map(|s| s.elapsed().as_secs_f32()));
+
+    if btw_loading {
+        ui.request_repaint_after(std::time::Duration::from_millis(80));
+    }
+
+    ui.dialog("ai_btw_modal")
+        .title("临时提问 · /btw")
+        .children(|ui| {
+            ui.column().w(modal_w).gap(10).children(|ui| {
+                ui.text("复用当前对话上下文 · 仅弹窗展示，不写入对话历史、不调用工具")
+                    .text_size(11.5)
+                    .muted();
+
+                if !btw_question.is_empty() {
+                    ui.row()
+                        .w_fill()
+                        .px(10)
+                        .py(7)
+                        .gap(6)
+                        .rounded(7)
+                        .bg(t.background)
+                        .border(1.0, t.border)
+                        .items_center()
+                        .children(|ui| {
+                            ui.badge("/btw");
+                            ui.text(format_args!("{btw_question}"))
+                                .text_size(12.5)
+                                .font_medium()
+                                .w_fill();
+                        });
+                }
+
+                if !btw_reasoning.is_empty() {
+                    let chev = if app.ai.btw.reasoning_expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    };
+                    let mut muted_btn = t;
+                    muted_btn.foreground = t.muted_foreground;
+                    ui.with_theme(muted_btn, |ui| {
+                        if ui
+                            .button(if btw_loading && btw_answer.is_empty() {
+                                "正在思考…"
+                            } else {
+                                "思考过程"
+                            })
+                            .icon(chev)
+                            .small()
+                            .ghost()
+                            .aria_label("切换临时提问思考过程")
+                            .clicked()
+                        {
+                            app.ai.btw.reasoning_expanded = !app.ai.btw.reasoning_expanded;
+                        }
+                    });
+                    if app.ai.btw.reasoning_expanded {
+                        ui.row()
+                            .w_fill()
+                            .max_h(120)
+                            .pl(6)
+                            .gap(8)
+                            .children(|ui| {
+                                ui.row().w(2).h_fill().bg(t.border_strong);
+                                ui.scroll()
+                                    .w_fill()
+                                    .max_h(120)
+                                    .children(|ui| {
+                                        ui.text(format_args!("{btw_reasoning}"))
+                                            .text_size(11.5)
+                                            .muted();
+                                    });
+                            });
+                    }
+                }
+
+                // Answer area
+                if let Some(err) = btw_error.as_deref() {
+                    ui.alert(format_args!("{err}")).danger();
+                } else if btw_loading && btw_answer.is_empty() {
+                    ui.row()
+                        .w_fill()
+                        .py(18)
+                        .gap(8)
+                        .items_center()
+                        .children(|ui| {
+                            ui.spinner();
+                            ui.text("正在基于当前上下文生成临时回答…")
+                                .text_size(12.0)
+                                .muted();
+                        });
+                } else if !btw_answer.is_empty() {
+                    ui.scroll()
+                        .w_fill()
+                        .min_h(80)
+                        .max_h(340)
+                        .px(2)
+                        .children(|ui| {
+                            let mut md_act: Option<MarkdownAction> = None;
+                            show_markdown_streaming(
+                                ui,
+                                btw_req_id.saturating_add(900_000),
+                                &btw_answer,
+                                btw_loading,
+                                &mut md_act,
+                            );
+                            if let Some(MarkdownAction::CopyCode(code)) = md_act {
+                                copy_text = Some(code);
+                            }
+                        });
+                } else {
+                    ui.row().w_fill().py(8).children(|ui| {
+                        ui.text("在下方输入问题，立即在弹窗中获得回答（不影响当前对话流）。")
+                            .text_size(12.0)
+                            .muted();
+                    });
+                }
+
+                ui.separator();
+
+                // Quick ask / follow-up input inside modal
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    let submitted = ui
+                        .text_input(&mut app.ai.btw.input)
+                        .placeholder("输入临时问题（Enter 发送）…")
+                        .w_fill()
+                        .aria_label("临时提问输入框")
+                        .submitted();
+                    let can_send = !app.ai.btw.input.trim().is_empty();
+                    if (submitted && can_send)
+                        || ui
+                            .button("提问")
+                            .icon(IconName::Send)
+                            .small()
+                            .primary()
+                            .disabled(!can_send)
+                            .aria_label("发送临时提问")
+                            .clicked()
+                    {
+                        submit_question = Some(app.ai.btw.input.trim().to_owned());
+                    }
+                });
+
+                // Footer: status + Stop / Copy / Close
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .justify_between()
+                    .gap(8)
+                    .children(|ui| {
+                        ui.row().gap(6).items_center().children(|ui| {
+                            if btw_loading {
+                                ui.spinner();
+                                if let Some(s) = btw_elapsed {
+                                    ui.text(format_args!("生成中… {s:.1}s"))
+                                        .text_size(11.0)
+                                        .tabular_nums(true)
+                                        .muted();
+                                } else {
+                                    ui.text("生成中…").text_size(11.0).muted();
+                                }
+                            } else if let Some(s) = btw_elapsed
+                                && !btw_answer.is_empty()
+                            {
+                                ui.text(format_args!("已完成 · {s:.1}s"))
+                                    .text_size(11.0)
+                                    .tabular_nums(true)
+                                    .muted();
+                            }
+                        });
+                        ui.row().gap(8).items_center().children(|ui| {
+                            if btw_loading
+                                && ui
+                                    .button("停止")
+                                    .small()
+                                    .outline()
+                                    .aria_label("停止临时提问生成")
+                                    .clicked()
+                            {
+                                should_stop = true;
+                            }
+                            if !btw_answer.is_empty()
+                                && ui
+                                    .button("复制回答")
+                                    .icon(IconName::Copy)
+                                    .small()
+                                    .outline()
+                                    .aria_label("复制临时提问回答")
+                                    .clicked()
+                            {
+                                copy_text = Some(btw_answer.clone());
+                            }
+                            if ui
+                                .button("关闭")
+                                .small()
+                                .ghost()
+                                .aria_label("关闭临时提问弹窗")
+                                .clicked()
+                            {
+                                should_close = true;
+                            }
+                        });
+                    });
+            });
+        });
+
+    if let Some(text) = copy_text {
+        app.clipboard.write_text(ui, &text);
+        app.set_status_message("已复制临时回答");
+    }
+    if should_stop {
+        app.backend.cancel_ai_btw();
+        app.ai.btw.loading = false;
+    }
+    if let Some(q) = submit_question {
+        app.submit_ai_btw(q);
+    } else if should_close {
+        ui.close_dialog("ai_btw_modal");
+        app.close_ai_btw();
+    } else if !ui.is_dialog_open("ai_btw_modal") {
+        // User dismissed the dialog via Esc or backdrop click.
+        app.close_ai_btw();
     }
 }
 

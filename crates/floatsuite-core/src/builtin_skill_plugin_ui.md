@@ -27,3 +27,5 @@ description: Design clean, modern Winc-style declarative plugin UIs for FloatSui
 ## 4. 通知联动与 `check_plugin` 闭环
 - 重要发现或后台扫描完成时，可用 `floatsuite.notice.push({ title, message, tone, onClick: { type: "plugin", event: "inspect", payload: { id } } })` 实现点击直达具体条目。
 - 每次修改插件后必须调用 `check_plugin`（含抽屉/弹窗时配合 `test_events` 与 `test_page_mount: true` 验证时序与切页），不仅要 `ok: true`，还要审视并清理合理的 `UI 布局警告` / `UI 设计警告` 后再回复用户。
+- 如需肉眼/视觉验收真实渲染排版（含抽屉展开态、暗色主题或填充表格态），可用无头截图 CLI 渲染 PNG：
+  `"$FLOATSUITE_BIN" plugin screenshot <dir> --out /tmp/plugin-preview.png --theme light [--events '[{"id":"open-detail","payload":{}}]'] --json`（外部 Agent 可读取 `~/.floatsuite/runtime.json` 的 `exe` 字段定位二进制）。

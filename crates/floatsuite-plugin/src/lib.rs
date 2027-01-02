@@ -60,8 +60,9 @@ pub use verify::{
     PluginCheckDialogMock, PluginCheckEvent, PluginCheckExecMock, PluginCheckHttpMock,
     PluginCheckHttpRequest, PluginCheckHttpResponse, PluginCheckLogEntry, PluginCheckOptions,
     PluginCheckReport, PluginCheckTask, PluginCheckWsMessage, PluginCheckWsMock,
-    PluginHooksSummary, PluginManifestSummary, RenderCheckSummary, SearchCheckSummary,
-    TaskCheckSummary, check_plugin_source,
+    PluginHooksSummary, PluginManifestSummary, PluginScriptRunOptions, PluginScriptRunReport,
+    RenderCheckSummary, SearchCheckSummary, TaskCheckSummary, check_plugin_dir_with_options,
+    check_plugin_source, resolve_any_plugin_entry, run_plugin_script,
 };
 pub use types::{
     ActionContext, ActionEffects, ActionFileData, ActionFolderData, ActionHistoryData,

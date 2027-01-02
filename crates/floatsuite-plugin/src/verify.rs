@@ -6,7 +6,7 @@
 //! `onEvent`, and `onTask` without touching the live workspace data directory or proxy state.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -65,6 +65,7 @@ pub struct PluginCheckHttpResponse {
 /// Optional synthetic UI event used to dry-run `onEvent(eventId, payload, ctx)` + re-render.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PluginCheckEvent {
+    #[serde(alias = "id")]
     pub event_id: String,
     #[serde(default)]
     pub payload: serde_json::Value,
@@ -115,7 +116,8 @@ pub struct PluginCheckHttpMock {
 }
 
 /// Options controlling one isolated [`check_plugin_source`] verification run.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PluginCheckOptions {
     pub workspace_name: Option<String>,
     pub test_request: Option<PluginCheckHttpRequest>,
@@ -132,6 +134,9 @@ pub struct PluginCheckOptions {
     pub test_events: Vec<PluginCheckEvent>,
     pub test_page_mount: bool,
     pub test_task: Option<PluginCheckTask>,
+    /// Optional inline JS/ESM test script executed in an isolated QuickJS-NG sandbox with
+    /// `assert` and `plugin` (`"floatsuite:plugin"`) helpers after standard checks.
+    pub test_script: Option<String>,
     pub initial_values: HashMap<String, serde_json::Value>,
 }
 
@@ -396,6 +401,42 @@ pub struct PluginCheckReport {
     pub page_mount_check: Option<PageMountCheckSummary>,
     pub search_check: Option<SearchCheckSummary>,
     pub task_checks: Vec<TaskCheckSummary>,
+    pub script_check: Option<PluginScriptRunReport>,
+    pub logs: Vec<PluginLogEntry>,
+}
+
+/// Options controlling one isolated external-JS sandbox run via [`run_plugin_script`].
+#[derive(Debug, Clone, Default)]
+pub struct PluginScriptRunOptions {
+    /// Optional plugin directory (`.plugin/` bundle or standalone repo directory with `package.json`/`index.js`).
+    pub plugin_dir: Option<PathBuf>,
+    /// Optional on-disk path of the external script (enables relative imports from the script's directory).
+    pub script_path: Option<PathBuf>,
+    /// Full UTF-8 JS/ESM source code to execute.
+    pub script_source: String,
+    /// Execution timeout in milliseconds (default `15_000`, clamped `100..=120_000`).
+    pub timeout_ms: Option<u64>,
+    /// Allow real outbound HTTP requests (default `false`: dry-run mocks only).
+    pub allow_live_http: bool,
+    /// Allow real local command execution via `floatsuite.exec` / `shell` (default `false`).
+    pub allow_live_exec: bool,
+    pub test_http: Vec<PluginCheckHttpMock>,
+    pub test_ai: Vec<PluginCheckAiMock>,
+    pub test_browser: Vec<PluginCheckBrowserMock>,
+    pub test_exec: Vec<PluginCheckExecMock>,
+    pub test_ws: Vec<PluginCheckWsMock>,
+    pub test_dialog: Vec<PluginCheckDialogMock>,
+    pub initial_values: HashMap<String, serde_json::Value>,
+}
+
+/// Structured result returned by [`run_plugin_script`].
+#[derive(Debug, Clone, Serialize)]
+pub struct PluginScriptRunReport {
+    pub ok: bool,
+    pub plugin_id: Option<String>,
+    pub result: Option<serde_json::Value>,
+    pub error: Option<String>,
+    pub elapsed_ms: u64,
     pub logs: Vec<PluginLogEntry>,
 }
 
@@ -584,6 +625,7 @@ pub fn check_plugin_source(
         page_mount_check: None,
         search_check: None,
         task_checks: Vec::new(),
+        script_check: None,
         logs: Vec::new(),
     };
 
@@ -665,7 +707,7 @@ pub fn check_plugin_source(
     let mut info = PluginInfo {
         manifest: compiled.manifest.clone(),
         origin: PluginOrigin::Workspace,
-        path,
+        path: path.clone(),
         bundle_dir: compiled.bundle_dir.clone(),
         is_symlink: false,
         enabled: true,
@@ -682,7 +724,7 @@ pub fn check_plugin_source(
     };
     let mut ui_ctx = PluginUiContext {
         workspace_name: opts.workspace_name.or_else(|| Some("workspace".to_owned())),
-        values: opts.initial_values,
+        values: opts.initial_values.clone(),
         tasks: Vec::new(),
         page: PluginUiPageMeta {
             id: compiled.manifest.id.clone(),
@@ -1533,6 +1575,39 @@ pub fn check_plugin_source(
         }
     }
 
+    // 8.5 Optional custom `test_script` assertion run in an isolated sandbox against this plugin.
+    if let Some(script_src) = opts.test_script.as_deref().filter(|s| !s.trim().is_empty()) {
+        let plugin_dir_for_script = compiled
+            .bundle_dir
+            .clone()
+            .or_else(|| path.parent().map(Path::to_path_buf));
+        let script_report = run_plugin_script(PluginScriptRunOptions {
+            plugin_dir: plugin_dir_for_script,
+            script_path: None,
+            script_source: script_src.to_owned(),
+            timeout_ms: Some(15_000),
+            allow_live_http: false,
+            allow_live_exec: false,
+            test_http: opts.test_http.clone(),
+            test_ai: opts.test_ai.clone(),
+            test_browser: opts.test_browser.clone(),
+            test_exec: opts.test_exec.clone(),
+            test_ws: opts.test_ws.clone(),
+            test_dialog: opts.test_dialog.clone(),
+            initial_values: opts.initial_values.clone(),
+        });
+        if !script_report.ok {
+            report.ok = false;
+            report
+                .stage_failed
+                .get_or_insert_with(|| "test_script".to_owned());
+            if let Some(err) = &script_report.error {
+                report.errors.push(format!("test_script 执行失败: {err}"));
+            }
+        }
+        report.script_check = Some(script_report);
+    }
+
     // 9. Compute unreached exported hooks and warn if error logs were captured (e.g. inside catch).
     if compiled.has_request_hook && report.request_check.is_none() {
         report.unreached_hooks.push("onRequest".to_owned());
@@ -1575,6 +1650,433 @@ pub fn check_plugin_source(
         ));
     }
     report
+}
+
+/// Resolves `(bundle_dir, entry_file)` for a `.plugin/` directory, a standalone plugin repo
+/// directory (containing `package.json` / `index.js`), or a direct entry JS file.
+pub fn resolve_any_plugin_entry(path: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let canon = std::fs::canonicalize(path)
+        .map_err(|e| format!("无法访问插件路径 '{}': {e}", path.display()))?;
+    if canon.is_file() {
+        let dir = crate::types::bundle_dir_for_path(&canon)
+            .or_else(|| canon.parent().map(Path::to_path_buf))
+            .ok_or_else(|| format!("无法定位插件目录: {}", canon.display()))?;
+        return Ok((dir, canon));
+    }
+    if !canon.is_dir() {
+        return Err(format!("插件路径既不是目录也不是文件: {}", canon.display()));
+    }
+    // Check `package.json` `"module"` / `"main"` first, then standard `index.js` / `index.mjs`.
+    let pkg_path = canon.join("package.json");
+    if pkg_path.is_file()
+        && let Ok(raw) = std::fs::read_to_string(&pkg_path)
+        && let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&raw)
+    {
+        for field in ["module", "main"] {
+            if let Some(rel) = pkg.get(field).and_then(|v| v.as_str()).map(str::trim)
+                && !rel.is_empty()
+            {
+                let cand = canon.join(rel.trim_start_matches("./"));
+                if cand.is_file() {
+                    let cand_canon = std::fs::canonicalize(&cand).unwrap_or(cand);
+                    if cand_canon.starts_with(&canon) {
+                        return Ok((canon, cand_canon));
+                    }
+                }
+            }
+        }
+    }
+    for name in crate::types::PLUGIN_BUNDLE_ENTRY_FILES {
+        let cand = canon.join(name);
+        if cand.is_file() {
+            return Ok((canon, cand));
+        }
+    }
+    Err(format!(
+        "目录 '{}' 中未找到插件入口文件（package.json main/module 或 index.js / index.mjs）",
+        canon.display()
+    ))
+}
+
+/// Checks a plugin directory (either `<name>.plugin/` or a standalone plugin repo directory) using
+/// [`check_plugin_source`]. Non-`.plugin` repo directories are transparently linked/copied into a
+/// temporary `<name>.plugin/` directory so module loading matches production `.plugin/` bundles.
+pub fn check_plugin_dir_with_options(
+    plugin_path: &Path,
+    opts: PluginCheckOptions,
+) -> PluginCheckReport {
+    let (dir, entry) = match resolve_any_plugin_entry(plugin_path) {
+        Ok(pair) => pair,
+        Err(err) => {
+            return PluginCheckReport {
+                ok: false,
+                stage_failed: Some("resolve".to_owned()),
+                errors: vec![err],
+                warnings: Vec::new(),
+                manifest: None,
+                hooks: PluginHooksSummary::default(),
+                unreached_hooks: Vec::new(),
+                render_check: None,
+                post_hook_render_check: None,
+                request_check: None,
+                response_check: None,
+                action_check: None,
+                event_check: None,
+                event_sequence_checks: Vec::new(),
+                page_mount_check: None,
+                search_check: None,
+                task_checks: Vec::new(),
+                script_check: None,
+                logs: Vec::new(),
+            };
+        }
+    };
+
+    let _stage_tmp: Option<tempfile::TempDir>;
+    let (effective_entry, rel_ok) = if crate::types::is_plugin_bundle_dir(&dir) {
+        _stage_tmp = None;
+        (entry, true)
+    } else {
+        match tempfile::tempdir() {
+            Ok(tmp) => {
+                let stem = dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("plugin");
+                let staged_dir = tmp.path().join(format!("{stem}.plugin"));
+                let rel_entry = entry.strip_prefix(&dir).unwrap_or(Path::new("index.js"));
+                let copied = copy_dir_for_check(&dir, &staged_dir);
+                _stage_tmp = Some(tmp);
+                if copied.is_ok() {
+                    (staged_dir.join(rel_entry), true)
+                } else {
+                    (entry, false)
+                }
+            }
+            Err(_) => {
+                _stage_tmp = None;
+                (entry, false)
+            }
+        }
+    };
+    let _ = rel_ok;
+
+    let source = match std::fs::read_to_string(&effective_entry) {
+        Ok(s) => s,
+        Err(err) => {
+            return PluginCheckReport {
+                ok: false,
+                stage_failed: Some("read".to_owned()),
+                errors: vec![format!("读取插件入口失败: {err}")],
+                warnings: Vec::new(),
+                manifest: None,
+                hooks: PluginHooksSummary::default(),
+                unreached_hooks: Vec::new(),
+                render_check: None,
+                post_hook_render_check: None,
+                request_check: None,
+                response_check: None,
+                action_check: None,
+                event_check: None,
+                event_sequence_checks: Vec::new(),
+                page_mount_check: None,
+                search_check: None,
+                task_checks: Vec::new(),
+                script_check: None,
+                logs: Vec::new(),
+            };
+        }
+    };
+    check_plugin_source(effective_entry, source, opts)
+}
+
+fn copy_dir_for_check(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)?.flatten() {
+        let name = entry.file_name();
+        let name_s = name.to_string_lossy();
+        if matches!(name_s.as_ref(), ".git" | "target" | ".DS_Store") {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(&name);
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            copy_dir_for_check(&from, &to)?;
+        } else if meta.is_file() {
+            std::fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// Runs an external JS/ESM script inside an isolated QuickJS-NG sandbox with the full
+/// `floatsuite.*` host API, temporary `data/` & `home/` directories, `assert` helpers,
+/// and optional `"floatsuite:plugin"` / `globalThis.plugin` bindings.
+pub fn run_plugin_script(opts: PluginScriptRunOptions) -> PluginScriptRunReport {
+    let started = std::time::Instant::now();
+    let captured_logs: Arc<Mutex<Vec<PluginLogEntry>>> = Arc::new(Mutex::new(Vec::new()));
+    let logs_ref = Arc::clone(&captured_logs);
+    let log_sink: LogSink = Arc::new(move |_pid, level, message| {
+        if let Ok(mut guard) = logs_ref.lock()
+            && guard.len() < 400
+        {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+                .unwrap_or(0);
+            let seq = (guard.len() as u64) + 1;
+            guard.push(PluginLogEntry {
+                seq,
+                timestamp_ms: ts,
+                level,
+                message,
+            });
+        }
+    });
+
+    let resolved_plugin = match opts.plugin_dir.as_deref() {
+        Some(dir) => match resolve_any_plugin_entry(dir) {
+            Ok(pair) => Some(pair),
+            Err(err) => {
+                return PluginScriptRunReport {
+                    ok: false,
+                    plugin_id: None,
+                    result: None,
+                    error: Some(err),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    logs: Vec::new(),
+                };
+            }
+        },
+        None => None,
+    };
+
+    let state_store = PluginStateStore::new();
+    let use_live = opts.allow_live_http || opts.allow_live_exec;
+    state_store.set_mode(if use_live {
+        PluginHostMode::Live
+    } else {
+        PluginHostMode::DryRun
+    });
+    if opts.allow_live_exec {
+        let mut rcfg = state_store.runtime_config();
+        rcfg.allow_exec = true;
+        state_store.set_runtime_config(rcfg);
+    }
+
+    if !opts.test_http.is_empty() {
+        let mocks = opts
+            .test_http
+            .iter()
+            .map(|m| {
+                let mut headers = Vec::new();
+                for (k, v) in &m.headers {
+                    let s = match v {
+                        serde_json::Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    headers.push((k.clone(), s));
+                }
+                DryRunHttpMock {
+                    method: m.method.clone(),
+                    url_pattern: m.url.clone(),
+                    status: m.status.unwrap_or(200),
+                    headers,
+                    body: m.body.clone().unwrap_or_default(),
+                }
+            })
+            .collect();
+        state_store.set_dry_run_http_mocks(mocks);
+    }
+    if !opts.test_ai.is_empty() {
+        let ai_mocks = opts
+            .test_ai
+            .iter()
+            .map(|m| {
+                let content = m.content.clone().or_else(|| {
+                    m.json
+                        .as_ref()
+                        .and_then(|v| serde_json::to_string(v).ok())
+                });
+                let tool_calls = m
+                    .tool_calls
+                    .iter()
+                    .map(|tc| DryRunAiToolCall {
+                        id: tc.id.clone(),
+                        name: tc.name.clone(),
+                        arguments: tc.arguments.clone(),
+                    })
+                    .collect();
+                DryRunAiMock {
+                    model: m.model.clone(),
+                    match_text: m.match_text.clone(),
+                    content,
+                    reasoning: m.reasoning.clone(),
+                    tool_calls,
+                    error: m.error.clone(),
+                }
+            })
+            .collect();
+        state_store.set_dry_run_ai_mocks(ai_mocks);
+    }
+    if !opts.test_browser.is_empty() {
+        let b_mocks = opts
+            .test_browser
+            .iter()
+            .map(|m| DryRunBrowserMock {
+                url_pattern: m.url.clone(),
+                status: m.status,
+                final_url: m.final_url.clone(),
+                title: m.title.clone(),
+                content: m.content.clone(),
+                html: m.html.clone(),
+                network: m.network.clone(),
+                screenshot_base64: m.screenshot_base64.clone(),
+                error: m.error.clone(),
+            })
+            .collect();
+        state_store.set_dry_run_browser_mocks(b_mocks);
+    }
+    if !opts.test_exec.is_empty() {
+        let e_mocks = opts
+            .test_exec
+            .iter()
+            .map(|m| DryRunExecMock {
+                program: m.program.clone(),
+                match_text: m.match_text.clone(),
+                code: m.code,
+                stdout: m.stdout.clone(),
+                stderr: m.stderr.clone(),
+                timed_out: m.timed_out,
+                error: m.error.clone(),
+            })
+            .collect();
+        state_store.set_dry_run_exec_mocks(e_mocks);
+    }
+    if !opts.test_ws.is_empty() {
+        let ws_mocks = opts
+            .test_ws
+            .iter()
+            .map(|m| DryRunWsMock {
+                url_pattern: m.url.clone(),
+                recv_messages: m.recv_messages.clone(),
+                error: m.error.clone(),
+            })
+            .collect();
+        state_store.set_dry_run_ws_mocks(ws_mocks);
+    }
+    if !opts.test_dialog.is_empty() {
+        let d_mocks = opts
+            .test_dialog
+            .iter()
+            .map(|m| {
+                let kind = m.kind.as_deref().and_then(|s| {
+                    match s.trim().to_ascii_lowercase().as_str() {
+                        "openfile" | "open_file" => Some(crate::types::PluginDialogKind::OpenFile),
+                        "openfiles" | "open_files" => {
+                            Some(crate::types::PluginDialogKind::OpenFiles)
+                        }
+                        "openfolder" | "open_folder" => {
+                            Some(crate::types::PluginDialogKind::OpenFolder)
+                        }
+                        "savefile" | "save_file" => Some(crate::types::PluginDialogKind::SaveFile),
+                        _ => None,
+                    }
+                });
+                DryRunDialogMock {
+                    kind,
+                    paths: m.paths.iter().map(PathBuf::from).collect(),
+                }
+            })
+            .collect();
+        state_store.set_dry_run_dialog_mocks(d_mocks);
+    }
+
+    state_store.set_clipboard_provider(Arc::new(MemoryClipboardProvider::default()));
+    state_store.enable_sandbox_bundle_overlay();
+    let dry_tasks = PluginTaskManager::new_dry_run(state_store.clone());
+    state_store.attach_task_manager(Some(&dry_tasks));
+
+    let _dry_data_tmp = tempfile::tempdir().ok();
+    if let Some(tmp) = _dry_data_tmp.as_ref() {
+        state_store.attach_workspace_data_dir(Some(tmp.path().to_path_buf()));
+    }
+    let _dry_home_tmp = tempfile::tempdir().ok();
+    if let Some(home_tmp) = _dry_home_tmp.as_ref() {
+        state_store.attach_plugin_home_dir(Some(home_tmp.path().to_path_buf()));
+    }
+    let _dry_ws_tmp = tempfile::tempdir().ok();
+    if let Some(ws_tmp) = _dry_ws_tmp.as_ref() {
+        state_store.set_workspace_root(Some(ws_tmp.path().to_path_buf()));
+    }
+
+    // Derive plugin_id from package.json `floatsuite.id` / `name` or directory stem.
+    let plugin_id = resolved_plugin
+        .as_ref()
+        .map(|(dir, _)| infer_plugin_id_from_dir(dir))
+        .unwrap_or_else(|| "sandbox-script".to_owned());
+
+    if let Some((dir, _)) = resolved_plugin.as_ref() {
+        state_store.set_bundle_root(&plugin_id, Some(dir.clone()));
+    }
+
+    let (result, error) = crate::quickjs::run_sandbox_script(
+        &plugin_id,
+        resolved_plugin.as_ref().map(|(d, _)| d.as_path()),
+        resolved_plugin.as_ref().map(|(_, e)| e.as_path()),
+        opts.script_path.as_deref(),
+        &opts.script_source,
+        &opts.initial_values,
+        opts.timeout_ms.unwrap_or(15_000),
+        log_sink,
+        state_store,
+    );
+
+    PluginScriptRunReport {
+        ok: error.is_none(),
+        plugin_id: resolved_plugin.map(|_| plugin_id),
+        result,
+        error,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        logs: collect_logs(&captured_logs),
+    }
+}
+
+fn infer_plugin_id_from_dir(dir: &Path) -> String {
+    let pkg_path = dir.join("package.json");
+    if let Ok(raw) = std::fs::read_to_string(&pkg_path)
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+    {
+        if let Some(id) = v
+            .pointer("/floatsuite/id")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return id.to_owned();
+        }
+        if let Some(name) = v
+            .get("name")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let stripped = name.rsplit('/').next().unwrap_or(name);
+            if !stripped.is_empty() {
+                return stripped.to_owned();
+            }
+        }
+    }
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.strip_suffix(".plugin").unwrap_or(s))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("sandbox-plugin")
+        .to_owned()
 }
 
 fn flatten_headers(map: &HashMap<String, serde_json::Value>) -> Vec<(String, String)> {
@@ -5054,6 +5556,208 @@ export function onEvent(id) {
             chk.unreached_hooks.iter().any(|h| h == "onWsMessage"),
             "expected onWsMessage in unreached_hooks: {:?}",
             chk.unreached_hooks
+        );
+    }
+
+    #[test]
+    fn run_plugin_script_executes_external_js_with_attached_plugin_mocks_and_assertions() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "floatsuite_run_plugin_script_attached_{}_{nanos}",
+            std::process::id()
+        ));
+        let pdir = dir.join("demo-scanner");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(
+            pdir.join("package.json"),
+            r#"{"name":"demo-scanner","main":"index.js"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pdir.join("index.js"),
+            r#"
+export const manifest = {
+  id: "demo-scanner",
+  name: "Demo Scanner",
+  version: "0.1.0",
+  ui: { page: true }
+};
+
+export function render(ctx) {
+  const { ui } = floatsuite;
+  const saved = floatsuite.data.readJson("state.json") ?? { hits: 0 };
+  const count = saved.hits ?? 0;
+  return ui.page({
+    title: "Demo Scanner",
+    body: [
+      ui.stat("Hits", String(count)),
+      ui.input("target", { value: ctx.values?.target ?? "" }),
+      ui.button("Probe", "probe"),
+    ],
+  });
+}
+
+export async function onEvent(id, payload, ctx) {
+  if (id === "probe") {
+    const resp = await floatsuite.http.get("https://target.test/health");
+    const prev = floatsuite.data.readJson("state.json")?.hits ?? 0;
+    const next = prev + (resp.status === 200 ? 1 : 0);
+    floatsuite.data.writeJson("state.json", { hits: next });
+    return { notify: `status:${resp.status}`, setValues: { target: "https://target.test" } };
+  }
+  return null;
+}
+
+export function onRequest(req) {
+  if (req.path === "/ping") {
+    return { setHeaders: { "X-Demo": "ok" } };
+  }
+  return null;
+}
+"#,
+        )
+        .unwrap();
+
+        let helper_script = dir.join("helper.js");
+        std::fs::write(&helper_script, "export const EXPECTED_HEADER = 'ok';\n").unwrap();
+        let main_script = dir.join("test_demo.js");
+        std::fs::write(
+            &main_script,
+            r#"
+import { EXPECTED_HEADER } from "./helper.js";
+import * as mod from "floatsuite:plugin";
+
+assert.equal(mod.manifest.id, "demo-scanner");
+assert.equal(plugin.id, "demo-scanner");
+
+const before = plugin.render();
+assert.ok(before.ok, "initial render should pass schema validation");
+assert.equal(before.page.title, "Demo Scanner");
+
+const reqPatch = plugin.callRequest({ method: "GET", host: "target.test", path: "/ping" });
+assert.equal(reqPatch.setHeaders["X-Demo"], EXPECTED_HEADER);
+
+const ev = await plugin.callEvent("probe", {});
+assert.equal(ev.notify, "status:200");
+assert.equal(plugin.values.target, "https://target.test");
+
+const after = plugin.render();
+assert.ok(after.ok, "post-event render should pass schema validation");
+assert.equal(after.page.body[0].value, "1");
+console.log("all demo assertions passed");
+export default { hits: Number(after.page.body[0].value), target: plugin.values.target };
+"#,
+        )
+        .unwrap();
+
+        let rep = run_plugin_script(PluginScriptRunOptions {
+            plugin_dir: Some(pdir.clone()),
+            script_path: Some(main_script.clone()),
+            script_source: std::fs::read_to_string(&main_script).unwrap(),
+            timeout_ms: Some(10_000),
+            allow_live_http: false,
+            allow_live_exec: false,
+            test_http: vec![PluginCheckHttpMock {
+                method: Some("GET".to_owned()),
+                url: Some("target.test/health".to_owned()),
+                status: Some(200),
+                headers: HashMap::new(),
+                body: Some("ok".to_owned()),
+            }],
+            ..Default::default()
+        });
+        assert!(rep.ok, "script run failed: {rep:?}");
+        assert_eq!(rep.plugin_id.as_deref(), Some("demo-scanner"));
+        assert_eq!(
+            rep.result,
+            Some(serde_json::json!({ "hits": 1, "target": "https://target.test" }))
+        );
+        assert!(
+            rep.logs
+                .iter()
+                .any(|l| l.message.contains("all demo assertions passed")),
+            "expected console.log captured in logs: {:?}",
+            rep.logs
+        );
+
+        // Also test standalone directory check with `test_script` (non-.plugin Git repo directory).
+        let chk = check_plugin_dir_with_options(
+            &pdir,
+            PluginCheckOptions {
+                test_http: vec![PluginCheckHttpMock {
+                    method: Some("GET".to_owned()),
+                    url: Some("target.test/health".to_owned()),
+                    status: Some(200),
+                    headers: HashMap::new(),
+                    body: Some("ok".to_owned()),
+                }],
+                test_script: Some(
+                    r#"
+const res = await plugin.callEvent("probe", {});
+assert.equal(res.notify, "status:200");
+export default { verified: true };
+"#
+                    .to_owned(),
+                ),
+                ..Default::default()
+            },
+        );
+        assert!(chk.ok, "check_plugin_dir_with_options failed: {chk:?}");
+        let sc = chk.script_check.expect("script_check must be populated");
+        assert!(sc.ok);
+        assert_eq!(sc.result, Some(serde_json::json!({ "verified": true })));
+
+        // Failing assertion in `test_script` fails overall check with stage_failed = "test_script".
+        let bad = check_plugin_dir_with_options(
+            &pdir,
+            PluginCheckOptions {
+                test_script: Some(r#"assert.equal(1, 2, "intentional mismatch");"#.to_owned()),
+                ..Default::default()
+            },
+        );
+        assert!(!bad.ok);
+        assert_eq!(bad.stage_failed.as_deref(), Some("test_script"));
+        assert!(
+            bad.errors
+                .iter()
+                .any(|e| e.contains("intentional mismatch")),
+            "expected assertion error: {:?}",
+            bad.errors
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_plugin_script_standalone_without_plugin_supports_floatsuite_crypto_and_rejects_plugin_import() {
+        let ok_rep = run_plugin_script(PluginScriptRunOptions {
+            script_source: r#"
+const h = floatsuite.crypto.sha256("floatsuite");
+assert.equal(h.length, 64);
+assert.ok(floatsuite.encoding.base64Encode("abc") === "YWJj");
+export default { hashLen: h.length };
+"#
+            .to_owned(),
+            ..Default::default()
+        });
+        assert!(ok_rep.ok, "standalone script failed: {ok_rep:?}");
+        assert_eq!(ok_rep.result, Some(serde_json::json!({ "hashLen": 64 })));
+
+        let err_rep = run_plugin_script(PluginScriptRunOptions {
+            script_source: r#"import * as p from "floatsuite:plugin"; export default p;"#.to_owned(),
+            ..Default::default()
+        });
+        assert!(!err_rep.ok);
+        assert!(
+            err_rep
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("floatsuite:plugin"),
+            "expected clear error for missing --plugin: {err_rep:?}"
         );
     }
 }

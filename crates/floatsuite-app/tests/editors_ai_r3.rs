@@ -321,6 +321,9 @@ fn ai_sidebar_resize_widths_280_to_800_never_clip_stop_send_or_user_bubble() {
         tool_calls: Vec::new(),
         interrupted: false,
         compacted_count: 0,
+        compact_tokens_before: 0,
+        compact_tokens_after: 0,
+        compact_auto: false,
         compact_expanded: false,
         created_at: None,
     });
@@ -337,6 +340,9 @@ fn ai_sidebar_resize_widths_280_to_800_never_clip_stop_send_or_user_bubble() {
         tool_calls: Vec::new(),
         interrupted: false,
         compacted_count: 0,
+        compact_tokens_before: 0,
+        compact_tokens_after: 0,
+        compact_auto: false,
         compact_expanded: false,
         created_at: None,
     });
@@ -631,6 +637,9 @@ fn ai_conversation_welcome_timeline_trace_streaming_wave_and_copy_feedback_rende
         tool_calls: Vec::new(),
         interrupted: false,
         compacted_count: 0,
+        compact_tokens_before: 0,
+        compact_tokens_after: 0,
+        compact_auto: false,
         compact_expanded: false,
         created_at: Some(1),
     });
@@ -666,6 +675,9 @@ fn ai_conversation_welcome_timeline_trace_streaming_wave_and_copy_feedback_rende
         ],
         interrupted: false,
         compacted_count: 0,
+        compact_tokens_before: 0,
+        compact_tokens_after: 0,
+        compact_auto: false,
         compact_expanded: false,
         created_at: Some(2),
     });

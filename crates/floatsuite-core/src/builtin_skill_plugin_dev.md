@@ -59,4 +59,11 @@ description: Build, architect, debug, and verify production-grade FloatSuite Qui
 2. 有 `onAction` 或主动 HTTP 探测（`floatsuite.http.*` / `onTask`）：传入 `test_action` 与 `test_http` 模拟响应桩，一次验证右键触发 → 后台发包命中 → 写库 → 重渲染全链路；
 3. 有 `onEvent` / `ui.drawer` / `ui.dialog`：传入多步 `test_events`（例如 打开 → 关闭 → 同 `id` 再打开）并设置 **`test_page_mount: true`**，核对每步 `render_summary`（`node_count` / `table_count` / `open_overlays`）及重挂后 `open_overlays_after_remount` 为空；
 4. 有 `onTask` / `onWsMessage`：传入 `test_task` / `test_ws_message`（可配合 `test_http`、`test_ai`、`test_browser`、`test_exec`、`test_ws` 与 `test_dialog` 模拟全套宿主返回）覆盖所有路径；
-5. 确认 `ok: true`、`logs` 中无被 `try/catch` 吞掉的 `error`、清理合理的 UI 布局/设计警告后再回复用户。
+5. **复杂断言与外部测试脚本**：
+   - 可直接在 `check_plugin` 传入 `test_script`（内联 ESM 脚本，内置 `import * as p from "floatsuite:plugin"`、`globalThis.plugin`（含 `render()`/`callEvent()`/`callRequest()`/`callResponse()`/`callWsMessage()`/`callAction()`/`callTask()`）、`assert.*` 与 `console.log`，默认导出写入 `script_check.result`）；
+   - 或通过 CLI 在隔离 QuickJS-NG 沙箱直接跑外部测试文件与无头 UI 截图：
+     - **定位命令顺序**：优先 `$FLOATSUITE_BIN`（内置 `run_shell` 与内置终端已自动注入）→ `PATH` 中的 `floatsuite` → 读取 `~/.floatsuite/runtime.json` 的 `"exe"` 字段（桌面端每次启动自动更新，适配 macOS `.app` 与 Windows 绿色版）；
+     - **运行外部验证脚本**：`"$FLOATSUITE_BIN" plugin run test.js --plugin <dir> [--scenario scenario.json] [--allow-http] [--allow-exec] [--json]`（也支持 `-e '<code>'`）
+     - **独立目录校验**：`"$FLOATSUITE_BIN" plugin check <dir> [--scenario scenario.json] [--test-script test.js] [--json]`
+     - **无头 UI 截图**：`"$FLOATSUITE_BIN" plugin screenshot <dir> --out preview.png [--theme light|dark] [--scenario scenario.json] [--events '[{"id":"...","payload":{}}]'] [--json]`（纯 CPU 渲染，无需显示器）
+6. 确认 `ok: true`、`logs` 中无被 `try/catch` 吞掉的 `error`、清理合理的 UI 布局/设计警告后再回复用户。

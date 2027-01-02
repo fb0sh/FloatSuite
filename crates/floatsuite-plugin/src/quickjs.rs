@@ -3782,6 +3782,318 @@ fn sanitize_id(raw: &str) -> String {
         .collect()
 }
 
+/// Evaluates an external JS/ESM test script inside an isolated QuickJS-NG sandbox equipped with
+/// the full `floatsuite.*` native host API, ergonomic `assert` helpers, and optional
+/// `"floatsuite:plugin"` / `globalThis.plugin` bindings for testing a `.plugin/` bundle.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_sandbox_script(
+    plugin_id: &str,
+    plugin_dir: Option<&std::path::Path>,
+    plugin_entry: Option<&std::path::Path>,
+    script_path: Option<&std::path::Path>,
+    script_source: &str,
+    initial_values: &HashMap<String, serde_json::Value>,
+    timeout_ms: u64,
+    log_sink: LogSink,
+    state_store: PluginStateStore,
+) -> (Option<serde_json::Value>, Option<String>) {
+    let timeout_ms = timeout_ms.clamp(100, 120_000);
+    let runtime = match Runtime::new() {
+        Ok(rt) => rt,
+        Err(e) => return (None, Some(format!("初始化 QuickJS 运行时失败: {e}"))),
+    };
+    runtime.set_memory_limit(state_store.runtime_config().vm_memory_limit_bytes());
+    runtime.set_max_stack_size(VM_STACK_LIMIT_BYTES);
+    let module_state = BundleModuleState::new();
+    module_state.set_active_bundle(plugin_dir);
+    module_state.set_plugin_entry_alias(plugin_entry);
+    if let Some(sp) = script_path {
+        module_state.set_script_root(sp.parent());
+    }
+    attach_bundle_loader(&runtime, module_state.clone());
+
+    let start = Instant::now();
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let to_ref = Arc::clone(&timed_out);
+    runtime.set_interrupt_handler(Some(Box::new(move || {
+        if start.elapsed().as_millis() as u64 >= timeout_ms {
+            to_ref.store(true, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    })));
+
+    let context = match Context::full(&runtime) {
+        Ok(c) => c,
+        Err(e) => return (None, Some(format!("初始化 QuickJS 上下文失败: {e}"))),
+    };
+
+    let active_tag = ActivePluginTag::default();
+    active_tag.begin(plugin_id, HookKind::Event, timeout_ms, None);
+
+    let init_vals_json = serde_json::to_string(initial_values).unwrap_or_else(|_| "{}".to_owned());
+    let plugin_id_json = serde_json::to_string(plugin_id).unwrap_or_else(|_| "\"sandbox\"".to_owned());
+    let has_plugin = plugin_entry.is_some();
+
+    let eval_res: Result<Option<serde_json::Value>, String> = context.with(|ctx| {
+        install_host_api(&ctx, active_tag.clone(), log_sink, state_store)
+            .map_err(|e| format!("注入宿主 API 失败: {e}"))?;
+        install_cjs_bridge(&ctx, module_state.clone())
+            .map_err(|e| format!("注入 CJS 桥接失败: {e}"))?;
+
+        // Inject test-only `assert` & `plugin` harness globals (never present in production VMs).
+        let harness_js = format!(
+            r#"
+(function() {{
+  function deepEq(a, b) {{
+    if (Object.is(a, b)) return true;
+    if (typeof a !== typeof b || a === null || b === null || typeof a !== "object") return false;
+    if (Array.isArray(a) !== Array.isArray(b)) return false;
+    if (Array.isArray(a)) {{
+      if (a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) if (!deepEq(a[i], b[i])) return false;
+      return true;
+    }}
+    const ka = Object.keys(a), kb = Object.keys(b);
+    if (ka.length !== kb.length) return false;
+    for (const k of ka) {{
+      if (!Object.prototype.hasOwnProperty.call(b, k) || !deepEq(a[k], b[k])) return false;
+    }}
+    return true;
+  }}
+  function fail(msg) {{
+    const err = new Error(msg || "Assertion failed");
+    err.name = "AssertionError";
+    throw err;
+  }}
+  function assert(cond, msg) {{ if (!cond) fail(msg || "Expected truthy value"); }}
+  assert.ok = assert;
+  assert.equal = function(actual, expected, msg) {{
+    if (!Object.is(actual, expected)) {{
+      fail(msg || ("Expected " + JSON.stringify(expected) + ", got " + JSON.stringify(actual)));
+    }}
+  }};
+  assert.notEqual = function(actual, unexpected, msg) {{
+    if (Object.is(actual, unexpected)) {{
+      fail(msg || ("Expected value not equal to " + JSON.stringify(unexpected)));
+    }}
+  }};
+  assert.deepEqual = function(actual, expected, msg) {{
+    if (!deepEq(actual, expected)) {{
+      fail(msg || ("Deep equal mismatch: expected " + JSON.stringify(expected) + ", got " + JSON.stringify(actual)));
+    }}
+  }};
+  assert.contains = function(haystack, needle, msg) {{
+    const ok = typeof haystack === "string"
+      ? haystack.includes(String(needle))
+      : (Array.isArray(haystack) ? haystack.includes(needle) : false);
+    if (!ok) fail(msg || ("Expected " + JSON.stringify(haystack) + " to contain " + JSON.stringify(needle)));
+  }};
+  assert.throws = function(fn, match, msg) {{
+    let threw = false;
+    let err = null;
+    try {{ fn(); }} catch (e) {{ threw = true; err = e; }}
+    if (!threw) fail(msg || "Expected function to throw");
+    if (match) {{
+      const text = err && err.message ? String(err.message) : String(err);
+      const ok = match instanceof RegExp ? match.test(text) : text.includes(String(match));
+      if (!ok) fail(msg || ("Thrown error " + JSON.stringify(text) + " did not match " + String(match)));
+    }}
+  }};
+  globalThis.assert = assert;
+
+  // Bind console.log/warn/error/info directly to floatsuite.log so test scripts work intuitively.
+  if (typeof globalThis.console !== "object" || !globalThis.console) globalThis.console = {{}};
+  const fmtArgs = (args) => args.map((a) => {{
+    if (typeof a === "string") return a;
+    try {{ return JSON.stringify(a); }} catch (_) {{ return String(a); }}
+  }}).join(" ");
+  globalThis.console.log = (...args) => floatsuite.log.info(fmtArgs(args));
+  globalThis.console.info = (...args) => floatsuite.log.info(fmtArgs(args));
+  globalThis.console.warn = (...args) => floatsuite.log.warn(fmtArgs(args));
+  globalThis.console.error = (...args) => floatsuite.log.error(fmtArgs(args));
+
+  globalThis.__fsSandboxInitValues = {init_vals_json};
+  globalThis.__fsSandboxPluginId = {plugin_id_json};
+}})();
+"#
+        );
+        ctx.eval::<(), _>(harness_js)
+            .catch(&ctx)
+            .map_err(|e| format!("初始化脚本测试桩失败: {}", format_caught(&e)))?;
+
+        // Attach a Rust validator callback so `plugin.render()` checks the real PluginUiPage schema.
+        let validate_page_fn = Function::new(ctx.clone(), |raw_json: String| -> String {
+            match serde_json::from_str::<PluginUiPage>(&raw_json) {
+                Ok(_) => "{\"ok\":true,\"errors\":[]}".to_owned(),
+                Err(err) => serde_json::json!({
+                    "ok": false,
+                    "errors": [err.to_string()],
+                })
+                .to_string(),
+            }
+        })
+        .map_err(|e| format!("注册 UI Schema 校验器失败: {e}"))?;
+        ctx.globals()
+            .set("__fsValidateUiPageJson", validate_page_fn)
+            .map_err(|e| format!("挂载 UI Schema 校验器失败: {e}"))?;
+
+        if has_plugin {
+            let bind_plugin_js = r#"
+import * as __mod from "floatsuite:plugin";
+const __values = Object.assign({}, globalThis.__fsSandboxInitValues || {});
+const __pid = (__mod && __mod.manifest && __mod.manifest.id) ? String(__mod.manifest.id) : globalThis.__fsSandboxPluginId;
+let __mountId = 1;
+let __firstRender = true;
+function __makeCtx(overrideValues) {
+  const vals = Object.assign({}, __values, overrideValues || {});
+  const ctx = {
+    pluginId: __pid,
+    workspaceName: "sandbox",
+    proxyRunning: false,
+    proxyAddr: "127.0.0.1:8080",
+    values: vals,
+    logs: [],
+    tasks: [],
+    page: { id: __pid, mountId: __mountId, isFirstRender: __firstRender },
+  };
+  __firstRender = false;
+  return ctx;
+}
+globalThis.plugin = {
+  id: __pid,
+  manifest: __mod.manifest || null,
+  module: __mod,
+  values: __values,
+  render(overrideValues) {
+    if (typeof __mod.render !== "function") {
+      throw new Error("Plugin does not export render(ctx)");
+    }
+    const page = __mod.render(__makeCtx(overrideValues));
+    const raw = JSON.stringify(page);
+    const check = JSON.parse(globalThis.__fsValidateUiPageJson(raw));
+    return { page, ok: Boolean(check.ok), errors: check.errors || [] };
+  },
+  callEvent(eventId, payload, overrideValues) {
+    if (typeof __mod.onEvent !== "function") {
+      throw new Error("Plugin does not export onEvent(eventId, payload, ctx)");
+    }
+    const ctx = __makeCtx(overrideValues);
+    const applyEffects = (out) => {
+      if (out && typeof out === "object" && out.setValues && typeof out.setValues === "object") {
+        Object.assign(__values, out.setValues);
+      }
+      return out;
+    };
+    const out = __mod.onEvent(String(eventId), payload === undefined ? {} : payload, ctx);
+    if (out && typeof out.then === "function") {
+      return out.then(applyEffects);
+    }
+    return applyEffects(out);
+  },
+  callRequest(req) {
+    if (typeof __mod.onRequest !== "function") throw new Error("Plugin does not export onRequest(req)");
+    return __mod.onRequest(req);
+  },
+  callResponse(req, res) {
+    if (typeof __mod.onResponse !== "function") throw new Error("Plugin does not export onResponse(req, res)");
+    return __mod.onResponse(req, res);
+  },
+  callWsMessage(conn, msg) {
+    if (typeof __mod.onWsMessage !== "function") throw new Error("Plugin does not export onWsMessage(conn, msg)");
+    return __mod.onWsMessage(conn || {}, msg || {});
+  },
+  callAction(actionId, context) {
+    if (typeof __mod.onAction !== "function") throw new Error("Plugin does not export onAction(actionId, context)");
+    return __mod.onAction(String(actionId), context || {});
+  },
+  callTask(name, payload) {
+    if (typeof __mod.onTask !== "function") throw new Error("Plugin does not export onTask(name, payload, task)");
+    const taskHandle = {
+      id: "sandbox-task-1",
+      name: String(name),
+      isCancelled: () => false,
+      progress: () => {},
+      log: (m) => floatsuite.log.info(String(m)),
+    };
+    return __mod.onTask(String(name), payload === undefined ? {} : payload, taskHandle);
+  },
+};
+"#;
+            let bind_mod = Module::declare(ctx.clone(), "@floatsuite-plugin-bind", bind_plugin_js)
+                .catch(&ctx)
+                .map_err(|e| format!("加载目标插件模块失败: {}", format_caught(&e)))?;
+            let (_, bind_promise) = bind_mod
+                .eval()
+                .catch(&ctx)
+                .map_err(|e| format!("求值目标插件模块失败: {}", format_caught(&e)))?;
+            bind_promise
+                .finish::<()>()
+                .catch(&ctx)
+                .map_err(|e| format!("初始化目标插件失败: {}", format_caught(&e)))?;
+        }
+
+        let script_mod_name = script_path
+            .and_then(|p| std::fs::canonicalize(p).ok())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "@floatsuite-script".to_owned());
+
+        let script_mod = Module::declare(ctx.clone(), script_mod_name, script_source)
+            .catch(&ctx)
+            .map_err(|e| format!("脚本语法/模块声明失败: {}", format_caught(&e)))?;
+        let (evaluated, promise) = script_mod
+            .eval()
+            .catch(&ctx)
+            .map_err(|e| format!("脚本执行失败: {}", format_caught(&e)))?;
+        promise
+            .finish::<()>()
+            .catch(&ctx)
+            .map_err(|e| format!("脚本执行失败: {}", format_caught(&e)))?;
+
+        // Extract `export default` or `globalThis.__result` as JSON if provided.
+        let ns = evaluated
+            .namespace()
+            .catch(&ctx)
+            .map_err(|e| format!("读取脚本导出失败: {}", format_caught(&e)))?;
+        let default_val: Value<'_> = ns
+            .get("default")
+            .unwrap_or_else(|_| Value::new_undefined(ctx.clone()));
+        let chosen = if !default_val.is_undefined() {
+            default_val
+        } else {
+            ctx.globals()
+                .get::<_, Value<'_>>("__result")
+                .unwrap_or_else(|_| Value::new_undefined(ctx.clone()))
+        };
+        if chosen.is_undefined() {
+            Ok(None)
+        } else {
+            let stringify: Function<'_> = ctx
+                .eval("((v) => JSON.stringify(v))")
+                .map_err(|e| e.to_string())?;
+            let json_str: Option<String> = stringify.call((chosen,)).ok();
+            match json_str {
+                Some(s) => Ok(serde_json::from_str(&s).ok()),
+                None => Ok(None),
+            }
+        }
+    });
+
+    active_tag.end();
+    drop(context);
+    runtime.run_gc();
+
+    if timed_out.load(Ordering::Acquire) {
+        return (None, Some(format!("脚本执行超时（>{timeout_ms}ms）")));
+    }
+
+    match eval_res {
+        Ok(val) => (val, None),
+        Err(err) => (None, Some(err)),
+    }
+}
+
 fn format_caught<'js>(caught: &CaughtError<'js>) -> String {
     match caught {
         CaughtError::Exception(ex) => {

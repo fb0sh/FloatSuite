@@ -807,6 +807,9 @@ fn unified_multi_source_search_hits_files_history_proxy_sqlite_plugins_and_quick
                 tools_json: "[]".to_owned(),
                 interrupted: false,
                 compacted_count: 0,
+                compact_tokens_before: 0,
+                compact_tokens_after: 0,
+                compact_auto: false,
                 created_at: None,
             }],
         },
@@ -1742,6 +1745,9 @@ fn ai_compact_ui_slash_command_collapsed_earlier_and_tool_round_limit_continue()
             tool_calls: Vec::new(),
             interrupted: false,
             compacted_count: 0,
+            compact_tokens_before: 0,
+            compact_tokens_after: 0,
+            compact_auto: false,
             compact_expanded: false,
             created_at: None,
         });
@@ -1951,6 +1957,9 @@ fn ai_compact_ui_slash_command_collapsed_earlier_and_tool_round_limit_continue()
             tool_calls: Vec::new(),
             interrupted: false,
             compacted_count: 0,
+            compact_tokens_before: 0,
+            compact_tokens_after: 0,
+            compact_auto: false,
             compact_expanded: false,
             created_at: None,
         });
@@ -1970,18 +1979,18 @@ fn ai_compact_ui_slash_command_collapsed_earlier_and_tool_round_limit_continue()
     }
     h.app.poll_backend();
     h.frame();
+    let compact_idx = h
+        .app
+        .latest_compact_index()
+        .expect("auto-compaction must insert compact checkpoint");
+    let compact_msg = &h.app.ai.messages[compact_idx];
     assert!(
-        h.app.latest_compact_index().is_some(),
-        "auto-compaction must insert compact checkpoint"
+        compact_msg.compact_auto && compact_msg.compact_tokens_before > 0,
+        "auto-compaction must record Pi-style token stats inline on AiRole::Compact: {compact_msg:?}"
     );
     assert!(
-        h.app
-            .ai
-            .compact_notice
-            .as_deref()
-            .is_some_and(|n| n.contains("上下文已自动压缩")),
-        "auto-compaction must display auto-compact notice pill, got {:?}",
-        h.app.ai.compact_notice
+        h.app.ai.compact_notice.is_none(),
+        "auto-compaction should render inline in timeline without a dismissible notice banner"
     );
     assert!(
         h.app

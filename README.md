@@ -55,7 +55,7 @@ FloatSuite 是以 Rust 和纯 CPU 光栅化界面库 [CPUI](https://github.com/D
 | Repeater & Fuzzer | 纯文本 `.http` 编辑，支持 Raw / Pretty / Hex 与按需 **SSE 实时事件流 / AI 聚合视图**、响应历史翻页；按请求切换原生 HTTP、Browser Fetch 与 Browser XHR 发包；配套 `.ws` **WebSocket 交互式重放客户端**；内置多线程 Fuzzer（`Sniper` / `Battering Ram` / `Pitchfork` / `Cluster Bomb`），支持原生并发、浏览器 `Fetch`/`XHR` 与 CDP DOM-XSS 探测 |
 | Browser Console | 基于 Chrome DevTools Protocol（CDP）的带外浏览器控制台，直连本机 Chrome / Edge / Brave 或按需下载的轻量化 Moli 无头引擎——零页面注入、零页面内 WebSocket、零改写 CSP；提供控制台模式（实时 V8 补全、可折叠对象树、历史回放）与分栏模式（Winc JS 编辑器 + Output/History + 工作区前置签名钩子） |
 | Browser Tunnel | 独立本地隧道端口（`127.0.0.1:8081`）或主代理触发头（`X-FloatSuite-Browser: fetch\|xhr`），将外部 `curl`、Python 或 CLI 发出的 HTTP/HTTPS 请求直接转交真实浏览器原生 `window.fetch` / `XMLHttpRequest` 执行，自动复用登录态、TLS 指纹与前置签名逻辑 |
-| AI Agent | 兼容 OpenAI / Anthropic / DeepSeek 接口的侧栏 AI 助手（自动适配用户常用语言），支持流式思维链滚动条、校准 `tok/s` 速率与提示词缓存命中率统计；内置 22 个工具（工作区文件读写、跨平台 `run_shell`、流量检索、Repeater/Fuzzer/Proxy/Browser Console 联动、`check_plugin`），支持 Skills、`AGENTS.md` 与 stdio / Streamable HTTP MCP |
+| AI Agent | 兼容 OpenAI / Anthropic / DeepSeek 接口的侧栏 AI 助手（自动适配用户常用语言），支持 `models.dev` + 内置离线模型库实时识别与参数自动填充、流式思维链滚动条、校准 `tok/s` 与缓存命中率、**Pi 对齐自动上下文压缩**（静音灰色工具步动画与迭代摘要）及 **`/btw` 弹窗临时提问**（不污染对话历史）；内置 22 个工具（工作区文件读写、自动注入 `$FLOATSUITE_BIN` 的跨平台 `run_shell`、流量检索、Repeater/Fuzzer/Proxy/Browser Console 联动、支持 `test_script` 的 `check_plugin`），支持 Skills、`AGENTS.md` 与 stdio / Streamable HTTP MCP |
 | 插件系统 | 嵌入式 QuickJS-NG 引擎（零 Node.js 依赖），支持 `onRequest` / `onResponse` / `onWsMessage` / `onAction` / 后台任务与生命周期钩子、声明式原生 UI（`ui.table` / `ui.drawer` / `ui.dialog` / `ui.split` / 表单）、项目隔离 `floatsuite.data` 与跨工作区插件家目录 `floatsuite.home`（均支持独立 SQLite）、`crypto`（含国密 SM2/3/4、RSA、TOTP）/ `http`（含 SSE）/ `ws` / `archive` / `dialog` / `diff` / `browser` / `ai` / `Buffer` 垫片，以及故意开放并标记「慎用」可热开关管控的 `floatsuite.exec` / `shell` 原生 API；开箱内置 4 款插件（`codec`、`framework-fingerprint`、`vuln-scan`、`js-backend-mapper`） |
 | 编辑器与检视 | Winc 无边框代码编辑器（多语言语法高亮、查找替换、撤销重做）、`.toml` 双向可视化表单/源码编辑器、只读 SQLite 浏览器（`TabKind::Database`），以及图片、CSV、Markdown、二进制 Hex 预览 |
 | 终端 | 基于 `portable-pty` + `vt100` 的集成终端，同时支持可折叠底部停靠面板与右侧主区多标签页，支持最大化/提升为标签页与快捷键仲裁 |
@@ -203,7 +203,20 @@ export function render(ctx) {
 - **插件商店（1 Repo = 1 插件 · 独立 [`registry`](https://github.com/fb0sh/FloatSuite/tree/registry) 分支）**：
   - 在应用内打开 `Plugins` → **`插件商店`** 即可浏览、搜索、一键安装/更新/卸载社区插件，或点击 **「从 GitHub 安装」** 直接填入 `owner/repo[@ref]`。
   - 商店 PR 与桌面端安装共用同一套 **5 层有效性验真器**（锁定 40 位 commit SHA、归档安全边界、manifest 一致性、确定性内容 `sha256`、QuickJS-NG 真实沙箱编译与 `render(ctx)` 实测）。
-  - 开发者提交插件前，可在本地用校验 CLI 自检后向 [`registry`](https://github.com/fb0sh/FloatSuite/tree/registry) 分支提交 `plugins/<id>.json` PR：
+  - 开发者与外部 AI Agent 可直接使用 `floatsuite` 主程序内置的**零窗口插件 CLI**完成沙箱校验、外部 JS 断言测试与无头 UI 真实截图（自动通过 `$FLOATSUITE_BIN`、`PATH` 或 `~/.floatsuite/runtime.json` 定位二进制）：
+
+```bash
+# 1. 隔离 QuickJS-NG 沙箱校验插件（支持 .plugin/ 与普通 Git 仓库目录）
+floatsuite plugin check /path/to/your-plugin --json
+
+# 2. 在隔离沙箱运行外部测试 JS（内置 floatsuite.* SDK、floatsuite:plugin 与 assert.*）
+floatsuite plugin run ./test/smoke.js --plugin /path/to/your-plugin --scenario ./test/scenario.json --json
+
+# 3. 纯 CPU 无头渲染真实插件 UI 截图（无需显示器，便于人工或 Agent 视觉验收）
+floatsuite plugin screenshot /path/to/your-plugin --out ./preview.png --theme light --json
+```
+
+  - 提交社区商店 PR 前，也可运行 5 层归档验真器：
 
 ```bash
 cargo run -p floatsuite-plugin --bin floatsuite-plugin-verify -- verify-dir /path/to/your-plugin

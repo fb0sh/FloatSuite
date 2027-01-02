@@ -242,6 +242,7 @@ pub struct TerminalConfig {
     pub cols: u16,
     pub shell: Option<String>,
     pub scrollback: usize,
+    pub env: Vec<(String, String)>,
 }
 
 impl Default for TerminalConfig {
@@ -252,6 +253,7 @@ impl Default for TerminalConfig {
             cols: 80,
             shell: None,
             scrollback: DEFAULT_SCROLLBACK,
+            env: Vec::new(),
         }
     }
 }
@@ -550,6 +552,9 @@ impl TerminalSession {
         cmd.env("COLORTERM", "truecolor");
         cmd.env("TERM_PROGRAM", "FloatSuite");
         cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
+        for (k, v) in &cfg.env {
+            cmd.env(k, v);
+        }
 
         let mut child = pair
             .slave
@@ -1446,6 +1451,7 @@ mod tests {
                 cols: 120,
                 shell: test_shell(),
                 scrollback: 100,
+                env: Vec::new(),
             },
             Arc::new(|| {}),
         )
@@ -1625,6 +1631,7 @@ mod tests {
                 cols: 40,
                 shell: test_shell(),
                 scrollback: 100,
+                env: Vec::new(),
             },
             Arc::new(|| {}),
         )
@@ -1734,6 +1741,7 @@ mod tests {
                 cols: 80,
                 shell: test_shell(),
                 scrollback: 500,
+                env: Vec::new(),
             },
             Arc::new(move || {
                 wakes_cb.fetch_add(1, Ordering::Relaxed);
@@ -2030,6 +2038,7 @@ mod tests {
                 cols: 40,
                 shell: test_shell(),
                 scrollback: 6,
+                env: Vec::new(),
             },
             Arc::new(|| {}),
         )

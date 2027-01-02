@@ -51,10 +51,14 @@ struct HostSlotSnapshot<'a> {
     ca_cert_sha256: Option<&'a str>,
     theme_mode: ThemeMode,
     ai_test_status: &'a AiConnectionTestStatus,
-    ai_active_model: &'a str,
+    ai_active_model: String,
+    ai_has_custom_profile: bool,
+    ai_has_explicit_limits: bool,
     ai_model_profiles: &'a [AiModelProfile],
     ai_model_info: Option<Arc<crate::backend::AiModelInfo>>,
     ai_model_info_loading: bool,
+    ai_model_info_not_found: bool,
+    ai_model_info_error: Option<&'a str>,
     ai_models: Arc<Vec<String>>,
     ai_models_loading: bool,
     ai_save_notice: Option<&'a str>,
@@ -125,6 +129,9 @@ struct HostSlotEvents {
     browser_action: Option<BrowserSettingsAction>,
     updates_action: Option<UpdatesSettingsAction>,
     refresh_ai_info: bool,
+    apply_ai_recognized_params: bool,
+    reset_ai_params_auto: bool,
+    seed_current_model_profile: bool,
     ai_profiles_updated: Option<Vec<AiModelProfile>>,
     save_doc: bool,
     revert_doc: bool,
@@ -210,6 +217,8 @@ fn capture_host_snapshot<'a>(
     global_cfg: &'a floatsuite_core::workspace::WorkspaceConfig,
     ai: &'a crate::state::AiState,
     ai_model_info: Option<Arc<crate::backend::AiModelInfo>>,
+    draft_ai_model: Option<&str>,
+    draft_has_explicit_limits: bool,
     plugins: &'a crate::state::PluginsState,
     browser: &'a crate::state::BrowserState,
     updater: &'a crate::state::AppUpdaterState,
@@ -223,6 +232,14 @@ fn capture_host_snapshot<'a>(
     } else {
         Arc::new(Vec::new())
     };
+    let active_model = draft_ai_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(global_cfg.ai_model.as_str())
+        .to_owned();
+    let ai_has_custom_profile = include_ai
+        && !active_model.is_empty()
+        && global_cfg.find_ai_model_profile(&active_model).is_some();
     HostSlotSnapshot {
         doc_path_hash,
         is_standalone,
@@ -231,10 +248,18 @@ fn capture_host_snapshot<'a>(
         ca_cert_sha256,
         theme_mode,
         ai_test_status: &ai.settings_draft.test_status,
-        ai_active_model: global_cfg.ai_model.as_str(),
+        ai_active_model: active_model,
+        ai_has_custom_profile,
+        ai_has_explicit_limits: draft_has_explicit_limits,
         ai_model_profiles: global_cfg.ai_models.as_slice(),
         ai_model_info: if include_ai { ai_model_info } else { None },
         ai_model_info_loading: include_ai && ai.model_info_loading,
+        ai_model_info_not_found: include_ai && ai.model_info_not_found,
+        ai_model_info_error: if include_ai {
+            ai.model_info_error.as_deref()
+        } else {
+            None
+        },
         ai_models,
         ai_models_loading: include_ai && ai.models_loading,
         ai_save_notice: ai.settings_draft.save_notice.as_deref(),
@@ -332,72 +357,191 @@ fn render_host_slot(
             });
         }
         "ai.model_info" => {
-            let strip_bg = if snap.is_dark {
-                Color::hex(0x1e232d)
-            } else {
-                Color::hex(0xf5f6f9)
-            };
-            if let Some(info) = snap.ai_model_info.as_ref() {
-                ui.row()
-                    .w_fill()
-                    .px(11)
-                    .py(8)
-                    .gap(8)
-                    .rounded(7)
-                    .bg(strip_bg)
-                    .items_center()
-                    .children(|ui| {
-                        ui.icon(IconName::Info).size(13).text_color(t.accent);
-                        struct ModelInfoSummaryDisplay<'a>(&'a crate::backend::AiModelInfo);
-                        impl std::fmt::Display for ModelInfoSummaryDisplay<'_> {
-                            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                                let info = self.0;
-                                write!(f, "{} · {}", info.provider, info.name)?;
-                                if let Some(ctx) = info.limit_context {
-                                    write!(f, " · 上下文 {}", format_token_count(ctx))?;
-                                }
-                                if let Some(out) = info.limit_output {
-                                    write!(f, " · 输出 {}", format_token_count(out))?;
-                                }
-                                if let (Some(c_in), Some(c_out)) = (info.cost_input, info.cost_output) {
-                                    write!(f, " · ${c_in:.2}/${c_out:.2}/1M")?;
-                                }
-                                if info.reasoning {
-                                    f.write_str(" · 推理")?;
-                                }
-                                if info.tool_call {
-                                    f.write_str(" · 工具调用")?;
-                                }
-                                Ok(())
-                            }
-                        }
-                        ui.text(ModelInfoSummaryDisplay(info))
-                            .text_size(11.5)
-                            .tabular_nums(true)
-                            .muted()
+            let active_model = snap.ai_active_model.trim();
+            ui.column()
+                .w_fill()
+                .px(12)
+                .py(10)
+                .gap(8)
+                .rounded(8)
+                .bg(t.background)
+                .border(1, t.border)
+                .children(|ui| {
+                    if let Some(info) = snap.ai_model_info.as_ref() {
+                        let source_badge = if snap.ai_has_custom_profile {
+                            "自定义配置"
+                        } else if info.provider.contains("内置模型库") {
+                            "内置模型库"
+                        } else if info.provider == "自定义" {
+                            "显式后缀"
+                        } else {
+                            "models.dev"
+                        };
+                        ui.row()
                             .w_fill()
-                            .truncate();
-                        with_chrome_icons(ui, |ui| {
+                            .gap(6)
+                            .items_center()
+                            .justify_between()
+                            .children(|ui| {
+                                ui.row().gap(6).items_center().min_w(0).w_fill().children(|ui| {
+                                    ui.icon(IconName::Check)
+                                        .size(13)
+                                        .text_color(t.accent);
+                                    ui.text(format_args!("{} · {}", info.provider, info.name))
+                                        .text_size(12.0)
+                                        .font_medium()
+                                        .truncate();
+                                    ui.badge(source_badge);
+                                });
+                                with_chrome_icons(ui, |ui| {
+                                    if ui
+                                        .button("刷新参数")
+                                        .icon(IconName::Refresh)
+                                        .icon_only()
+                                        .small()
+                                        .ghost()
+                                        .loading(snap.ai_model_info_loading)
+                                        .aria_label("刷新设置模型参数")
+                                        .tooltip("强制重新查询 models.dev 参数")
+                                        .clicked()
+                                    {
+                                        events.refresh_ai_info = true;
+                                    }
+                                });
+                            });
+
+                        // Structured capability badges (context, output, reasoning, vision, tools, price)
+                        ui.flow().w_fill().gap(6).items_center().children(|ui| {
+                            if let Some(ctx) = info.limit_context {
+                                ui.badge(format!("上下文 {}", format_token_count(ctx)));
+                            }
+                            if let Some(out) = info.limit_output {
+                                ui.badge(format!("最大输出 {}", format_token_count(out)));
+                            }
+                            if info.reasoning {
+                                let label = if info.reasoning_options.is_empty() {
+                                    "支持推理".to_owned()
+                                } else {
+                                    format!("推理: {}", info.reasoning_options.join("/"))
+                                };
+                                ui.badge(label);
+                            }
+                            if info.modalities_input.iter().any(|m| {
+                                m.eq_ignore_ascii_case("image") || m.eq_ignore_ascii_case("vision")
+                            }) {
+                                ui.badge("支持图片");
+                            }
+                            if info.tool_call {
+                                ui.badge("工具调用");
+                            }
+                            if let (Some(c_in), Some(c_out)) = (info.cost_input, info.cost_output) {
+                                ui.badge(format!("${c_in:.2} / ${c_out:.2} / 1M"));
+                            }
+                        });
+
+                        // Action row: one-click populate into form fields or reset to Auto (0)
+                        ui.flow().w_fill().gap(8).items_center().children(|ui| {
                             if ui
-                                .button("刷新参数")
-                                .icon(IconName::Refresh)
-                                .icon_only()
+                                .button("自动填入下方参数")
+                                .icon(IconName::Zap)
                                 .small()
-                                .ghost()
-                                .loading(snap.ai_model_info_loading)
-                                .aria_label("刷新设置模型参数")
-                                .tooltip("重新查询 models.dev 参数")
+                                .outline()
+                                .aria_label("自动填入识别到的模型参数")
+                                .tooltip("将识别到的上下文窗口、最大输出与推荐推理强度直接填入下方并保存")
                                 .clicked()
+                            {
+                                events.apply_ai_recognized_params = true;
+                            }
+                            if snap.ai_has_explicit_limits
+                                && ui
+                                    .button("恢复自动 (0)")
+                                    .small()
+                                    .ghost()
+                                    .aria_label("恢复模型参数为自动识别")
+                                    .tooltip("将上下文窗口与最大输出重置为 0，切换模型时自动跟随目录")
+                                    .clicked()
+                            {
+                                events.reset_ai_params_auto = true;
+                            }
+                            if !active_model.is_empty()
+                                && !snap.ai_has_custom_profile
+                                && ui
+                                    .button("存为自定义配置")
+                                    .icon(IconName::Plus)
+                                    .small()
+                                    .ghost()
+                                    .aria_label("按识别结果创建自定义模型配置")
+                                    .clicked()
+                            {
+                                events.seed_current_model_profile = true;
+                            }
+                        });
+                    } else if snap.ai_model_info_loading {
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            ui.spinner();
+                            ui.text(format_args!(
+                                "正在识别模型「{}」的参数（models.dev + 内置模型库）…",
+                                if active_model.is_empty() {
+                                    "当前模型"
+                                } else {
+                                    active_model
+                                }
+                            ))
+                            .text_size(11.5)
+                            .muted();
+                        });
+                    } else {
+                        ui.row()
+                            .w_fill()
+                            .gap(6)
+                            .items_center()
+                            .justify_between()
+                            .children(|ui| {
+                                ui.row().gap(6).items_center().min_w(0).w_fill().children(|ui| {
+                                    ui.icon(IconName::Info)
+                                        .size(13)
+                                        .text_color(if snap.ai_model_info_error.is_some() {
+                                            t.warning
+                                        } else {
+                                            t.muted_foreground
+                                        });
+                                    let status_msg = if let Some(err) = snap.ai_model_info_error {
+                                        format!("models.dev 查询失败：{err}")
+                                    } else if snap.ai_model_info_not_found && !active_model.is_empty() {
+                                        format!("未在目录中匹配到「{active_model}」，请点击下方手动配置参数或重试")
+                                    } else {
+                                        "输入或选择模型 ID 后将自动识别上下文窗口、最大输出与推理档位".to_owned()
+                                    };
+                                    ui.text(status_msg).text_size(11.5).muted().w_fill();
+                                });
+                            });
+                        ui.flow().w_fill().gap(8).items_center().children(|ui| {
+                            if !active_model.is_empty()
+                                && ui
+                                    .button("重新识别")
+                                    .icon(IconName::Refresh)
+                                    .small()
+                                    .outline()
+                                    .aria_label("重新识别模型参数")
+                                    .clicked()
                             {
                                 events.refresh_ai_info = true;
                             }
+                            if !active_model.is_empty()
+                                && !snap.ai_has_custom_profile
+                                && ui
+                                    .button(format_args!("配置当前模型 ({active_model})"))
+                                    .icon(IconName::Plus)
+                                    .small()
+                                    .ghost()
+                                    .aria_label("为未识别模型创建自定义配置")
+                                    .clicked()
+                            {
+                                events.seed_current_model_profile = true;
+                            }
                         });
-                    });
-            } else if snap.ai_model_info_loading {
-                ui.text("正在匹配 models.dev 模型参数…")
-                    .text_size(11.5)
-                    .muted();
-            }
+                    }
+                });
         }
         "ai.model_profiles" => {
             show_ai_model_profiles_slot(snap, events, ui);
@@ -1535,8 +1679,84 @@ fn apply_host_outcomes(
     if outcome.refresh_ai_models {
         app.refresh_ai_models();
     }
-    if slot_events.refresh_ai_info {
-        app.lookup_ai_model_info();
+    if slot_events.apply_ai_recognized_params {
+        app.apply_recognized_model_params_to_doc(doc_path);
+    }
+    if slot_events.reset_ai_params_auto {
+        app.reset_ai_generation_params_to_auto(doc_path);
+    }
+    if app.settings_section_for_path(doc_path) == Some(SettingsSection::Ai) {
+        let raw = app
+            .files
+            .values()
+            .find(|f| f.path == doc_path)
+            .or_else(|| app.config_docs.get(doc_path))
+            .map(|f| f.content.clone())
+            .unwrap_or_default();
+        if let Ok(tbl) = toml::from_str::<toml::Table>(&raw) {
+            let eff = app.effective_config_ref();
+            let draft_base = tbl
+                .get("base_url")
+                .and_then(toml::Value::as_str)
+                .unwrap_or(eff.ai_base_url.as_str())
+                .to_owned();
+            let draft_model = tbl
+                .get("model")
+                .and_then(toml::Value::as_str)
+                .unwrap_or(eff.ai_model.as_str())
+                .to_owned();
+            let draft_mdu = tbl
+                .get("models_dev_url")
+                .and_then(toml::Value::as_str)
+                .unwrap_or(eff.ai_models_dev_url.as_str())
+                .to_owned();
+            if slot_events.seed_current_model_profile {
+                let model_trim = draft_model.trim();
+                if !model_trim.is_empty()
+                    && app.global_dir.config.find_ai_model_profile(model_trim).is_none()
+                {
+                    let seed_info = app
+                        .ai
+                        .model_info
+                        .clone()
+                        .or_else(|| app.effective_ai_model_info());
+                    let new_prof = build_seeded_model_profile(model_trim, seed_info.as_ref());
+                    app.global_dir.config.ai_models.push(new_prof);
+                    if let Err(err) = app.persist_ai_config() {
+                        app.status_message = Some(err);
+                    } else {
+                        let ai_cfg_path = app.global_dir.ai_config_path();
+                        app.sync_open_config_file_tab(&ai_cfg_path);
+                    }
+                }
+            }
+            app.lookup_ai_model_info_for(
+                draft_mdu,
+                draft_base,
+                draft_model,
+                slot_events.refresh_ai_info,
+            );
+        } else if slot_events.refresh_ai_info {
+            let (mdu, base, model) = {
+                let eff = app.effective_config_ref();
+                (
+                    eff.ai_models_dev_url.clone(),
+                    eff.ai_base_url.clone(),
+                    eff.ai_model.clone(),
+                )
+            };
+            app.lookup_ai_model_info_for(mdu, base, model, true);
+        }
+    } else if slot_events.refresh_ai_info {
+        let (mdu, base, model) = {
+            let eff = app.effective_config_ref();
+            (
+                eff.ai_models_dev_url.clone(),
+                eff.ai_base_url.clone(),
+                eff.ai_model.clone(),
+            )
+        };
+        app.lookup_ai_model_info_for(mdu, base, model, true);
     }
     if slot_events.export_ca {
         app.pending_ca_export_format = Some(CaExportFormat::Pem);
@@ -1651,6 +1871,51 @@ struct ModelProfileCardDraft {
     initialized: bool,
 }
 
+fn build_seeded_model_profile(
+    model_id: &str,
+    info: Option<&crate::backend::AiModelInfo>,
+) -> AiModelProfile {
+    let seed_ctx = info.and_then(|i| i.limit_context).unwrap_or(0);
+    let seed_out = info.and_then(|i| i.limit_output).unwrap_or(0);
+    let input_image = info
+        .filter(|i| !i.modalities_input.is_empty())
+        .is_none_or(|i| {
+            i.modalities_input
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case("image") || m.eq_ignore_ascii_case("vision"))
+        });
+    let reasoning_enabled = info.map(|i| i.reasoning).unwrap_or(true);
+    let reasoning_levels = if let Some(opts) =
+        info.filter(|i| i.reasoning && !i.reasoning_options.is_empty())
+    {
+        opts.reasoning_options
+            .iter()
+            .map(|lvl| AiReasoningTierMapping {
+                level: lvl.clone(),
+                api_value: lvl.clone(),
+            })
+            .collect()
+    } else if reasoning_enabled {
+        AiModelProfile::default_reasoning_levels()
+    } else {
+        Vec::new()
+    };
+    AiModelProfile {
+        id: model_id.to_owned(),
+        name: info
+            .map(|i| i.name.trim())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| model_id.rsplit('/').next().unwrap_or(model_id))
+            .to_owned(),
+        context_window: seed_ctx,
+        max_output_tokens: seed_out,
+        input_text: true,
+        input_image,
+        reasoning_enabled,
+        reasoning_levels,
+    }
+}
+
 fn show_ai_model_profiles_slot(
     snap: &HostSlotSnapshot<'_>,
     events: &mut HostSlotEvents,
@@ -1677,30 +1942,10 @@ fn show_ai_model_profiles_slot(
                     .aria_label("配置当前模型")
                     .clicked()
             {
-                let seed_ctx = snap
-                    .ai_model_info
-                    .as_ref()
-                    .and_then(|i| i.limit_context)
-                    .unwrap_or(0);
-                let seed_out = snap
-                    .ai_model_info
-                    .as_ref()
-                    .and_then(|i| i.limit_output)
-                    .unwrap_or(0);
-                profiles.push(AiModelProfile {
-                    id: active_id.to_owned(),
-                    name: active_id
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or(active_id)
-                        .to_owned(),
-                    context_window: seed_ctx,
-                    max_output_tokens: seed_out,
-                    input_text: true,
-                    input_image: true,
-                    reasoning_enabled: true,
-                    reasoning_levels: AiModelProfile::default_reasoning_levels(),
-                });
+                profiles.push(build_seeded_model_profile(
+                    active_id,
+                    snap.ai_model_info.as_deref(),
+                ));
                 changed = true;
             }
             if ui
@@ -2438,6 +2683,29 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 } else {
                     let need_ai = active_cached.as_ref().is_some_and(|c| c.uses_ai_models);
                     let doc_section = app.settings_section_for_path(path);
+                    let (draft_ai_model, draft_has_explicit_limits) = if doc_section == Some(SettingsSection::Ai) {
+                        active_cached
+                            .as_ref()
+                            .and_then(|c| c.parsed.as_ref().ok())
+                            .map(|tbl| {
+                                let m = tbl
+                                    .get("model")
+                                    .and_then(toml::Value::as_str)
+                                    .map(str::to_owned);
+                                let cw = tbl
+                                    .get("context_window")
+                                    .and_then(toml::Value::as_integer)
+                                    .unwrap_or(0);
+                                let mt = tbl
+                                    .get("max_tokens")
+                                    .and_then(toml::Value::as_integer)
+                                    .unwrap_or(0);
+                                (m, cw > 0 || mt > 0)
+                            })
+                            .unwrap_or((None, false))
+                    } else {
+                        (None, false)
+                    };
                     let ai_model_info = if need_ai || doc_section == Some(SettingsSection::Ai) {
                         app.effective_ai_model_info_arc()
                     } else {
@@ -2459,6 +2727,8 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         &app.global_dir.config,
                         &app.ai,
                         ai_model_info,
+                        draft_ai_model.as_deref(),
+                        draft_has_explicit_limits,
                         &app.plugins,
                         &app.browser,
                         &app.updater,
@@ -2654,6 +2924,29 @@ pub fn show_standalone_config_toml_tab(
         .map(|f| get_or_parse_toml_cached(ui, hash_path(&doc_path), &f.content));
     let need_ai = cached_preview.as_ref().is_some_and(|c| c.uses_ai_models);
     let doc_section = app.settings_section_for_path(&doc_path);
+    let (draft_ai_model, draft_has_explicit_limits) = if doc_section == Some(SettingsSection::Ai) {
+        cached_preview
+            .as_ref()
+            .and_then(|c| c.parsed.as_ref().ok())
+            .map(|tbl| {
+                let m = tbl
+                    .get("model")
+                    .and_then(toml::Value::as_str)
+                    .map(str::to_owned);
+                let cw = tbl
+                    .get("context_window")
+                    .and_then(toml::Value::as_integer)
+                    .unwrap_or(0);
+                let mt = tbl
+                    .get("max_tokens")
+                    .and_then(toml::Value::as_integer)
+                    .unwrap_or(0);
+                (m, cw > 0 || mt > 0)
+            })
+            .unwrap_or((None, false))
+    } else {
+        (None, false)
+    };
     let ai_model_info = if need_ai || doc_section == Some(SettingsSection::Ai) {
         app.effective_ai_model_info_arc()
     } else {
@@ -2675,6 +2968,8 @@ pub fn show_standalone_config_toml_tab(
         &app.global_dir.config,
         &app.ai,
         ai_model_info,
+        draft_ai_model.as_deref(),
+        draft_has_explicit_limits,
         &app.plugins,
         &app.browser,
         &app.updater,

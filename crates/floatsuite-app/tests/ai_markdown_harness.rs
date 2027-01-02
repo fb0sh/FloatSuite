@@ -27,6 +27,9 @@ fn make_assistant_msg(id: u64, content: &str) -> AiChatMessage {
         tool_calls: Vec::new(),
         interrupted: false,
         compacted_count: 0,
+        compact_tokens_before: 0,
+        compact_tokens_after: 0,
+        compact_auto: false,
         compact_expanded: false,
         created_at: None,
     }
@@ -46,6 +49,9 @@ fn make_user_msg(id: u64, content: &str) -> AiChatMessage {
         tool_calls: Vec::new(),
         interrupted: false,
         compacted_count: 0,
+        compact_tokens_before: 0,
+        compact_tokens_after: 0,
+        compact_auto: false,
         compact_expanded: false,
         created_at: None,
     }

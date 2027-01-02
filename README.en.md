@@ -55,7 +55,7 @@ Open any local folder as a project workspace. Traffic captures, interception que
 | Repeater & Fuzzer | Plain-text `.http` editing with Raw / Pretty / Hex and on-demand **live SSE event stream / AI aggregated views** plus response history stepping; switch per-request between native HTTP, Browser Fetch, and Browser XHR; companion `.ws` **interactive WebSocket Repeater**; multi-threaded Fuzzer (`Sniper`, `Battering Ram`, `Pitchfork`, `Cluster Bomb`) supporting native concurrency, browser `Fetch`/`XHR`, and CDP DOM-XSS probing |
 | Browser Console | Out-of-band Chrome DevTools Protocol (CDP) control over local Chrome / Edge / Brave or on-demand headless Moli — zero page injection, zero in-page WebSocket, zero CSP rewriting; Console mode (DevTools-style live V8 completion, collapsible object tree, history) and Split mode (Winc JS editor + Output/History + workspace pre-sign hooks) |
 | Browser Tunnel | Dedicated local proxy (`127.0.0.1:8081`) or main-proxy header trigger (`X-FloatSuite-Browser: fetch\|xhr`) that relays external `curl`, Python, or CLI HTTP/HTTPS traffic directly through the real browser's `window.fetch` / `XMLHttpRequest` with live cookies, TLS fingerprint, and optional pre-sign hooks |
-| AI Agent | OpenAI / Anthropic / DeepSeek compatible assistant (auto-matching the user's language) with streaming reasoning strip, calibrated `tok/s` and prompt-cache hit-rate stats, 22 built-in tools (workspace read/edit/write, cross-platform `run_shell`, traffic search, Repeater/Fuzzer/Proxy/Browser Console control, `check_plugin`), Skills, `AGENTS.md`, and stdio / Streamable HTTP MCP servers |
+| AI Agent | OpenAI / Anthropic / DeepSeek compatible assistant (auto-matching the user's language) with `models.dev` + offline fallback model recognition & parameter autofill, streaming reasoning strip, calibrated `tok/s` and prompt-cache hit-rate stats, **Pi-aligned auto context compaction** (inline muted tool-step animation & iterative summary), and **`/btw` floating modal side-questions** (zero history pollution); 22 built-in tools (workspace read/edit/write, cross-platform `run_shell` with `$FLOATSUITE_BIN`, traffic search, Repeater/Fuzzer/Proxy/Browser Console control, `check_plugin` with `test_script`), Skills, `AGENTS.md`, and stdio / Streamable HTTP MCP servers |
 | Plugins | Embedded QuickJS-NG runtime (zero Node.js dependency) with `onRequest`, `onResponse`, `onWsMessage`, `onAction`, background tasks & lifecycle hooks, declarative native UI (`ui.table`, `ui.drawer`, `ui.dialog`, `ui.split`, forms), workspace-isolated `floatsuite.data` & cross-workspace persistent `floatsuite.home` (both with native SQLite), `crypto` (AES/RSA/SM2·3·4/TOTP) / `http` (with SSE) / `ws` / `archive` / `dialog` / `diff` / `browser` / `ai` / `Buffer` shims, plus intentionally open (use-with-caution, toggleable in Settings) `floatsuite.exec` / `shell` APIs; ships with 4 built-in plugins (`codec`, `framework-fingerprint`, `vuln-scan`, `js-backend-mapper`) |
 | Editor & Preview | Borderless Winc code editor (multi-language syntax highlighting, find/replace, undo/redo), bidirectional visual/source `.toml` configuration editor, read-only SQLite browser (`TabKind::Database`), and rich previews (images, CSV, Markdown, binary hex) |
 | Terminal | Integrated `portable-pty` + `vt100` terminal available both as a collapsible bottom dock and as first-class main tabs, with multi-tab support, maximize/promote, and keybinding arbitration |
@@ -203,7 +203,20 @@ export function render(ctx) {
 - **Plugin Store (1 Repo = 1 Plugin · [`registry`](https://github.com/fb0sh/FloatSuite/tree/registry) branch)**:
   - Open `Plugins` → **Plugin Store** in FloatSuite to browse, search, install, update, or uninstall verified community plugins — or click **Install from GitHub** with any `owner/repo[@ref]` URL.
   - Both PR CI and the desktop installer share the same **5-layer verifier** (pinned 40-char commit SHA, archive security limits, manifest parity, deterministic content `sha256`, and live QuickJS-NG sandbox compilation + `render(ctx)` check).
-  - Verify your plugin repository locally before opening a `plugins/<id>.json` PR against the [`registry`](https://github.com/fb0sh/FloatSuite/tree/registry) branch:
+  - Developers and external AI agents can run **zero-window plugin CLI** commands directly from the `floatsuite` binary for sandbox verification, external JS test scripts, and headless UI screenshots (auto-discovered via `$FLOATSUITE_BIN`, `PATH`, or `~/.floatsuite/runtime.json`):
+
+```bash
+# 1. Verify a plugin directory (.plugin/ or plain Git repo) in an isolated QuickJS-NG sandbox
+floatsuite plugin check /path/to/your-plugin --json
+
+# 2. Run external ESM test JS with full floatsuite.* SDK, "floatsuite:plugin", and assert.*
+floatsuite plugin run ./test/smoke.js --plugin /path/to/your-plugin --scenario ./test/scenario.json --json
+
+# 3. Render a real headless CPU PNG screenshot of the plugin UI (no display server required)
+floatsuite plugin screenshot /path/to/your-plugin --out ./preview.png --theme light --json
+```
+
+  - Before opening a `plugins/<id>.json` PR against the [`registry`](https://github.com/fb0sh/FloatSuite/tree/registry) branch, you can also run the 5-layer store verifier:
 
 ```bash
 cargo run -p floatsuite-plugin --bin floatsuite-plugin-verify -- verify-dir /path/to/your-plugin

@@ -3,6 +3,7 @@
 pub mod actions;
 pub mod ai_tools;
 pub mod backend;
+pub mod cli;
 pub mod clipboard;
 pub mod file_dialog;
 pub mod macos_titlebar;

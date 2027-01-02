@@ -668,6 +668,10 @@ fn build_tool_definitions_json() -> serde_json::Value {
                                 "ref": { "type": "string" }
                             },
                             "required": ["name"]
+                        },
+                        "test_script": {
+                            "type": "string",
+                            "description": "可选，在隔离沙箱内附加执行的自定义 ESM 断言脚本（可 `import * as p from \"floatsuite:plugin\"`，使用 `plugin.render()` / `plugin.callEvent()` / `plugin.callRequest()` / `plugin.callTask()` / `assert.*` 与 `console.log`，默认导出作为 script_check.result 返回）"
                         }
                     },
                     "required": ["path"],
@@ -1932,6 +1936,9 @@ fn tool_run_shell(
         .stderr(std::process::Stdio::piped())
         .env("FLOATSUITE_WORKSPACE", &ctx.workspace_root)
         .env("FLOATSUITE_OS", std::env::consts::OS);
+    if let Ok(exe) = std::env::current_exe() {
+        cmd.env("FLOATSUITE_BIN", exe);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
@@ -4460,6 +4467,11 @@ fn tool_check_plugin(
         _ => None,
     };
 
+    let test_script = args
+        .get("test_script")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+
     let workspace_name = ctx
         .workspace_root
         .file_name()
@@ -4484,6 +4496,7 @@ fn tool_check_plugin(
             test_events,
             test_page_mount,
             test_task,
+            test_script,
             initial_values: HashMap::new(),
         },
     );
@@ -4505,6 +4518,11 @@ fn tool_check_plugin(
         }
         if !report.task_checks.is_empty() {
             parts.push(format!("onTask {} 次", report.task_checks.len()));
+        }
+        if let Some(sc) = &report.script_check
+            && sc.ok
+        {
+            parts.push("test_script 通过".to_owned());
         }
         if !report.unreached_hooks.is_empty() {
             parts.push(format!("未覆盖: {}", report.unreached_hooks.join(", ")));
@@ -7708,5 +7726,70 @@ export function render(ctx) {
                 serde_json::from_str(&cancel_res.tool_result).expect("cancel json");
             assert_eq!(cj["cancelled"], true);
         }
+    }
+
+    #[test]
+    fn run_shell_injects_floatsuite_bin_and_check_plugin_runs_test_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let full_ctx = AiWorkspaceContext {
+            workspace_root: dir.path().to_path_buf(),
+            permission_mode: AiPermissionMode::FullAccess,
+            allow_workspace_writes: true,
+            ..Default::default()
+        };
+
+        // 1) run_shell injects FLOATSUITE_BIN pointing to current_exe
+        let env_cmd = if cfg!(windows) {
+            r#"{"command": "Write-Output $env:FLOATSUITE_BIN"}"#
+        } else {
+            r#"{"command": "printf '%s' \"$FLOATSUITE_BIN\""}"#
+        };
+        let env_res = execute_tool(&full_ctx, "run_shell", env_cmd);
+        assert!(env_res.ok, "run_shell env failed: {env_res:?}");
+        let env_json: serde_json::Value = serde_json::from_str(&env_res.tool_result).unwrap();
+        let expected_exe = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(env_json["stdout"].as_str().unwrap().trim(), expected_exe);
+
+        // 2) check_plugin accepts test_script and reports script_check.result
+        let pdir = dir
+            .path()
+            .join(".floatsuite")
+            .join("plugins")
+            .join("scripted.plugin");
+        fs::create_dir_all(&pdir).unwrap();
+        fs::write(
+            pdir.join("package.json"),
+            r#"{"name":"scripted","version":"0.1.0","main":"index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            pdir.join("index.js"),
+            r#"
+export const manifest = { id: "scripted", name: "Scripted", version: "0.1.0", ui: { page: true } };
+export function render() {
+  return floatsuite.ui.page({ title: "Scripted", body: [floatsuite.ui.text("hello")] });
+}
+export function onEvent(id) {
+  if (id === "ping") return { notify: "pong" };
+  return null;
+}
+"#,
+        )
+        .unwrap();
+
+        let chk_args = serde_json::json!({
+            "path": ".floatsuite/plugins/scripted.plugin",
+            "test_event": { "event_id": "ping", "payload": {} },
+            "test_script": "const r = plugin.callEvent('ping', {}); assert.equal(r.notify, 'pong'); export default { ok: true };"
+        });
+        let chk_res = execute_tool(&full_ctx, "check_plugin", &chk_args.to_string());
+        assert!(chk_res.ok, "check_plugin test_script failed: {chk_res:?}");
+        assert!(chk_res.output_preview.contains("test_script 通过"));
+        let chk_json: serde_json::Value = serde_json::from_str(&chk_res.tool_result).unwrap();
+        assert_eq!(chk_json["script_check"]["ok"], true);
+        assert_eq!(chk_json["script_check"]["result"]["ok"], true);
     }
 }

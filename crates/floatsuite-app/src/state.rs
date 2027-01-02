@@ -4266,10 +4266,33 @@ pub struct AiChatMessage {
     pub interrupted: bool,
     /// Number of earlier user/assistant messages summarized when `role == AiRole::Compact`.
     pub compacted_count: usize,
+    /// Estimated tokens of the summarized span before compaction (Pi `tokensBefore`).
+    pub compact_tokens_before: u64,
+    /// Estimated tokens of the summary after compaction.
+    pub compact_tokens_after: u64,
+    /// Whether this `AiRole::Compact` checkpoint was triggered automatically.
+    pub compact_auto: bool,
     /// Whether an `AiRole::Compact` summary card is expanded in the conversation UI.
     pub compact_expanded: bool,
     /// Optional creation timestamp (UNIX ms) for an `AiRole::Compact` checkpoint.
     pub created_at: Option<i64>,
+}
+
+/// State for the ephemeral `/btw` side-question floating modal (never persisted to `.chat`).
+#[derive(Debug, Clone, Default)]
+pub struct AiBtwModalState {
+    pub open: bool,
+    pub open_pending: bool,
+    pub request_id: u64,
+    pub question: String,
+    pub input: String,
+    pub answer: String,
+    pub reasoning: String,
+    pub reasoning_expanded: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub started_at: Option<Instant>,
+    pub elapsed_secs: Option<f32>,
 }
 
 /// Pending user turn stashed while automatic pre-send context compaction runs.
@@ -4624,8 +4647,9 @@ pub struct AiState {
     pub model_info_request_id: u64,
     /// Cache key (`base_url|model|models_dev_url`) for the last models.dev lookup.
     pub model_info_key: Option<String>,
-    /// Last `max_tokens` value auto-filled from models.dev (so switching models re-fills it
-    /// without clobbering a manually customized value).
+    /// Last `context_window` and `max_tokens` values auto-filled from models.dev / built-in
+    /// catalog (so switching models cleanly updates them without clobbering manual overrides).
+    pub auto_context_window: Option<u64>,
     pub auto_max_tokens: Option<u64>,
     /// Last token count reported by the API (`usage.total_tokens`) and the message count it covered.
     pub last_usage_tokens: Option<u64>,
@@ -4650,12 +4674,20 @@ pub struct AiState {
     pub shell_exec_approved_for_session: bool,
     /// Whether an async context compaction call (`/compact`, button, or auto-compact) is running.
     pub compacting: bool,
+    /// Estimated tokens being compacted during the active compaction call (for live tool-like UI).
+    pub compacting_tokens_before: u64,
+    /// Number of messages being compacted during the active compaction call.
+    pub compacting_msg_count: usize,
+    /// Timestamp when the active compaction started (for elapsed timer animation).
+    pub compacting_started_at: Option<Instant>,
     /// Correlation ID for the active async context compaction request.
     pub compact_request_id: u64,
     /// Whether messages strictly before the latest compact checkpoint are expanded in the UI.
     pub compact_earlier_expanded: bool,
-    /// Subtle status pill shown after context compaction (e.g. freed tokens summary).
+    /// Subtle status pill shown after context compaction (kept for compatibility, no longer rendered as a dismissible banner).
     pub compact_notice: Option<String>,
+    /// Ephemeral `/btw` side-question floating modal state.
+    pub btw: AiBtwModalState,
     /// True when the latest assistant turn stopped because it exhausted `max_tool_rounds`.
     pub hit_tool_round_limit: bool,
     /// Number of tool rounds executed in the latest turn that hit the limit.
@@ -9431,6 +9463,18 @@ impl FloatSuiteApp {
             }
         }
 
+        let bin_hint = std::env::current_exe()
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "floatsuite".to_owned());
+        prompt.push_str(&format!(
+            "\n\n<runtime_cli>\n\
+             floatsuite_bin: {bin_hint}（已自动注入 run_shell 与内置终端环境变量 FLOATSUITE_BIN；外部 Agent 可读 ~/.floatsuite/runtime.json 的 exe 字段）\n\
+             plugin_cli: \"$FLOATSUITE_BIN\" plugin check <dir> [--scenario s.json] [--test-script t.js] [--json] | \"$FLOATSUITE_BIN\" plugin run <script.js|-e code> [--plugin <dir>] [--json] | \"$FLOATSUITE_BIN\" plugin screenshot <dir> --out <png> [--theme light|dark] [--events '[...]'] [--json]\n\
+             slash_commands: /compact [重点]（Pi 对齐上下文压缩）、/btw <问题>（弹窗临时提问，不写入对话历史与工具调用）、/skill:<name>\n\
+             </runtime_cli>"
+        ));
+
         self.ai.cached_system_tokens = estimate_tokens(&prompt);
         prompt
     }
@@ -10398,6 +10442,7 @@ impl FloatSuiteApp {
     /// cleans up any leftover `.retired` / `.old` files from a prior self-update, detects install
     /// delivery mode, and schedules the 5-second delayed initial check if `auto_check` is enabled.
     pub fn init_live_updater_on_startup(&mut self) {
+        crate::cli::write_runtime_discovery_file(self.global_dir.root());
         if let Ok(exe) = std::env::current_exe() {
             floatsuite_core::updater::cleanup_retired_artifacts(&exe);
             self.updater.delivery = floatsuite_core::updater::detect_delivery_for_exe(&exe);
@@ -11586,29 +11631,6 @@ impl FloatSuiteApp {
                 }
             }
         }
-        let default_bc = floatsuite_core::workspace::BrowserConsoleWorkspaceFile::default();
-        self.browser_console.tunnel_running = false;
-        self.browser_console.tunnel_starting = false;
-        self.browser_console.tunnel_bound_addr = None;
-        self.browser_console.tunnel_last_error = None;
-        self.browser_console.tunnel_gen = self.backend.browser_tunnel_gen();
-        self.browser_console.tunnel_request_count = 0;
-        self.browser_console.tunnel_addr_input = default_bc.tunnel_addr;
-        self.browser_console.tunnel_transport = default_bc.tunnel_transport;
-        self.browser_console.tunnel_header_trigger = default_bc.tunnel_header_trigger;
-        self.browser_console.tunnel_use_pre_request = default_bc.tunnel_use_pre_request;
-        self.browser_console.pre_request_enabled = default_bc.pre_request_enabled;
-        self.browser_console.pre_request_js = default_bc.pre_request_js;
-        self.browser_console.pre_request_expanded = false;
-        self.browser_console.pre_request_editor = FileTabState::new(
-            PathBuf::from("pre_request.js"),
-            String::new(),
-            None,
-            false,
-        );
-        self.browser_console.cdp_url_input = "http://127.0.0.1:9222".to_owned();
-        self.browser_console.snippets = default_bc.snippets;
-
         self.sync_plugin_ai_config();
         self.sync_plugin_browser_config();
         if keymap_changed {
@@ -11618,14 +11640,13 @@ impl FloatSuiteApp {
                 self.keymap_needs_sync = true;
             }
         }
-        if self.ai_panel_visible {
-            if ai_source_changed {
-                self.refresh_ai_models();
-            }
-            if ai_source_changed || ai_model_changed {
-                self.ai.model_info = None;
-                self.lookup_ai_model_info();
-            }
+        if ai_source_changed {
+            self.refresh_ai_models();
+        }
+        if ai_source_changed || ai_model_changed {
+            self.ai.model_info = None;
+            self.ai.model_info_key = None;
+            self.lookup_ai_model_info();
         }
         Ok(())
     }
@@ -12151,31 +12172,8 @@ impl FloatSuiteApp {
             .save_ai_config()
             .map_err(|err| format!("保存 ai.toml 失败: {err}"))?;
         self.global_config_fingerprint = self.global_dir.config_mtime_fingerprint();
-        let default_bc = floatsuite_core::workspace::BrowserConsoleWorkspaceFile::default();
-        self.browser_console.tunnel_running = false;
-        self.browser_console.tunnel_starting = false;
-        self.browser_console.tunnel_bound_addr = None;
-        self.browser_console.tunnel_last_error = None;
-        self.browser_console.tunnel_gen = self.backend.browser_tunnel_gen();
-        self.browser_console.tunnel_request_count = 0;
-        self.browser_console.tunnel_addr_input = default_bc.tunnel_addr;
-        self.browser_console.tunnel_transport = default_bc.tunnel_transport;
-        self.browser_console.tunnel_header_trigger = default_bc.tunnel_header_trigger;
-        self.browser_console.tunnel_use_pre_request = default_bc.tunnel_use_pre_request;
-        self.browser_console.pre_request_enabled = default_bc.pre_request_enabled;
-        self.browser_console.pre_request_js = default_bc.pre_request_js;
-        self.browser_console.pre_request_expanded = false;
-        self.browser_console.pre_request_editor = FileTabState::new(
-            PathBuf::from("pre_request.js"),
-            String::new(),
-            None,
-            false,
-        );
-        self.browser_console.cdp_url_input = "http://127.0.0.1:9222".to_owned();
-        self.browser_console.snippets = default_bc.snippets;
-
+        self.sync_open_config_file_tab(&ai_cfg);
         self.sync_plugin_ai_config();
-        self.sync_plugin_browser_config();
         Ok(())
     }
 
@@ -12596,8 +12594,8 @@ impl FloatSuiteApp {
         self.backend.fetch_ai_models(request_id, cfg);
     }
 
-    /// Fetches models.dev metadata for the configured `base_url` + `model` (cached per URL in
-    /// backend) to auto-fill `max_tokens` / `reasoning_effort` and show parameter hints.
+    /// Fetches models.dev metadata (with built-in offline fallback) for the configured
+    /// `base_url` + `model` to show parameter hints and validate `reasoning_effort`.
     pub fn lookup_ai_model_info(&mut self) {
         let (models_dev_url, base_url, model) = {
             let eff = self.effective_config_ref();
@@ -12607,20 +12605,44 @@ impl FloatSuiteApp {
                 eff.ai_model.trim().to_owned(),
             )
         };
+        self.lookup_ai_model_info_for(models_dev_url, base_url, model, false);
+    }
+
+    /// Forces a fresh models.dev lookup (bypassing in-memory URL cache) for the given or active
+    /// model coordinates.
+    pub fn lookup_ai_model_info_for(
+        &mut self,
+        models_dev_url: String,
+        base_url: String,
+        model: String,
+        force_refresh: bool,
+    ) {
+        let models_dev_url = models_dev_url.trim().to_owned();
+        let base_url = base_url.trim().to_owned();
+        let model = model.trim().to_owned();
         self.ai.model_info_error = None;
         self.ai.model_info_not_found = false;
-        if models_dev_url.is_empty() || model.is_empty() {
+        if model.is_empty() {
             self.ai.model_info = None;
             self.ai.model_info_loading = false;
             self.ai.model_info_key = None;
             return;
         }
-        self.ai.model_info_key = Some(format!("{base_url}|{model}|{models_dev_url}"));
+        let key = format!("{base_url}|{model}|{models_dev_url}");
+        if !force_refresh && self.ai.model_info_key.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        self.ai.model_info_key = Some(key);
         self.ai.model_info_loading = true;
         self.ai.model_info_request_id = self.ai.model_info_request_id.saturating_add(1);
         let request_id = self.ai.model_info_request_id;
-        self.backend
-            .lookup_ai_model_info(request_id, models_dev_url, base_url, model);
+        self.backend.lookup_ai_model_info(
+            request_id,
+            models_dev_url,
+            base_url,
+            model,
+            force_refresh,
+        );
     }
 
     /// Toggles the right-side AI panel; opening it lazily refreshes models + models.dev info
@@ -12688,9 +12710,10 @@ impl FloatSuiteApp {
         }
     }
 
-    /// Applies models.dev metadata: stores the info card and auto-fills `max_tokens` (from
-    /// `limit.output`) and `reasoning_effort` (default reasoning level) when unset/incompatible
+    /// Applies models.dev / built-in fallback metadata: stores the info card and auto-fills
+    /// `context_window`, `max_tokens`, and `reasoning_effort` when unset/auto-filled/incompatible
     /// — unless the active model has an explicit user-defined `AiModelProfile` in `ai.toml`.
+    /// Persisting automatically syncs the open `ai.toml` Settings editor immediately.
     fn apply_ai_model_info(&mut self, info: AiModelInfo) {
         let has_custom_profile = self
             .global_dir
@@ -12730,6 +12753,19 @@ impl FloatSuiteApp {
                     config_changed = true;
                 }
             }
+            if let Some(limit_ctx) = info.limit_context {
+                let ctx = limit_ctx.clamp(1_000, 10_000_000);
+                let prev_auto_ctx = self.ai.auto_context_window;
+                if target_cfg.ai_context_window == 0
+                    || Some(target_cfg.ai_context_window) == prev_auto_ctx
+                {
+                    if target_cfg.ai_context_window != ctx {
+                        target_cfg.ai_context_window = ctx;
+                        config_changed = true;
+                    }
+                    self.ai.auto_context_window = Some(ctx);
+                }
+            }
             if let Some(limit_output) = info.limit_output {
                 let limit = limit_output.clamp(1, 1_000_000);
                 let previous_auto = self.ai.auto_max_tokens;
@@ -12737,18 +12773,117 @@ impl FloatSuiteApp {
                     || Some(target_cfg.ai_max_tokens) == previous_auto
                     || target_cfg.ai_max_tokens > limit
                 {
-                    target_cfg.ai_max_tokens = limit;
-                    config_changed = true;
+                    if target_cfg.ai_max_tokens != limit {
+                        target_cfg.ai_max_tokens = limit;
+                        config_changed = true;
+                    }
+                    self.ai.auto_max_tokens = Some(limit);
                 }
-                self.ai.auto_max_tokens = Some(limit);
             }
         }
         self.ai.model_info = Some(info);
         self.ai.model_info_loading = false;
         self.ai.model_info_not_found = false;
         self.ai.model_info_error = None;
-        if config_changed && let Err(err) = self.persist_ai_config() {
+        if config_changed
+            && let Err(err) = self.persist_ai_config()
+        {
             self.ai.last_error = Some(err);
+        }
+    }
+
+    /// Writes the currently recognized model parameters (`context_window`, `max_tokens`, and
+    /// recommended `reasoning_effort`) directly into the open `ai.toml` document so the user sees
+    /// every parameter populated in Settings immediately.
+    pub fn apply_recognized_model_params_to_doc(&mut self, doc_path: &Path) {
+        let Some(info) = self
+            .ai
+            .model_info
+            .clone()
+            .or_else(|| self.effective_ai_model_info())
+        else {
+            return;
+        };
+        let recommended_effort = if !info.reasoning_options.is_empty() {
+            info.reasoning_options
+                .iter()
+                .find(|l| l.as_str() == "medium")
+                .or_else(|| info.reasoning_options.iter().find(|l| l.as_str() == "high"))
+                .or_else(|| info.reasoning_options.iter().find(|l| l.as_str() != "none"))
+                .or_else(|| info.reasoning_options.first())
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        self.patch_ai_toml_doc_fields(doc_path, |tbl| {
+            if let Some(ctx) = info.limit_context {
+                tbl.insert("context_window".to_owned(), toml::Value::Integer(ctx as i64));
+            }
+            if let Some(out) = info.limit_output {
+                tbl.insert("max_tokens".to_owned(), toml::Value::Integer(out as i64));
+            }
+            tbl.insert(
+                "reasoning_effort".to_owned(),
+                toml::Value::String(recommended_effort.clone()),
+            );
+        });
+        let _ = self.save_config_doc_path(doc_path);
+        self.ai.settings_draft.save_notice = Some("已按识别结果自动填入并保存模型参数".to_owned());
+    }
+
+    /// Resets `context_window` and `max_tokens` in the open `ai.toml` document back to `0` (Auto).
+    pub fn reset_ai_generation_params_to_auto(&mut self, doc_path: &Path) {
+        self.ai.auto_context_window = None;
+        self.ai.auto_max_tokens = None;
+        self.patch_ai_toml_doc_fields(doc_path, |tbl| {
+            tbl.insert("context_window".to_owned(), toml::Value::Integer(0));
+            tbl.insert("max_tokens".to_owned(), toml::Value::Integer(0));
+            tbl.insert("temperature".to_owned(), toml::Value::String(String::new()));
+        });
+        let _ = self.save_config_doc_path(doc_path);
+        self.ai.settings_draft.save_notice = Some("已恢复上下文窗口与最大输出为自动识别".to_owned());
+    }
+
+    fn patch_ai_toml_doc_fields(
+        &mut self,
+        doc_path: &Path,
+        mutate: impl FnOnce(&mut toml::Table),
+    ) {
+        let open_fid = self
+            .files
+            .iter()
+            .find(|(_, f)| f.path == doc_path)
+            .map(|(&id, _)| id);
+        let raw = if let Some(fid) = open_fid {
+            self.files
+                .get(&fid)
+                .map(|f| f.content.clone())
+                .unwrap_or_default()
+        } else {
+            self.config_docs
+                .get(doc_path)
+                .map(|f| f.content.clone())
+                .unwrap_or_default()
+        };
+        let Ok(mut tbl) = toml::from_str::<toml::Table>(&raw) else {
+            return;
+        };
+        mutate(&mut tbl);
+        let Ok(serialized) = toml::to_string_pretty(&tbl) else {
+            return;
+        };
+        if let Some(fid) = open_fid
+            && let Some(f) = self.files.get_mut(&fid)
+        {
+            f.content = serialized.clone();
+            f.bump_content_rev();
+            f.dirty = true;
+        }
+        if let Some(doc) = self.config_docs.get_mut(doc_path) {
+            doc.content = serialized;
+            doc.bump_content_rev();
+            doc.dirty = true;
         }
     }
 
@@ -12825,6 +12960,7 @@ impl FloatSuiteApp {
             if file.path == path && !file.dirty {
                 file.content = disk.clone();
                 file.saved_content = disk.clone();
+                file.bump_content_rev();
                 file.clamp_offsets();
             }
         }
@@ -12833,6 +12969,7 @@ impl FloatSuiteApp {
         {
             doc.content = disk.clone();
             doc.saved_content = disk;
+            doc.bump_content_rev();
             doc.clamp_offsets();
         }
     }
@@ -13273,10 +13410,23 @@ impl FloatSuiteApp {
 
     /// Sends the current AI sidebar input (with optional attached HTTP context and images).
     ///
-    /// Supports the `/compact [focus hint]` slash command when idle. While a reply is actively
-    /// streaming, this queues the follow-up prompt so the current turn finishes cleanly before
-    /// automatically sending the queued prompt.
+    /// Supports `/btw [question]` (ephemeral floating modal answer using current context, works
+    /// even while the main agent is busy streaming) and `/compact [focus hint]` when idle.
     pub fn send_ai_message(&mut self) {
+        let trimmed = self.ai.input.trim().to_owned();
+        if self.ai.pending_images.is_empty()
+            && self.ai.attached_context.is_none()
+            && (trimmed == "/btw" || trimmed.starts_with("/btw "))
+        {
+            let question = trimmed
+                .strip_prefix("/btw")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            self.ai.input.clear();
+            self.open_ai_btw(question);
+            return;
+        }
         if self.ai.compacting {
             self.set_status_message("正在压缩上下文，请稍候…");
             return;
@@ -13285,7 +13435,7 @@ impl FloatSuiteApp {
             self.queue_ai_message();
             return;
         }
-        let prompt = self.ai.input.trim().to_owned();
+        let prompt = trimmed;
         if self.ai.pending_images.is_empty()
             && self.ai.attached_context.is_none()
             && (prompt == "/compact" || prompt.starts_with("/compact "))
@@ -13307,6 +13457,64 @@ impl FloatSuiteApp {
         }
         let attached = self.ai.attached_context.take();
         self.send_ai_prompt_with_attachments(prompt, attached, mentions, images);
+    }
+
+    /// Opens the ephemeral `/btw` floating side-question modal and optionally starts streaming an
+    /// answer immediately (read-only snapshot of current conversation, never written to `.chat`).
+    pub fn open_ai_btw(&mut self, question: Option<String>) {
+        self.ai.btw.open = true;
+        self.ai.btw.open_pending = true;
+        self.ai.btw.error = None;
+        if let Some(q) = question.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+            self.submit_ai_btw(q);
+        }
+    }
+
+    /// Submits a question inside the ephemeral `/btw` floating modal without polluting main chat
+    /// history or running any tools.
+    pub fn submit_ai_btw(&mut self, question: String) {
+        let q = question.trim().to_owned();
+        if q.is_empty() {
+            return;
+        }
+        let cfg = self.build_ai_chat_config();
+        let mut wire = self.build_ai_wire_messages();
+        if let Some(first) = wire.first_mut()
+            && first.role == "system"
+        {
+            first.text.push_str(
+                "\n\n[临时旁路提问模式 /btw] 用户正在弹窗中顺带问一个临时问题（不写入对话历史、不调用工具）。请基于当前对话上下文简洁、直接地回答，不要声称执行了工具或修改了文件。",
+            );
+        }
+        wire.push(AiWireMessage {
+            role: "user".to_owned(),
+            text: q.clone(),
+            images: Vec::new(),
+        });
+        let req_id = self.next_ai_request_id();
+        self.ai.btw.open = true;
+        self.ai.btw.open_pending = true;
+        self.ai.btw.request_id = req_id;
+        self.ai.btw.question = q;
+        self.ai.btw.input.clear();
+        self.ai.btw.answer.clear();
+        self.ai.btw.reasoning.clear();
+        self.ai.btw.reasoning_expanded = false;
+        self.ai.btw.loading = true;
+        self.ai.btw.error = None;
+        self.ai.btw.started_at = Some(Instant::now());
+        self.ai.btw.elapsed_secs = None;
+        self.backend.ask_ai_btw(req_id, cfg, wire);
+    }
+
+    /// Closes the `/btw` floating modal and cancels any active side-question stream.
+    pub fn close_ai_btw(&mut self) {
+        if self.ai.btw.loading {
+            self.backend.cancel_ai_btw();
+        }
+        self.ai.btw.open = false;
+        self.ai.btw.open_pending = false;
+        self.ai.btw.loading = false;
     }
 
     /// Queues the current composer input (text/images/context) to run automatically after the
@@ -13834,6 +14042,9 @@ impl FloatSuiteApp {
                 interrupted: m.interrupted
                     || (mark_in_flight_interrupted && idx == last_idx && m.role == AiRole::Assistant),
                 compacted_count: m.compacted_count,
+                compact_tokens_before: m.compact_tokens_before,
+                compact_tokens_after: m.compact_tokens_after,
+                compact_auto: m.compact_auto,
                 created_at: m.created_at,
             })
             .collect()
@@ -14096,6 +14307,9 @@ impl FloatSuiteApp {
                 tool_calls,
                 interrupted: row.interrupted,
                 compacted_count: row.compacted_count,
+                compact_tokens_before: row.compact_tokens_before,
+                compact_tokens_after: row.compact_tokens_after,
+                compact_auto: row.compact_auto,
                 compact_expanded: false,
                 created_at: row.created_at,
             });
@@ -14135,10 +14349,17 @@ impl FloatSuiteApp {
         self.ai.compact_notice = None;
         let eff = self.effective_config();
         let auto_pct = eff.ai_auto_compact_percent.min(95);
-        if auto_pct > 0 && self.ai_uncompacted_message_count() >= 6 {
+        // Pi-aligned auto-compaction trigger: fires as soon as `projected >= min(auto_pct%,
+        // contextWindow - reserveTokens)` with >= 2 uncompacted messages (even if 2-3 huge
+        // traffic dumps already saturate the context window).
+        if auto_pct > 0 && self.ai_uncompacted_message_count() >= 2 {
             let usage = self.ai_context_usage();
             let limit = usage.limit_tokens.unwrap_or(128_000).max(1);
-            let threshold = limit.saturating_mul(u64::from(auto_pct)) / 100;
+            let pct_threshold = limit.saturating_mul(u64::from(auto_pct)) / 100;
+            let reserve_threshold = limit
+                .saturating_sub(crate::backend::PI_COMPACT_RESERVE_TOKENS)
+                .max(4_096);
+            let threshold = pct_threshold.min(reserve_threshold);
             let extra_tokens = estimate_tokens(&prompt)
                 + attached
                     .as_ref()
@@ -14258,6 +14479,9 @@ impl FloatSuiteApp {
             tool_calls: Vec::new(),
             interrupted: false,
             compacted_count: 0,
+            compact_tokens_before: 0,
+            compact_tokens_after: 0,
+            compact_auto: false,
             compact_expanded: false,
             created_at: None,
         });
@@ -14331,28 +14555,78 @@ impl FloatSuiteApp {
             return;
         }
 
-        // Keep 2–4 recent tail messages when >= 6 uncompacted messages exist; when manually
-        // compacting a shorter conversation (2..6 messages), compact all of them cleanly.
-        let mut keep_tail = if uncompacted >= 8 {
-            4
-        } else if uncompacted >= 6 || auto {
-            2
-        } else {
-            0
-        };
-        if keep_tail > 0 {
-            let cut = self.ai.messages.len().saturating_sub(keep_tail);
-            // Prefer starting the kept tail on a User message when adjacent.
-            if cut > 0
-                && self.ai.messages.get(cut).is_some_and(|m| m.role == AiRole::Assistant)
-                && self.ai.messages.get(cut - 1).is_some_and(|m| m.role == AiRole::User)
-                && keep_tail + 1 < uncompacted
-            {
-                keep_tail += 1;
-            }
-        }
-        let cut_idx = self.ai.messages.len().saturating_sub(keep_tail);
+        // Pi-aligned token-budget cut-point selection: walk backwards from the newest message
+        // accumulating estimated tokens up to `PI_COMPACT_KEEP_RECENT_TOKENS` (20k) while
+        // preserving clean User-turn boundaries. Manual `/compact` on short conversations (< 6
+        // messages) compacts everything cleanly; auto-compact always keeps at least 1-2 recent
+        // turns when available unless a single turn alone exceeds the budget.
         let slice_start = self.latest_compact_index().unwrap_or(0);
+        let first_uncompacted_idx = self
+            .latest_compact_index()
+            .map_or(0, |idx| idx.saturating_add(1));
+        let msg_tokens = |msg: &AiChatMessage| -> u64 {
+            let body = if msg.role == AiRole::User && !msg.wire_content.is_empty() {
+                msg.wire_content.as_str()
+            } else {
+                msg.content.as_str()
+            };
+            let tool_tok: u64 = msg
+                .tool_calls
+                .iter()
+                .map(|tc| estimate_tokens(&tc.summary) + estimate_tokens(&tc.output_preview) + 8)
+                .sum();
+            estimate_tokens(body)
+                + tool_tok
+                + (msg.images.len() as u64) * ESTIMATED_TOKENS_PER_IMAGE
+                + 4
+        };
+        let keep_tail = if !auto && uncompacted < 6 {
+            0
+        } else {
+            let min_keep = if auto && uncompacted >= 4 { 2 } else { 0 };
+            let max_cut = self.ai.messages.len().saturating_sub(min_keep);
+            let mut keep_start = self.ai.messages.len();
+            let mut acc_tokens = 0u64;
+            for idx in (first_uncompacted_idx..self.ai.messages.len()).rev() {
+                let tok = msg_tokens(&self.ai.messages[idx]);
+                if keep_start <= max_cut
+                    && acc_tokens.saturating_add(tok)
+                        > crate::backend::PI_COMPACT_KEEP_RECENT_TOKENS
+                {
+                    break;
+                }
+                acc_tokens = acc_tokens.saturating_add(tok);
+                keep_start = idx;
+            }
+            keep_start = keep_start.min(max_cut);
+            // If all uncompacted messages fit under 20k tokens (e.g. manual `/compact` or smaller
+            // model window), still compact the earlier half so compaction does useful work!
+            if keep_start <= first_uncompacted_idx && uncompacted >= 4 {
+                keep_start = self
+                    .ai
+                    .messages
+                    .len()
+                    .saturating_sub(if uncompacted >= 8 { 4 } else { 2 });
+            }
+            // Prefer starting the kept tail on a User turn boundary.
+            if keep_start > first_uncompacted_idx
+                && self
+                    .ai
+                    .messages
+                    .get(keep_start)
+                    .is_some_and(|m| m.role == AiRole::Assistant)
+                && self
+                    .ai
+                    .messages
+                    .get(keep_start - 1)
+                    .is_some_and(|m| m.role == AiRole::User)
+                && keep_start - 1 > first_uncompacted_idx
+            {
+                keep_start -= 1;
+            }
+            self.ai.messages.len().saturating_sub(keep_start)
+        };
+        let cut_idx = self.ai.messages.len().saturating_sub(keep_tail);
         if cut_idx <= slice_start {
             if let Some(pending) = self.ai.pending_after_compact.take() {
                 self.send_ai_prompt_with_images_inner(
@@ -14371,15 +14645,25 @@ impl FloatSuiteApp {
             .filter(|m| m.role != AiRole::Compact)
             .count();
 
+        let previous_summary: Option<&str> = to_summarize
+            .first()
+            .filter(|m| m.role == AiRole::Compact && !m.content.trim().is_empty())
+            .map(|m| m.content.as_str());
+
+        let mut read_files: Vec<String> = Vec::new();
+        let mut modified_files: Vec<String> = Vec::new();
         let mut transcript = String::new();
         let mut tokens_before = 0u64;
         for msg in to_summarize {
+            tokens_before += msg_tokens(msg);
+            if msg.role == AiRole::Compact {
+                continue;
+            }
             let body = if msg.role == AiRole::User && !msg.wire_content.is_empty() {
                 msg.wire_content.as_str()
             } else {
                 msg.content.as_str()
             };
-            tokens_before += estimate_tokens(body) + (msg.images.len() as u64) * ESTIMATED_TOKENS_PER_IMAGE + 4;
             let role_tag = match msg.role {
                 AiRole::User => "用户",
                 AiRole::Assistant => "助手",
@@ -14387,14 +14671,33 @@ impl FloatSuiteApp {
             };
             transcript.push_str(&format!("### {role_tag}\n"));
             if !msg.tool_calls.is_empty() {
-                let tools: Vec<String> = msg
-                    .tool_calls
-                    .iter()
-                    .map(|tc| {
-                        let status = if tc.ok { "ok" } else { "err" };
-                        format!("{} ({status})", tc.summary)
-                    })
-                    .collect();
+                let mut tools = Vec::with_capacity(msg.tool_calls.len());
+                for tc in &msg.tool_calls {
+                    let status = if tc.ok { "ok" } else { "err" };
+                    tools.push(format!("{} ({status})", tc.summary));
+                    if tc.name == "read_file" {
+                        let path = tc
+                            .summary
+                            .strip_prefix("读取 ")
+                            .unwrap_or(&tc.summary)
+                            .trim()
+                            .to_owned();
+                        if !path.is_empty() && !read_files.contains(&path) {
+                            read_files.push(path);
+                        }
+                    } else if matches!(tc.name.as_str(), "edit_file" | "write_file") {
+                        let path = tc
+                            .summary
+                            .strip_prefix("编辑 ")
+                            .or_else(|| tc.summary.strip_prefix("写入 "))
+                            .unwrap_or(&tc.summary)
+                            .trim()
+                            .to_owned();
+                        if !path.is_empty() && !modified_files.contains(&path) {
+                            modified_files.push(path);
+                        }
+                    }
+                }
                 transcript.push_str(&format!("工具调用: {}\n", tools.join("; ")));
             }
             let snippet: String = body.chars().take(4_000).collect();
@@ -14406,15 +14709,46 @@ impl FloatSuiteApp {
         }
 
         let fallback_summary = Self::build_local_compact_summary(to_summarize, compacted_total_count);
-        let mut user_prompt = String::from(
-            "请将以下较早的对话内容压缩为一份精炼、结构化的中文上下文摘要，供后续对话无损续接：\n\
-             必须保留：\n\
-             1. 用户核心目标与约束\n\
-             2. 已修改或创建的文件/插件路径与关键改动\n\
-             3. 已做出的技术决策与发现的根因/报错\n\
-             4. 尚未完成的下一步事项\n\
-             请直接输出 Markdown 摘要正文，不要寒暄。",
-        );
+        let mut user_prompt = if let Some(prev) = previous_summary {
+            format!(
+                "请基于下方的 `<previous-summary>` 与新增对话记录，输出一份更新后的结构化中文上下文摘要（对齐 Pi 迭代压缩规则：保留仍有效的目标、约束、决策与文件清单，将新进展合并进去，移除已过时的临时细节）。\n\
+                 严格按以下 6 节输出 Markdown，不要寒暄：\n\
+                 ## 目标\n\
+                 ## 约束与偏好\n\
+                 ## 进展\n\
+                 - 已完成\n\
+                 - 进行中\n\
+                 - 阻塞项\n\
+                 ## 关键决策\n\
+                 ## 下一步\n\
+                 ## 关键上下文与文件\n\n\
+                 <previous-summary>\n{prev}\n</previous-summary>"
+            )
+        } else {
+            String::from(
+                "请将以下较早的对话内容压缩为一份精炼、结构化的中文上下文摘要（对齐 Pi 架构），供后续对话无损续接。\n\
+                 严格按以下 6 节输出 Markdown，不要寒暄：\n\
+                 ## 目标\n\
+                 ## 约束与偏好\n\
+                 ## 进展\n\
+                 - 已完成\n\
+                 - 进行中\n\
+                 - 阻塞项\n\
+                 ## 关键决策\n\
+                 ## 下一步\n\
+                 ## 关键上下文与文件",
+            )
+        };
+        if !read_files.is_empty() || !modified_files.is_empty() {
+            user_prompt.push_str("\n\n<file-operations>");
+            if !read_files.is_empty() {
+                user_prompt.push_str(&format!("\n已读取: {}", read_files.join(", ")));
+            }
+            if !modified_files.is_empty() {
+                user_prompt.push_str(&format!("\n已修改: {}", modified_files.join(", ")));
+            }
+            user_prompt.push_str("\n</file-operations>");
+        }
         if let Some(hint) = focus_hint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             user_prompt.push_str(&format!("\n\n额外重点关注：{hint}"));
         }
@@ -14424,7 +14758,7 @@ impl FloatSuiteApp {
         let summarize_messages = vec![
             AiWireMessage {
                 role: "system".to_owned(),
-                text: "你是 FloatSuite 的上下文压缩专家。输出紧凑、准确、可直接用于续接工程与抓包调试任务的结构化中文摘要。".to_owned(),
+                text: "你是 FloatSuite 的上下文压缩专家（对齐 Pi 压缩协议）。只保留事实、代码/插件路径、关键报错与决策，禁止编造未发生的操作。".to_owned(),
                 images: Vec::new(),
             },
             AiWireMessage {
@@ -14439,7 +14773,11 @@ impl FloatSuiteApp {
         let session_gen = self.ai.session_gen;
         let cfg = self.build_ai_chat_config();
         self.ai.compacting = true;
+        self.ai.compacting_tokens_before = tokens_before;
+        self.ai.compacting_msg_count = compacted_total_count;
+        self.ai.compacting_started_at = Some(Instant::now());
         self.ai.last_error = None;
+        self.ai.scroll_to_bottom_requested = true;
         self.backend.compact_ai_context(
             req_id,
             session_gen,
@@ -14584,6 +14922,9 @@ impl FloatSuiteApp {
             tool_calls: Vec::new(),
             interrupted: false,
             compacted_count: 0,
+            compact_tokens_before: 0,
+            compact_tokens_after: 0,
+            compact_auto: false,
             compact_expanded: false,
             created_at: None,
         });
@@ -25068,20 +25409,72 @@ impl FloatSuiteApp {
                 }
                 BackendEvent::AiChatInLoopCompacted {
                     request_id,
+                    tokens_before,
+                    tokens_after,
                     freed_tokens,
+                    compacted_messages,
                 } => {
+                    let before_label = format_compact_tokens_short(tokens_before);
+                    let after_label = format_compact_tokens_short(tokens_after);
                     let freed_label = format_compact_tokens_short(freed_tokens);
-                    let notice = format!("上下文已自动压缩（释放 ~{freed_label} tokens）");
+                    let step_summary = format!(
+                        "{before_label} → {after_label} tokens（释放 {freed_label} · {compacted_messages} 条）"
+                    );
+                    let step = AiToolCallStep {
+                        id: format!("compact_{request_id}_{tokens_before}"),
+                        name: "compact_context".to_owned(),
+                        summary: step_summary,
+                        output_preview: format!("已自动压缩较早上下文，释放约 {freed_label} tokens"),
+                        output_detail: String::new(),
+                        ok: true,
+                        done: true,
+                    };
                     if request_id == self.ai.request_id {
-                        self.ai.compact_notice = Some(notice.clone());
-                        self.set_status_message(notice);
+                        if let Some(msg) = self.ai.messages.last_mut()
+                            && msg.role == AiRole::Assistant
+                        {
+                            msg.tool_calls.push(step);
+                        }
                     } else if let Some(bg) = self
                         .ai
                         .background_sessions
                         .iter_mut()
                         .find(|b| b.request_id == request_id)
+                        && let Some(msg) = bg.messages.last_mut()
+                        && msg.role == AiRole::Assistant
                     {
-                        bg.compact_notice = Some(notice);
+                        msg.tool_calls.push(step);
+                    }
+                }
+                BackendEvent::AiBtwDelta {
+                    request_id,
+                    text_delta,
+                    reasoning_delta,
+                } => {
+                    if request_id == self.ai.btw.request_id {
+                        if !reasoning_delta.is_empty() {
+                            self.ai.btw.reasoning.push_str(&reasoning_delta);
+                        }
+                        if !text_delta.is_empty() {
+                            self.ai.btw.answer.push_str(&text_delta);
+                        }
+                    }
+                }
+                BackendEvent::AiBtwFinished {
+                    request_id,
+                    cancelled,
+                    result,
+                } => {
+                    if request_id == self.ai.btw.request_id {
+                        self.ai.btw.loading = false;
+                        if let Some(started) = self.ai.btw.started_at.take() {
+                            self.ai.btw.elapsed_secs = Some(started.elapsed().as_secs_f32());
+                        }
+                        if !cancelled
+                            && let Err(err) = result
+                        {
+                            self.ai.btw.error = Some(err);
+                        }
                     }
                 }
                 BackendEvent::AiChatFinished {
@@ -25359,13 +25752,15 @@ impl FloatSuiteApp {
                         && session_gen == self.ai.session_gen
                     {
                         self.ai.compacting = false;
+                        self.ai.compacting_tokens_before = 0;
+                        self.ai.compacting_msg_count = 0;
+                        self.ai.compacting_started_at = None;
                         match result {
                             Ok(summary) => {
                                 let insert_pos = self.ai.messages.len().saturating_sub(keep_tail);
                                 self.ai.next_msg_id = self.ai.next_msg_id.saturating_add(1);
                                 let compact_id = self.ai.next_msg_id;
                                 let summary_tokens = estimate_tokens(&summary);
-                                let freed = tokens_before.saturating_sub(summary_tokens);
                                 self.ai.messages.insert(
                                     insert_pos,
                                     AiChatMessage {
@@ -25381,6 +25776,9 @@ impl FloatSuiteApp {
                                         tool_calls: Vec::new(),
                                         interrupted: false,
                                         compacted_count,
+                                        compact_tokens_before: tokens_before,
+                                        compact_tokens_after: summary_tokens,
+                                        compact_auto: auto,
                                         compact_expanded: false,
                                         created_at: Some(
                                             floatsuite_core::chat_store::now_unix_secs(),
@@ -25390,14 +25788,7 @@ impl FloatSuiteApp {
                                 self.ai.compact_earlier_expanded = false;
                                 self.ai.last_usage_tokens = None;
                                 self.ai.last_usage_msg_count = 0;
-                                let freed_label = format_compact_tokens_short(freed);
-                                let notice = if auto {
-                                    format!("上下文已自动压缩（释放 ~{freed_label} tokens）")
-                                } else {
-                                    format!("上下文已压缩（释放 ~{freed_label} tokens）")
-                                };
-                                self.ai.compact_notice = Some(notice.clone());
-                                self.set_status_message(notice);
+                                self.ai.compact_notice = None;
                                 self.ai.scroll_to_bottom_requested = true;
                                 self.persist_current_ai_session();
                             }
@@ -25424,7 +25815,6 @@ impl FloatSuiteApp {
                                 Ok(summary) => {
                                     let insert_pos = bg.messages.len().saturating_sub(keep_tail);
                                     let summary_tokens = estimate_tokens(&summary);
-                                    let freed = tokens_before.saturating_sub(summary_tokens);
                                     bg.messages.insert(
                                         insert_pos,
                                         AiChatMessage {
@@ -25440,6 +25830,9 @@ impl FloatSuiteApp {
                                             tool_calls: Vec::new(),
                                             interrupted: false,
                                             compacted_count,
+                                            compact_tokens_before: tokens_before,
+                                            compact_tokens_after: summary_tokens,
+                                            compact_auto: auto,
                                             compact_expanded: false,
                                             created_at: Some(
                                                 floatsuite_core::chat_store::now_unix_secs(),
@@ -25449,12 +25842,7 @@ impl FloatSuiteApp {
                                     bg.compact_earlier_expanded = false;
                                     bg.last_usage_tokens = None;
                                     bg.last_usage_msg_count = 0;
-                                    let freed_label = format_compact_tokens_short(freed);
-                                    bg.compact_notice = Some(if auto {
-                                        format!("上下文已自动压缩（释放 ~{freed_label} tokens）")
-                                    } else {
-                                        format!("上下文已压缩（释放 ~{freed_label} tokens）")
-                                    });
+                                    bg.compact_notice = None;
                                 }
                                 Err(err) => {
                                     bg.last_error = Some(err);
@@ -25472,37 +25860,13 @@ impl FloatSuiteApp {
                                 let count = models.len();
                                 self.ai.models = models;
                                 self.ai.models_error = None;
-                                let default_bc = floatsuite_core::workspace::BrowserConsoleWorkspaceFile::default();
-        self.browser_console.tunnel_running = false;
-        self.browser_console.tunnel_starting = false;
-        self.browser_console.tunnel_bound_addr = None;
-        self.browser_console.tunnel_last_error = None;
-        self.browser_console.tunnel_gen = self.backend.browser_tunnel_gen();
-        self.browser_console.tunnel_request_count = 0;
-        self.browser_console.tunnel_addr_input = default_bc.tunnel_addr;
-        self.browser_console.tunnel_transport = default_bc.tunnel_transport;
-        self.browser_console.tunnel_header_trigger = default_bc.tunnel_header_trigger;
-        self.browser_console.tunnel_use_pre_request = default_bc.tunnel_use_pre_request;
-        self.browser_console.pre_request_enabled = default_bc.pre_request_enabled;
-        self.browser_console.pre_request_js = default_bc.pre_request_js;
-        self.browser_console.pre_request_expanded = false;
-        self.browser_console.pre_request_editor = FileTabState::new(
-            PathBuf::from("pre_request.js"),
-            String::new(),
-            None,
-            false,
-        );
-        self.browser_console.cdp_url_input = "http://127.0.0.1:9222".to_owned();
-        self.browser_console.snippets = default_bc.snippets;
-
-        self.sync_plugin_ai_config();
-        self.sync_plugin_browser_config();
                                 self.ai.settings_draft.test_status = AiConnectionTestStatus::Ok {
                                     model_count: count,
                                     latency_ms,
                                 };
                                 // Commit the verified connection draft to the tested ai.toml and update cache key.
                                 self.commit_ai_settings_draft(false);
+                                self.sync_plugin_ai_config();
                                 let eff = self.effective_config();
                                 self.ai.models_key = Some(format!(
                                     "{}|{}",
@@ -25516,6 +25880,7 @@ impl FloatSuiteApp {
                                         if file.path == ai_path {
                                             file.content = fresh.clone();
                                             file.saved_content = fresh.clone();
+                                            file.bump_content_rev();
                                             file.dirty = false;
                                             file.clamp_offsets();
                                             synced_fids.push(fid);
@@ -25533,10 +25898,14 @@ impl FloatSuiteApp {
                                     if let Some(doc) = self.config_docs.get_mut(&ai_path) {
                                         doc.content = fresh.clone();
                                         doc.saved_content = fresh;
+                                        doc.bump_content_rev();
                                         doc.dirty = false;
                                         doc.clamp_offsets();
                                     }
                                 }
+                                // Immediately refresh model capability recognition for the active model.
+                                self.ai.model_info_key = None;
+                                self.lookup_ai_model_info();
                             }
                             Err(err) => {
                                 self.ai.settings_draft.test_status =
@@ -25552,31 +25921,7 @@ impl FloatSuiteApp {
                             Ok(models) => {
                                 self.ai.models = models;
                                 self.ai.models_error = None;
-                                let default_bc = floatsuite_core::workspace::BrowserConsoleWorkspaceFile::default();
-        self.browser_console.tunnel_running = false;
-        self.browser_console.tunnel_starting = false;
-        self.browser_console.tunnel_bound_addr = None;
-        self.browser_console.tunnel_last_error = None;
-        self.browser_console.tunnel_gen = self.backend.browser_tunnel_gen();
-        self.browser_console.tunnel_request_count = 0;
-        self.browser_console.tunnel_addr_input = default_bc.tunnel_addr;
-        self.browser_console.tunnel_transport = default_bc.tunnel_transport;
-        self.browser_console.tunnel_header_trigger = default_bc.tunnel_header_trigger;
-        self.browser_console.tunnel_use_pre_request = default_bc.tunnel_use_pre_request;
-        self.browser_console.pre_request_enabled = default_bc.pre_request_enabled;
-        self.browser_console.pre_request_js = default_bc.pre_request_js;
-        self.browser_console.pre_request_expanded = false;
-        self.browser_console.pre_request_editor = FileTabState::new(
-            PathBuf::from("pre_request.js"),
-            String::new(),
-            None,
-            false,
-        );
-        self.browser_console.cdp_url_input = "http://127.0.0.1:9222".to_owned();
-        self.browser_console.snippets = default_bc.snippets;
-
-        self.sync_plugin_ai_config();
-        self.sync_plugin_browser_config();
+                                self.sync_plugin_ai_config();
                             }
                             Err(err) => {
                                 self.ai.models_error = Some(err);
@@ -25593,6 +25938,24 @@ impl FloatSuiteApp {
                                 self.ai.model_info = None;
                                 self.ai.model_info_not_found = true;
                                 self.ai.model_info_error = None;
+                                // Clear any previously auto-filled limits so an unrecognized model
+                                // never inherits stale caps from the previous model.
+                                let mut cleared = false;
+                                if let Some(prev_ctx) = self.ai.auto_context_window.take()
+                                    && self.global_dir.config.ai_context_window == prev_ctx
+                                {
+                                    self.global_dir.config.ai_context_window = 0;
+                                    cleared = true;
+                                }
+                                if let Some(prev_out) = self.ai.auto_max_tokens.take()
+                                    && self.global_dir.config.ai_max_tokens == prev_out
+                                {
+                                    self.global_dir.config.ai_max_tokens = 0;
+                                    cleared = true;
+                                }
+                                if cleared {
+                                    let _ = self.persist_ai_config();
+                                }
                             }
                             Err(err) => {
                                 self.ai.model_info = None;
@@ -28701,6 +29064,10 @@ mod tests {
             "package.json",
             "get_active_context",
             "check_plugin",
+            "test_script",
+            "FLOATSUITE_BIN",
+            "runtime.json",
+            "/btw",
             "floatsuite.cache",
             "floatsuite.task.spawn",
             "floatsuite.data",
@@ -29015,6 +29382,9 @@ mod tests {
                     tool_calls: Vec::new(),
                     interrupted: false,
                     compacted_count: 0,
+                    compact_tokens_before: 0,
+                    compact_tokens_after: 0,
+                    compact_auto: false,
                     created_at: None,
                 }],
                 corrupt_lines: 0,
@@ -29132,6 +29502,9 @@ mod tests {
                 tool_calls: Vec::new(),
                 interrupted: false,
                 compacted_count: 0,
+                compact_tokens_before: 0,
+                compact_tokens_after: 0,
+                compact_auto: false,
                 compact_expanded: false,
                 created_at: None,
             });
@@ -29159,6 +29532,9 @@ mod tests {
                 tool_calls: Vec::new(),
                 interrupted: false,
                 compacted_count: 4,
+                compact_tokens_before: 0,
+                compact_tokens_after: 0,
+                compact_auto: false,
                 compact_expanded: false,
                 created_at: Some(123456),
             },
@@ -29222,6 +29598,9 @@ mod tests {
             tool_calls: Vec::new(),
             interrupted: false,
             compacted_count: 0,
+            compact_tokens_before: 0,
+            compact_tokens_after: 0,
+            compact_auto: false,
             compact_expanded: false,
             created_at: None,
         });
@@ -29238,6 +29617,9 @@ mod tests {
             tool_calls: Vec::new(),
             interrupted: false,
             compacted_count: 0,
+            compact_tokens_before: 0,
+            compact_tokens_after: 0,
+            compact_auto: false,
             compact_expanded: false,
             created_at: None,
         });
@@ -29383,6 +29765,9 @@ mod tests {
             tool_calls: Vec::new(),
             interrupted: false,
             compacted_count: 0,
+            compact_tokens_before: 0,
+            compact_tokens_after: 0,
+            compact_auto: false,
             compact_expanded: false,
             created_at: None,
         });
@@ -29399,6 +29784,9 @@ mod tests {
             tool_calls: Vec::new(),
             interrupted: false,
             compacted_count: 0,
+            compact_tokens_before: 0,
+            compact_tokens_after: 0,
+            compact_auto: false,
             compact_expanded: false,
             created_at: None,
         });
@@ -29600,6 +29988,17 @@ mod tests {
     fn ws_history_live_ingest_batches_and_throttles_filtered_requery() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+        // Drain the initial async `WsHistoryCount(0)` spawned by `open_workspace` so it cannot
+        // arrive after the synthetic `WsMessageAdded` burst below and overwrite `ws_total_count`.
+        app.history.ws_total_count = usize::MAX;
+        let wait_start = Instant::now();
+        while app.history.ws_total_count != 0 && wait_start.elapsed() < Duration::from_secs(2) {
+            app.poll_backend();
+            if app.history.ws_total_count != 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert_eq!(app.history.ws_total_count, 0);
 
         let sample_ws = |id: i64| floatsuite_core::storage::WsMessageSummary {
             id,

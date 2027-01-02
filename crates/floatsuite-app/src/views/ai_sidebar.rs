@@ -616,8 +616,10 @@ fn show_ai_surface(
 
     let sending = ai.sending;
     let compacting = ai.compacting;
+    let compacting_tokens_before = ai.compacting_tokens_before;
+    let compacting_msg_count = ai.compacting_msg_count;
+    let compacting_started_at = ai.compacting_started_at;
     let compact_earlier_expanded = ai.compact_earlier_expanded;
-    let compact_notice = ai.compact_notice.as_deref();
     let hit_tool_round_limit = ai.hit_tool_round_limit;
     let last_rounds_used = ai.last_rounds_used;
     let truncated_by_length = ai.truncated_by_length;
@@ -1437,62 +1439,124 @@ fn show_ai_surface(
                                     } else {
                                         IconName::ChevronRight
                                     };
-                                    let toggle_suffix = if msg.compact_expanded {
-                                        "收起"
-                                    } else {
-                                        "点击展开"
-                                    };
+                                    let reveal = disclosure_open_progress(
+                                        ui,
+                                        ("ai_compact_reveal", is_main_tab, msg.id),
+                                        msg.compact_expanded,
+                                        0.18,
+                                    );
+                                    let mut muted_btn_theme = t;
+                                    muted_btn_theme.foreground = t.muted_foreground;
                                     ui.column()
                                         .w_fill()
                                         .min_w(0)
-                                        .px(10)
-                                        .py(7)
+                                        .py(2)
                                         .gap(6)
-                                        .rounded(8)
-                                        .border(1, t.border)
                                         .children(|ui| {
                                             ui.row()
                                                 .w_fill()
                                                 .min_w(0)
-                                                .gap(6)
+                                                .gap(8)
                                                 .items_center()
                                                 .children(|ui| {
-                                                    ui.icon(IconName::History)
-                                                        .size(12)
-                                                        .text_color(t.accent);
-                                                    if ui
-                                                        .button(format_args!(
-                                                            "上下文摘要（已压缩 {} 条） · {toggle_suffix}",
-                                                            msg.compacted_count
-                                                        ))
-                                                        .icon(chev)
-                                                        .small()
-                                                        .ghost()
-                                                        .aria_label("切换上下文摘要")
-                                                        .clicked()
-                                                    {
-                                                        action = Some(
-                                                            AiSidebarAction::ToggleCompactSummary(
-                                                                msg.id,
-                                                            ),
-                                                        );
-                                                    }
+                                                    ui.row().w_fill().h(1).bg(t.border);
+                                                    ui.with_theme(muted_btn_theme, |ui| {
+                                                        let prefix = if msg.compact_auto {
+                                                            "已自动压缩上下文"
+                                                        } else {
+                                                            "已压缩上下文"
+                                                        };
+                                                        let clicked = if msg.compact_tokens_before > 0
+                                                        {
+                                                            let before_s = format_compact_tokens(
+                                                                msg.compact_tokens_before,
+                                                            );
+                                                            let after_s = format_compact_tokens(
+                                                                msg.compact_tokens_after,
+                                                            );
+                                                            let freed_s = format_compact_tokens(
+                                                                msg.compact_tokens_before
+                                                                    .saturating_sub(
+                                                                        msg.compact_tokens_after,
+                                                                    ),
+                                                            );
+                                                            ui.button(format_args!(
+                                                                "{prefix} · {before_s} → {after_s} tokens（释放 {freed_s} · {} 条）",
+                                                                msg.compacted_count
+                                                            ))
+                                                            .icon(chev)
+                                                            .small()
+                                                            .ghost()
+                                                            .aria_label("切换上下文摘要")
+                                                            .tooltip(if msg.compact_expanded {
+                                                                "收起上下文压缩摘要"
+                                                            } else {
+                                                                "展开查看上下文压缩摘要"
+                                                            })
+                                                            .clicked()
+                                                        } else {
+                                                            ui.button(format_args!(
+                                                                "{prefix} · 共 {} 条消息",
+                                                                msg.compacted_count
+                                                            ))
+                                                            .icon(chev)
+                                                            .small()
+                                                            .ghost()
+                                                            .aria_label("切换上下文摘要")
+                                                            .tooltip(if msg.compact_expanded {
+                                                                "收起上下文压缩摘要"
+                                                            } else {
+                                                                "展开查看上下文压缩摘要"
+                                                            })
+                                                            .clicked()
+                                                        };
+                                                        if clicked {
+                                                            action = Some(
+                                                                AiSidebarAction::ToggleCompactSummary(
+                                                                    msg.id,
+                                                                ),
+                                                            );
+                                                        }
+                                                    });
+                                                    ui.row().w_fill().h(1).bg(t.border);
                                                 });
                                             if msg.compact_expanded && !msg.content.is_empty() {
-                                                ui.separator();
-                                                let mut md_act: Option<MarkdownAction> = None;
-                                                show_markdown_streaming(
-                                                    ui,
-                                                    msg.id,
-                                                    &msg.content,
-                                                    false,
-                                                    &mut md_act,
-                                                );
-                                                if let Some(MarkdownAction::CopyCode(code)) = md_act
-                                                {
-                                                    action =
-                                                        Some(AiSidebarAction::CopyText(code));
-                                                }
+                                                ui.row()
+                                                    .w_fill()
+                                                    .min_w(0)
+                                                    .pl(6)
+                                                    .gap(10)
+                                                    .opacity(reveal)
+                                                    .translate(0.0, (1.0 - reveal) * -4.0)
+                                                    .children(|ui| {
+                                                        ui.row().w(2).h_fill().bg(t.border_strong);
+                                                        ui.column()
+                                                            .w_fill()
+                                                            .min_w(0)
+                                                            .py(2)
+                                                            .children(|ui| {
+                                                                let mut md_act: Option<
+                                                                    MarkdownAction,
+                                                                > = None;
+                                                                show_markdown_streaming(
+                                                                    ui,
+                                                                    msg.id,
+                                                                    &msg.content,
+                                                                    false,
+                                                                    &mut md_act,
+                                                                );
+                                                                if let Some(
+                                                                    MarkdownAction::CopyCode(code),
+                                                                ) = md_act
+                                                                {
+                                                                    action = Some(
+                                                                        AiSidebarAction::CopyText(
+                                                                            code,
+                                                                        ),
+                                                                    );
+                                                                }
+                                                            });
+                                                    });
                                             }
                                         });
                                 }
@@ -2056,32 +2120,21 @@ fn show_ai_surface(
                     });
             }
 
-            // 4.2) Context compaction spinner / completion status pill (no grey bar)
+            // 4.2) Live tool-call-style context compaction animation (quiet muted row, non-dismissible)
             if compacting {
+                let pulse = if t.motion > 0.0 {
+                    let phase = (ui.elapsed().as_secs_f32() * 3.0).sin() * 0.5 + 0.5;
+                    ui.request_repaint_after(Duration::from_millis(48));
+                    0.55 + phase * 0.45
+                } else {
+                    1.0
+                };
+                let elapsed_s = compacting_started_at.map(|st| st.elapsed().as_secs_f32());
                 ui.column()
                     .w_fill()
                     .min_w(0)
                     .px(if is_main_tab { 24 } else { 12 })
-                    .pb(4)
-                    .when(is_main_tab, |c| c.items_center())
-                    .children(|ui| {
-                        ui.row()
-                            .w_fill()
-                            .min_w(0)
-                            .when(is_main_tab, |r| r.max_w(main_col_max_w))
-                            .gap(6)
-                            .items_center()
-                            .children(|ui| {
-                                ui.spinner();
-                                ui.text("正在压缩上下文…").text_size(11.5).muted();
-                            });
-                    });
-            } else if let Some(notice) = compact_notice {
-                ui.column()
-                    .w_fill()
-                    .min_w(0)
-                    .px(if is_main_tab { 24 } else { 12 })
-                    .pb(4)
+                    .pb(6)
                     .when(is_main_tab, |c| c.items_center())
                     .children(|ui| {
                         ui.row()
@@ -2089,32 +2142,42 @@ fn show_ai_surface(
                             .min_w(0)
                             .when(is_main_tab, |r| r.max_w(main_col_max_w))
                             .px(4)
-                            .py(2)
-                            .gap(6)
+                            .py(3)
+                            .gap(7)
                             .items_center()
                             .children(|ui| {
+                                ui.spinner();
                                 ui.icon(IconName::History)
                                     .size(12)
-                                    .text_color(t.muted_foreground);
-                                ui.text(format_args!("{notice}"))
-                                    .text_size(11.5)
-                                    .muted()
-                                    .w_fill()
-                                    .truncate();
-                                with_chrome_icons(ui, |ui| {
-                                    if ui
-                                        .button("关闭压缩提示")
-                                        .icon(IconName::Close)
-                                        .icon_only()
-                                        .small()
-                                        .ghost()
-                                        .aria_label("关闭压缩提示")
-                                        .tooltip("关闭提示")
-                                        .clicked()
-                                    {
-                                        action = Some(AiSidebarAction::DismissCompactNotice);
+                                    .text_color(t.muted_foreground.alpha(pulse));
+                                if compacting_tokens_before > 0 {
+                                    let tok_s = format_compact_tokens(compacting_tokens_before);
+                                    if let Some(secs) = elapsed_s {
+                                        ui.text(format_args!(
+                                            "正在压缩上下文 · 整理 {tok_s} tokens（{compacting_msg_count} 条消息）… {secs:.1}s"
+                                        ))
+                                        .text_size(11.5)
+                                        .tabular_nums(true)
+                                        .text_color(t.muted_foreground.alpha(pulse))
+                                        .w_fill()
+                                        .truncate();
+                                    } else {
+                                        ui.text(format_args!(
+                                            "正在压缩上下文 · 整理 {tok_s} tokens（{compacting_msg_count} 条消息）…"
+                                        ))
+                                        .text_size(11.5)
+                                        .tabular_nums(true)
+                                        .text_color(t.muted_foreground.alpha(pulse))
+                                        .w_fill()
+                                        .truncate();
                                     }
-                                });
+                                } else {
+                                    ui.text("正在压缩上下文…")
+                                        .text_size(11.5)
+                                        .text_color(t.muted_foreground.alpha(pulse))
+                                        .w_fill()
+                                        .truncate();
+                                }
                             });
                     });
             }
@@ -4713,6 +4776,7 @@ fn tool_call_visual_parts(tc: &AiToolCallStep) -> (IconName, &'static str, &str)
             "命令",
             summary.strip_prefix("执行命令 ").unwrap_or(summary),
         ),
+        "compact_context" => (IconName::History, "压缩上下文", summary),
         _ => (
             IconName::Terminal,
             "工具调用",
@@ -4731,6 +4795,7 @@ fn tool_call_past_phrase(name: &str) -> &'static str {
         "get_plugin_diagnostics" => "已查看诊断",
         "get_active_context" => "已读取上下文",
         "run_shell" => "已执行命令",
+        "compact_context" => "已压缩上下文",
         _ => "已调用工具",
     }
 }
@@ -4745,6 +4810,7 @@ fn tool_call_live_phrase(name: &str) -> &'static str {
         "get_plugin_diagnostics" => "正在查看插件诊断…",
         "get_active_context" => "正在读取上下文…",
         "run_shell" => "正在执行命令…",
+        "compact_context" => "正在压缩上下文…",
         _ => "正在调用工具…",
     }
 }
@@ -6031,8 +6097,30 @@ fn collect_slash_candidates(
         ));
     }
 
-    // Built-in `/compact` slash command (excluded once user specifically typed `/skill:...`)
+    // Built-in `/btw` & `/compact` slash commands (excluded once user specifically typed `/skill:...`)
     if skill_only_sub.is_none() {
+        let btw_score = if q_low.is_empty() {
+            Some(6)
+        } else if let Some((s, _)) = fuzzy_match_path(&q_low, "btw") {
+            Some(s + 26)
+        } else if "临时提问弹窗旁路".contains(q_low.as_str()) {
+            Some(12)
+        } else {
+            None
+        };
+        if let Some(score) = btw_score {
+            scored.push((
+                score,
+                SlashCandidate {
+                    insert_text: "/btw ".to_owned(),
+                    display_cmd: "/btw".to_owned(),
+                    description: "弹窗临时提问（复用当前上下文，不写入对话历史）".to_owned(),
+                    badge: "命令",
+                    is_skill: false,
+                },
+            ));
+        }
+
         let compact_score = if q_low.is_empty() {
             Some(5)
         } else if let Some((s, _)) = fuzzy_match_path(&q_low, "compact") {

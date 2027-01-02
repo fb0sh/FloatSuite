@@ -93,6 +93,10 @@ enum ModuleKind {
 pub(crate) struct BundleModuleState {
     /// Canonical root of the `.plugin/` bundle currently being compiled/evaluated.
     active_bundle_root: Arc<Mutex<Option<PathBuf>>>,
+    /// Optional virtual `"floatsuite:plugin"` entry target (only used in `run_plugin_script` sandbox).
+    plugin_entry_alias: Arc<Mutex<Option<PathBuf>>>,
+    /// Optional external test-script directory root (only used in `run_plugin_script` sandbox).
+    script_root: Arc<Mutex<Option<PathBuf>>>,
     /// Number of modules loaded in the current `Context` (reset on `sync_generation`).
     loaded_count: Arc<AtomicUsize>,
 }
@@ -118,25 +122,63 @@ impl BundleModuleState {
             .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
+    pub(crate) fn set_plugin_entry_alias(&self, entry: Option<&Path>) {
+        let canon = entry.and_then(|p| fs::canonicalize(p).ok());
+        *self
+            .plugin_entry_alias
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = canon;
+    }
+
+    pub(crate) fn set_script_root(&self, dir: Option<&Path>) {
+        let canon = dir.and_then(|d| fs::canonicalize(d).ok());
+        *self
+            .script_root
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = canon;
+    }
+
+    pub(crate) fn plugin_entry_alias(&self) -> Option<PathBuf> {
+        self.plugin_entry_alias
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub(crate) fn reset_loaded_count(&self) {
         self.loaded_count.store(0, Ordering::Relaxed);
     }
 
     fn bundle_root_for_base(&self, base: &str) -> Option<PathBuf> {
-        // Prefer deriving from `base` when `base` is already a canonical path inside a `.plugin/`
-        // bundle (covers dynamic `import()` and nested `require()` after initial load).
+        let active = self
+            .active_bundle_root
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let script_root = self
+            .script_root
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if !base.is_empty() {
             let base_path = Path::new(base);
+            if let Some(ref root) = active
+                && base_path.starts_with(root)
+            {
+                return Some(root.clone());
+            }
+            if let Some(ref sroot) = script_root
+                && (base_path.starts_with(sroot) || base == "@floatsuite-script")
+            {
+                return Some(sroot.clone());
+            }
             if let Some(dir) = bundle_dir_for_path(base_path)
                 && let Ok(canon) = fs::canonicalize(&dir)
             {
                 return Some(canon);
             }
         }
-        self.active_bundle_root
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        active.or(script_root)
     }
 
     fn count_module_load(&self, target: &Path) -> std::result::Result<(), String> {
@@ -435,6 +477,15 @@ impl Resolver for BundleModuleResolver {
     ) -> Result<String> {
         if let Some(shim) = virtual_shim_id(name) {
             return Ok(shim.to_owned());
+        }
+        if name == "floatsuite:plugin" {
+            return match self.state.plugin_entry_alias() {
+                Some(entry) => Ok(entry.to_string_lossy().into_owned()),
+                None => Err(throw_module_error(
+                    ctx,
+                    "cannot import 'floatsuite:plugin': no --plugin directory was attached to this script run".to_owned(),
+                )),
+            };
         }
         let Some(bundle_root) = self.state.bundle_root_for_base(base) else {
             return Err(throw_module_error(

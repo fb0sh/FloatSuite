@@ -740,3 +740,55 @@ export function onSearch(query, ctx) {
 - `export function onWorkspaceOpen(info)`：受信任工作区打开或插件重载完成后触发，`info = { root, name }`；
 - `export function onProxyState(state)`：代理启动、停止时触发，`state = { running, listenAddr, interceptEnabled }`；
 - `export function onTick(tick)`：在 `package.json` 的 `"floatsuite"`（或 `manifest`）声明 `"tickIntervalSecs": 60`（最小 `5` 秒）后按周期触发，`tick = { count, nowMs, intervalSecs }`（插件禁用或切入受限工作区自动暂停）。
+
+---
+
+## 7. 插件本地测试、外部 JS 沙箱与无头截图 CLI
+
+> 为保证生产插件安全，**禁止**在生产插件里执行外部任意 JS；外部测试脚本与可视化验收统一通过 FloatSuite 主程序内置的零窗口 CLI（隔离 QuickJS-NG 沙箱 + 临时数据目录）或内置 AI 工具 `check_plugin(test_script)` 运行。
+
+### 7.1 查找 `floatsuite` 命令（Win / macOS / Linux 通用）
+
+1. **`$FLOATSUITE_BIN`**：FloatSuite 内置终端与内置 AI `run_shell` 会自动注入该环境变量（Windows PowerShell 为 `$env:FLOATSUITE_BIN`）。
+2. **`PATH`**：如果已加入系统 `PATH`，直接运行 `floatsuite`。
+3. **`~/.floatsuite/runtime.json`**：FloatSuite 桌面端每次启动都会自动原子更新该文件，读取其中的 `"exe"` 字段即可拿到当前机器的真实绝对路径（适配 macOS `.app/Contents/MacOS/floatsuite` 与 Windows 绿色版 `floatsuite.exe`）：
+   ```json
+   {
+     "exe": "/Applications/FloatSuite.app/Contents/MacOS/floatsuite",
+     "version": "0.2.4",
+     "os": "macos",
+     "arch": "aarch64",
+     "cli": {
+       "plugin_check": "...",
+       "plugin_run": "...",
+       "plugin_screenshot": "..."
+     }
+   }
+   ```
+
+### 7.2 三个核心子命令
+
+1. **隔离沙箱校验（支持 `.plugin/` 目录包和普通 Git 仓库目录）**：
+   ```bash
+   "$FLOATSUITE_BIN" plugin check ./my-plugin --scenario ./test/scenario.json --test-script ./test/assert.js --json
+   ```
+2. **运行外部验证 / 测试 JS 脚本（内置完整 `floatsuite.*` SDK、`console.*`、`assert.*`）**：
+   ```bash
+   "$FLOATSUITE_BIN" plugin run ./test/smoke.js --plugin ./my-plugin --scenario ./test/scenario.json --json
+   # 或直接内联执行：
+   "$FLOATSUITE_BIN" plugin run -e 'const r = plugin.render(); assert.ok(r.ok); export default r.page;' --plugin ./my-plugin --json
+   ```
+   - 传入 `--plugin <dir>` 时，脚本可直接：
+     - `import * as mod from "floatsuite:plugin"` 导入目标插件全部导出；
+     - 使用 `globalThis.plugin`：`plugin.id`、`plugin.manifest`、`plugin.module`、`plugin.values`、`plugin.render(overrideValues?)`（返回 `{ page, ok, errors }` 并走真实 UI Schema 校验）、`plugin.callEvent(eventId, payload?, overrideValues?)`（自动回写 `setValues`）、`plugin.callRequest(req)`、`plugin.callResponse(req, res)`、`plugin.callWsMessage(conn, msg)`、`plugin.callAction(actionId, ctx?)`、`plugin.callTask(name, payload?)`；
+     - 使用 `assert(cond, msg)` / `assert.ok` / `assert.equal` / `assert.notEqual` / `assert.deepEqual` / `assert.contains` / `assert.throws`；
+     - `export default <json>`（或赋值 `globalThis.__result`）将作为结构化 `result` 输出。
+   - 默认离线隔离（HTTP/Exec 走 `--scenario` 中的 `test_http`/`test_exec` 模拟桩）；需要真实联网或本机命令联调时显式传入 `--allow-http` / `--allow-exec`。
+3. **无头 CPU 渲染插件真实 UI 截图（无需 X11 / Wayland / 桌面窗口）**：
+   ```bash
+   "$FLOATSUITE_BIN" plugin screenshot ./my-plugin --out /tmp/preview.png \
+     --width 1280 --height 800 --scale 2 --theme light \
+     --scenario ./test/scenario.json \
+     --events '[{"id":"open-detail","payload":{"id":1}}]' --json
+   ```
+   - 在隔离临时工作台中加载真实插件，按序回放 `--scenario` 中的模拟流量与 `--events` 交互事件，使用系统字体 CPU 光栅化输出高分 PNG，方便开发者与多模态 Agent 直接看图验收排版效果。

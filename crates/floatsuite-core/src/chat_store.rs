@@ -75,6 +75,12 @@ pub struct PersistedAiMessage {
     #[serde(default)]
     pub compacted_count: usize,
     #[serde(default)]
+    pub compact_tokens_before: u64,
+    #[serde(default)]
+    pub compact_tokens_after: u64,
+    #[serde(default)]
+    pub compact_auto: bool,
+    #[serde(default)]
     pub created_at: Option<i64>,
 }
 
@@ -116,6 +122,15 @@ pub struct ChatFileMessage {
     /// Number of earlier user/assistant messages summarized by a `role == "compact"` checkpoint.
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub compacted_count: usize,
+    /// Estimated token count of the compacted span prior to compaction (Pi `tokensBefore`).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub compact_tokens_before: u64,
+    /// Estimated token count of the generated summary after compaction.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub compact_tokens_after: u64,
+    /// Whether this compaction checkpoint was triggered automatically.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub compact_auto: bool,
     /// Optional creation timestamp (UNIX ms) for a `role == "compact"` checkpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<i64>,
@@ -135,6 +150,10 @@ fn is_false(b: &bool) -> bool {
 }
 
 fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
+}
+
+fn is_zero_u64(n: &u64) -> bool {
     *n == 0
 }
 
@@ -188,6 +207,12 @@ struct CompactLineOut<'a> {
     kind: &'static str,
     summary: &'a str,
     compacted_count: usize,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    tokens_before: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    tokens_after: u64,
+    #[serde(skip_serializing_if = "is_false")]
+    auto: bool,
     created_at: i64,
 }
 
@@ -214,6 +239,12 @@ enum ChatJsonlLine {
         summary: String,
         #[serde(default)]
         compacted_count: usize,
+        #[serde(default)]
+        tokens_before: u64,
+        #[serde(default)]
+        tokens_after: u64,
+        #[serde(default)]
+        auto: bool,
         #[serde(default)]
         created_at: i64,
     },
@@ -393,6 +424,9 @@ pub fn read_chat_file_checked(path: &Path) -> Result<ChatFileReadResult, String>
             Ok(ChatJsonlLine::Compact {
                 summary,
                 compacted_count,
+                tokens_before,
+                tokens_after,
+                auto,
                 created_at,
             }) => messages.push(ChatFileMessage {
                 role: "compact".to_owned(),
@@ -405,6 +439,9 @@ pub fn read_chat_file_checked(path: &Path) -> Result<ChatFileReadResult, String>
                 tools_json: "[]".to_owned(),
                 interrupted: false,
                 compacted_count,
+                compact_tokens_before: tokens_before,
+                compact_tokens_after: tokens_after,
+                compact_auto: auto,
                 created_at: (created_at > 0).then_some(created_at),
             }),
             Err(_) => {
@@ -570,6 +607,9 @@ fn serialize_chat_document(doc: &ChatFileDocument) -> Result<String, String> {
                 kind: "compact",
                 summary: &msg.content,
                 compacted_count: msg.compacted_count,
+                tokens_before: msg.compact_tokens_before,
+                tokens_after: msg.compact_tokens_after,
+                auto: msg.compact_auto,
                 created_at: msg.created_at.unwrap_or_else(now_unix_secs),
             })
             .map_err(|e| format!("序列化上下文压缩记录失败: {e}"))?
@@ -737,6 +777,9 @@ mod tests {
                     tools_json: "[]".to_owned(),
                     interrupted: false,
                     compacted_count: 0,
+                    compact_tokens_before: 0,
+                    compact_tokens_after: 0,
+                    compact_auto: false,
                     created_at: None,
                 },
                 ChatFileMessage {
@@ -750,6 +793,9 @@ mod tests {
                     tools_json: "[]".to_owned(),
                     interrupted: false,
                     compacted_count: 0,
+                    compact_tokens_before: 0,
+                    compact_tokens_after: 0,
+                    compact_auto: false,
                     created_at: None,
                 },
             ],
@@ -868,6 +914,9 @@ mod tests {
                     tools_json: "[]".to_owned(),
                     interrupted: false,
                     compacted_count: 0,
+                    compact_tokens_before: 0,
+                    compact_tokens_after: 0,
+                    compact_auto: false,
                     created_at: None,
                 },
                 ChatFileMessage {
@@ -881,6 +930,9 @@ mod tests {
                     tools_json: "[]".to_owned(),
                     interrupted: false,
                     compacted_count: 0,
+                    compact_tokens_before: 0,
+                    compact_tokens_after: 0,
+                    compact_auto: false,
                     created_at: None,
                 },
                 ChatFileMessage {
@@ -894,6 +946,9 @@ mod tests {
                     tools_json: "[]".to_owned(),
                     interrupted: false,
                     compacted_count: 2,
+                    compact_tokens_before: 42_000,
+                    compact_tokens_after: 1_200,
+                    compact_auto: true,
                     created_at: Some(1500),
                 },
                 ChatFileMessage {
@@ -907,6 +962,9 @@ mod tests {
                     tools_json: "[]".to_owned(),
                     interrupted: false,
                     compacted_count: 0,
+                    compact_tokens_before: 0,
+                    compact_tokens_after: 0,
+                    compact_auto: false,
                     created_at: None,
                 },
             ],

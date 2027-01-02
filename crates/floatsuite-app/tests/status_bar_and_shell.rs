@@ -1004,6 +1004,25 @@ fn browser_console_narrow_topbar_disconnected_enter_and_split_overlay_focus_gati
     h.app.browser_console.js_input = "window.__importantSign()".to_owned();
     h.click(Role::MultilineTextInput, "Browser Console JS 输入框");
     h.frame();
+    let prompt_input_rect = h
+        .find(Role::MultilineTextInput, "Browser Console JS 输入框")
+        .expect("console prompt textarea")
+        .rect();
+    let prompt_chevron_rect = h
+        .all(Role::Label)
+        .into_iter()
+        .filter(|el| el.name() == Some("›"))
+        .map(|el| el.rect())
+        .min_by(|a, b| {
+            (a.y - prompt_input_rect.y)
+                .abs()
+                .total_cmp(&(b.y - prompt_input_rect.y).abs())
+        })
+        .expect("inline console prompt chevron `›`");
+    assert!(
+        (prompt_chevron_rect.y - prompt_input_rect.y).abs() <= 1.0,
+        "inline console prompt `›` ({prompt_chevron_rect:?}) must align vertically with unframed JS input ({prompt_input_rect:?})"
+    );
     h.key(Key::Enter);
     h.frame();
     assert_eq!(

@@ -396,6 +396,9 @@ fn ai_workspace_switch_monotonic_ids_and_tool_call_finalization() {
         tool_calls: Vec::new(),
         interrupted: false,
         compacted_count: 0,
+        compact_tokens_before: 0,
+        compact_tokens_after: 0,
+        compact_auto: false,
         compact_expanded: false,
         created_at: None,
     });
@@ -420,6 +423,9 @@ fn ai_workspace_switch_monotonic_ids_and_tool_call_finalization() {
         }],
         interrupted: false,
         compacted_count: 0,
+        compact_tokens_before: 0,
+        compact_tokens_after: 0,
+        compact_auto: false,
         compact_expanded: false,
         created_at: None,
     });
@@ -832,6 +838,9 @@ fn bench_proxy_10mb_and_ai_sidebar_50_msgs() {
             tool_calls: Vec::new(),
             interrupted: false,
             compacted_count: 0,
+            compact_tokens_before: 0,
+            compact_tokens_after: 0,
+            compact_auto: false,
             compact_expanded: false,
             created_at: None,
         });
