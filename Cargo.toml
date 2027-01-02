@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 rust-version = "1.89"
 # Dual-licensed under GPL-3.0-only OR Commercial License (see LICENSE and LICENSE-COMMERCIAL.md).

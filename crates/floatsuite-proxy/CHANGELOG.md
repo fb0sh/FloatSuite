@@ -1,5 +1,17 @@
 # Changelog
 
+<!-- semifold:release version=0.2.4 -->
+## v0.2.4
+
+### Bug Fixes
+
+- **自更新默认后台自动下载并提醒重启 & 系统代理兜底**：将更新策略默认值切换为「自动下载并提醒重启（download）」，发现新版本后自动在后台完成断点续传下载与 SHA-256 校验并在底部状态栏提示重启；修复初次检查未拉到 SHA256SUMS.txt 时误跳浏览器页面的问题（改为下载阶段按需重拉官方校验清单并明示错误）；未配置独立更新代理时自动兜底识别环境变量代理与 Windows 系统代理。
+
+### Dependencies
+
+- Update floatsuite-core to 0.2.4.
+<!-- semifold:release:end -->
+
 <!-- semifold:release version=0.2.3 -->
 ## v0.2.3
 
