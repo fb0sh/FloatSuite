@@ -1590,7 +1590,7 @@ dependencies = [
 
 [[package]]
 name = "floatsuite-app"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "arboard",
  "base64",
@@ -1616,7 +1616,7 @@ dependencies = [
 
 [[package]]
 name = "floatsuite-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64",
  "brotli",
@@ -1645,7 +1645,7 @@ dependencies = [
 
 [[package]]
 name = "floatsuite-plugin"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1682,7 +1682,7 @@ dependencies = [
 
 [[package]]
 name = "floatsuite-proxy"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64",
  "crossbeam-channel",
@@ -1697,7 +1697,7 @@ dependencies = [
 
 [[package]]
 name = "floatsuite-terminal"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "portable-pty",
  "tempfile",
@@ -3656,9 +3656,9 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "relative-path"
-version = "2.1.0"
+version = "2.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "efd67dfe9799ae99114bb9b722150079d2b907a178d66492f4402df6b84f4d68"
+checksum = "a2a354df3f7a44d456baee62c0a540e92435ffcb61639ec178b961724f969bb4"
 dependencies = [
  "serde_core",
 ]

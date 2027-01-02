@@ -1,5 +1,13 @@
 # Changelog
 
+<!-- semifold:release version=0.2.2 -->
+## v0.2.2
+
+### Bug Fixes
+
+- **R7 全栈逻辑与安全边界加固**：修复自更新 tar 硬链接落地、`206` 断点续传边界、分块传输/提前 EOF 校验及 URL/代理消毒；修复 `scope.toml` 可视化分段选项反序；修复 Proxy `onWsMessage` 缺失 `query`、WS 拦截丢失插件改写标记、RFC 6455 分片校验与 `Content-Length` SSE 逐块刷写；修复插件归档 PAX 边界 panic、符号链接解压逃逸、`onTick` 下溢及 `Buffer`/`node:path` 边界问题；修复工作台插件生命周期重复派发、更新重启未立即唤醒退出与多模态弹窗窄屏裁切/Esc 关闭。
+<!-- semifold:release:end -->
+
 <!-- semifold:release version=0.2.1 -->
 ## v0.2.1
 
