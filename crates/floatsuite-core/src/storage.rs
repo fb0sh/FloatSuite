@@ -601,7 +601,7 @@ impl HistoryStore {
                 let _ = write!(sql, "?{i}");
             }
             sql.push_str(") ORDER BY id ASC");
-            let mut stmt = conn.prepare_cached(&sql)?;
+            let mut stmt = conn.prepare(&sql)?;
             let mut rows = stmt.query(params_from_iter(chunk.iter().copied()))?;
             while let Some(row) = rows.next()? {
                 out.push(row_to_summary(row)?);
@@ -638,7 +638,7 @@ impl HistoryStore {
                 let _ = write!(sql, "?{i}");
             }
             sql.push_str(") ORDER BY h.id ASC");
-            let mut stmt = conn.prepare_cached(&sql)?;
+            let mut stmt = conn.prepare(&sql)?;
             let mut rows = stmt.query(params_from_iter(chunk.iter().copied()))?;
             while let Some(row) = rows.next()? {
                 let summary = row_to_summary(row)?;

@@ -1418,6 +1418,9 @@ fn resolve_transport(
 
 fn parse_proxy_spec(raw: &str) -> Result<ExplicitProxy, String> {
     let trimmed = raw.trim();
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("更新代理地址不能包含空白或控制字符".to_owned());
+    }
     let (kind, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
         (UpstreamProxyKind::Http, r)
     } else if let Some(r) = trimmed.strip_prefix("https://") {
@@ -2474,6 +2477,9 @@ fn extract_tar_gz_safe(tar_gz_path: &Path, dest: &Path) -> Result<(), String> {
             if !meta.file_type().is_file() {
                 return Err(format!("更新包硬链接目标不是普通文件: '{raw_linkname}'"));
             }
+            if rel == link_rel {
+                continue;
+            }
             files += 1;
             if files > MAX_EXTRACT_FILES {
                 return Err("更新包文件数量超出安全上限".to_owned());
@@ -3020,6 +3026,19 @@ mod tests {
         let err = extract_tar_gz_safe(&evil_tgz, &tmp.path().join("evil_out"))
             .expect_err("escaping hardlink must be rejected");
         assert!(err.contains("越界"));
+
+        // Self-hardlink (`a` -> `a`) must be a safe no-op without deleting the extracted file.
+        let mut self_tar = Vec::new();
+        append_tar_entry(&mut self_tar, "floatsuite", b'0', "", b"keep-me", true);
+        append_tar_entry(&mut self_tar, "floatsuite", b'1', "./floatsuite", b"", true);
+        self_tar.resize(self_tar.len() + 1024, 0);
+        let mut self_enc = GzEncoder::new(Vec::new(), Compression::default());
+        self_enc.write_all(&self_tar).unwrap();
+        let self_tgz = tmp.path().join("self-hardlink.tar.gz");
+        fs::write(&self_tgz, self_enc.finish().unwrap()).unwrap();
+        let self_out = tmp.path().join("self_out");
+        extract_tar_gz_safe(&self_tgz, &self_out).expect("self-hardlink must not delete file");
+        assert_eq!(fs::read(self_out.join("floatsuite")).unwrap(), b"keep-me");
     }
 
     #[test]
@@ -3032,6 +3051,8 @@ mod tests {
             "http://:8080",
             "socks5://[::1]:0",
             "http://127.0.0.1:8080\r\nX-Injected: 1",
+            "http://127.0.0.1:8080/\r\nX-Injected: 1",
+            "http://user\r\n:pass@127.0.0.1:8080",
         ] {
             assert!(
                 validate_update_proxy(bad).is_err(),

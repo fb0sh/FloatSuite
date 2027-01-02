@@ -1118,10 +1118,17 @@ fn parse_download_url(raw: &str) -> Result<SimpleUrl, String> {
         }
         None => (rest, "/".to_owned()),
     };
+    if authority.contains('@') {
+        return Err(format!("下载地址不支持内嵌认证信息: {trimmed}"));
+    }
     let (host, port) = if authority.starts_with('[') {
         let Some(end) = authority.find(']') else {
             return Err(format!("无效 IPv6 地址: {authority}"));
         };
+        let inner = &authority[1..end];
+        if inner.is_empty() || inner.parse::<std::net::IpAddr>().is_err() {
+            return Err(format!("无效 IPv6 地址: {authority}"));
+        }
         let h = &authority[..=end];
         let tail = &authority[end + 1..];
         let p = if tail.is_empty() {
@@ -1133,6 +1140,8 @@ fn parse_download_url(raw: &str) -> Result<SimpleUrl, String> {
                 .ok_or_else(|| format!("无效下载端口: {authority}"))?
         };
         (h.to_owned(), p)
+    } else if authority.contains(['[', ']']) {
+        return Err(format!("无效主机地址: {authority}"));
     } else if let Some((h, p_str)) = authority.rsplit_once(':') {
         if h.is_empty() || h.contains(':') {
             return Err(format!("无效主机或端口: {authority}"));
@@ -1521,7 +1530,7 @@ where
                     let cap = MAX_HEADER_BYTES.saturating_sub(trailer_bytes);
                     let rem_tr = deadline.saturating_duration_since(Instant::now());
                     if rem_tr.is_zero() {
-                        break;
+                        return Err("下载响应尾部超时".to_owned());
                     }
                     match tokio::time::timeout(
                         rem_tr.min(Duration::from_secs(15)),
@@ -1540,7 +1549,12 @@ where
                                 return Err("下载响应尾部过大".to_owned());
                             }
                         }
-                        _ => break,
+                        Ok(Err(crate::http_wire::WireError::HeaderTooLarge(_))) => {
+                            return Err("下载响应尾部过大".to_owned());
+                        }
+                        Ok(Err(crate::http_wire::WireError::UnexpectedEof)) => break,
+                        Ok(Err(e)) => return Err(format!("读取下载响应尾部失败: {e}")),
+                        Err(_) => return Err("下载响应尾部超时".to_owned()),
                     }
                 }
                 break;
@@ -1831,6 +1845,11 @@ mod tests {
         assert!(parse_download_url("http://127.0.0.1:0/a").is_err());
         assert!(parse_download_url("http://127.0.0.1:99999/a").is_err());
         assert!(parse_download_url("http://127.0.0.1:80\r\nX: 1").is_err());
+        assert!(parse_download_url("http://[]/a").is_err());
+        assert!(parse_download_url("http://[not-ip]/a").is_err());
+        assert!(parse_download_url("http://bad]host/a").is_err());
+        assert!(parse_download_url("http://user:pass@example.com/a").is_err());
+        assert!(parse_download_url("http://[::1]:8080/a").is_ok());
         let stripped = parse_download_url("https://example.com/a?b=1#frag").unwrap();
         assert_eq!(stripped.path_and_query, "/a?b=1");
 
@@ -1865,6 +1884,14 @@ mod tests {
                         }
                         "/lf-chunked" => {
                             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\nhello\n6\n world\n0\n\n"
+                        }
+                        "/huge-trailer" => {
+                            let mut big = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\nX-Pad: ".to_vec();
+                            big.resize(big.len() + MAX_HEADER_BYTES + 64, b'a');
+                            big.extend_from_slice(b"\r\n\r\n");
+                            let _ = w.write_all(&big).await;
+                            let _ = w.flush().await;
+                            return;
                         }
                         _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
                     };
@@ -1915,6 +1942,19 @@ mod tests {
         .await
         .expect("bare-LF chunked response must succeed");
         assert_eq!(ok, b"hello world");
+
+        let huge_tr_err = download_bytes_with_limit(
+            &format!("http://127.0.0.1:{port}/huge-trailer"),
+            1024 * 1024,
+            Duration::from_secs(5),
+            "test",
+            &rules,
+            Arc::new(AtomicBool::new(false)),
+            |_, _, _| {},
+        )
+        .await
+        .expect_err("oversized chunked trailer must fail");
+        assert!(huge_tr_err.contains("尾部过大"), "unexpected err: {huge_tr_err}");
 
         srv.abort();
     }

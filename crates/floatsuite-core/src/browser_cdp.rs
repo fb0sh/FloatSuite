@@ -492,7 +492,11 @@ async fn read_chunked_body<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
                             return Err("CDP chunked 尾部响应头过大".to_owned());
                         }
                     }
-                    Err(_) => break,
+                    Err(crate::http_wire::WireError::HeaderTooLarge(_)) => {
+                        return Err("CDP chunked 尾部响应头过大".to_owned());
+                    }
+                    Err(crate::http_wire::WireError::UnexpectedEof) => break,
+                    Err(e) => return Err(format!("读取 CDP chunked 尾部失败: {e}")),
                 }
             }
             break;
@@ -2870,5 +2874,24 @@ mod tests {
             "unexpected error: {err}"
         );
         let _ = srv.await;
+
+        // Oversized chunked trailer must also propagate as an error instead of returning Ok.
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let srv2 = tokio::spawn(async move {
+            let (mut sock, _) = listener2.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let mut resp = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\nX-Pad: ".to_vec();
+            resp.resize(resp.len() + MAX_HEADER_BYTES + 64, b'a');
+            resp.extend_from_slice(b"\r\n\r\n");
+            let _ = sock.write_all(&resp).await;
+            let _ = sock.flush().await;
+        });
+        let err2 = cdp_get_version(&format!("http://127.0.0.1:{port2}"), Duration::from_secs(3))
+            .await
+            .expect_err("oversized chunked trailer must error");
+        assert!(err2.contains("尾部响应头过大"), "unexpected err2: {err2}");
+        let _ = srv2.await;
     }
 }
