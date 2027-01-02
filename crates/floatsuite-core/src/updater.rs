@@ -2701,7 +2701,12 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_rate_limit_fallback_resumable_download_sha256_and_atomic_replace() {
-        let archive_bytes = make_tar_gz_with_file("floatsuite", b"#!/bin/sh\necho v0.9.9\n", true);
+        let bin_name = if cfg!(windows) {
+            "floatsuite.exe"
+        } else {
+            "floatsuite"
+        };
+        let archive_bytes = make_tar_gz_with_file(bin_name, b"#!/bin/sh\necho v0.9.9\n", true);
         let archive_hash = sha256_hex(&archive_bytes);
         let sums_body = format!("{archive_hash}  floatsuite-linux-x86_64.tar.gz\n");
         let split_at = archive_bytes.len() / 2;
@@ -2821,7 +2826,7 @@ mod tests {
         assert_eq!(rel.asset_sha256, archive_hash);
 
         let tmp = tempfile::tempdir().unwrap();
-        let installed_bin = tmp.path().join("floatsuite");
+        let installed_bin = tmp.path().join(bin_name);
         fs::write(&installed_bin, b"old-binary").unwrap();
         let target = InstallTarget::StandaloneBinary(installed_bin.clone());
 
@@ -3103,7 +3108,12 @@ mod tests {
 
     #[tokio::test]
     async fn download_recovers_from_mismatched_206_handles_chunked_lf_multi_hop_and_truncation() {
-        let archive_bytes = make_tar_gz_with_file("floatsuite", b"#!/bin/sh\necho v1.2.3\n", true);
+        let bin_name = if cfg!(windows) {
+            "floatsuite.exe"
+        } else {
+            "floatsuite"
+        };
+        let archive_bytes = make_tar_gz_with_file(bin_name, b"#!/bin/sh\necho v1.2.3\n", true);
         let archive_hash = sha256_hex(&archive_bytes);
         let sums_body = format!("{archive_hash}  floatsuite-linux-x86_64.tar.gz\n");
         let split_at = archive_bytes.len() / 2;
@@ -3235,7 +3245,7 @@ mod tests {
 
         // Download recovers cleanly from mismatched 206 Content-Range without corrupting file.
         let tmp = tempfile::tempdir().unwrap();
-        let installed_bin = tmp.path().join("floatsuite");
+        let installed_bin = tmp.path().join(bin_name);
         fs::write(&installed_bin, b"old").unwrap();
         let target = InstallTarget::StandaloneBinary(installed_bin);
         let staged = download_and_stage_update(

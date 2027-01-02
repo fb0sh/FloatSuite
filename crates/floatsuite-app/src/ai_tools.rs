@@ -7639,7 +7639,12 @@ export function render(ctx) {
                 .contains("hello-floatsuite")
         );
 
-        let fail_res = execute_tool(&full_ctx, "run_shell", r#"{"command": "echo err-msg >&2; exit 7"}"#);
+        let fail_cmd = if cfg!(windows) {
+            r#"{"command": "[Console]::Error.WriteLine('err-msg'); exit 7"}"#
+        } else {
+            r#"{"command": "echo err-msg >&2; exit 7"}"#
+        };
+        let fail_res = execute_tool(&full_ctx, "run_shell", fail_cmd);
         assert!(!fail_res.ok);
         let fail_json: serde_json::Value =
             serde_json::from_str(&fail_res.tool_result).expect("fail json");

@@ -317,6 +317,12 @@ fn markdown_toc_clamps_height_on_short_viewport_and_truncates_long_headings() {
 #[test]
 fn global_search_196px_sidebar_replace_and_count_badges_unclipped() {
     let dir = tempfile::tempdir().expect("tempdir");
+    // Disable background Site Map auto-backfill so the seeded History entry is not raced into
+    // extra `.floatsuite/site/...` files while global search runs.
+    let site_dir = dir.path().join(".floatsuite/site");
+    fs::create_dir_all(&site_dir).expect("create site dir");
+    fs::write(site_dir.join("scope.toml"), "mode = \"manual\"\n").expect("write scope.toml");
+
     let nested = dir
         .path()
         .join("deeply/nested/workspace/subdirectory/alpha");
@@ -373,7 +379,18 @@ fn global_search_196px_sidebar_replace_and_count_badges_unclipped() {
     wait_for_global_search(&mut h);
     h.frame();
 
-    assert_eq!(h.app.global_search.results.len(), 1);
+    assert_eq!(
+        h.app.global_search.results.len(),
+        1,
+        "query={:?}, results={:?}",
+        h.app.global_search.query,
+        h.app
+            .global_search
+            .results
+            .iter()
+            .map(|r| (&r.relative, r.matches.len()))
+            .collect::<Vec<_>>()
+    );
     assert_eq!(h.app.global_search.results[0].matches.len(), 3);
     assert_eq!(h.app.global_search.history_hits.len(), 1);
 
