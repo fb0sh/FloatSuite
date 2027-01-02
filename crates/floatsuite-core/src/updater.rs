@@ -29,7 +29,7 @@ use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use flate2::read::GzDecoder;
@@ -40,6 +40,10 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use zip::ZipArchive;
 
+use crate::http_wire::{
+    MAX_CHUNK_SIZE_LINE_BYTES, MAX_HEADER_BYTES, chunk_size_line_too_large,
+    consume_chunk_terminator, parse_chunk_size, read_line_crlf_capped,
+};
 use crate::proxy_rules::{ProxyRuntimeRules, UpstreamProxyKind};
 use crate::repeater::build_tls_client_config;
 use crate::upstream::{
@@ -211,17 +215,29 @@ impl UpdateCheckState {
     }
 
     pub fn save(&self, config_dir: &Path) -> io::Result<()> {
+        static SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
         fs::create_dir_all(config_dir)?;
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let target = Self::file_path(config_dir);
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = config_dir.join(format!(
-            ".{UPDATE_STATE_FILENAME}.tmp.{}",
+            ".{UPDATE_STATE_FILENAME}.tmp.{}.{seq}",
             std::process::id()
         ));
-        fs::write(&tmp, format!("{json}\n"))?;
-        fs::rename(&tmp, &target)?;
-        Ok(())
+        let write_res = (|| -> io::Result<()> {
+            let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            f.write_all(json.as_bytes())?;
+            f.write_all(b"\n")?;
+            f.sync_all()?;
+            drop(f);
+            fs::rename(&tmp, &target)?;
+            Ok(())
+        })();
+        if write_res.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        write_res
     }
 
     /// Returns `true` when at least `interval_secs` have elapsed since the last automatic check.
@@ -244,16 +260,17 @@ pub fn validate_mirror_url(raw: &str) -> Result<(), String> {
     if trimmed.is_empty() {
         return Ok(());
     }
-    if trimmed.chars().any(char::is_whitespace) {
-        return Err("镜像前缀不能包含空白字符".to_owned());
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("镜像前缀不能包含空白或控制字符".to_owned());
     }
     let Some(rest) = trimmed.strip_prefix("https://") else {
         return Err("镜像前缀必须以 https:// 开头（例如 https://gh-proxy.com/）".to_owned());
     };
-    let host = rest.split('/').next().unwrap_or("");
-    if host.is_empty() || host.starts_with(':') {
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.starts_with(':') || authority.contains('@') {
         return Err("镜像前缀缺少有效主机名".to_owned());
     }
+    parse_host_port(authority, 443)?;
     Ok(())
 }
 
@@ -435,7 +452,12 @@ fn is_cargo_dev_executable(exe: &Path) -> bool {
 
 /// Non-destructively probes whether `dir` is writable by the current user.
 fn is_dir_writable(dir: &Path) -> bool {
-    let probe = dir.join(format!(".floatsuite-write-probe.{}", std::process::id()));
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe = dir.join(format!(
+        ".floatsuite-write-probe.{}.{seq}",
+        std::process::id()
+    ));
     match OpenOptions::new().write(true).create_new(true).open(&probe) {
         Ok(f) => {
             drop(f);
@@ -801,21 +823,33 @@ pub async fn fetch_latest_release_with_endpoints(
 }
 
 /// Resolves the latest release tag via `GET /releases/latest` redirect without touching GitHub API.
+///
+/// Follows up to 8 intermediate redirects (e.g. `http://` -> `https://` or repository rename)
+/// and stops as soon as a `Location` points to `/releases/tag/<semver>`, without downloading HTML.
 async fn resolve_latest_tag_via_redirect(
     web_base: &str,
     repo: &str,
     transport: &UpdateTransport,
 ) -> Result<String, String> {
-    let url = format!("{web_base}/{repo}/releases/latest");
-    let loc = http_head_or_get_redirect(&url, transport, Duration::from_secs(15)).await?;
-    let tag = loc
-        .rsplit("/releases/tag/")
-        .next()
-        .and_then(|s| s.split(['?', '#']).next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && parse_semver(s).is_some())
-        .ok_or_else(|| format!("无法从重定向地址解析最新版本号: {loc}"))?;
-    Ok(tag.to_owned())
+    let mut url = parse_url(&format!("{web_base}/{repo}/releases/latest"))?;
+    for _ in 0..=8 {
+        let (_conn, status, headers) =
+            open_http_conn(&url, transport, &[], Duration::from_secs(15)).await?;
+        if matches!(status, 301 | 302 | 303 | 307 | 308)
+            && let Some(loc) = find_header(&headers, "location")
+        {
+            if let Some((_, after)) = loc.rsplit_once("/releases/tag/") {
+                let tag = after.split(['?', '#']).next().unwrap_or("").trim();
+                if !tag.is_empty() && parse_semver(tag).is_some() {
+                    return Ok(tag.to_owned());
+                }
+            }
+            url = resolve_redirect(&url, loc)?;
+            continue;
+        }
+        return Err(format!("预期 302 重定向，实际收到 HTTP {status}"));
+    }
+    Err("解析最新版本重定向次数过多".to_owned())
 }
 
 /// Downloads `release`, verifies its full-file SHA-256 against `release.asset_sha256`, and extracts
@@ -1075,14 +1109,15 @@ fn find_extracted_binary(dir: &Path, names: &[&str]) -> Option<PathBuf> {
     None
 }
 
-/// Cleans up any leftover `.floatsuite.retired*` / `.floatsuite.exe.old` / `.floatsuite-update`
-/// artifacts from a previous successful update (call once at app startup).
+/// Cleans up any leftover `.floatsuite-retired` / `.floatsuite.exe.old` / `.floatsuite-update`
+/// artifacts from a previous successful or interrupted update (call once at app startup).
 pub fn cleanup_retired_artifacts(current_exe: &Path) {
     let target = detect_install_target(current_exe);
     let Some(parent) = target.parent_dir() else {
         return;
     };
     let _ = fs::remove_dir_all(parent.join(".floatsuite-retired"));
+    let _ = fs::remove_dir_all(parent.join(".floatsuite-update"));
     let _ = fs::remove_file(parent.join(".floatsuite.exe.old"));
     if let Some(name) = current_exe.file_name().and_then(|n| n.to_str()) {
         let _ = fs::remove_file(parent.join(format!(".{name}.old")));
@@ -1267,7 +1302,9 @@ fn spawn_detached_relaunch(target: &InstallTarget, global_root: &Path) -> Result
         let script = match target {
             InstallTarget::MacOsAppBundle(_) => concat!(
                 "pid=\"$1\"; bundle=\"$2\"; exe=\"$3\"; log=\"$4\"; ",
-                "while kill -0 \"$pid\" 2>/dev/null; do sleep 0.2; done; ",
+                "i=0; while kill -0 \"$pid\" 2>/dev/null; do ",
+                "  i=$((i + 1)); if [ \"$i\" -ge 300 ]; then exit 1; fi; sleep 0.2; ",
+                "done; ",
                 "for w in 0.5 1 1 2 2 3 4; do ",
                 "  if open -n \"$bundle\" >>\"$log\" 2>&1; then exit 0; fi; ",
                 "  sleep \"$w\"; ",
@@ -1275,9 +1312,13 @@ fn spawn_detached_relaunch(target: &InstallTarget, global_root: &Path) -> Result
                 "echo \"$(date) open -n failed, falling back to exec\" >>\"$log\" 2>&1; ",
                 "exec \"$exe\" </dev/null >/dev/null 2>&1"
             ),
-            InstallTarget::StandaloneBinary(_) => {
-                "pid=\"$1\"; bin=\"$2\"; while kill -0 \"$pid\" 2>/dev/null; do sleep 0.2; done; exec \"$bin\" </dev/null >/dev/null 2>&1"
-            }
+            InstallTarget::StandaloneBinary(_) => concat!(
+                "pid=\"$1\"; bin=\"$2\"; ",
+                "i=0; while kill -0 \"$pid\" 2>/dev/null; do ",
+                "  i=$((i + 1)); if [ \"$i\" -ge 300 ]; then exit 1; fi; sleep 0.2; ",
+                "done; ",
+                "exec \"$bin\" </dev/null >/dev/null 2>&1"
+            ),
         };
         let mut cmd = Command::new("sh");
         cmd.args(["-c", script, "sh", &pid.to_string()]);
@@ -1297,24 +1338,26 @@ fn spawn_detached_relaunch(target: &InstallTarget, global_root: &Path) -> Result
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let _ = global_root;
         let ps = system_powershell();
         let script = r#"
 $pidWait = [int]$env:FLOATSUITE_RELAUNCH_PID
 $exe = $env:FLOATSUITE_RELAUNCH_EXE
+$exited = $false
 for ($i = 0; $i -lt 300; $i++) {
-    if (-not (Get-Process -Id $pidWait -ErrorAction SilentlyContinue)) { break }
+    if (-not (Get-Process -Id $pidWait -ErrorAction SilentlyContinue)) { $exited = $true; break }
     Start-Sleep -Milliseconds 200
 }
-Start-Process -FilePath $exe
+if ($exited) { Start-Process -FilePath $exe }
 "#;
         Command::new(ps)
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .env("FLOATSUITE_RELAUNCH_PID", pid.to_string())
             .env("FLOATSUITE_RELAUNCH_EXE", target.path())
             .env_remove("PSModulePath")
-            .creation_flags(CREATE_NO_WINDOW)
+            .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1423,10 +1466,18 @@ struct ParsedUrl {
 
 fn parse_url(raw: &str) -> Result<ParsedUrl, String> {
     let trimmed = raw.trim();
-    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
-        ("https".to_owned(), r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        ("http".to_owned(), r)
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!("更新 URL 包含非法空白或控制字符: {trimmed}"));
+    }
+    let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let (scheme, rest) = if without_frag.len() >= 8
+        && without_frag.as_bytes()[..8].eq_ignore_ascii_case(b"https://")
+    {
+        ("https".to_owned(), &without_frag[8..])
+    } else if without_frag.len() >= 7
+        && without_frag.as_bytes()[..7].eq_ignore_ascii_case(b"http://")
+    {
+        ("http".to_owned(), &without_frag[7..])
     } else {
         return Err(format!("不支持的更新 URL 协议: {trimmed}"));
     };
@@ -1443,6 +1494,9 @@ fn parse_url(raw: &str) -> Result<ParsedUrl, String> {
         }
         None => (rest, "/".to_owned()),
     };
+    if authority.contains('@') {
+        return Err(format!("更新 URL 不支持内嵌认证信息: {trimmed}"));
+    }
     let (host, port) = parse_host_port(authority, default_port)?;
     Ok(ParsedUrl {
         scheme,
@@ -1457,10 +1511,16 @@ fn parse_host_port(authority: &str, default_port: u16) -> Result<(String, u16), 
     if auth.is_empty() {
         return Err("URL 缺少主机名".to_owned());
     }
+    if auth.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!("主机地址包含非法字符: {auth}"));
+    }
     if let Some(after) = auth.strip_prefix('[') {
         let (h, tail) = after
             .split_once(']')
             .ok_or_else(|| format!("无效 IPv6 主机地址: {auth}"))?;
+        if h.is_empty() || h.parse::<std::net::IpAddr>().is_err() {
+            return Err(format!("无效 IPv6 主机地址: {auth}"));
+        }
         let port = if tail.is_empty() {
             default_port
         } else {
@@ -1471,10 +1531,18 @@ fn parse_host_port(authority: &str, default_port: u16) -> Result<(String, u16), 
         };
         return Ok((h.to_owned(), port));
     }
-    if let Some((h, p)) = auth.rsplit_once(':')
-        && let Ok(port) = p.parse::<u16>()
-        && port > 0
-    {
+    if auth.contains(['[', ']']) {
+        return Err(format!("无效主机地址: {auth}"));
+    }
+    if let Some((h, p)) = auth.rsplit_once(':') {
+        if h.is_empty() || h.contains(':') {
+            return Err(format!("无效主机地址或端口: {auth}"));
+        }
+        let port = p
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| format!("无效端口: {auth}"))?;
         return Ok((h.to_owned(), port));
     }
     Ok((auth.to_owned(), default_port))
@@ -1482,16 +1550,40 @@ fn parse_host_port(authority: &str, default_port: u16) -> Result<(String, u16), 
 
 fn resolve_redirect(base: &ParsedUrl, location: &str) -> Result<ParsedUrl, String> {
     let loc = location.trim();
-    if loc.starts_with("http://") || loc.starts_with("https://") {
-        return parse_url(loc);
+    if loc.is_empty() {
+        return Err("重定向 Location 为空".to_owned());
     }
-    if let Some(rest) = loc.strip_prefix("//") {
+    if loc.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!("重定向 Location 包含非法字符: {loc}"));
+    }
+    let without_frag = loc.split('#').next().unwrap_or(loc);
+    if (without_frag.len() >= 7 && without_frag.as_bytes()[..7].eq_ignore_ascii_case(b"http://"))
+        || (without_frag.len() >= 8
+            && without_frag.as_bytes()[..8].eq_ignore_ascii_case(b"https://"))
+    {
+        return parse_url(without_frag);
+    }
+    if let Some(rest) = without_frag.strip_prefix("//") {
         return parse_url(&format!("{}://{rest}", base.scheme));
     }
-    let path_and_query = if loc.starts_with('/') {
-        loc.to_owned()
+    let path_and_query = if without_frag.starts_with('/') {
+        without_frag.to_owned()
+    } else if without_frag.starts_with('?') {
+        let base_path = base
+            .path_and_query
+            .split('?')
+            .next()
+            .unwrap_or("/");
+        format!("{base_path}{without_frag}")
+    } else if without_frag.is_empty() {
+        base.path_and_query.clone()
     } else {
-        format!("/{loc}")
+        let base_path = base.path_and_query.split('?').next().unwrap_or("/");
+        let dir = match base_path.rfind('/') {
+            Some(idx) => &base_path[..=idx],
+            None => "/",
+        };
+        format!("{dir}{without_frag}")
     };
     Ok(ParsedUrl {
         scheme: base.scheme.clone(),
@@ -1514,10 +1606,14 @@ async fn open_http_conn(
 ) -> Result<(ConnStream, u16, Vec<(String, String)>), String> {
     let use_tls = url.scheme == "https";
     let default_port = if use_tls { 443 } else { 80 };
-    let host_hdr = if url.port == default_port {
+    let host_hdr = if url.host.contains(':') {
+        if url.port == default_port {
+            format!("[{}]", url.host)
+        } else {
+            format!("[{}]:{}", url.host, url.port)
+        }
+    } else if url.port == default_port {
         url.host.clone()
-    } else if url.host.contains(':') {
-        format!("[{}]:{}", url.host, url.port)
     } else {
         format!("{}:{}", url.host, url.port)
     };
@@ -1652,7 +1748,7 @@ async fn open_http_conn(
         tls.flush()
             .await
             .map_err(|e| format!("刷新请求失败: {e}"))?;
-        ConnStream::Tls(Box::new(BufReader::new(tls)))
+        ConnStream::Tls(Box::new(BufReader::with_capacity(64 * 1024, tls)))
     } else {
         let mut tcp = tcp;
         tcp.write_all(req.as_bytes())
@@ -1661,7 +1757,7 @@ async fn open_http_conn(
         tcp.flush()
             .await
             .map_err(|e| format!("刷新请求失败: {e}"))?;
-        ConnStream::Plain(BufReader::new(tcp))
+        ConnStream::Plain(BufReader::with_capacity(64 * 1024, tcp))
     };
 
     let (status, headers) = match &mut conn {
@@ -1718,19 +1814,28 @@ fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a st
         .map(|(_, v)| v.as_str())
 }
 
-async fn http_head_or_get_redirect(
-    initial_url: &str,
-    transport: &UpdateTransport,
+async fn drain_chunked_trailers<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
     timeout: Duration,
-) -> Result<String, String> {
-    let url = parse_url(initial_url)?;
-    let (_conn, status, headers) = open_http_conn(&url, transport, &[], timeout).await?;
-    if matches!(status, 301 | 302 | 303 | 307 | 308)
-        && let Some(loc) = find_header(&headers, "location")
-    {
-        return Ok(loc.to_owned());
+) -> Result<(), String> {
+    let mut trailer_bytes = 0usize;
+    loop {
+        let cap = MAX_HEADER_BYTES.saturating_sub(trailer_bytes);
+        let line = tokio::time::timeout(
+            timeout,
+            read_line_crlf_capped(reader, cap, crate::http_wire::WireError::HeaderTooLarge),
+        )
+        .await
+        .map_err(|_| "读取 chunk 尾部超时".to_owned())?
+        .map_err(|e| format!("读取 chunk 尾部失败: {e}"))?;
+        if line.is_empty() {
+            return Ok(());
+        }
+        trailer_bytes = trailer_bytes.saturating_add(line.len() + 2);
+        if trailer_bytes > MAX_HEADER_BYTES {
+            return Err("chunk 尾部响应头过大".to_owned());
+        }
     }
-    Err(format!("预期 302 重定向，实际收到 HTTP {status}"))
 }
 
 async fn http_get_small(
@@ -1751,8 +1856,11 @@ async fn http_get_small(
         }
         let is_chunked = find_header(&headers, "transfer-encoding")
             .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-        let content_len = find_header(&headers, "content-length")
-            .and_then(|v| v.parse::<usize>().ok());
+        let content_len = if is_chunked {
+            None
+        } else {
+            find_header(&headers, "content-length").and_then(|v| v.parse::<usize>().ok())
+        };
         let mut out = Vec::new();
         match &mut conn {
             ConnStream::Plain(r) => {
@@ -1778,21 +1886,19 @@ async fn read_body_into<R: tokio::io::AsyncRead + Unpin>(
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
     if is_chunked {
-        let mut size_line = String::new();
         loop {
-            size_line.clear();
-            let n = tokio::time::timeout(timeout, reader.read_line(&mut size_line))
-                .await
-                .map_err(|_| "读取 chunk 大小超时".to_owned())?
-                .map_err(|e| format!("读取 chunk 大小失败: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            let hex_part = size_line.split(';').next().unwrap_or("").trim();
-            let chunk_len = usize::from_str_radix(hex_part, 16)
-                .map_err(|_| format!("无效 chunk 长度: {hex_part}"))?;
+            let size_line = tokio::time::timeout(
+                timeout,
+                read_line_crlf_capped(reader, MAX_CHUNK_SIZE_LINE_BYTES, chunk_size_line_too_large),
+            )
+            .await
+            .map_err(|_| "读取 chunk 大小超时".to_owned())?
+            .map_err(|e| format!("读取 chunk 大小失败: {e}"))?;
+            let chunk_len =
+                parse_chunk_size(&size_line).map_err(|e| format!("无效 chunk 长度: {e}"))?;
             if chunk_len == 0 {
-                break;
+                drain_chunked_trailers(reader, timeout).await?;
+                return Ok(());
             }
             if out.len().saturating_add(chunk_len) > limit {
                 return Err("响应体超出大小限制".to_owned());
@@ -1803,10 +1909,16 @@ async fn read_body_into<R: tokio::io::AsyncRead + Unpin>(
                 .await
                 .map_err(|_| "读取 chunk 数据超时".to_owned())?
                 .map_err(|e| format!("读取 chunk 数据失败: {e}"))?;
-            let mut crlf = [0u8; 2];
-            let _ = tokio::time::timeout(timeout, reader.read_exact(&mut crlf)).await;
+            tokio::time::timeout(timeout, consume_chunk_terminator(reader))
+                .await
+                .map_err(|_| "读取 chunk 分隔符超时".to_owned())?
+                .map_err(|e| format!("chunk 分隔符无效: {e}"))?;
         }
-        return Ok(());
+    }
+    if let Some(cl) = content_len
+        && cl > limit
+    {
+        return Err("响应体超出大小限制".to_owned());
     }
     let mut buf = [0u8; 16 * 1024];
     let mut remaining = content_len;
@@ -1820,6 +1932,11 @@ async fn read_body_into<R: tokio::io::AsyncRead + Unpin>(
             .map_err(|_| "读取响应体超时".to_owned())?
             .map_err(|e| format!("读取响应体失败: {e}"))?;
         if n == 0 {
+            if let Some(rem) = remaining
+                && rem > 0
+            {
+                return Err("服务器提前关闭连接，响应体不完整".to_owned());
+            }
             break;
         }
         if out.len().saturating_add(n) > limit {
@@ -1925,9 +2042,23 @@ where
         }
 
         let append = if status == 206 && *have > 0 {
-            let prefix = format!("bytes {}-", *have);
-            find_header(&headers, "content-range")
-                .is_some_and(|cr| cr.trim().starts_with(&prefix))
+            let range_start = format!("{}-", *have);
+            let range_ok = find_header(&headers, "content-range").is_some_and(|cr| {
+                let t = cr.trim();
+                t.len() >= 6
+                    && t.as_bytes()[..6].eq_ignore_ascii_case(b"bytes ")
+                    && t[6..].trim_start().starts_with(&range_start)
+            });
+            if !range_ok {
+                // Reject mismatched/missing Content-Range on 206 so we never corrupt the `.part`
+                // file by appending or writing an unexpected byte offset at 0.
+                let _ = fs::remove_file(dest_part);
+                *have = 0;
+                return Err(AttemptErr::Retryable(
+                    "服务器返回的 Content-Range 与断点位置不匹配，正在重新下载".to_owned(),
+                ));
+            }
+            true
         } else if status == 200 {
             *have = 0;
             false
@@ -1940,13 +2071,23 @@ where
             return Err(AttemptErr::Fatal(format!("下载服务器返回 HTTP {status}")));
         };
 
-        let content_len = find_header(&headers, "content-length")
-            .and_then(|v| v.parse::<u64>().ok());
         let is_chunked = find_header(&headers, "transfer-encoding")
             .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+        let content_len = if is_chunked {
+            None
+        } else {
+            find_header(&headers, "content-length").and_then(|v| v.parse::<u64>().ok())
+        };
         let total = content_len
             .map(|cl| cl.saturating_add(*have))
             .or(expected_size);
+        if let Some(t) = total
+            && t > MAX_RELEASE_ARCHIVE_BYTES
+        {
+            return Err(AttemptErr::Fatal(
+                "更新包体积超出安全上限 (256 MiB)".to_owned(),
+            ));
+        }
 
         let mut file = if append {
             OpenOptions::new()
@@ -1965,10 +2106,32 @@ where
         on_progress(*have, total, "正在下载更新包...");
         let stream_res = match &mut conn {
             ConnStream::Plain(r) => {
-                stream_to_file(r, &mut file, is_chunked, content_len, have, total, cancel, on_progress).await
+                stream_to_file(
+                    r,
+                    &mut file,
+                    is_chunked,
+                    content_len,
+                    expected_size,
+                    have,
+                    total,
+                    cancel,
+                    on_progress,
+                )
+                .await
             }
             ConnStream::Tls(r) => {
-                stream_to_file(r, &mut file, is_chunked, content_len, have, total, cancel, on_progress).await
+                stream_to_file(
+                    r,
+                    &mut file,
+                    is_chunked,
+                    content_len,
+                    expected_size,
+                    have,
+                    total,
+                    cancel,
+                    on_progress,
+                )
+                .await
             }
         };
         if let Err(e) = stream_res {
@@ -1989,6 +2152,7 @@ async fn stream_to_file<R, F>(
     file: &mut File,
     is_chunked: bool,
     content_len: Option<u64>,
+    expected_size: Option<u64>,
     have: &mut u64,
     total: Option<u64>,
     cancel: &AtomicBool,
@@ -2007,24 +2171,22 @@ where
     };
 
     if is_chunked {
-        let mut size_line = String::new();
-        let mut buf = vec![0u8; 32 * 1024];
+        let mut buf = vec![0u8; 64 * 1024];
         loop {
             if cancel.load(Ordering::Acquire) {
                 return Err(AttemptErr::Fatal("更新下载已取消".to_owned()));
             }
-            size_line.clear();
-            let n = tokio::time::timeout(DOWNLOAD_STALL_TIMEOUT, reader.read_line(&mut size_line))
-                .await
-                .map_err(|_| AttemptErr::Retryable("下载连接长时间无响应".to_owned()))?
-                .map_err(|e| AttemptErr::Retryable(format!("读取数据块长度失败: {e}")))?;
-            if n == 0 {
-                return Err(AttemptErr::Retryable("连接意外中断".to_owned()));
-            }
-            let hex = size_line.split(';').next().unwrap_or("").trim();
-            let mut rem = usize::from_str_radix(hex, 16)
-                .map_err(|_| AttemptErr::Retryable(format!("无效 chunk 长度: {hex}")))?;
+            let size_line = tokio::time::timeout(
+                DOWNLOAD_STALL_TIMEOUT,
+                read_line_crlf_capped(reader, MAX_CHUNK_SIZE_LINE_BYTES, chunk_size_line_too_large),
+            )
+            .await
+            .map_err(|_| AttemptErr::Retryable("下载连接长时间无响应".to_owned()))?
+            .map_err(|e| AttemptErr::Retryable(format!("读取数据块长度失败: {e}")))?;
+            let mut rem = parse_chunk_size(&size_line)
+                .map_err(|e| AttemptErr::Retryable(format!("无效 chunk 长度: {e}")))?;
             if rem == 0 {
+                let _ = drain_chunked_trailers(reader, DOWNLOAD_STALL_TIMEOUT).await;
                 break;
             }
             while rem > 0 {
@@ -2048,8 +2210,10 @@ where
                 rem -= got;
                 report(*have, false);
             }
-            let mut crlf = [0u8; 2];
-            let _ = tokio::time::timeout(DOWNLOAD_STALL_TIMEOUT, reader.read_exact(&mut crlf)).await;
+            tokio::time::timeout(DOWNLOAD_STALL_TIMEOUT, consume_chunk_terminator(reader))
+                .await
+                .map_err(|_| AttemptErr::Retryable("下载连接停滞超时".to_owned()))?
+                .map_err(|e| AttemptErr::Retryable(format!("chunk 分隔符无效: {e}")))?;
         }
         report(*have, true);
         return Ok(());
@@ -2075,6 +2239,14 @@ where
             {
                 return Err(AttemptErr::Retryable("连接提前断开，尚未下载完整".to_owned()));
             }
+            if remaining.is_none()
+                && let Some(exp) = expected_size
+                && *have < exp
+            {
+                return Err(AttemptErr::Retryable(
+                    "连接提前断开，已下载字节少于预期".to_owned(),
+                ));
+            }
             break;
         }
         *have = have.saturating_add(n as u64);
@@ -2094,6 +2266,7 @@ where
 
 /// Computes lowercase hex SHA-256 of a file on disk using streaming 64 KiB reads.
 pub fn compute_file_sha256(path: &Path) -> io::Result<String> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut f = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
@@ -2105,12 +2278,12 @@ pub fn compute_file_sha256(path: &Path) -> io::Result<String> {
         hasher.update(&buf[..n]);
     }
     let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{b:02x}");
+    let mut hex_bytes = [0u8; 64];
+    for (i, b) in digest.iter().enumerate() {
+        hex_bytes[i * 2] = HEX[(b >> 4) as usize];
+        hex_bytes[i * 2 + 1] = HEX[(b & 0x0f) as usize];
     }
-    Ok(hex)
+    Ok(String::from_utf8(hex_bytes.to_vec()).expect("ascii hex"))
 }
 
 // ============================================================================
@@ -2200,7 +2373,10 @@ fn extract_tar_gz_safe(tar_gz_path: &Path, dest: &Path) -> Result<(), String> {
     let mut files = 0usize;
     let mut total_bytes = 0u64;
     let mut pax_long_path: Option<String> = None;
+    let mut pax_long_linkpath: Option<String> = None;
+    let mut pax_size: Option<u64> = None;
     let mut gnu_long_name: Option<String> = None;
+    let mut gnu_long_link: Option<String> = None;
     let mut buf = [0u8; 32 * 1024];
 
     loop {
@@ -2212,34 +2388,46 @@ fn extract_tar_gz_safe(tar_gz_path: &Path, dest: &Path) -> Result<(), String> {
         if header.iter().all(|&b| b == 0) {
             break;
         }
-        let size = parse_tar_octal(&header[124..136])
+        let raw_size = parse_tar_octal(&header[124..136])
             .ok_or_else(|| "tar.gz 头部长度字段无效".to_owned())?;
         let typeflag = header[156];
         let mode = parse_tar_octal(&header[100..108]).unwrap_or(0o644) as u32;
-        let pad = (512 - (size % 512)) % 512;
 
-        // Handle GNU LongName ('L') and PAX extended header ('x')
-        if typeflag == b'L' || typeflag == b'x' {
-            let capped = size.min(64 * 1024) as usize;
-            let mut data = vec![0u8; capped];
+        // Handle GNU LongName ('L'), GNU LongLink ('K'), and PAX extended header ('x').
+        if typeflag == b'L' || typeflag == b'K' || typeflag == b'x' {
+            if raw_size > 64 * 1024 {
+                return Err("tar 扩展头体积超出安全上限".to_owned());
+            }
+            let pad = (512 - (raw_size % 512)) % 512;
+            let mut data = vec![0u8; raw_size as usize];
             gz.read_exact(&mut data)
-                .map_err(|e| format!("读取 tar 扩展名失败: {e}"))?;
-            skip_bytes(&mut gz, size.saturating_sub(capped as u64) + pad)
-                .map_err(|e| format!("跳过 tar 填充失败: {e}"))?;
+                .map_err(|e| format!("读取 tar 扩展头失败: {e}"))?;
+            skip_bytes(&mut gz, pad).map_err(|e| format!("跳过 tar 填充失败: {e}"))?;
             let text = String::from_utf8_lossy(&data);
             if typeflag == b'L' {
                 gnu_long_name = Some(text.trim_end_matches('\0').to_owned());
+            } else if typeflag == b'K' {
+                gnu_long_link = Some(text.trim_end_matches('\0').to_owned());
             } else {
                 for line in text.lines() {
-                    if let Some((_, kv)) = line.split_once(' ')
-                        && let Some(val) = kv.strip_prefix("path=")
-                    {
-                        pax_long_path = Some(val.to_owned());
+                    if let Some((_, kv)) = line.split_once(' ') {
+                        if let Some(val) = kv.strip_prefix("path=") {
+                            pax_long_path = Some(val.to_owned());
+                        } else if let Some(val) = kv.strip_prefix("linkpath=") {
+                            pax_long_linkpath = Some(val.to_owned());
+                        } else if let Some(val) = kv.strip_prefix("size=")
+                            && let Ok(sz) = val.parse::<u64>()
+                        {
+                            pax_size = Some(sz);
+                        }
                     }
                 }
             }
             continue;
         }
+
+        let size = pax_size.take().unwrap_or(raw_size);
+        let pad = (512 - (size % 512)) % 512;
 
         let raw_name = pax_long_path
             .take()
@@ -2253,11 +2441,13 @@ fn extract_tar_gz_safe(tar_gz_path: &Path, dest: &Path) -> Result<(), String> {
                     format!("{prefix}/{name}")
                 }
             });
+        let raw_linkname = pax_long_linkpath
+            .take()
+            .or_else(|| gnu_long_link.take())
+            .unwrap_or_else(|| cstr(&header[157..257]));
 
-        // Hardlink ('1') in FloatSuite's macOS tar.gz (`ln Contents/MacOS/floatsuite dist/floatsuite`)
-        // is skipped safely unless we only need regular files & directories.
-        if typeflag == b'1' || typeflag == b'g' {
-            skip_bytes(&mut gz, size + pad).map_err(|e| format!("跳过 tar 条目失败: {e}"))?;
+        if typeflag == b'g' {
+            skip_bytes(&mut gz, size + pad).map_err(|e| format!("跳过 tar 全局扩展头失败: {e}"))?;
             continue;
         }
         if typeflag == b'2' {
@@ -2269,6 +2459,42 @@ fn extract_tar_gz_safe(tar_gz_path: &Path, dest: &Path) -> Result<(), String> {
             continue;
         };
         let target = dest.join(&rel);
+
+        // Safely materialize in-archive hardlinks ('1'): FloatSuite's macOS tar.gz hardlinks
+        // `FloatSuite.app/Contents/MacOS/floatsuite` and `floatsuite`; depending on APFS/tar
+        // traversal order, EITHER entry can be the regular file and the other the hardlink.
+        if typeflag == b'1' {
+            skip_bytes(&mut gz, size + pad).map_err(|e| format!("跳过 tar 硬链接填充失败: {e}"))?;
+            let Some(link_rel) = sanitize_archive_entry_path(&raw_linkname)? else {
+                return Err(format!("更新包包含无效硬链接目标: '{raw_linkname}'"));
+            };
+            let src = dest.join(&link_rel);
+            let meta = fs::symlink_metadata(&src)
+                .map_err(|_| format!("更新包硬链接目标不存在: '{raw_linkname}'"))?;
+            if !meta.file_type().is_file() {
+                return Err(format!("更新包硬链接目标不是普通文件: '{raw_linkname}'"));
+            }
+            files += 1;
+            if files > MAX_EXTRACT_FILES {
+                return Err("更新包文件数量超出安全上限".to_owned());
+            }
+            total_bytes = total_bytes.saturating_add(meta.len());
+            if total_bytes > MAX_EXTRACT_BYTES {
+                return Err("更新包解压体积超出安全上限".to_owned());
+            }
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+            }
+            if target.exists() {
+                let _ = fs::remove_file(&target);
+            }
+            if fs::hard_link(&src, &target).is_err() {
+                fs::copy(&src, &target)
+                    .map_err(|e| format!("复制 tar 硬链接文件失败: {e}"))?;
+            }
+            continue;
+        }
+
         if typeflag == b'5' {
             fs::create_dir_all(&target).map_err(|e| format!("创建目录失败: {e}"))?;
             skip_bytes(&mut gz, size + pad).map_err(|e| format!("跳过 tar 目录失败: {e}"))?;
@@ -2337,7 +2563,10 @@ fn skip_bytes<R: Read>(r: &mut R, mut count: u64) -> io::Result<()> {
         let want = (count as usize).min(scratch.len());
         let n = r.read(&mut scratch[..want])?;
         if n == 0 {
-            break;
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF while skipping tar padding/entry",
+            ));
         }
         count -= n as u64;
     }
@@ -2712,5 +2941,357 @@ mod tests {
         let err = extract_zip_safe(&bad_zip, &tmp.path().join("out_bad"))
             .expect_err("Zip-Slip must be rejected");
         assert!(err.contains("越界"));
+    }
+
+    fn append_tar_entry(
+        tar: &mut Vec<u8>,
+        name: &str,
+        typeflag: u8,
+        linkname: &str,
+        content: &[u8],
+        executable: bool,
+    ) {
+        let mut hdr = [0u8; 512];
+        hdr[..name.len()].copy_from_slice(name.as_bytes());
+        let mode = if executable { b"0000755\0" } else { b"0000644\0" };
+        hdr[100..108].copy_from_slice(mode);
+        let size_oct = format!("{:011o}\0", content.len());
+        hdr[124..136].copy_from_slice(size_oct.as_bytes());
+        hdr[136..148].copy_from_slice(b"00000000000\0");
+        hdr[148..156].copy_from_slice(b"        ");
+        hdr[156] = typeflag;
+        if !linkname.is_empty() {
+            hdr[157..157 + linkname.len()].copy_from_slice(linkname.as_bytes());
+        }
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        let csum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+        let csum_oct = format!("{csum:06o}\0 ");
+        hdr[148..156].copy_from_slice(csum_oct.as_bytes());
+        tar.extend_from_slice(&hdr);
+        tar.extend_from_slice(content);
+        let pad = (512 - (content.len() % 512)) % 512;
+        tar.resize(tar.len() + pad, 0);
+    }
+
+    #[test]
+    fn extract_tar_gz_materializes_hardlinks_in_either_order_and_rejects_escaping_hardlink() {
+        // Simulate macOS tar where `./floatsuite` is archived FIRST as regular file and
+        // `./FloatSuite.app/Contents/MacOS/floatsuite` is stored SECOND as a hardlink ('1').
+        let mut tar = Vec::new();
+        append_tar_entry(&mut tar, "./floatsuite", b'0', "", b"#!/bin/sh\necho macos-hardlink\n", true);
+        append_tar_entry(
+            &mut tar,
+            "./FloatSuite.app/Contents/MacOS/floatsuite",
+            b'1',
+            "./floatsuite",
+            b"",
+            true,
+        );
+        tar.resize(tar.len() + 1024, 0);
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&tar).unwrap();
+        let gz_bytes = enc.finish().unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let tgz = tmp.path().join("macos.tar.gz");
+        fs::write(&tgz, gz_bytes).unwrap();
+        let extract_dir = tmp.path().join("extract");
+        extract_tar_gz_safe(&tgz, &extract_dir).expect("hardlink inside archive must materialize");
+
+        let staging_dir = tmp.path().join("stage");
+        fs::create_dir_all(&staging_dir).unwrap();
+        let target = InstallTarget::MacOsAppBundle(tmp.path().join("FloatSuite.app"));
+        let payload = locate_and_stage_payload(&extract_dir, &staging_dir, &target)
+            .expect("macOS bundle with hardlinked executable must stage cleanly");
+        assert_eq!(
+            fs::read(payload.join("Contents/MacOS/floatsuite")).unwrap(),
+            b"#!/bin/sh\necho macos-hardlink\n"
+        );
+
+        // Escaping hardlink target (`../outside`) must be rejected.
+        let mut evil_tar = Vec::new();
+        append_tar_entry(&mut evil_tar, "bin", b'1', "../outside", b"", false);
+        evil_tar.resize(evil_tar.len() + 1024, 0);
+        let mut evil_enc = GzEncoder::new(Vec::new(), Compression::default());
+        evil_enc.write_all(&evil_tar).unwrap();
+        let evil_tgz = tmp.path().join("evil-hardlink.tar.gz");
+        fs::write(&evil_tgz, evil_enc.finish().unwrap()).unwrap();
+        let err = extract_tar_gz_safe(&evil_tgz, &tmp.path().join("evil_out"))
+            .expect_err("escaping hardlink must be rejected");
+        assert!(err.contains("越界"));
+    }
+
+    #[test]
+    fn url_proxy_redirect_and_host_port_validation() {
+        // Invalid proxy ports and malformed authorities must be rejected.
+        for bad in [
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:99999",
+            "http://127.0.0.1:abc",
+            "http://:8080",
+            "socks5://[::1]:0",
+            "http://127.0.0.1:8080\r\nX-Injected: 1",
+        ] {
+            assert!(
+                validate_update_proxy(bad).is_err(),
+                "must reject invalid update_proxy: {bad:?}"
+            );
+        }
+        assert!(validate_update_proxy("http://[::1]:7890").is_ok());
+
+        for bad_mirror in [
+            "https://mirror.example:0/",
+            "https://mirror.example:abc/",
+            "https://user@mirror.example/",
+            "https://mirror.example/\r\nX-Bad: 1",
+        ] {
+            assert!(
+                validate_mirror_url(bad_mirror).is_err(),
+                "must reject invalid mirror_url: {bad_mirror:?}"
+            );
+        }
+
+        // Fragment stripping & IPv6 parsing in parse_url.
+        let u = parse_url("https://example.com/a/b?x=1#frag").expect("strip fragment");
+        assert_eq!(u.path_and_query, "/a/b?x=1");
+        let u_root_frag = parse_url("https://example.com#frag").expect("root fragment");
+        assert_eq!(u_root_frag.host, "example.com");
+        assert_eq!(u_root_frag.path_and_query, "/");
+        let u_v6 = parse_url("https://[::1]/releases").expect("ipv6 url");
+        assert_eq!(u_v6.host, "::1");
+        assert_eq!(u_v6.port, 443);
+        assert!(parse_url("https://example.com/ok\r\nInjected: 1").is_err());
+
+        // RFC 3986 relative redirects (sibling file, query-only, protocol-relative, fragment strip).
+        let base = parse_url("https://cdn.example.com/releases/v1/file.tar.gz?old=1").unwrap();
+        let sib = resolve_redirect(&base, "mirror.tar.gz#top").unwrap();
+        assert_eq!(sib.path_and_query, "/releases/v1/mirror.tar.gz");
+        let q_only = resolve_redirect(&base, "?token=abc#sec").unwrap();
+        assert_eq!(q_only.path_and_query, "/releases/v1/file.tar.gz?token=abc");
+        let proto_rel = resolve_redirect(&base, "//objects.example.com/pkg.zip").unwrap();
+        assert_eq!(proto_rel.scheme, "https");
+        assert_eq!(proto_rel.host, "objects.example.com");
+        assert_eq!(proto_rel.path_and_query, "/pkg.zip");
+        assert!(resolve_redirect(&base, "/bad\r\nX: 1").is_err());
+    }
+
+    #[tokio::test]
+    async fn download_recovers_from_mismatched_206_handles_chunked_lf_multi_hop_and_truncation() {
+        let archive_bytes = make_tar_gz_with_file("floatsuite", b"#!/bin/sh\necho v1.2.3\n", true);
+        let archive_hash = sha256_hex(&archive_bytes);
+        let sums_body = format!("{archive_hash}  floatsuite-linux-x86_64.tar.gz\n");
+        let split_at = archive_bytes.len() / 2;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let archive_srv = archive_bytes.clone();
+        let sums_srv = sums_body.clone();
+        let dl_attempt = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dl_attempt_srv = Arc::clone(&dl_attempt);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let archive_c = archive_srv.clone();
+                let sums_c = sums_srv.clone();
+                let attempt_c = Arc::clone(&dl_attempt_srv);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut sock);
+                    let mut req_head = String::new();
+                    loop {
+                        let mut line = String::new();
+                        let Ok(n) = reader.read_line(&mut line).await else {
+                            return;
+                        };
+                        if n == 0 || line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        req_head.push_str(&line);
+                    }
+                    let path = req_head
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let w = reader.get_mut();
+
+                    if path == "/repos/fb0sh/FloatSuite/releases/latest" {
+                        let _ = w
+                            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 4\r\nConnection: close\r\n\r\nrate")
+                            .await;
+                    } else if path == "/fb0sh/FloatSuite/releases/latest" {
+                        // Hop 1: intermediate 301 redirect before the final /releases/tag/ redirect.
+                        let resp = "HTTP/1.1 301 Moved Permanently\r\nLocation: /fb0sh/FloatSuite/releases/latest-canonical\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = w.write_all(resp.as_bytes()).await;
+                    } else if path == "/fb0sh/FloatSuite/releases/latest-canonical" {
+                        let resp = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/fb0sh/FloatSuite/releases/tag/v1.2.3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = w.write_all(resp.as_bytes()).await;
+                    } else if path.ends_with("/SHA256SUMS.txt") {
+                        // Chunked encoding using bare `\n` chunk terminator (regression check).
+                        let half = sums_c.len() / 2;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\n{}\n{:x}\n{}\n0\n\n",
+                            half,
+                            &sums_c[..half],
+                            sums_c.len() - half,
+                            &sums_c[half..]
+                        );
+                        let _ = w.write_all(resp.as_bytes()).await;
+                    } else if path.ends_with("/floatsuite-linux-x86_64.tar.gz") {
+                        let n = attempt_c.fetch_add(1, Ordering::AcqRel);
+                        if n == 0 {
+                            // Attempt 1: drop halfway through.
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                archive_c.len()
+                            );
+                            let _ = w.write_all(resp.as_bytes()).await;
+                            let _ = w.write_all(&archive_c[..split_at]).await;
+                        } else if n == 1 {
+                            // Attempt 2: return bogus 206 with mismatched Content-Range offset!
+                            let resp = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/{}\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789",
+                                archive_c.len()
+                            );
+                            let _ = w.write_all(resp.as_bytes()).await;
+                        } else {
+                            // Attempt 3: clean full download from byte 0 after 206 reset.
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                archive_c.len()
+                            );
+                            let _ = w.write_all(resp.as_bytes()).await;
+                            let _ = w.write_all(&archive_c).await;
+                        }
+                    } else if path == "/truncated-cl" {
+                        let _ = w
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\nConnection: close\r\n\r\nshort")
+                            .await;
+                    } else if path == "/truncated-chunked" {
+                        let _ = w
+                            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n")
+                            .await;
+                    } else {
+                        let _ = w
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                    let _ = w.flush().await;
+                });
+            }
+        });
+
+        let endpoints = UpdateEndpoints {
+            api_base: format!("http://127.0.0.1:{port}"),
+            web_base: format!("http://127.0.0.1:{port}"),
+            repo: GITHUB_REPO.to_owned(),
+        };
+        let cfg = UpdatesFileConfig::default();
+        let rules = ProxyRuntimeRules::default();
+
+        // Multi-hop 301->302 redirect fallback + bare-LF chunked SHA256SUMS.txt.
+        let rel = fetch_latest_release_with_endpoints(
+            "0.2.1",
+            &cfg,
+            &rules,
+            &endpoints,
+            Some("floatsuite-linux-x86_64.tar.gz"),
+        )
+        .await
+        .expect("multi-hop redirect + LF chunked sums must succeed")
+        .expect("v1.2.3 must be newer");
+        assert_eq!(rel.version, "1.2.3");
+        assert_eq!(rel.asset_sha256, archive_hash);
+
+        // Download recovers cleanly from mismatched 206 Content-Range without corrupting file.
+        let tmp = tempfile::tempdir().unwrap();
+        let installed_bin = tmp.path().join("floatsuite");
+        fs::write(&installed_bin, b"old").unwrap();
+        let target = InstallTarget::StandaloneBinary(installed_bin);
+        let staged = download_and_stage_update(
+            &rel,
+            &target,
+            &cfg,
+            &rules,
+            false,
+            Arc::new(AtomicBool::new(false)),
+            |_, _, _| {},
+        )
+        .await
+        .expect("download must recover from bogus 206 Content-Range");
+        assert!(staged.staged_payload.is_file());
+        assert_eq!(dl_attempt.load(Ordering::Acquire), 3);
+
+        // Truncated Content-Length and truncated chunked responses MUST error in http_get_small.
+        let transport = UpdateTransport::Direct;
+        assert!(
+            http_get_small(
+                &format!("http://127.0.0.1:{port}/truncated-cl"),
+                &transport,
+                &[],
+                Duration::from_secs(5),
+            )
+            .await
+            .is_err(),
+            "truncated Content-Length must error"
+        );
+        assert!(
+            http_get_small(
+                &format!("http://127.0.0.1:{port}/truncated-chunked"),
+                &transport,
+                &[],
+                Duration::from_secs(5),
+            )
+            .await
+            .is_err(),
+            "truncated chunked body without 0 terminator must error"
+        );
+
+        server.abort();
+    }
+
+    #[test]
+    fn cleanup_removes_stale_staging_dir_and_concurrent_state_saves_and_probes_succeed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join("floatsuite");
+        fs::write(&exe, b"bin").unwrap();
+        fs::create_dir_all(tmp.path().join(".floatsuite-update")).unwrap();
+        fs::write(tmp.path().join(".floatsuite-update/leftover.part"), b"junk").unwrap();
+        fs::create_dir_all(tmp.path().join(".floatsuite-retired")).unwrap();
+        fs::write(tmp.path().join(".floatsuite.old"), b"old").unwrap();
+
+        cleanup_retired_artifacts(&exe);
+        assert!(!tmp.path().join(".floatsuite-update").exists());
+        assert!(!tmp.path().join(".floatsuite-retired").exists());
+        assert!(!tmp.path().join(".floatsuite.old").exists());
+
+        // Concurrent is_dir_writable and UpdateCheckState::save must not collide on temp names.
+        let cfg_dir = tmp.path().join("cfg");
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let d = cfg_dir.clone();
+                let root = tmp.path().to_path_buf();
+                std::thread::spawn(move || {
+                    for j in 0..8 {
+                        assert!(is_dir_writable(&root));
+                        let st = UpdateCheckState {
+                            last_check_epoch_secs: (i * 100 + j) as u64,
+                            last_seen_remote_version: Some(format!("0.9.{j}")),
+                        };
+                        st.save(&d).expect("concurrent state save");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let loaded = UpdateCheckState::load(&cfg_dir);
+        assert!(loaded.last_seen_remote_version.is_some());
     }
 }

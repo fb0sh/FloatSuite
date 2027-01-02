@@ -568,10 +568,15 @@ pub fn prepare_ws_upgrade_head(raw_head_text: &str, target: &TargetEndpoint) -> 
         } else {
             80
         };
-        if target.port == default_port {
-            lines.push(format!("Host: {}", target.host));
+        let host_fmt = if target.host.contains(':') && !target.host.starts_with('[') {
+            format!("[{}]", target.host)
         } else {
-            lines.push(format!("Host: {}:{}", target.host, target.port));
+            target.host.clone()
+        };
+        if target.port == default_port {
+            lines.push(format!("Host: {host_fmt}"));
+        } else {
+            lines.push(format!("Host: {host_fmt}:{}", target.port));
         }
     }
     if !has_upgrade {
@@ -976,6 +981,33 @@ mod tests {
             started.elapsed() < Duration::from_millis(800),
             "overall timeout took too long: {:?}",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    fn prepare_ws_upgrade_head_brackets_bare_ipv6_host_header() {
+        let default_port_target = TargetEndpoint {
+            scheme: "wss".to_owned(),
+            host: "::1".to_owned(),
+            port: 443,
+        };
+        let (wire1, _) = prepare_ws_upgrade_head("GET /ws HTTP/1.1", &default_port_target);
+        let s1 = String::from_utf8(wire1).unwrap();
+        assert!(
+            s1.contains("Host: [::1]\r\n"),
+            "bare IPv6 on default port must be bracketed: {s1}"
+        );
+
+        let custom_port_target = TargetEndpoint {
+            scheme: "ws".to_owned(),
+            host: "::1".to_owned(),
+            port: 9001,
+        };
+        let (wire2, _) = prepare_ws_upgrade_head("GET /ws HTTP/1.1", &custom_port_target);
+        let s2 = String::from_utf8(wire2).unwrap();
+        assert!(
+            s2.contains("Host: [::1]:9001\r\n"),
+            "bare IPv6 on custom port must be bracketed: {s2}"
         );
     }
 }

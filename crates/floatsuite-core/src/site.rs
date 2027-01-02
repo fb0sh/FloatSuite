@@ -84,9 +84,9 @@ label = "自动收录模式"
 description = "all：默认自动收录全部未排除流量；in_scope：仅收录命中 include 范围的流量；manual：仅通过右键「收录到 Site」手动收录"
 widget = "segmented"
 options = [
-  "all | 全部自动收录",
-  "in_scope | 仅 Scope 内",
-  "manual | 仅手动收录",
+  "全部自动收录 | all",
+  "仅 Scope 内 | in_scope",
+  "仅手动收录 | manual",
 ]
 locked = true
 default = "all"
@@ -488,39 +488,38 @@ pub struct SiteNodeSnapshot {
 
 /// Returns `true` if `path` ends with a common static asset extension.
 pub fn is_static_path(path: &str) -> bool {
-    let base = path.split('?').next().unwrap_or(path);
-    let lower = base.to_ascii_lowercase();
-    STATIC_ASSET_EXTENSIONS
-        .iter()
-        .any(|ext| lower.ends_with(ext))
+    let base = path.split(['?', '#']).next().unwrap_or(path);
+    let bytes = base.as_bytes();
+    STATIC_ASSET_EXTENSIONS.iter().any(|ext| {
+        bytes.len() >= ext.len()
+            && bytes[bytes.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes())
+    })
 }
 
 /// Case-insensitive wildcard glob matching for host or `host:port` rules.
 pub fn host_port_matches_pattern(host: &str, port: u16, raw_pattern: &str) -> bool {
-    let pat = raw_pattern.trim().to_ascii_lowercase();
+    let pat = raw_pattern.trim();
     if pat.is_empty() {
         return false;
     }
-    let host_lower = host.trim().to_ascii_lowercase();
-    if host_lower.is_empty() {
+    let host_trimmed = host.trim();
+    if host_trimmed.is_empty() {
         return false;
     }
-    let candidate = if pat.contains(':') {
-        format!("{host_lower}:{port}")
+    if pat.contains(':') {
+        let candidate = format!("{host_trimmed}:{port}");
+        glob_match_ascii_ci(pat.as_bytes(), candidate.as_bytes())
     } else {
-        host_lower
-    };
-    glob_match(&pat, &candidate)
+        glob_match_ascii_ci(pat.as_bytes(), host_trimmed.as_bytes())
+    }
 }
 
-fn glob_match(pattern: &str, text: &str) -> bool {
-    let p = pattern.as_bytes();
-    let t = text.as_bytes();
+fn glob_match_ascii_ci(p: &[u8], t: &[u8]) -> bool {
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star_pi: Option<usize> = None;
     let mut star_ti = 0usize;
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+        if pi < p.len() && (p[pi] == b'?' || p[pi].eq_ignore_ascii_case(&t[ti])) {
             pi += 1;
             ti += 1;
         } else if pi < p.len() && p[pi] == b'*' {
@@ -917,8 +916,16 @@ pub fn create_manual_site_target(site_dir: &Path, raw_input: &str) -> Result<Pat
     } else {
         ("https".to_owned(), trimmed)
     };
-    let (authority, raw_path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
+    let (authority, raw_path) = match rest.find(['/', '?', '#']) {
+        Some(idx) => {
+            let tail = &rest[idx..];
+            let p = if tail.starts_with('/') {
+                tail.split('#').next().unwrap_or(tail)
+            } else {
+                "/"
+            };
+            (&rest[..idx], p)
+        }
         None => (rest, "/"),
     };
     let default_port = if scheme == "https" { 443 } else { 80 };
@@ -1630,5 +1637,44 @@ mod tests {
         let cfg2 = cache.get_or_load(&site_dir);
         assert_eq!(cfg2.mode, SiteCaptureMode::Manual);
         assert!(cfg2.filter_ids_for_capture(&site_dir, &summaries, false).is_empty());
+    }
+
+    #[test]
+    fn default_site_scope_toml_uses_label_then_value_options_and_manual_target_strips_query() {
+        let tbl: toml::Table = toml::from_str(DEFAULT_SITE_SCOPE_TOML).expect("valid scope toml");
+        let opts = tbl["layout"]["fields"]["mode"]["options"]
+            .as_array()
+            .expect("mode options array");
+        assert_eq!(opts.len(), 3);
+        let parsed_values: Vec<String> = opts
+            .iter()
+            .map(|v| {
+                let s = v.as_str().expect("string option");
+                let (_label, val) = s.split_once('|').expect("label | value format");
+                val.trim().to_owned()
+            })
+            .collect();
+        assert_eq!(parsed_values, vec!["all", "in_scope", "manual"]);
+
+        // Each option value must deserialize into SiteCaptureMode.
+        for val in &parsed_values {
+            let parsed: SiteScopeConfig =
+                toml::from_str(&format!("mode = \"{val}\"\n")).expect("valid mode value");
+            assert_eq!(
+                match parsed.mode {
+                    SiteCaptureMode::All => "all",
+                    SiteCaptureMode::InScope => "in_scope",
+                    SiteCaptureMode::Manual => "manual",
+                },
+                val
+            );
+        }
+
+        // Manual target without trailing slash before `?` or `#` must not leak query/fragment into host.
+        let tmp = tempfile::tempdir().unwrap();
+        let site_dir = tmp.path().join("site");
+        let target_dir = create_manual_site_target(&site_dir, "https://api.example.com?foo=1#top")
+            .expect("create manual target");
+        assert_eq!(target_dir, site_dir.join("api.example.com/443"));
     }
 }

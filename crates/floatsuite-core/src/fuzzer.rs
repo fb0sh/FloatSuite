@@ -834,19 +834,19 @@ impl FuzzPlan {
                 }
             }
             AttackMode::ClusterBomb => {
-                // Odometer indexing: last position varies fastest.
+                // Odometer indexing: last position varies fastest (zero extra heap Vec allocation).
+                let n = self.sets.len();
                 let mut rem = index;
-                let mut idxs = vec![0usize; self.sets.len()];
-                for i in (0..self.sets.len()).rev() {
+                values.resize(n, "");
+                for i in (0..n).rev() {
                     let len = self.sets[i].len();
-                    idxs[i] = rem % len;
+                    let p_idx = rem % len;
                     rem /= len;
+                    values[i] = self.sets[i][p_idx].as_str();
                 }
-                payloads.reserve(self.sets.len());
-                for (i, &p_idx) in idxs.iter().enumerate() {
-                    let p = &self.sets[i][p_idx];
-                    values.push(p.as_str());
-                    payloads.push(p.clone());
+                payloads.reserve(n);
+                for &v in &values {
+                    payloads.push(v.to_owned());
                 }
             }
         }

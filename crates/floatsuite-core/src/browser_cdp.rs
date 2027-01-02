@@ -28,6 +28,10 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 use crate::browser::normalize_proxy_url_for_browser;
+use crate::http_wire::{
+    MAX_CHUNK_SIZE_LINE_BYTES, MAX_HEADER_BYTES, chunk_size_line_too_large,
+    consume_chunk_terminator, parse_chunk_size, read_line_crlf_capped,
+};
 
 const MAX_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_EVAL_OUTPUT_CHARS: usize = 256 * 1024;
@@ -435,11 +439,16 @@ async fn cdp_http_request(
         } else if matches!(status, 204 | 304) {
             Vec::new()
         } else {
+            const MAX_CDP_HTTP_BODY: usize = 16 * 1024 * 1024;
             let mut buf = Vec::with_capacity(4096);
             reader
+                .take((MAX_CDP_HTTP_BODY as u64) + 1)
                 .read_to_end(&mut buf)
                 .await
                 .map_err(|e| format!("读取 CDP HTTP 响应失败: {e}"))?;
+            if buf.len() > MAX_CDP_HTTP_BODY {
+                return Err("CDP HTTP 响应体超过 16 MiB 上限".to_owned());
+            }
             buf
         };
 
@@ -459,25 +468,31 @@ async fn read_chunked_body<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
 ) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     loop {
-        let mut size_line = String::new();
-        let n = reader
-            .read_line(&mut size_line)
-            .await
-            .map_err(|e| format!("读取 CDP chunked 长度失败: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        let hex = size_line.trim().split(';').next().unwrap_or("").trim();
-        let len = usize::from_str_radix(hex, 16)
-            .map_err(|_| format!("无效的 CDP chunked 长度: {hex:?}"))?;
+        let size_line =
+            read_line_crlf_capped(reader, MAX_CHUNK_SIZE_LINE_BYTES, chunk_size_line_too_large)
+                .await
+                .map_err(|e| format!("读取 CDP chunked 长度失败: {e}"))?;
+        let len = parse_chunk_size(&size_line)
+            .map_err(|e| format!("无效的 CDP chunked 长度: {e}"))?;
         if len == 0 {
-            // Drain trailing headers/CRLF without hanging if the peer closes immediately.
+            let mut trailer_bytes = 0usize;
             loop {
-                let mut trailer = String::new();
-                match reader.read_line(&mut trailer).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) if trailer == "\r\n" || trailer == "\n" => break,
-                    Ok(_) => {}
+                let cap = MAX_HEADER_BYTES.saturating_sub(trailer_bytes);
+                match read_line_crlf_capped(
+                    reader,
+                    cap,
+                    crate::http_wire::WireError::HeaderTooLarge,
+                )
+                .await
+                {
+                    Ok(line) if line.is_empty() => break,
+                    Ok(line) => {
+                        trailer_bytes = trailer_bytes.saturating_add(line.len() + 2);
+                        if trailer_bytes > MAX_HEADER_BYTES {
+                            return Err("CDP chunked 尾部响应头过大".to_owned());
+                        }
+                    }
+                    Err(_) => break,
                 }
             }
             break;
@@ -485,14 +500,15 @@ async fn read_chunked_body<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
         if out.len().saturating_add(len) > 16 * 1024 * 1024 {
             return Err("CDP chunked 响应体超过 16 MiB 上限".to_owned());
         }
-        let mut chunk = vec![0u8; len];
+        let start = out.len();
+        out.resize(start + len, 0);
         reader
-            .read_exact(&mut chunk)
+            .read_exact(&mut out[start..])
             .await
             .map_err(|e| format!("读取 CDP chunked 数据失败: {e}"))?;
-        out.extend_from_slice(&chunk);
-        let mut crlf = [0u8; 2];
-        let _ = reader.read_exact(&mut crlf).await;
+        consume_chunk_terminator(reader)
+            .await
+            .map_err(|e| format!("CDP chunked 分隔符无效: {e}"))?;
     }
     Ok(out)
 }
@@ -2826,6 +2842,32 @@ mod tests {
             call_fn_calls.load(Ordering::SeqCst),
             0,
             "cdp_fetch_in_page must skip Runtime.callFunctionOn via direct returnByValue"
+        );
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn cdp_http_request_rejects_truncated_chunked_response() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\n{\"a\":\r\n",
+                )
+                .await;
+            let _ = sock.flush().await;
+        });
+
+        let err = cdp_get_version(&format!("http://127.0.0.1:{port}"), Duration::from_secs(3))
+            .await
+            .expect_err("truncated chunked CDP response must error");
+        assert!(
+            err.contains("chunked") || err.contains("EOF") || err.contains("长度"),
+            "unexpected error: {err}"
         );
         let _ = srv.await;
     }

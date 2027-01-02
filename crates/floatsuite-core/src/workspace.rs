@@ -1780,7 +1780,7 @@ impl GlobalConfigDir {
     }
 
     /// Returns whether `path` is a protected built-in global item (`~/.floatsuite`, `AGENTS.md`,
-    /// `config`, `plugins`, `docs`, `docs/PLUGIN_SDK.md`, and the 5 built-in `config/*.toml` files).
+    /// `config`, `plugins`, `docs`, `docs/PLUGIN_SDK.md`, and the 6 built-in `config/*.toml` files).
     pub fn is_protected_path(&self, path: &Path) -> bool {
         let resolved = canonicalize_for_containment(path, false);
         self.protected_paths()
@@ -2297,17 +2297,26 @@ impl Workspace {
                 &site_scope_path,
                 crate::site::DEFAULT_SITE_SCOPE_TOML.as_bytes(),
             );
-        } else if let Ok(existing) = fs::read_to_string(&site_scope_path)
-            && existing.contains("mode = \"in_scope\"")
-            && existing.contains("include = []")
-            && existing.contains("ignore_static = true")
-            && existing.contains("*.googleapis.com")
-        {
-            // Upgrade untouched initial draft scope.toml to the default record-all policy.
-            let _ = atomic_write(
-                &site_scope_path,
-                crate::site::DEFAULT_SITE_SCOPE_TOML.as_bytes(),
-            );
+        } else if let Ok(existing) = fs::read_to_string(&site_scope_path) {
+            if existing.contains("mode = \"in_scope\"")
+                && existing.contains("include = []")
+                && existing.contains("ignore_static = true")
+                && existing.contains("*.googleapis.com")
+            {
+                // Upgrade untouched initial draft scope.toml to the default record-all policy.
+                let _ = atomic_write(
+                    &site_scope_path,
+                    crate::site::DEFAULT_SITE_SCOPE_TOML.as_bytes(),
+                );
+            } else if existing.contains("\"all | 全部自动收录\"") {
+                // Fix reversed `"value | label"` segmented option metadata in existing workspaces
+                // without touching any user-configured scope values.
+                let patched = existing
+                    .replace("\"all | 全部自动收录\"", "\"全部自动收录 | all\"")
+                    .replace("\"in_scope | 仅 Scope 内\"", "\"仅 Scope 内 | in_scope\"")
+                    .replace("\"manual | 仅手动收录\"", "\"仅手动收录 | manual\"");
+                let _ = atomic_write(&site_scope_path, patched.as_bytes());
+            }
         }
 
         let config = WorkspaceConfig::default();
@@ -5797,5 +5806,34 @@ columns = 1
         let content = fs::read_to_string(&created).expect("read demo.ws");
         let parsed = crate::ws_file::parse_ws_file(&content).expect("seeded .ws must parse");
         assert_eq!(parsed, crate::ws_file::default_ws_file_doc());
+    }
+
+    #[test]
+    fn workspace_open_patches_reversed_site_scope_options_preserving_user_settings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let site_dir = dir.path().join(".floatsuite/site");
+        fs::create_dir_all(&site_dir).expect("mkdir site");
+        let scope_path = site_dir.join(crate::site::SITE_SCOPE_FILENAME);
+        let legacy_reversed = concat!(
+            "mode = \"in_scope\"\n",
+            "include = [\"*.corp.test\"]\n",
+            "exclude = []\n",
+            "[layout.fields.mode]\n",
+            "options = [\n",
+            "  \"all | 全部自动收录\",\n",
+            "  \"in_scope | 仅 Scope 内\",\n",
+            "  \"manual | 仅手动收录\",\n",
+            "]\n",
+        );
+        fs::write(&scope_path, legacy_reversed).expect("write legacy scope");
+
+        let _ws = Workspace::open(dir.path().to_path_buf()).expect("open workspace");
+        let updated = fs::read_to_string(&scope_path).expect("read patched scope");
+        assert!(updated.contains("\"全部自动收录 | all\""));
+        assert!(updated.contains("\"仅 Scope 内 | in_scope\""));
+        assert!(updated.contains("\"仅手动收录 | manual\""));
+        let parsed = crate::site::SiteScopeConfig::load_from_site_dir(&site_dir);
+        assert_eq!(parsed.mode, crate::site::SiteCaptureMode::InScope);
+        assert_eq!(parsed.include, vec!["*.corp.test".to_owned()]);
     }
 }

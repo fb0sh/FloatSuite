@@ -588,14 +588,20 @@ impl HistoryStore {
         let mut out = Vec::with_capacity(ids.len());
         // Chunk to stay comfortably below SQLite's bind parameter limit (999/32766).
         for chunk in ids.chunks(256) {
-            let placeholders = (1..=chunk.len())
-                .map(|i| format!("?{i}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let sql = format!(
-                "SELECT {SUMMARY_COLUMNS} FROM history WHERE id IN ({placeholders}) ORDER BY id ASC"
+            let mut sql = String::with_capacity(
+                SUMMARY_COLUMNS.len() + 64 + chunk.len() * 5,
             );
-            let mut stmt = conn.prepare(&sql)?;
+            sql.push_str("SELECT ");
+            sql.push_str(SUMMARY_COLUMNS);
+            sql.push_str(" FROM history WHERE id IN (");
+            for i in 1..=chunk.len() {
+                if i > 1 {
+                    sql.push_str(", ");
+                }
+                let _ = write!(sql, "?{i}");
+            }
+            sql.push_str(") ORDER BY id ASC");
+            let mut stmt = conn.prepare_cached(&sql)?;
             let mut rows = stmt.query(params_from_iter(chunk.iter().copied()))?;
             while let Some(row) = rows.next()? {
                 out.push(row_to_summary(row)?);
@@ -616,20 +622,23 @@ impl HistoryStore {
             .map_err(|_| StorageError::LockPoisoned)?;
         let mut out = Vec::with_capacity(ids.len());
         for chunk in ids.chunks(128) {
-            let placeholders = (1..=chunk.len())
-                .map(|i| format!("?{i}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let sql = format!(
+            let mut sql = String::with_capacity(320 + chunk.len() * 5);
+            sql.push_str(
                 "SELECT h.id, h.timestamp_ms, h.scheme, h.host, h.port, h.method, h.path, \
                         h.query, h.status_code, h.response_len, h.mime_type, h.duration_ms, h.tls, h.edited, \
                         h.truncated, h.tags, h.note, p.request_raw, p.response_raw, p.response_content_encoding \
                  FROM history h \
                  JOIN history_payloads p ON p.history_id = h.id \
-                 WHERE h.id IN ({placeholders}) \
-                 ORDER BY h.id ASC"
+                 WHERE h.id IN (",
             );
-            let mut stmt = conn.prepare(&sql)?;
+            for i in 1..=chunk.len() {
+                if i > 1 {
+                    sql.push_str(", ");
+                }
+                let _ = write!(sql, "?{i}");
+            }
+            sql.push_str(") ORDER BY h.id ASC");
+            let mut stmt = conn.prepare_cached(&sql)?;
             let mut rows = stmt.query(params_from_iter(chunk.iter().copied()))?;
             while let Some(row) = rows.next()? {
                 let summary = row_to_summary(row)?;
@@ -700,6 +709,7 @@ impl HistoryStore {
             && !query.pattern.contains('\0');
 
         let mut hits = Vec::with_capacity(limit.min(64));
+        let mut meta_line = String::with_capacity(256);
 
         if use_fts {
             let can_match_status = query.pattern.bytes().all(|b| b.is_ascii_digit());
@@ -745,11 +755,15 @@ impl HistoryStore {
                 let tags: String = row.get(6)?;
                 let note: String = row.get(7)?;
 
-                let meta_line = if qstr.is_empty() {
-                    format!("{method} {host}{path} {status_code} {tags} {note}")
+                meta_line.clear();
+                if qstr.is_empty() {
+                    let _ = write!(meta_line, "{method} {host}{path} {status_code} {tags} {note}");
                 } else {
-                    format!("{method} {host}{path}?{qstr} {status_code} {tags} {note}")
-                };
+                    let _ = write!(
+                        meta_line,
+                        "{method} {host}{path}?{qstr} {status_code} {tags} {note}"
+                    );
+                }
                 if let Some((_, preview, highlight)) =
                     crate::search::extract_first_snippet(&meta_line, matcher)
                 {
@@ -832,11 +846,15 @@ impl HistoryStore {
                 let tags: String = row.get(6)?;
                 let note: String = row.get(7)?;
 
-                let meta_line = if qstr.is_empty() {
-                    format!("{method} {host}{path} {status_code} {tags} {note}")
+                meta_line.clear();
+                if qstr.is_empty() {
+                    let _ = write!(meta_line, "{method} {host}{path} {status_code} {tags} {note}");
                 } else {
-                    format!("{method} {host}{path}?{qstr} {status_code} {tags} {note}")
-                };
+                    let _ = write!(
+                        meta_line,
+                        "{method} {host}{path}?{qstr} {status_code} {tags} {note}"
+                    );
+                }
                 if let Some((_, preview, highlight)) =
                     crate::search::extract_first_snippet(&meta_line, matcher)
                 {
@@ -2414,7 +2432,7 @@ impl HistoryStore {
         }
         if !search.is_empty() {
             if search.chars().count() >= 3 && !search.contains('\0') {
-                let escaped = search.replace('"', "\"\"");
+                let escaped = escape_fts5_phrase(search);
                 conds.push(
                     "m.id IN (SELECT rowid FROM ws_messages_fts WHERE ws_messages_fts MATCH ?)"
                         .to_owned(),

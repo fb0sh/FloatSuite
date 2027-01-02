@@ -22,6 +22,10 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
+use crate::http_wire::{
+    MAX_CHUNK_SIZE_LINE_BYTES, MAX_HEADER_BYTES, chunk_size_line_too_large,
+    consume_chunk_terminator, parse_chunk_size, read_line_crlf_capped,
+};
 use crate::proxy_rules::{ProxyRuntimeRules, UpstreamProxyKind};
 use crate::repeater::build_tls_client_config;
 use crate::upstream::{
@@ -923,12 +927,19 @@ pub struct MoliInstallResult {
     pub bytes_downloaded: u64,
 }
 
+/// Maximum decompressed bytes extracted from a Moli release archive (256 MiB).
+const MAX_MOLI_EXTRACT_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Extracts the `moli` (or `moli.exe`) executable bytes from a `.tar.gz` archive (POSIX/USTAR).
 pub fn extract_moli_from_tar_gz(archive_bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let mut gz = GzDecoder::new(Cursor::new(archive_bytes));
+    let gz = GzDecoder::new(Cursor::new(archive_bytes));
     let mut tar = Vec::new();
-    gz.read_to_end(&mut tar)
+    gz.take(MAX_MOLI_EXTRACT_BYTES + 1)
+        .read_to_end(&mut tar)
         .map_err(|e| format!("解压 Moli .tar.gz 失败: {e}"))?;
+    if tar.len() as u64 > MAX_MOLI_EXTRACT_BYTES {
+        return Err("Moli .tar.gz 解压体积超出安全上限 (256 MiB)".to_owned());
+    }
 
     let mut pos = 0usize;
     let mut long_name: Option<String> = None;
@@ -1050,12 +1061,21 @@ pub fn extract_moli_from_zip(archive_bytes: &[u8]) -> Result<Vec<u8>, String> {
         }
         let payload = &archive_bytes[data_start..data_end];
         return match method {
-            0 => Ok(payload.to_vec()),
+            0 => {
+                if payload.len() as u64 > MAX_MOLI_EXTRACT_BYTES {
+                    return Err("Moli .zip 解压体积超出安全上限 (256 MiB)".to_owned());
+                }
+                Ok(payload.to_vec())
+            }
             8 => {
-                let mut dec = DeflateDecoder::new(Cursor::new(payload));
+                let dec = DeflateDecoder::new(Cursor::new(payload));
                 let mut out = Vec::new();
-                dec.read_to_end(&mut out)
+                dec.take(MAX_MOLI_EXTRACT_BYTES + 1)
+                    .read_to_end(&mut out)
                     .map_err(|e| format!("解压 Moli .zip Deflate 失败: {e}"))?;
+                if out.len() as u64 > MAX_MOLI_EXTRACT_BYTES {
+                    return Err("Moli .zip 解压体积超出安全上限 (256 MiB)".to_owned());
+                }
                 Ok(out)
             }
             other => Err(format!("不支持的 .zip 压缩方式: {other}")),
@@ -1074,37 +1094,57 @@ struct SimpleUrl {
 
 fn parse_download_url(raw: &str) -> Result<SimpleUrl, String> {
     let trimmed = raw.trim();
-    let (scheme, rest) = trimmed
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!("下载地址包含非法字符: {trimmed}"));
+    }
+    let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let (scheme, rest) = without_frag
         .split_once("://")
         .ok_or_else(|| format!("无效下载地址: {trimmed}"))?;
     let scheme = scheme.to_ascii_lowercase();
     if scheme != "http" && scheme != "https" {
         return Err(format!("仅支持 HTTP/HTTPS 下载: {trimmed}"));
     }
-    let (authority, path_and_query) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let (authority, path_and_query) = match rest.find(['/', '?']) {
+        Some(idx) => {
+            let tail = &rest[idx..];
+            let pq = if tail.starts_with('/') {
+                tail.to_owned()
+            } else {
+                format!("/{tail}")
+            };
+            (&rest[..idx], pq)
+        }
+        None => (rest, "/".to_owned()),
     };
     let (host, port) = if authority.starts_with('[') {
-        if let Some(end) = authority.find(']') {
-            let h = &authority[..=end];
-            let p = authority[end + 1..]
-                .strip_prefix(':')
-                .and_then(|s| s.parse::<u16>().ok())
-                .unwrap_or(if scheme == "https" { 443 } else { 80 });
-            (h.to_owned(), p)
-        } else {
+        let Some(end) = authority.find(']') else {
             return Err(format!("无效 IPv6 地址: {authority}"));
+        };
+        let h = &authority[..=end];
+        let tail = &authority[end + 1..];
+        let p = if tail.is_empty() {
+            default_port
+        } else {
+            tail.strip_prefix(':')
+                .and_then(|s| s.parse::<u16>().ok())
+                .filter(|&p| p > 0)
+                .ok_or_else(|| format!("无效下载端口: {authority}"))?
+        };
+        (h.to_owned(), p)
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        if h.is_empty() || h.contains(':') {
+            return Err(format!("无效主机或端口: {authority}"));
         }
-    } else if let Some((h, p_str)) = authority.rsplit_once(':')
-        && let Ok(p) = p_str.parse::<u16>()
-    {
+        let p = p_str
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| format!("无效下载端口: {authority}"))?;
         (h.to_owned(), p)
     } else {
-        (
-            authority.to_owned(),
-            if scheme == "https" { 443 } else { 80 },
-        )
+        (authority.to_owned(), default_port)
     };
     if host.is_empty() {
         return Err(format!("下载地址缺少主机名: {trimmed}"));
@@ -1113,22 +1153,42 @@ fn parse_download_url(raw: &str) -> Result<SimpleUrl, String> {
         scheme,
         host,
         port,
-        path_and_query: path_and_query.to_owned(),
+        path_and_query,
     })
 }
 
 fn resolve_download_redirect(base: &SimpleUrl, loc: &str) -> Result<SimpleUrl, String> {
     let loc = loc.trim();
-    if loc.starts_with("http://") || loc.starts_with("https://") {
-        return parse_download_url(loc);
+    if loc.is_empty() {
+        return Err("重定向 Location 为空".to_owned());
     }
-    if let Some(rest) = loc.strip_prefix("//") {
-        return parse_download_url(&format!("{}:{}", base.scheme, format_args!("//{rest}")));
+    if loc.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!("重定向 Location 包含非法字符: {loc}"));
     }
-    let pq = if loc.starts_with('/') {
-        loc.to_owned()
+    let without_frag = loc.split('#').next().unwrap_or(loc);
+    if (without_frag.len() >= 7 && without_frag.as_bytes()[..7].eq_ignore_ascii_case(b"http://"))
+        || (without_frag.len() >= 8
+            && without_frag.as_bytes()[..8].eq_ignore_ascii_case(b"https://"))
+    {
+        return parse_download_url(without_frag);
+    }
+    if let Some(rest) = without_frag.strip_prefix("//") {
+        return parse_download_url(&format!("{}://{rest}", base.scheme));
+    }
+    let pq = if without_frag.starts_with('/') {
+        without_frag.to_owned()
+    } else if without_frag.starts_with('?') {
+        let base_path = base.path_and_query.split('?').next().unwrap_or("/");
+        format!("{base_path}{without_frag}")
+    } else if without_frag.is_empty() {
+        base.path_and_query.clone()
     } else {
-        format!("/{loc}")
+        let base_path = base.path_and_query.split('?').next().unwrap_or("/");
+        let dir = match base_path.rfind('/') {
+            Some(idx) => &base_path[..=idx],
+            None => "/",
+        };
+        format!("{dir}{without_frag}")
     };
     Ok(SimpleUrl {
         scheme: base.scheme.clone(),
@@ -1181,23 +1241,16 @@ where
             format!("{}:{}", url.host, url.port)
         };
 
-        let (mut tcp, is_http_plain_proxy, proxy_auth) = match upstream {
-            Some(up) if up.kind == UpstreamProxyKind::Socks5 => {
-                let s = connect_via_socks5_direct(
-                    &url.host,
-                    url.port,
-                    &up.proxy_host,
-                    up.proxy_port,
-                    &up.username,
-                    &up.password,
-                )
-                .await
-                .map_err(|e| format!("SOCKS5 代理连接失败: {e}"))?;
-                (s, false, None)
-            }
-            Some(up) if up.kind == UpstreamProxyKind::Http => {
-                if use_tls {
-                    let s = connect_via_http_proxy_direct(
+        let connect_budget = overall_deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_secs(30));
+        if connect_budget.is_zero() {
+            return Err("下载超时".to_owned());
+        }
+        let (mut tcp, is_http_plain_proxy, proxy_auth) = tokio::time::timeout(connect_budget, async {
+            match upstream {
+                Some(up) if up.kind == UpstreamProxyKind::Socks5 => {
+                    let s = connect_via_socks5_direct(
                         &url.host,
                         url.port,
                         &up.proxy_host,
@@ -1206,23 +1259,40 @@ where
                         &up.password,
                     )
                     .await
-                    .map_err(|e| format!("HTTP 代理 CONNECT 失败: {e}"))?;
-                    (s, false, None)
-                } else {
-                    let s = TcpStream::connect((up.proxy_host.as_str(), up.proxy_port))
+                    .map_err(|e| format!("SOCKS5 代理连接失败: {e}"))?;
+                    Ok::<_, String>((s, false, None))
+                }
+                Some(up) if up.kind == UpstreamProxyKind::Http => {
+                    if use_tls {
+                        let s = connect_via_http_proxy_direct(
+                            &url.host,
+                            url.port,
+                            &up.proxy_host,
+                            up.proxy_port,
+                            &up.username,
+                            &up.password,
+                        )
                         .await
-                        .map_err(|e| format!("HTTP 代理连接失败: {e}"))?;
-                    let auth = format_proxy_authorization_basic(&up.username, &up.password);
-                    (s, true, auth)
+                        .map_err(|e| format!("HTTP 代理 CONNECT 失败: {e}"))?;
+                        Ok((s, false, None))
+                    } else {
+                        let s = TcpStream::connect((up.proxy_host.as_str(), up.proxy_port))
+                            .await
+                            .map_err(|e| format!("HTTP 代理连接失败: {e}"))?;
+                        let auth = format_proxy_authorization_basic(&up.username, &up.password);
+                        Ok((s, true, auth))
+                    }
+                }
+                _ => {
+                    let s = connect_direct_with_overrides(&url.host, url.port, Some(proxy_rules))
+                        .await
+                        .map_err(|e| format!("连接 {} 失败: {e}", url.host))?;
+                    Ok((s, false, None))
                 }
             }
-            _ => {
-                let s = connect_direct_with_overrides(&url.host, url.port, Some(proxy_rules))
-                    .await
-                    .map_err(|e| format!("连接 {} 失败: {e}", url.host))?;
-                (s, false, None)
-            }
-        };
+        })
+        .await
+        .map_err(|_| format!("连接 {} 超时", url.host))??;
         let _ = tcp.set_nodelay(true);
 
         let target_req = if is_http_plain_proxy {
@@ -1247,16 +1317,28 @@ where
             let server_name = rustls::pki_types::ServerName::try_from(sni.clone())
                 .map_err(|e| format!("无效 SNI '{sni}': {e}"))?;
             let connector = TlsConnector::from(build_tls_client_config(true));
-            let mut tls = connector
-                .connect(server_name, tcp)
+            let tls_budget = overall_deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(30));
+            if tls_budget.is_zero() {
+                return Err("TLS 握手超时".to_owned());
+            }
+            let mut tls = tokio::time::timeout(tls_budget, connector.connect(server_name, tcp))
                 .await
+                .map_err(|_| format!("TLS 握手超时 ({sni})"))?
                 .map_err(|e| format!("TLS 握手失败 ({sni}): {e}"))?;
-            tls.write_all(req_wire.as_bytes())
-                .await
-                .map_err(|e| format!("发送下载请求失败: {e}"))?;
-            tls.flush().await.map_err(|e| format!("刷新请求失败: {e}"))?;
+            let write_budget = overall_deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(30));
+            tokio::time::timeout(write_budget, async {
+                tls.write_all(req_wire.as_bytes()).await?;
+                tls.flush().await
+            })
+            .await
+            .map_err(|_| "发送下载请求超时".to_owned())?
+            .map_err(|e| format!("发送下载请求失败: {e}"))?;
             read_download_stream(
-                BufReader::new(tls),
+                BufReader::with_capacity(64 * 1024, tls),
                 max_bytes,
                 overall_deadline,
                 &cancel,
@@ -1264,12 +1346,18 @@ where
             )
             .await?
         } else {
-            tcp.write_all(req_wire.as_bytes())
-                .await
-                .map_err(|e| format!("发送下载请求失败: {e}"))?;
-            tcp.flush().await.map_err(|e| format!("刷新请求失败: {e}"))?;
+            let write_budget = overall_deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(30));
+            tokio::time::timeout(write_budget, async {
+                tcp.write_all(req_wire.as_bytes()).await?;
+                tcp.flush().await
+            })
+            .await
+            .map_err(|_| "发送下载请求超时".to_owned())?
+            .map_err(|e| format!("发送下载请求失败: {e}"))?;
             read_download_stream(
-                BufReader::new(tcp),
+                BufReader::with_capacity(64 * 1024, tcp),
                 max_bytes,
                 overall_deadline,
                 &cancel,
@@ -1390,6 +1478,14 @@ where
         return Err(format!("HTTP 请求失败: HTTP {status}"));
     }
 
+    if is_chunked {
+        content_length = None;
+    } else if let Some(cl) = content_length
+        && cl > max_bytes as u64
+    {
+        return Err("下载归档超出大小限制 (200 MiB)".to_owned());
+    }
+
     let mut body = Vec::with_capacity(
         content_length
             .map(|n| (n as usize).min(64 * 1024 * 1024))
@@ -1402,22 +1498,51 @@ where
             if cancel.load(Ordering::Acquire) {
                 return Err("下载已取消".to_owned());
             }
-            let mut size_line = String::new();
             let rem = deadline.saturating_duration_since(Instant::now());
-            let n = tokio::time::timeout(rem.min(Duration::from_secs(30)), reader.read_line(&mut size_line))
-                .await
-                .map_err(|_| "下载 Moli 分块超时".to_owned())?
-                .map_err(|e| format!("读取下载分块失败: {e}"))?;
-            if n == 0 {
-                break;
+            if rem.is_zero() {
+                return Err("下载 Moli 分块超时".to_owned());
             }
-            let hex_part = size_line.trim().split(';').next().unwrap_or("").trim();
-            if hex_part.is_empty() {
-                continue;
-            }
-            let chunk_len = usize::from_str_radix(hex_part, 16)
-                .map_err(|_| format!("无效分块大小: {hex_part}"))?;
+            let size_line = tokio::time::timeout(
+                rem.min(Duration::from_secs(30)),
+                read_line_crlf_capped(
+                    &mut reader,
+                    MAX_CHUNK_SIZE_LINE_BYTES,
+                    chunk_size_line_too_large,
+                ),
+            )
+            .await
+            .map_err(|_| "下载 Moli 分块超时".to_owned())?
+            .map_err(|e| format!("读取下载分块失败: {e}"))?;
+            let chunk_len =
+                parse_chunk_size(&size_line).map_err(|e| format!("无效分块大小: {e}"))?;
             if chunk_len == 0 {
+                let mut trailer_bytes = 0usize;
+                loop {
+                    let cap = MAX_HEADER_BYTES.saturating_sub(trailer_bytes);
+                    let rem_tr = deadline.saturating_duration_since(Instant::now());
+                    if rem_tr.is_zero() {
+                        break;
+                    }
+                    match tokio::time::timeout(
+                        rem_tr.min(Duration::from_secs(15)),
+                        read_line_crlf_capped(
+                            &mut reader,
+                            cap,
+                            crate::http_wire::WireError::HeaderTooLarge,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(line)) if line.is_empty() => break,
+                        Ok(Ok(line)) => {
+                            trailer_bytes = trailer_bytes.saturating_add(line.len() + 2);
+                            if trailer_bytes > MAX_HEADER_BYTES {
+                                return Err("下载响应尾部过大".to_owned());
+                            }
+                        }
+                        _ => break,
+                    }
+                }
                 break;
             }
             if body.len().saturating_add(chunk_len) > max_bytes {
@@ -1426,6 +1551,9 @@ where
             let old_len = body.len();
             body.resize(old_len + chunk_len, 0);
             let rem2 = deadline.saturating_duration_since(Instant::now());
+            if rem2.is_zero() {
+                return Err("下载 Moli 超时".to_owned());
+            }
             tokio::time::timeout(
                 rem2.min(Duration::from_secs(60)),
                 reader.read_exact(&mut body[old_len..]),
@@ -1433,15 +1561,21 @@ where
             .await
             .map_err(|_| "下载 Moli 超时".to_owned())?
             .map_err(|e| format!("读取下载数据失败: {e}"))?;
-            let mut crlf = [0u8; 2];
-            let _ = reader.read_exact(&mut crlf).await;
+            let rem3 = deadline.saturating_duration_since(Instant::now());
+            tokio::time::timeout(
+                rem3.min(Duration::from_secs(30)),
+                consume_chunk_terminator(&mut reader),
+            )
+            .await
+            .map_err(|_| "下载 Moli 分块分隔符超时".to_owned())?
+            .map_err(|e| format!("下载分块分隔符无效: {e}"))?;
             if last_report.elapsed() >= Duration::from_millis(120) {
                 last_report = Instant::now();
                 on_progress(body.len() as u64, content_length, "正在下载 Moli...");
             }
         }
     } else {
-        let mut buf = [0u8; 32 * 1024];
+        let mut buf = [0u8; 64 * 1024];
         loop {
             if cancel.load(Ordering::Acquire) {
                 return Err("下载已取消".to_owned());
@@ -1450,11 +1584,33 @@ where
             if rem.is_zero() {
                 return Err("下载 Moli 超时".to_owned());
             }
-            let n = tokio::time::timeout(rem.min(Duration::from_secs(45)), reader.read(&mut buf))
-                .await
-                .map_err(|_| "下载 Moli 读取超时".to_owned())?
-                .map_err(|e| format!("读取下载数据失败: {e}"))?;
+            let want = match content_length {
+                Some(cl) => {
+                    let left = cl.saturating_sub(body.len() as u64);
+                    if left == 0 {
+                        break;
+                    }
+                    (left as usize).min(buf.len())
+                }
+                None => buf.len(),
+            };
+            let n = tokio::time::timeout(
+                rem.min(Duration::from_secs(45)),
+                reader.read(&mut buf[..want]),
+            )
+            .await
+            .map_err(|_| "下载 Moli 读取超时".to_owned())?
+            .map_err(|e| format!("读取下载数据失败: {e}"))?;
             if n == 0 {
+                if let Some(cl) = content_length
+                    && (body.len() as u64) < cl
+                {
+                    return Err(format!(
+                        "下载连接提前断开（已接收 {} / {} 字节）",
+                        body.len(),
+                        cl
+                    ));
+                }
                 break;
             }
             if body.len().saturating_add(n) > max_bytes {
@@ -1464,11 +1620,6 @@ where
             if last_report.elapsed() >= Duration::from_millis(120) {
                 last_report = Instant::now();
                 on_progress(body.len() as u64, content_length, "正在下载 Moli...");
-            }
-            if let Some(cl) = content_length
-                && body.len() as u64 >= cl
-            {
-                break;
             }
         }
     }
@@ -1521,12 +1672,18 @@ where
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建目录 '{}' 失败: {e}", parent.display()))?;
     }
-    let tmp = dest.with_file_name(format!(".moli-download-{}.tmp", std::process::id()));
-    {
+    let seq = PROFILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dest.with_file_name(format!(".moli-download-{}-{seq}.tmp", std::process::id()));
+    let write_res = (|| -> Result<(), String> {
         let mut f = fs::File::create(&tmp).map_err(|e| format!("写入临时文件失败: {e}"))?;
         f.write_all(&binary_bytes)
             .map_err(|e| format!("写入 Moli 二进制失败: {e}"))?;
-        f.sync_all().ok();
+        f.sync_all().map_err(|e| format!("落盘 Moli 二进制失败: {e}"))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
     #[cfg(unix)]
     {
@@ -1535,8 +1692,10 @@ where
     }
     if let Err(err) = fs::rename(&tmp, &dest) {
         let _ = fs::remove_file(&dest);
-        fs::rename(&tmp, &dest)
-            .map_err(|e| format!("安装 Moli 到 '{}' 失败: {err} / {e}", dest.display()))?;
+        if let Err(e) = fs::rename(&tmp, &dest) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("安装 Moli 到 '{}' 失败: {err} / {e}", dest.display()));
+        }
     }
 
     let version = probe_moli_version(&dest);
@@ -1665,5 +1824,98 @@ mod tests {
         assert_eq!(res.status, Some(200));
         assert_eq!(res.title.as_deref(), Some("Demo SPA"));
         assert!(res.network.is_some());
+    }
+
+    #[tokio::test]
+    async fn download_bytes_rejects_truncated_bodies_handles_lf_chunked_and_validates_urls() {
+        assert!(parse_download_url("http://127.0.0.1:0/a").is_err());
+        assert!(parse_download_url("http://127.0.0.1:99999/a").is_err());
+        assert!(parse_download_url("http://127.0.0.1:80\r\nX: 1").is_err());
+        let stripped = parse_download_url("https://example.com/a?b=1#frag").unwrap();
+        assert_eq!(stripped.path_and_query, "/a?b=1");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut sock);
+                    let mut req_line = String::new();
+                    let _ = reader.read_line(&mut req_line).await;
+                    loop {
+                        let mut l = String::new();
+                        let Ok(n) = reader.read_line(&mut l).await else {
+                            return;
+                        };
+                        if n == 0 || l == "\r\n" || l == "\n" {
+                            break;
+                        }
+                    }
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                    let w = reader.get_mut();
+                    let resp: &[u8] = match path {
+                        "/trunc-cl" => {
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\nConnection: close\r\n\r\nonly10byte"
+                        }
+                        "/trunc-chunked" => {
+                            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n"
+                        }
+                        "/lf-chunked" => {
+                            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\nhello\n6\n world\n0\n\n"
+                        }
+                        _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+                    };
+                    let _ = w.write_all(resp).await;
+                    let _ = w.flush().await;
+                });
+            }
+        });
+
+        let rules = ProxyRuntimeRules::default();
+        assert!(
+            download_bytes_with_limit(
+                &format!("http://127.0.0.1:{port}/trunc-cl"),
+                1024 * 1024,
+                Duration::from_secs(5),
+                "test",
+                &rules,
+                Arc::new(AtomicBool::new(false)),
+                |_, _, _| {},
+            )
+            .await
+            .is_err(),
+            "truncated Content-Length must fail"
+        );
+        assert!(
+            download_bytes_with_limit(
+                &format!("http://127.0.0.1:{port}/trunc-chunked"),
+                1024 * 1024,
+                Duration::from_secs(5),
+                "test",
+                &rules,
+                Arc::new(AtomicBool::new(false)),
+                |_, _, _| {},
+            )
+            .await
+            .is_err(),
+            "truncated chunked response must fail"
+        );
+        let ok = download_bytes_with_limit(
+            &format!("http://127.0.0.1:{port}/lf-chunked"),
+            1024 * 1024,
+            Duration::from_secs(5),
+            "test",
+            &rules,
+            Arc::new(AtomicBool::new(false)),
+            |_, _, _| {},
+        )
+        .await
+        .expect("bare-LF chunked response must succeed");
+        assert_eq!(ok, b"hello world");
+
+        srv.abort();
     }
 }
