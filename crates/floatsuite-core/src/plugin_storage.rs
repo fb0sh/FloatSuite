@@ -180,7 +180,7 @@ impl Drop for SqlTimeoutGuard<'_> {
 #[derive(Clone, Default)]
 pub struct PluginStorageManager {
     data_root: Arc<RwLock<Option<PathBuf>>>,
-    sqlite_cache: Arc<Mutex<SqliteConnectionCache>>,
+    sqlite_cache: Arc<RwLock<SqliteConnectionCache>>,
 }
 
 impl std::fmt::Debug for PluginStorageManager {
@@ -214,7 +214,7 @@ impl PluginStorageManager {
     pub fn set_data_root(&self, root: Option<PathBuf>) {
         // Drop cached SQLite connections before/while swapping root so old handles release WAL files.
         let old_handles: Vec<Arc<Mutex<Connection>>> = {
-            let mut cache = self.sqlite_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cache = self.sqlite_cache.write().unwrap_or_else(|e| e.into_inner());
             cache.by_key.clear();
             let drained = cache.by_path.drain().map(|(_, c)| c).collect();
             let mut guard = self.data_root.write().unwrap_or_else(|e| e.into_inner());
@@ -283,7 +283,7 @@ impl PluginStorageManager {
 
     fn close_sqlite_handles_under(&self, prefix: &Path) {
         let removed: Vec<Arc<Mutex<Connection>>> = {
-            let mut cache = self.sqlite_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cache = self.sqlite_cache.write().unwrap_or_else(|e| e.into_inner());
             cache.by_key.retain(|_, plugin_map| {
                 plugin_map.retain(|_, (path, _)| !(path.as_path() == prefix || path.starts_with(prefix)));
                 !plugin_map.is_empty()
@@ -372,7 +372,7 @@ impl PluginStorageManager {
         out.sort_by(|a, b| {
             b.is_dir
                 .cmp(&a.is_dir)
-                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+                .then_with(|| cmp_ascii_icase(&a.name, &b.name))
                 .then_with(|| a.name.cmp(&b.name))
         });
         Ok(out)
@@ -545,10 +545,11 @@ impl PluginStorageManager {
         } else {
             trimmed_rel
         };
-        // Fast path: zero allocations and zero filesystem `lstat` walks on cached `(plugin_id, rel_path)` hits.
+        // Fast path: concurrent read lock, zero allocations, and zero filesystem `lstat` walks on
+        // cached `(plugin_id, rel_path)` hits.
         if let Some(existing) = self
             .sqlite_cache
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .by_key
             .get(plugin_id)
@@ -560,7 +561,7 @@ impl PluginStorageManager {
 
         let (_, target) = self.resolve_plugin_path(plugin_id, effective, false)?;
         {
-            let mut cache = self.sqlite_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cache = self.sqlite_cache.write().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = cache.by_path.get(&target).cloned() {
                 cache
                     .by_key
@@ -587,7 +588,8 @@ impl PluginStorageManager {
              PRAGMA busy_timeout = 5000;
              PRAGMA foreign_keys = ON;
              PRAGMA temp_store = MEMORY;
-             PRAGMA cache_size = -8192;",
+             PRAGMA cache_size = -8192;
+             PRAGMA mmap_size = 67108864;",
         )?;
         // Sandbox authorizer: allow full DDL/DML on the plugin's own `.db` file while
         // forbidding `ATTACH` / `DETACH` / `LOAD_EXTENSION` so SQLite can never escape the jail.
@@ -603,7 +605,7 @@ impl PluginStorageManager {
             _ => rusqlite::hooks::Authorization::Allow,
         }));
         let handle = Arc::new(Mutex::new(conn));
-        let mut cache = self.sqlite_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.sqlite_cache.write().unwrap_or_else(|e| e.into_inner());
         let entry = cache
             .by_path
             .entry(target.clone())
@@ -668,6 +670,61 @@ impl PluginStorageManager {
         Ok(result?)
     }
 
+    /// Executes a read query and returns `(column_names, rows)` without repeating column-name
+    /// `String` clones per row (ideal for marshalling large result sets into JS objects with
+    /// interned property atoms).
+    pub fn sqlite_query_table(
+        &self,
+        plugin_id: &str,
+        db_rel_path: &str,
+        sql: &str,
+        params: &PluginSqlParams,
+    ) -> Result<(Vec<String>, Vec<Vec<PluginSqlValue>>), PluginStorageError> {
+        let trimmed = sql.trim();
+        if trimmed.is_empty() {
+            return Err(PluginStorageError::SqlRejected(
+                "SQL query cannot be empty".to_owned(),
+            ));
+        }
+        let Some(handle) = self.open_or_get_sqlite(plugin_id, db_rel_path, false)? else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        let conn = handle.lock().unwrap_or_else(|e| e.into_inner());
+        let timed_out = AtomicBool::new(false);
+        let deadline = Instant::now() + PLUGIN_SQL_TIMEOUT;
+        let res = {
+            let _guard = SqlTimeoutGuard::install(&conn, &timed_out, deadline);
+            (|| -> rusqlite::Result<(Vec<String>, Vec<Vec<PluginSqlValue>>)> {
+                let mut stmt = conn.prepare_cached(trimmed)?;
+                let col_names: Vec<String> = stmt
+                    .column_names()
+                    .into_iter()
+                    .map(ToOwned::to_owned)
+                    .collect();
+                let col_count = col_names.len();
+                let mut rows_out = Vec::new();
+                let mut raw_rows = query_with_params(&mut stmt, params)?;
+                while let Some(row) = raw_rows.next()? {
+                    if rows_out.len() >= MAX_PLUGIN_SQL_ROWS {
+                        break;
+                    }
+                    let mut vals = Vec::with_capacity(col_count);
+                    for i in 0..col_count {
+                        vals.push(PluginSqlValue::from_value_ref(row.get_ref(i)?));
+                    }
+                    rows_out.push(vals);
+                }
+                Ok((col_names, rows_out))
+            })()
+        };
+        if timed_out.load(Ordering::Relaxed) {
+            return Err(PluginStorageError::SqlTimeout {
+                secs: PLUGIN_SQL_TIMEOUT.as_secs(),
+            });
+        }
+        Ok(res?)
+    }
+
     /// Executes a read query against `<workspace>/.floatsuite/data/<plugin-id>/<db_rel_path>`.
     /// Returns an empty `Vec` if the `.db` file has not been created yet.
     pub fn sqlite_query(
@@ -677,49 +734,16 @@ impl PluginStorageManager {
         sql: &str,
         params: &PluginSqlParams,
     ) -> Result<Vec<PluginSqlRow>, PluginStorageError> {
-        let trimmed = sql.trim();
-        if trimmed.is_empty() {
-            return Err(PluginStorageError::SqlRejected(
-                "SQL query cannot be empty".to_owned(),
-            ));
+        let (col_names, raw_rows) = self.sqlite_query_table(plugin_id, db_rel_path, sql, params)?;
+        let mut rows_out = Vec::with_capacity(raw_rows.len());
+        for vals in raw_rows {
+            let mut cols = Vec::with_capacity(col_names.len());
+            for (name, val) in col_names.iter().zip(vals) {
+                cols.push((name.clone(), val));
+            }
+            rows_out.push(cols);
         }
-        let Some(handle) = self.open_or_get_sqlite(plugin_id, db_rel_path, false)? else {
-            return Ok(Vec::new());
-        };
-        let conn = handle.lock().unwrap_or_else(|e| e.into_inner());
-        let timed_out = AtomicBool::new(false);
-        let deadline = Instant::now() + PLUGIN_SQL_TIMEOUT;
-        let res = {
-            let _guard = SqlTimeoutGuard::install(&conn, &timed_out, deadline);
-            (|| -> rusqlite::Result<Vec<PluginSqlRow>> {
-                let mut stmt = conn.prepare_cached(trimmed)?;
-                let col_names: Vec<String> = stmt
-                    .column_names()
-                    .into_iter()
-                    .map(ToOwned::to_owned)
-                    .collect();
-                let mut rows_out = Vec::new();
-                let mut raw_rows = query_with_params(&mut stmt, params)?;
-                while let Some(row) = raw_rows.next()? {
-                    if rows_out.len() >= MAX_PLUGIN_SQL_ROWS {
-                        break;
-                    }
-                    let mut cols = Vec::with_capacity(col_names.len());
-                    for (i, name) in col_names.iter().enumerate() {
-                        let val = PluginSqlValue::from_value_ref(row.get_ref(i)?);
-                        cols.push((name.clone(), val));
-                    }
-                    rows_out.push(cols);
-                }
-                Ok(rows_out)
-            })()
-        };
-        if timed_out.load(Ordering::Relaxed) {
-            return Err(PluginStorageError::SqlTimeout {
-                secs: PLUGIN_SQL_TIMEOUT.as_secs(),
-            });
-        }
-        Ok(res?)
+        Ok(rows_out)
     }
 
     /// Lists user tables inside `<workspace>/.floatsuite/data/<plugin-id>/<db_rel_path>`.
@@ -784,6 +808,17 @@ fn query_with_params<'a>(
             stmt.query(refs.as_slice())
         }
     }
+}
+
+#[inline]
+fn cmp_ascii_icase(a: &str, b: &str) -> std::cmp::Ordering {
+    for (&ab, &bb) in a.as_bytes().iter().zip(b.as_bytes().iter()) {
+        let ord = ab.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
 }
 
 fn normalize_named_param(key: &str) -> Cow<'_, str> {
@@ -1146,6 +1181,18 @@ mod tests {
         // Reattaching dir1 and calling clear() invalidates cached handles cleanly.
         mgr.set_data_root(Some(dir1.path().join("data")));
         assert_eq!(mgr.sqlite_tables("demo", "types.db").unwrap(), vec!["items".to_owned()]);
+        // Verify columnar `sqlite_query_table` matches `sqlite_query` without per-row key clones.
+        let (cols, table_rows) = mgr
+            .sqlite_query_table("demo", "types.db", "SELECT n, t FROM items", &PluginSqlParams::default())
+            .expect("sqlite_query_table");
+        assert_eq!(cols, vec!["n".to_owned(), "t".to_owned()]);
+        assert_eq!(
+            table_rows,
+            vec![vec![
+                PluginSqlValue::Integer(42),
+                PluginSqlValue::Text("hello".to_owned()),
+            ]]
+        );
         assert!(mgr.clear("demo").unwrap());
         assert!(mgr.sqlite_tables("demo", "types.db").unwrap().is_empty());
     }

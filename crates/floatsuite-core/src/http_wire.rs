@@ -330,6 +330,30 @@ pub async fn read_head_bytes<R: AsyncBufRead + Unpin>(
             return Err(WireError::UnexpectedEof);
         }
 
+        // Fast path: when the entire header block is already in `BufReader`'s buffer, locate the
+        // terminator directly on `chunk` so we never copy trailing body bytes into `buf` only to
+        // truncate them away.
+        if buf.is_empty() {
+            let scan_limit = chunk.len().min(max_total);
+            if let Some((head_end, consume_end)) = find_header_end(&chunk[..scan_limit], 0) {
+                if head_end > MAX_HEADER_BYTES {
+                    return Err(WireError::HeaderTooLarge(MAX_HEADER_BYTES));
+                }
+                let out = chunk[..head_end].to_vec();
+                reader.consume(consume_end);
+                return Ok(Some(out));
+            }
+            if chunk.len() >= max_total {
+                reader.consume(max_total);
+                return Err(WireError::HeaderTooLarge(MAX_HEADER_BYTES));
+            }
+            buf.reserve(chunk.len().max(1024).min(max_total));
+            buf.extend_from_slice(chunk);
+            let consumed = chunk.len();
+            reader.consume(consumed);
+            continue;
+        }
+
         let prev_len = buf.len();
         let remaining = max_total.saturating_sub(prev_len);
         let to_take = chunk.len().min(remaining);
@@ -583,6 +607,19 @@ pub async fn read_line_crlf_capped<R: AsyncBufRead + Unpin>(
         }
 
         if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+            if line.is_empty() {
+                let end = if pos > 0 && chunk[pos - 1] == b'\r' {
+                    pos - 1
+                } else {
+                    pos
+                };
+                if end > max_len {
+                    return Err(too_large(max_len));
+                }
+                let out = chunk[..end].to_vec();
+                reader.consume(pos + 1);
+                return Ok(out);
+            }
             let effective_len = if pos > 0 && chunk[pos - 1] == b'\r' {
                 line.len().saturating_add(pos - 1)
             } else if pos == 0 && line.last() == Some(&b'\r') {
@@ -1182,6 +1219,9 @@ pub fn normalize_head_crlf(head: &str) -> String {
     let trimmed = head.trim_end_matches(['\r', '\n']);
     if trimmed.is_empty() {
         return String::new();
+    }
+    if !has_bare_lf(trimmed.as_bytes()) {
+        return trimmed.to_owned();
     }
     let mut out = String::with_capacity(trimmed.len() + 16);
     for (idx, raw_line) in trimmed.split('\n').enumerate() {

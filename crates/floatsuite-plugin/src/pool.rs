@@ -667,7 +667,7 @@ fn worker_loop(
                 input,
                 reply,
             } => {
-                let res = active_vm.invoke_request(
+                let res = active_vm.invoke_request_arc(
                     generation,
                     &plugin,
                     &input,
@@ -688,7 +688,7 @@ fn worker_loop(
                 input,
                 reply,
             } => {
-                let res = active_vm.invoke_response(
+                let res = active_vm.invoke_response_arc(
                     generation,
                     &plugin,
                     &input,

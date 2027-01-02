@@ -72,7 +72,7 @@ impl SseEvent {
 
     /// Returns a compact single-line preview suitable for virtualized event tables.
     pub fn single_line_preview(&self, max_chars: usize) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(self.data.len().min(max_chars.saturating_add(4)));
         let mut prev_ws = false;
         let mut count = 0usize;
         for ch in self.data.chars() {
@@ -98,6 +98,34 @@ impl SseEvent {
         }
         out
     }
+}
+
+#[inline]
+fn zero_byte_mask(x: u64) -> u64 {
+    x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
+}
+
+/// SWAR-accelerated search for the first `b'\n'` or `b'\r'` byte in `bytes`.
+#[inline]
+fn find_cr_or_lf(bytes: &[u8]) -> Option<usize> {
+    let splat_lf = u64::from_le_bytes([b'\n'; 8]);
+    let splat_cr = u64::from_le_bytes([b'\r'; 8]);
+    let (blocks, tail) = bytes.as_chunks::<8>();
+    for (block_idx, block) in blocks.iter().enumerate() {
+        let word = u64::from_le_bytes(*block);
+        let mask = zero_byte_mask(word ^ splat_lf) | zero_byte_mask(word ^ splat_cr);
+        if mask != 0 {
+            let lane = (mask.trailing_zeros() / 8) as usize;
+            return Some(block_idx * 8 + lane);
+        }
+    }
+    let tail_base = blocks.len() * 8;
+    for (rel, &b) in tail.iter().enumerate() {
+        if b == b'\n' || b == b'\r' {
+            return Some(tail_base + rel);
+        }
+    }
+    None
 }
 
 /// Appends `piece` into `dst` without exceeding `cap` bytes, clamping at a valid UTF-8 boundary.
@@ -288,45 +316,41 @@ impl SseParser {
             }
         }
 
-        while i < bytes.len() {
-            match bytes[i] {
-                b'\n' | b'\r' => {
-                    let is_cr = bytes[i] == b'\r';
-                    let piece = &slice[line_start..i];
-                    if self.cur_line.is_empty() && !self.cur_line_truncated {
-                        self.process_complete_line(piece, elapsed_ms, events);
-                    } else {
-                        if !self.cur_line_truncated && !piece.is_empty() {
-                            push_str_capped(&mut self.cur_line, piece, MAX_SSE_EVENT_DATA_BYTES);
-                        }
-                        let mut line = std::mem::take(&mut self.cur_line);
-                        self.cur_line_truncated = false;
-                        self.process_complete_line(&line, elapsed_ms, events);
-                        line.clear();
-                        self.cur_line = line;
-                    }
+        while let Some(rel) = find_cr_or_lf(&bytes[i..]) {
+            i += rel;
+            let is_cr = bytes[i] == b'\r';
+            let piece = &slice[line_start..i];
+            if self.cur_line.is_empty() && !self.cur_line_truncated {
+                self.process_complete_line(piece, elapsed_ms, events);
+            } else {
+                if !self.cur_line_truncated && !piece.is_empty() {
+                    push_str_capped(&mut self.cur_line, piece, MAX_SSE_EVENT_DATA_BYTES);
+                }
+                let mut line = std::mem::take(&mut self.cur_line);
+                self.cur_line_truncated = false;
+                self.process_complete_line(&line, elapsed_ms, events);
+                line.clear();
+                self.cur_line = line;
+            }
 
-                    if is_cr {
-                        if i + 1 < bytes.len() {
-                            if bytes[i + 1] == b'\n' {
-                                i += 2;
-                            } else {
-                                i += 1;
-                            }
-                        } else {
-                            self.pending_cr = true;
-                            i += 1;
-                        }
+            if is_cr {
+                if i + 1 < bytes.len() {
+                    if bytes[i + 1] == b'\n' {
+                        i += 2;
                     } else {
                         i += 1;
                     }
-                    line_start = i;
-
-                    if max_events.is_some_and(|cap| events.len() >= cap) {
-                        return;
-                    }
+                } else {
+                    self.pending_cr = true;
+                    i += 1;
                 }
-                _ => i += 1,
+            } else {
+                i += 1;
+            }
+            line_start = i;
+
+            if max_events.is_some_and(|cap| events.len() >= cap) {
+                return;
             }
         }
 

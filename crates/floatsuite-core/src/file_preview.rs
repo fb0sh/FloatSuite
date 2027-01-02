@@ -158,10 +158,7 @@ impl DirBuilder {
             .collect();
 
         dir_nodes.sort_by(|a, b| {
-            a.name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase())
-                .then_with(|| a.name.cmp(&b.name))
+            cmp_ascii_icase(&a.name, &b.name).then_with(|| a.name.cmp(&b.name))
         });
 
         let mut file_nodes: Vec<ArchiveTreeNode> = self
@@ -181,10 +178,7 @@ impl DirBuilder {
             .collect();
 
         file_nodes.sort_by(|a, b| {
-            a.name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase())
-                .then_with(|| a.name.cmp(&b.name))
+            cmp_ascii_icase(&a.name, &b.name).then_with(|| a.name.cmp(&b.name))
         });
 
         dir_nodes.extend(file_nodes);
@@ -433,6 +427,19 @@ pub fn csv_delimiter_for_path(path: &Path) -> Option<u8> {
     }
 }
 
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+#[inline]
+fn cmp_ascii_icase(a: &str, b: &str) -> std::cmp::Ordering {
+    for (&ab, &bb) in a.as_bytes().iter().zip(b.as_bytes().iter()) {
+        let ord = ab.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
 /// Computes lowercase hex SHA-256 digest of `bytes`.
 pub fn compute_sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
@@ -440,8 +447,8 @@ pub fn compute_sha256_hex(bytes: &[u8]) -> String {
     let digest = hasher.finalize();
     let mut out = String::with_capacity(64);
     for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
+        out.push(HEX_LOWER[(b >> 4) as usize] as char);
+        out.push(HEX_LOWER[(b & 0x0f) as usize] as char);
     }
     out
 }
@@ -473,8 +480,8 @@ pub fn format_hex_dump(bytes: &[u8], max_bytes: usize) -> Vec<HexDumpRow> {
                 target.push(' ');
             }
             if let Some(&b) = chunk.get(i) {
-                use std::fmt::Write as _;
-                let _ = write!(target, "{b:02x}");
+                target.push(HEX_LOWER[(b >> 4) as usize] as char);
+                target.push(HEX_LOWER[(b & 0x0f) as usize] as char);
                 ascii.push(if b.is_ascii_graphic() || b == b' ' {
                     b as char
                 } else {
@@ -755,9 +762,12 @@ pub fn parse_csv_table(text: &str, delimiter: u8, max_rows: usize) -> CsvTableDa
                     i += 1;
                 }
             } else {
-                let ch = clean[i..].chars().next().unwrap();
-                cur_field.push(ch);
-                i += ch.len_utf8();
+                let start = i;
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += 1;
+                }
+                cur_field.push_str(&clean[start..i]);
             }
         } else if b == b'"' && cur_field.is_empty() {
             in_quotes = true;
@@ -788,9 +798,16 @@ pub fn parse_csv_table(text: &str, delimiter: u8, max_rows: usize) -> CsvTableDa
                 cur_row.clear();
             }
         } else {
-            let ch = clean[i..].chars().next().unwrap();
-            cur_field.push(ch);
-            i += ch.len_utf8();
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                let next = bytes[i];
+                if next == delimiter || next == b'\r' || next == b'\n' {
+                    break;
+                }
+                i += 1;
+            }
+            cur_field.push_str(&clean[start..i]);
         }
     }
     if !cur_field.is_empty() || !cur_row.is_empty() {

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -441,6 +441,7 @@ pub struct PluginStateStore {
     history_store: Arc<RwLock<Option<Arc<HistoryStore>>>>,
     workspace_root: Arc<RwLock<Option<PathBuf>>>,
     proxy_addr: Arc<RwLock<Option<String>>>,
+    proxy_listen_port: Arc<AtomicU16>,
     plugin_internal_token: Arc<RwLock<Option<String>>>,
     network_rules: Arc<RwLock<floatsuite_core::proxy_rules::ProxyRuntimeRules>>,
     runtime_config: Arc<RwLock<floatsuite_core::workspace::PluginRuntimeConfig>>,
@@ -474,6 +475,7 @@ impl Default for PluginStateStore {
             history_store: Arc::new(RwLock::new(None)),
             workspace_root: Arc::new(RwLock::new(None)),
             proxy_addr: Arc::new(RwLock::new(None)),
+            proxy_listen_port: Arc::new(AtomicU16::new(0)),
             plugin_internal_token: Arc::new(RwLock::new(None)),
             network_rules: Arc::new(RwLock::new(
                 floatsuite_core::proxy_rules::ProxyRuntimeRules::default(),
@@ -733,7 +735,33 @@ impl PluginStateStore {
     }
 
     pub fn set_proxy_addr(&self, addr: Option<String>) {
+        let port = addr
+            .as_deref()
+            .and_then(|raw| {
+                let trimmed = raw.trim();
+                let without_scheme = trimmed
+                    .split_once("://")
+                    .map(|(_, rest)| rest)
+                    .unwrap_or(trimmed);
+                let authority = without_scheme
+                    .split(['/', '?', '#'])
+                    .next()
+                    .unwrap_or(without_scheme)
+                    .rsplit('@')
+                    .next()
+                    .unwrap_or(without_scheme)
+                    .trim();
+                let port_str = if let Some(after_bracket) = authority.strip_prefix('[') {
+                    let end = after_bracket.find(']')?;
+                    after_bracket[end + 1..].strip_prefix(':')?
+                } else {
+                    authority.rsplit_once(':')?.1
+                };
+                port_str.parse::<u16>().ok()
+            })
+            .unwrap_or(0);
         *self.proxy_addr.write().unwrap_or_else(|e| e.into_inner()) = addr;
+        self.proxy_listen_port.store(port, Ordering::Release);
     }
 
     pub fn proxy_addr(&self) -> Option<String> {
@@ -741,6 +769,19 @@ impl PluginStateStore {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Lock-free fast-path self-proxy target check: compares `target_port` against the cached
+    /// `AtomicU16` proxy listen port first so 99.9% of traffic returns `false` with zero locks
+    /// and zero `String` allocations.
+    #[inline]
+    pub(crate) fn is_self_proxy_target(&self, target_host: &str, target_port: u16) -> bool {
+        let listen_port = self.proxy_listen_port.load(Ordering::Acquire);
+        if listen_port == 0 || target_port != listen_port {
+            return false;
+        }
+        let guard = self.proxy_addr.read().unwrap_or_else(|e| e.into_inner());
+        crate::manager::is_self_proxy_target(guard.as_deref(), target_host, target_port)
     }
 
     /// Sets the per-session secret token attached to `X-FloatSuite-Plugin-Internal` when plugins
@@ -1298,6 +1339,18 @@ impl PluginStateStore {
             .map_err(|e| e.to_string())
     }
 
+    pub fn home_sqlite_query_table(
+        &self,
+        plugin_id: &str,
+        db_rel: &str,
+        sql: &str,
+        params: &PluginSqlParams,
+    ) -> std::result::Result<(Vec<String>, Vec<Vec<PluginSqlValue>>), String> {
+        self.home_storage
+            .sqlite_query_table(plugin_id, db_rel, sql, params)
+            .map_err(|e| e.to_string())
+    }
+
     pub fn home_sqlite_tables(
         &self,
         plugin_id: &str,
@@ -1339,15 +1392,22 @@ impl PluginStateStore {
         }
     }
 
-    /// Reads a persisted UI `stateKey` value for `plugin_id` (backed by `.ui-state.json`).
-    pub fn get_ui_state(&self, plugin_id: &str, key: &str) -> Option<serde_json::Value> {
-        if let Some(map) = self
-            .ui_state_cache
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(plugin_id)
+    /// Runs `f` with a borrowed reference to `plugin_id`'s cached UI state map (loading
+    /// `.ui-state.json` at most once), avoiding repeated RwLock acquisitions and value clones
+    /// when hydrating an entire rendered UI page tree.
+    pub(crate) fn with_ui_state_map<R>(
+        &self,
+        plugin_id: &str,
+        f: impl FnOnce(&HashMap<String, serde_json::Value>) -> R,
+    ) -> R {
         {
-            return map.get(key).cloned();
+            let guard = self
+                .ui_state_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(map) = guard.get(plugin_id) {
+                return f(map);
+            }
         }
         let loaded: HashMap<String, serde_json::Value> = self
             .storage
@@ -1356,12 +1416,17 @@ impl PluginStateStore {
             .flatten()
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
-        let val = loaded.get(key).cloned();
-        self.ui_state_cache
+        let mut guard = self
+            .ui_state_cache
             .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(plugin_id.to_owned(), loaded);
-        val
+            .unwrap_or_else(|e| e.into_inner());
+        let map = guard.entry(plugin_id.to_owned()).or_insert(loaded);
+        f(map)
+    }
+
+    /// Reads a persisted UI `stateKey` value for `plugin_id` (backed by `.ui-state.json`).
+    pub fn get_ui_state(&self, plugin_id: &str, key: &str) -> Option<serde_json::Value> {
+        self.with_ui_state_map(plugin_id, |map| map.get(key).cloned())
     }
 
     /// Persists a UI `stateKey` value for `plugin_id` into `<data>/<plugin-id>/.ui-state.json`.
@@ -1570,6 +1635,18 @@ impl PluginStateStore {
     ) -> std::result::Result<Vec<PluginSqlRow>, String> {
         self.storage
             .sqlite_query(plugin_id, db_rel, sql, params)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn data_sqlite_query_table(
+        &self,
+        plugin_id: &str,
+        db_rel: &str,
+        sql: &str,
+        params: &PluginSqlParams,
+    ) -> std::result::Result<(Vec<String>, Vec<Vec<PluginSqlValue>>), String> {
+        self.storage
+            .sqlite_query_table(plugin_id, db_rel, sql, params)
             .map_err(|e| e.to_string())
     }
 
@@ -5181,25 +5258,45 @@ fn parse_sql_params<'js>(ctx: &Ctx<'js>, params: Opt<Value<'js>>) -> Result<Plug
     ))
 }
 
-fn sql_row_to_js<'js>(ctx: &Ctx<'js>, row: &PluginSqlRow) -> Result<Object<'js>> {
-    let obj = Object::new(ctx.clone())?;
-    for (col, val) in row {
-        let js_val = match val {
-            PluginSqlValue::Null => Value::new_null(ctx.clone()),
-            PluginSqlValue::Integer(n) => {
-                if let Ok(i) = i32::try_from(*n) {
-                    Value::new_int(ctx.clone(), i)
-                } else {
-                    Value::new_float(ctx.clone(), *n as f64)
-                }
+fn sql_value_to_js<'js>(ctx: &Ctx<'js>, val: &PluginSqlValue) -> Result<Value<'js>> {
+    Ok(match val {
+        PluginSqlValue::Null => Value::new_null(ctx.clone()),
+        PluginSqlValue::Integer(n) => {
+            if let Ok(i) = i32::try_from(*n) {
+                Value::new_int(ctx.clone(), i)
+            } else {
+                Value::new_float(ctx.clone(), *n as f64)
             }
-            PluginSqlValue::Real(f) => Value::new_float(ctx.clone(), *f),
-            PluginSqlValue::Text(s) => rquickjs::String::from_str(ctx.clone(), s)?.into_value(),
-            PluginSqlValue::Blob(bytes) => bytes_to_js(ctx, bytes)?,
-        };
-        obj.set(col.as_str(), js_val)?;
+        }
+        PluginSqlValue::Real(f) => Value::new_float(ctx.clone(), *f),
+        PluginSqlValue::Text(s) => rquickjs::String::from_str(ctx.clone(), s)?.into_value(),
+        PluginSqlValue::Blob(bytes) => bytes_to_js(ctx, bytes)?,
+    })
+}
+
+/// Converts a columnar SQL result table into a JS array of row objects, interning each column
+/// name into a QuickJS `Atom` once instead of re-hashing column strings on every cell.
+fn sql_table_to_js<'js>(
+    ctx: &Ctx<'js>,
+    cols: &[String],
+    rows: &[Vec<PluginSqlValue>],
+) -> Result<Value<'js>> {
+    let arr = Array::new(ctx.clone())?;
+    if rows.is_empty() {
+        return Ok(arr.into_value());
     }
-    Ok(obj)
+    let mut atoms = Vec::with_capacity(cols.len());
+    for col in cols {
+        atoms.push(rquickjs::Atom::from_str(ctx.clone(), col)?);
+    }
+    for (row_idx, vals) in rows.iter().enumerate() {
+        let obj = Object::new(ctx.clone())?;
+        for (atom, val) in atoms.iter().zip(vals.iter()) {
+            obj.set(atom.clone(), sql_value_to_js(ctx, val)?)?;
+        }
+        arr.set(row_idx, obj)?;
+    }
+    Ok(arr.into_value())
 }
 
 fn build_data_obj<'js>(
@@ -5478,14 +5575,10 @@ fn build_data_obj<'js>(
                       params: Opt<Value<'js>>|
                       -> Result<Value<'js>> {
                     let bound = parse_sql_params(&ctx, params)?;
-                    let rows = st
-                        .data_sqlite_query(&tag.get(), &db_rel, &sql, &bound)
+                    let (cols, rows) = st
+                        .data_sqlite_query_table(&tag.get(), &db_rel, &sql, &bound)
                         .map_err(|e| throw_err(&ctx, format!("floatsuite.data.sqlite.query: {e}")))?;
-                    let arr = Array::new(ctx.clone())?;
-                    for (i, row) in rows.iter().enumerate() {
-                        arr.set(i, sql_row_to_js(&ctx, row)?)?;
-                    }
-                    Ok(arr.into_value())
+                    sql_table_to_js(&ctx, &cols, &rows)
                 },
             )?,
         )?;
@@ -5833,14 +5926,10 @@ fn build_home_obj<'js>(
                       params: Opt<Value<'js>>|
                       -> Result<Value<'js>> {
                     let bound = parse_sql_params(&ctx, params)?;
-                    let rows = st
-                        .home_sqlite_query(&tag.get(), &db_rel, &sql, &bound)
+                    let (cols, rows) = st
+                        .home_sqlite_query_table(&tag.get(), &db_rel, &sql, &bound)
                         .map_err(|e| throw_err(&ctx, format!("floatsuite.home.sqlite.query: {e}")))?;
-                    let arr = Array::new(ctx.clone())?;
-                    for (i, row) in rows.iter().enumerate() {
-                        arr.set(i, sql_row_to_js(&ctx, row)?)?;
-                    }
-                    Ok(arr.into_value())
+                    sql_table_to_js(&ctx, &cols, &rows)
                 },
             )?,
         )?;

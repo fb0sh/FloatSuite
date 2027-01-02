@@ -499,9 +499,23 @@ pub fn parse_glob_set(raw: &str) -> Result<Option<GlobSet>, String> {
         .map_err(|err| format!("构建路径过滤器失败: {err}"))
 }
 
-fn normalize_relative(root: &Path, path: &Path) -> String {
+fn normalize_relative_cow<'a>(root: &Path, path: &'a Path) -> std::borrow::Cow<'a, str> {
     let rel = path.strip_prefix(root).unwrap_or(path);
-    rel.to_string_lossy().replace('\\', "/")
+    let lossy = rel.to_string_lossy();
+    if lossy.contains('\\') {
+        std::borrow::Cow::Owned(lossy.replace('\\', "/"))
+    } else {
+        lossy
+    }
+}
+
+fn normalize_relative(root: &Path, path: &Path) -> String {
+    normalize_relative_cow(root, path).into_owned()
+}
+
+#[inline]
+fn starts_with_ascii_icase(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
 
 fn should_skip_internal_path(relative: &str) -> bool {
@@ -523,25 +537,28 @@ fn should_skip_internal_path(relative: &str) -> bool {
     }
     if let Some((first, rest)) = relative.split_once('/')
         && first.eq_ignore_ascii_case(".floatsuite")
+        && (starts_with_ascii_icase(rest, "history.flow")
+            || starts_with_ascii_icase(rest, "history.db")
+            || rest.eq_ignore_ascii_case("session.json")
+            || rest.eq_ignore_ascii_case("data/fuzz")
+            || starts_with_ascii_icase(rest, "data/fuzz/")
+            || rest.eq_ignore_ascii_case("ca")
+            || starts_with_ascii_icase(rest, "ca/"))
     {
-        let rest_lower = rest.to_ascii_lowercase();
-        if rest_lower.starts_with("history.flow")
-            || rest_lower.starts_with("history.db")
-            || rest_lower == "session.json"
-            || rest_lower == "data/fuzz"
-            || rest_lower.starts_with("data/fuzz/")
-            || rest_lower == "ca"
-            || rest_lower.starts_with("ca/")
-        {
-            return true;
-        }
+        return true;
     }
     false
 }
 
-/// Sniffs the first [`BINARY_SNIFF_LEN`] bytes via `File::open` before reading the rest of the
-/// file, skipping large binary files after a single 8 KiB read.
-fn read_text_file_with_binary_sniff(path: &Path, max_bytes: u64) -> Option<String> {
+/// Sniffs the first [`BINARY_SNIFF_LEN`] bytes into a reusable `scratch` buffer before reading
+/// the rest of the file, skipping binary files after a single 8 KiB read and avoiding per-file
+/// heap allocations on the ~99% non-matching files during parallel workspace search.
+fn read_text_file_into_scratch<'a>(
+    path: &Path,
+    max_bytes: u64,
+    scratch: &'a mut Vec<u8>,
+) -> Option<&'a str> {
+    scratch.clear();
     let mut file = fs::File::open(path).ok()?;
     let file_len = file.metadata().ok()?.len();
     if file_len > max_bytes {
@@ -569,22 +586,23 @@ fn read_text_file_with_binary_sniff(path: &Path, max_bytes: u64) -> Option<Strin
     }
 
     if reached_eof {
-        return std::str::from_utf8(&sniff[..sniff_len])
-            .ok()
-            .map(str::to_owned);
+        scratch.extend_from_slice(&sniff[..sniff_len]);
+        return std::str::from_utf8(scratch).ok();
     }
 
     let cap = (file_len as usize)
         .min(max_bytes as usize)
         .max(sniff_len);
-    let mut buf = Vec::with_capacity(cap);
-    buf.extend_from_slice(&sniff[..sniff_len]);
+    if scratch.capacity() < cap {
+        scratch.reserve(cap - scratch.capacity());
+    }
+    scratch.extend_from_slice(&sniff[..sniff_len]);
     let remaining_limit = max_bytes.saturating_sub(sniff_len as u64).saturating_add(1);
-    file.take(remaining_limit).read_to_end(&mut buf).ok()?;
-    if buf.len() as u64 > max_bytes {
+    file.take(remaining_limit).read_to_end(scratch).ok()?;
+    if scratch.len() as u64 > max_bytes {
         return None;
     }
-    String::from_utf8(buf).ok()
+    std::str::from_utf8(scratch).ok()
 }
 
 /// Extracts [`SearchMatch`] entries with trimmed single-line previews from `content`.
@@ -616,11 +634,10 @@ fn extract_file_matches_from_ranges(
     for range in ranges {
         if range.start > scanned_to {
             let chunk = &bytes[scanned_to..range.start];
-            for (rel_i, &b) in chunk.iter().enumerate() {
-                if b == b'\n' {
-                    cur_line_idx += 1;
-                    cur_line_start = scanned_to + rel_i + 1;
-                }
+            let (nl_count, last_nl) = count_newlines_and_last_pos(chunk);
+            if let Some(rel_last) = last_nl {
+                cur_line_idx += nl_count;
+                cur_line_start = scanned_to + rel_last + 1;
             }
             scanned_to = range.start;
         }
@@ -658,11 +675,40 @@ fn extract_file_matches_from_ranges(
 }
 
 #[inline]
-fn has_zero_byte(x: u64) -> bool {
-    x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080 != 0
+fn zero_byte_mask(x: u64) -> u64 {
+    x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
+}
+
+#[inline]
+fn count_newlines_and_last_pos(chunk: &[u8]) -> (usize, Option<usize>) {
+    let mut count = 0usize;
+    let mut last_pos = None;
+    let splat_nl = u64::from_le_bytes([b'\n'; 8]);
+    let (blocks, tail) = chunk.as_chunks::<8>();
+    for (block_idx, block) in blocks.iter().enumerate() {
+        let word = u64::from_le_bytes(*block);
+        let mask = zero_byte_mask(word ^ splat_nl);
+        if mask != 0 {
+            count += mask.count_ones() as usize;
+            let last_lane = 7 - (mask.leading_zeros() as usize / 8);
+            last_pos = Some(block_idx * 8 + last_lane);
+        }
+    }
+    let tail_base = blocks.len() * 8;
+    for (rel, &b) in tail.iter().enumerate() {
+        if b == b'\n' {
+            count += 1;
+            last_pos = Some(tail_base + rel);
+        }
+    }
+    (count, last_pos)
 }
 
 /// Fast SWAR-accelerated ASCII case-insensitive substring search starting at `from`.
+///
+/// Uses a dual-byte SWAR prefilter (checking both the first and last byte of `pat_lower` across
+/// 8 positions in parallel via `u64::from_le_bytes`) and bitmask extraction so non-matching
+/// chunks are skipped with minimal branches.
 ///
 /// `pat_lower` MUST be non-empty lowercase ASCII bytes. Because UTF-8 continuation bytes never
 /// collide with ASCII bytes (`< 0x80`), every returned index is guaranteed to be a valid UTF-8
@@ -678,45 +724,49 @@ fn find_ascii_ci(hay: &[u8], pat_lower: &[u8], from: usize) -> Option<usize> {
     let first_hi = first_lo.to_ascii_uppercase();
     let last_start = hay.len() - plen;
     let last_lo = pat_lower[plen - 1];
+    let last_is_alpha = last_lo.is_ascii_lowercase();
     let last_hi = last_lo.to_ascii_uppercase();
-    let splat_lo = u64::from_ne_bytes([first_lo; 8]);
-    let case_mask = u64::from_ne_bytes([0x20; 8]);
+    let splat_first = u64::from_le_bytes([first_lo; 8]);
+    let splat_last = u64::from_le_bytes([last_lo; 8]);
+    let case_mask = u64::from_le_bytes([0x20; 8]);
 
     let mut i = from;
-    // Scan 8 bytes at a time via SWAR to skip non-matching runs without per-byte branches.
+    // Scan 8 candidate start positions at a time via SWAR; when `plen >= 2`, intersect first-byte
+    // and last-byte hit masks to slash false positives before verifying the middle bytes.
     while i + 8 <= last_start + 1 {
-        let chunk = u64::from_ne_bytes([
-            hay[i],
-            hay[i + 1],
-            hay[i + 2],
-            hay[i + 3],
-            hay[i + 4],
-            hay[i + 5],
-            hay[i + 6],
-            hay[i + 7],
-        ]);
-        let masked = if first_is_alpha {
-            (chunk | case_mask) ^ splat_lo
+        let c1 = u64::from_le_bytes(hay[i..i + 8].try_into().unwrap());
+        let d1 = if first_is_alpha {
+            (c1 | case_mask) ^ splat_first
         } else {
-            chunk ^ splat_lo
+            c1 ^ splat_first
         };
-        if has_zero_byte(masked) {
-            let chunk_end = (i + 8).min(last_start + 1);
-            for pos in i..chunk_end {
-                let b = hay[pos];
-                if (b == first_lo || b == first_hi)
-                    && (plen == 1 || {
-                        let lb = hay[pos + plen - 1];
-                        (lb == last_lo || lb == last_hi)
-                            && hay[pos + 1..pos + plen - 1]
-                                .iter()
-                                .zip(pat_lower[1..plen - 1].iter())
-                                .all(|(h, p)| h.to_ascii_lowercase() == *p)
-                    })
-                {
-                    return Some(pos);
-                }
+        let mut mask = zero_byte_mask(d1);
+        if mask != 0 && plen >= 2 {
+            let off = i + plen - 1;
+            let c2 = u64::from_le_bytes(hay[off..off + 8].try_into().unwrap());
+            let d2 = if last_is_alpha {
+                (c2 | case_mask) ^ splat_last
+            } else {
+                c2 ^ splat_last
+            };
+            mask &= zero_byte_mask(d2);
+        }
+        while mask != 0 {
+            let lane = (mask.trailing_zeros() / 8) as usize;
+            let pos = i + lane;
+            let b = hay[pos];
+            if (b == first_lo || b == first_hi)
+                && (plen == 1 || {
+                    let lb = hay[pos + plen - 1];
+                    (lb == last_lo || lb == last_hi)
+                        && (plen == 2
+                            || hay[pos + 1..pos + plen - 1]
+                                .eq_ignore_ascii_case(&pat_lower[1..plen - 1]))
+                })
+            {
+                return Some(pos);
             }
+            mask &= mask - 1;
         }
         i += 8;
     }
@@ -727,10 +777,9 @@ fn find_ascii_ci(hay: &[u8], pat_lower: &[u8], from: usize) -> Option<usize> {
             && (plen == 1 || {
                 let lb = hay[i + plen - 1];
                 (lb == last_lo || lb == last_hi)
-                    && hay[i + 1..i + plen - 1]
-                        .iter()
-                        .zip(pat_lower[1..plen - 1].iter())
-                        .all(|(h, p)| h.to_ascii_lowercase() == *p)
+                    && (plen == 2
+                        || hay[i + 1..i + plen - 1]
+                            .eq_ignore_ascii_case(&pat_lower[1..plen - 1]))
             })
         {
             return Some(i);
@@ -759,7 +808,7 @@ pub fn extract_first_snippet(
     if le > ls && bytes.get(le - 1) == Some(&b'\r') {
         le -= 1;
     }
-    let line_0 = bytes[..ls].iter().filter(|&&b| b == b'\n').count();
+    let (line_0, _) = count_newlines_and_last_pos(&bytes[..ls]);
     let line_str = &text[ls..le];
     let m_start = range.start.saturating_sub(ls).min(line_str.len());
     let m_end = range.end.saturating_sub(ls).clamp(m_start, line_str.len());
@@ -923,6 +972,7 @@ pub fn search_workspace_multi(
             let visited_dirty = Arc::clone(&visited_dirty);
             let walk_root = walk_root.clone();
             let prefix_opt = prefix_opt.clone();
+            let mut file_scratch: Vec<u8> = Vec::with_capacity(64 * 1024);
 
             Box::new(move |entry_res| {
                 if cancel.load(Ordering::Relaxed) || truncated.load(Ordering::Relaxed) {
@@ -935,23 +985,30 @@ pub fn search_workspace_multi(
                     return WalkState::Continue;
                 }
                 let path = entry.into_path();
-                let base_rel = normalize_relative(&walk_root, &path);
+                let base_rel = normalize_relative_cow(&walk_root, &path);
                 if should_skip_internal_path(&base_rel) {
                     return WalkState::Continue;
                 }
-                let relative = match &prefix_opt {
-                    Some(prefix) => format!("{prefix}/{base_rel}"),
-                    None => base_rel,
-                };
-                if let Some(ref inc) = *include_set
-                    && !inc.is_match(&relative)
-                {
-                    return WalkState::Continue;
-                }
-                if let Some(ref exc) = *exclude_set
-                    && exc.is_match(&relative)
-                {
-                    return WalkState::Continue;
+                let needs_glob_check = include_set.is_some() || exclude_set.is_some();
+                let mut formatted_rel: Option<String> = None;
+                if needs_glob_check {
+                    let rel_ref: &str = match &prefix_opt {
+                        Some(prefix) => {
+                            let s = format!("{prefix}/{base_rel}");
+                            formatted_rel.insert(s).as_str()
+                        }
+                        None => base_rel.as_ref(),
+                    };
+                    if let Some(ref inc) = *include_set
+                        && !inc.is_match(rel_ref)
+                    {
+                        return WalkState::Continue;
+                    }
+                    if let Some(ref exc) = *exclude_set
+                        && exc.is_match(rel_ref)
+                    {
+                        return WalkState::Continue;
+                    }
                 }
 
                 let cur_total = total_matches.load(Ordering::Relaxed);
@@ -962,28 +1019,39 @@ pub fn search_workspace_multi(
                 let remaining = MAX_WORKSPACE_MATCHES.saturating_sub(cur_total);
                 scanned_files.fetch_add(1, Ordering::Relaxed);
 
-                let owned_text: String;
                 let text: &str = if let Some(buf) = dirty_buffers.get(&path) {
                     if let Ok(mut guard) = visited_dirty.lock() {
                         guard.insert(path.clone());
                     }
                     buf.as_str()
                 } else {
-                    let Some(s) = read_text_file_with_binary_sniff(&path, MAX_WORKSPACE_FILE_BYTES)
-                    else {
+                    let Some(s) = read_text_file_into_scratch(
+                        &path,
+                        MAX_WORKSPACE_FILE_BYTES,
+                        &mut file_scratch,
+                    ) else {
+                        if file_scratch.capacity() > 512 * 1024 {
+                            file_scratch = Vec::with_capacity(64 * 1024);
+                        }
                         return WalkState::Continue;
                     };
-                    owned_text = s;
-                    owned_text.as_str()
+                    s
                 };
 
                 // Fast zero-alloc reject for the ~99% of files that have no match,
                 // then resume from the first match without rescanning from byte 0.
-                let Some(first) = matcher.find_first(text) else {
+                let first_opt = matcher.find_first(text);
+                let Some(first) = first_opt else {
+                    if file_scratch.capacity() > 512 * 1024 {
+                        file_scratch = Vec::with_capacity(64 * 1024);
+                    }
                     return WalkState::Continue;
                 };
                 let ranges = matcher.find_all_from(text, first, remaining + 1);
                 let mut matches = extract_file_matches_from_ranges(text, ranges);
+                if file_scratch.capacity() > 512 * 1024 {
+                    file_scratch = Vec::with_capacity(64 * 1024);
+                }
                 if matches.is_empty() {
                     return WalkState::Continue;
                 }
@@ -997,6 +1065,10 @@ pub fn search_workspace_multi(
                     matches.truncate(budget);
                     truncated.store(true, Ordering::Relaxed);
                 }
+                let relative = formatted_rel.unwrap_or_else(|| match &prefix_opt {
+                    Some(prefix) => format!("{prefix}/{base_rel}"),
+                    None => base_rel.into_owned(),
+                });
                 on_file_ref(FileSearchResult {
                     path,
                     relative,
@@ -1805,6 +1877,41 @@ mod tests {
             );
             let mode = fs::metadata(&script).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o755, "file permissions must be preserved");
+        }
+    }
+
+    #[test]
+    fn swar_dual_byte_find_ascii_ci_and_newline_counter_edge_cases() {
+        // Test every alignment across 8-byte SWAR blocks and tail for 1..=9 byte patterns.
+        let base = "aaaaaaaa_AbCdEfGh_01234567_Xx_zZ_end";
+        let hay = base.as_bytes();
+        for pat in ["a", "ab", "cd", "abcdefgh", "_01234567_", "xx", "zz", "end", "_a"] {
+            let expected = base.to_ascii_lowercase().find(pat);
+            assert_eq!(
+                find_ascii_ci(hay, pat.as_bytes(), 0),
+                expected,
+                "SWAR mismatch for pat={pat:?}"
+            );
+        }
+        // Multiple matches in the same 8-byte block
+        let dense = b"aBaBaBaBaB";
+        assert_eq!(find_ascii_ci(dense, b"ab", 0), Some(0));
+        assert_eq!(find_ascii_ci(dense, b"ab", 1), Some(2));
+        assert_eq!(find_ascii_ci(dense, b"ab", 3), Some(4));
+        assert_eq!(find_ascii_ci(dense, b"ab", 8), Some(8));
+        assert_eq!(find_ascii_ci(dense, b"ab", 9), None);
+
+        // SWAR newline counter matches reference across empty, sub-8, exact-8, and multi-block slices.
+        for sample in [
+            b"".as_slice(),
+            b"no-newlines",
+            b"\n",
+            b"\n\n\n\n\n\n\n\n",
+            b"1234567\nabcdefg\nhij\nklmnopq\nrs",
+        ] {
+            let exp_count = sample.iter().filter(|&&b| b == b'\n').count();
+            let exp_last = sample.iter().rposition(|&b| b == b'\n');
+            assert_eq!(count_newlines_and_last_pos(sample), (exp_count, exp_last));
         }
     }
 }

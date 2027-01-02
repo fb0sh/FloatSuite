@@ -67,7 +67,7 @@ const WRITE_PRAGMAS_SQL: &str = r#"
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA temp_store = MEMORY;
-PRAGMA cache_size = -16384;
+PRAGMA cache_size = -32768;
 PRAGMA mmap_size = 268435456;
 PRAGMA journal_size_limit = 67108864;
 "#;
@@ -75,7 +75,7 @@ PRAGMA journal_size_limit = 67108864;
 const READ_PRAGMAS_SQL: &str = r#"
 PRAGMA query_only = ON;
 PRAGMA temp_store = MEMORY;
-PRAGMA cache_size = -16384;
+PRAGMA cache_size = -32768;
 PRAGMA mmap_size = 268435456;
 "#;
 
@@ -187,15 +187,16 @@ const INIT_INDEXES_SQL: &str = r#"
 DROP INDEX IF EXISTS idx_history_method;
 DROP INDEX IF EXISTS idx_history_status_code;
 DROP INDEX IF EXISTS idx_history_host;
+DROP INDEX IF EXISTS idx_history_timestamp_ms;
+DROP INDEX IF EXISTS idx_history_static_method_id;
 
-CREATE INDEX IF NOT EXISTS idx_history_timestamp_ms ON history (timestamp_ms);
 CREATE INDEX IF NOT EXISTS idx_history_method_nocase ON history (method COLLATE NOCASE, id DESC);
 CREATE INDEX IF NOT EXISTS idx_history_status_code_id ON history (status_code, id DESC);
 CREATE INDEX IF NOT EXISTS idx_history_method_status_id ON history (method COLLATE NOCASE, status_code, id DESC);
 CREATE INDEX IF NOT EXISTS idx_history_host_nocase ON history (host COLLATE NOCASE, id DESC);
 CREATE INDEX IF NOT EXISTS idx_history_port_id ON history (port, id DESC);
 CREATE INDEX IF NOT EXISTS idx_history_static_id ON history (is_static, id DESC);
-CREATE INDEX IF NOT EXISTS idx_history_static_method_id ON history (is_static, method COLLATE NOCASE, id DESC);
+CREATE INDEX IF NOT EXISTS idx_history_static_method_status_id ON history (is_static, method COLLATE NOCASE, id DESC, status_code);
 CREATE INDEX IF NOT EXISTS idx_history_static_status_id ON history (is_static, status_code, id DESC);
 CREATE INDEX IF NOT EXISTS idx_ws_messages_conn_id ON ws_messages (connection_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_ws_messages_dir_id ON ws_messages (direction, id DESC);
@@ -477,7 +478,7 @@ impl HistoryStore {
         let mut rows = stmt
             .query(params_from_iter(values))
             .map_err(map_query_sqlite_err)?;
-        let mut summaries = Vec::new();
+        let mut summaries = Vec::with_capacity(filter.limit.unwrap_or(256).min(4096));
 
         while let Some(row) = rows.next().map_err(map_query_sqlite_err)? {
             check_cancelled(cancel)?;
@@ -566,7 +567,7 @@ impl HistoryStore {
         let mut rows = stmt
             .query(params_from_iter(values))
             .map_err(map_query_sqlite_err)?;
-        let mut summaries = Vec::new();
+        let mut summaries = Vec::with_capacity(limit.unwrap_or(256).min(4096));
         while let Some(row) = rows.next().map_err(map_query_sqlite_err)? {
             check_cancelled(cancel)?;
             summaries.push(row_to_summary(row)?);
@@ -588,6 +589,17 @@ impl HistoryStore {
         let mut out = Vec::with_capacity(ids.len());
         // Chunk to stay comfortably below SQLite's bind parameter limit (999/32766).
         for chunk in ids.chunks(256) {
+            if chunk.len() == 1 {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT id, timestamp_ms, scheme, host, port, method, path, query, status_code, \
+                     response_len, mime_type, duration_ms, tls, edited, truncated, tags, note \
+                     FROM history WHERE id = ?1",
+                )?;
+                if let Some(summary) = stmt.query_row(params![chunk[0]], row_to_summary).optional()? {
+                    out.push(summary);
+                }
+                continue;
+            }
             let mut sql = String::with_capacity(
                 SUMMARY_COLUMNS.len() + 64 + chunk.len() * 5,
             );
@@ -601,10 +613,18 @@ impl HistoryStore {
                 let _ = write!(sql, "?{i}");
             }
             sql.push_str(") ORDER BY id ASC");
-            let mut stmt = conn.prepare(&sql)?;
-            let mut rows = stmt.query(params_from_iter(chunk.iter().copied()))?;
-            while let Some(row) = rows.next()? {
-                out.push(row_to_summary(row)?);
+            if chunk.len() == 256 {
+                let mut stmt = conn.prepare_cached(&sql)?;
+                let mut rows = stmt.query(params_from_iter(chunk.iter().copied()))?;
+                while let Some(row) = rows.next()? {
+                    out.push(row_to_summary(row)?);
+                }
+            } else {
+                let mut stmt = conn.prepare(&sql)?;
+                let mut rows = stmt.query(params_from_iter(chunk.iter().copied()))?;
+                while let Some(row) = rows.next()? {
+                    out.push(row_to_summary(row)?);
+                }
             }
         }
         Ok(out)
@@ -622,6 +642,27 @@ impl HistoryStore {
             .map_err(|_| StorageError::LockPoisoned)?;
         let mut out = Vec::with_capacity(ids.len());
         for chunk in ids.chunks(128) {
+            if chunk.len() == 1 {
+                let mut stmt = conn.prepare_cached(DETAIL_SQL)?;
+                if let Some(detail) = stmt
+                    .query_row(params![chunk[0]], |row| {
+                        let summary = row_to_summary(row)?;
+                        let request_raw: Vec<u8> = row.get(17)?;
+                        let response_raw: Vec<u8> = row.get(18)?;
+                        let response_content_encoding: Option<String> = row.get(19)?;
+                        Ok(HistoryDetail {
+                            summary,
+                            request_raw,
+                            response_raw,
+                            response_content_encoding,
+                        })
+                    })
+                    .optional()?
+                {
+                    out.push(detail);
+                }
+                continue;
+            }
             let mut sql = String::with_capacity(320 + chunk.len() * 5);
             sql.push_str(
                 "SELECT h.id, h.timestamp_ms, h.scheme, h.host, h.port, h.method, h.path, \
@@ -638,19 +679,29 @@ impl HistoryStore {
                 let _ = write!(sql, "?{i}");
             }
             sql.push_str(") ORDER BY h.id ASC");
-            let mut stmt = conn.prepare(&sql)?;
-            let mut rows = stmt.query(params_from_iter(chunk.iter().copied()))?;
-            while let Some(row) = rows.next()? {
-                let summary = row_to_summary(row)?;
-                let request_raw: Vec<u8> = row.get(17)?;
-                let response_raw: Vec<u8> = row.get(18)?;
-                let response_content_encoding: Option<String> = row.get(19)?;
-                out.push(HistoryDetail {
-                    summary,
-                    request_raw,
-                    response_raw,
-                    response_content_encoding,
-                });
+            let mut collect_rows = |rows: &mut rusqlite::Rows<'_>| -> Result<(), StorageError> {
+                while let Some(row) = rows.next()? {
+                    let summary = row_to_summary(row)?;
+                    let request_raw: Vec<u8> = row.get(17)?;
+                    let response_raw: Vec<u8> = row.get(18)?;
+                    let response_content_encoding: Option<String> = row.get(19)?;
+                    out.push(HistoryDetail {
+                        summary,
+                        request_raw,
+                        response_raw,
+                        response_content_encoding,
+                    });
+                }
+                Ok(())
+            };
+            if chunk.len() == 128 {
+                let mut stmt = conn.prepare_cached(&sql)?;
+                let mut rows = stmt.query(params_from_iter(chunk.iter().copied()))?;
+                collect_rows(&mut rows)?;
+            } else {
+                let mut stmt = conn.prepare(&sql)?;
+                let mut rows = stmt.query(params_from_iter(chunk.iter().copied()))?;
+                collect_rows(&mut rows)?;
             }
         }
         Ok(out)
@@ -747,13 +798,13 @@ impl HistoryStore {
             while let Some(row) = rows.next().map_err(map_query_sqlite_err)? {
                 check_cancelled(Some(cancel))?;
                 let id: i64 = row.get(0)?;
-                let method: String = row.get(1)?;
-                let host: String = row.get(2)?;
-                let path: String = row.get(3)?;
-                let qstr: String = row.get(4)?;
+                let method = row.get_ref(1)?.as_str().unwrap_or("");
+                let host = row.get_ref(2)?.as_str().unwrap_or("");
+                let path = row.get_ref(3)?.as_str().unwrap_or("");
+                let qstr = row.get_ref(4)?.as_str().unwrap_or("");
                 let status_code = u16::try_from(row.get::<_, i64>(5)?).unwrap_or(0);
-                let tags: String = row.get(6)?;
-                let note: String = row.get(7)?;
+                let tags = row.get_ref(6)?.as_str().unwrap_or("");
+                let note = row.get_ref(7)?.as_str().unwrap_or("");
 
                 meta_line.clear();
                 if qstr.is_empty() {
@@ -769,10 +820,10 @@ impl HistoryStore {
                 {
                     hits.push(HistorySearchHit {
                         id,
-                        method,
-                        host,
-                        path,
-                        query: qstr,
+                        method: method.to_owned(),
+                        host: host.to_owned(),
+                        path: path.to_owned(),
+                        query: qstr.to_owned(),
                         status_code,
                         section: HistorySearchSection::Meta,
                         preview,
@@ -784,26 +835,30 @@ impl HistoryStore {
                     continue;
                 }
 
-                let payload_opt: Option<(String, String)> = payload_stmt
-                    .query_row(params![id], |p_row| Ok((p_row.get(0)?, p_row.get(1)?)))
+                // Scan borrowed SQLite payload slices directly inside `query_row` so multi-MB
+                // request/response search text is never copied onto the Rust heap.
+                let matched_opt = payload_stmt
+                    .query_row(params![id], |p_row| {
+                        let req_text = p_row.get_ref(0)?.as_str().unwrap_or("");
+                        let resp_text = p_row.get_ref(1)?.as_str().unwrap_or("");
+                        let hit = crate::search::extract_first_snippet(req_text, matcher)
+                            .map(|(_, p, hl)| (HistorySearchSection::Request, p, hl))
+                            .or_else(|| {
+                                crate::search::extract_first_snippet(resp_text, matcher)
+                                    .map(|(_, p, hl)| (HistorySearchSection::Response, p, hl))
+                            });
+                        Ok(hit)
+                    })
                     .optional()
-                    .map_err(map_query_sqlite_err)?;
-                let Some((req_text, resp_text)) = payload_opt else {
-                    continue;
-                };
-                let matched = crate::search::extract_first_snippet(&req_text, matcher)
-                    .map(|(_, p, hl)| (HistorySearchSection::Request, p, hl))
-                    .or_else(|| {
-                        crate::search::extract_first_snippet(&resp_text, matcher)
-                            .map(|(_, p, hl)| (HistorySearchSection::Response, p, hl))
-                    });
-                if let Some((section, preview, highlight)) = matched {
+                    .map_err(map_query_sqlite_err)?
+                    .flatten();
+                if let Some((section, preview, highlight)) = matched_opt {
                     hits.push(HistorySearchHit {
                         id,
-                        method,
-                        host,
-                        path,
-                        query: qstr,
+                        method: method.to_owned(),
+                        host: host.to_owned(),
+                        path: path.to_owned(),
+                        query: qstr.to_owned(),
                         status_code,
                         section,
                         preview,
@@ -838,13 +893,13 @@ impl HistoryStore {
             while let Some(row) = rows.next().map_err(map_query_sqlite_err)? {
                 check_cancelled(Some(cancel))?;
                 let id: i64 = row.get(0)?;
-                let method: String = row.get(1)?;
-                let host: String = row.get(2)?;
-                let path: String = row.get(3)?;
-                let qstr: String = row.get(4)?;
+                let method = row.get_ref(1)?.as_str().unwrap_or("");
+                let host = row.get_ref(2)?.as_str().unwrap_or("");
+                let path = row.get_ref(3)?.as_str().unwrap_or("");
+                let qstr = row.get_ref(4)?.as_str().unwrap_or("");
                 let status_code = u16::try_from(row.get::<_, i64>(5)?).unwrap_or(0);
-                let tags: String = row.get(6)?;
-                let note: String = row.get(7)?;
+                let tags = row.get_ref(6)?.as_str().unwrap_or("");
+                let note = row.get_ref(7)?.as_str().unwrap_or("");
 
                 meta_line.clear();
                 if qstr.is_empty() {
@@ -860,10 +915,10 @@ impl HistoryStore {
                 {
                     hits.push(HistorySearchHit {
                         id,
-                        method,
-                        host,
-                        path,
-                        query: qstr,
+                        method: method.to_owned(),
+                        host: host.to_owned(),
+                        path: path.to_owned(),
+                        query: qstr.to_owned(),
                         status_code,
                         section: HistorySearchSection::Meta,
                         preview,
@@ -878,29 +933,32 @@ impl HistoryStore {
                 if scanned_payload_bytes >= MAX_FALLBACK_PAYLOAD_SCAN_BYTES {
                     continue;
                 }
-                let payload_opt: Option<(String, String)> = payload_stmt
-                    .query_row(params![id], |p_row| Ok((p_row.get(0)?, p_row.get(1)?)))
+                let payload_res = payload_stmt
+                    .query_row(params![id], |p_row| {
+                        let req_text = p_row.get_ref(0)?.as_str().unwrap_or("");
+                        let resp_text = p_row.get_ref(1)?.as_str().unwrap_or("");
+                        let bytes = req_text.len().saturating_add(resp_text.len());
+                        let hit = crate::search::extract_first_snippet(req_text, matcher)
+                            .map(|(_, p, hl)| (HistorySearchSection::Request, p, hl))
+                            .or_else(|| {
+                                crate::search::extract_first_snippet(resp_text, matcher)
+                                    .map(|(_, p, hl)| (HistorySearchSection::Response, p, hl))
+                            });
+                        Ok((bytes, hit))
+                    })
                     .optional()
                     .map_err(map_query_sqlite_err)?;
-                let Some((req_text, resp_text)) = payload_opt else {
+                let Some((bytes, matched)) = payload_res else {
                     continue;
                 };
-                scanned_payload_bytes = scanned_payload_bytes
-                    .saturating_add(req_text.len())
-                    .saturating_add(resp_text.len());
-                let matched = crate::search::extract_first_snippet(&req_text, matcher)
-                    .map(|(_, p, hl)| (HistorySearchSection::Request, p, hl))
-                    .or_else(|| {
-                        crate::search::extract_first_snippet(&resp_text, matcher)
-                            .map(|(_, p, hl)| (HistorySearchSection::Response, p, hl))
-                    });
+                scanned_payload_bytes = scanned_payload_bytes.saturating_add(bytes);
                 if let Some((section, preview, highlight)) = matched {
                     hits.push(HistorySearchHit {
                         id,
-                        method,
-                        host,
-                        path,
-                        query: qstr,
+                        method: method.to_owned(),
+                        host: host.to_owned(),
+                        path: path.to_owned(),
+                        query: qstr.to_owned(),
                         status_code,
                         section,
                         preview,
@@ -1537,6 +1595,20 @@ fn prepare_entry(entry: NewHistoryEntry) -> PreparedEntry {
     }
 }
 
+#[inline]
+fn format_u16_stack(mut v: u16, buf: &mut [u8; 5]) -> &str {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&buf[i..]).expect("ASCII digits")
+}
+
 fn execute_prepared_insert(
     conn: &Connection,
     meta_stmt: &mut rusqlite::CachedStatement<'_>,
@@ -1547,7 +1619,8 @@ fn execute_prepared_insert(
 ) -> Result<i64, StorageError> {
     let response_len_i64 = i64::try_from(entry.response_len).unwrap_or(i64::MAX);
     let duration_ms_i64 = i64::try_from(entry.duration_ms).unwrap_or(i64::MAX);
-    let status_text = entry.status_code.to_string();
+    let mut status_buf = [0u8; 5];
+    let status_text = format_u16_stack(entry.status_code, &mut status_buf);
 
     meta_stmt.execute(params![
         entry.timestamp_ms,
@@ -1902,6 +1975,9 @@ fn encode_tags(tags: &[String]) -> String {
 }
 
 fn decode_tags(raw: &str) -> Vec<String> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Vec::new();
@@ -1924,7 +2000,7 @@ fn row_to_summary(row: &Row<'_>) -> rusqlite::Result<HistorySummary> {
     let status_i64: i64 = row.get(8)?;
     let response_len_i64: i64 = row.get(9)?;
     let duration_ms_i64: i64 = row.get(11)?;
-    let tags_raw: String = row.get(15)?;
+    let tags = decode_tags(row.get_ref(15)?.as_str().unwrap_or(""));
     let note: String = row.get(16)?;
 
     Ok(HistorySummary {
@@ -1943,7 +2019,7 @@ fn row_to_summary(row: &Row<'_>) -> rusqlite::Result<HistorySummary> {
         tls: row.get(12)?,
         edited: row.get(13)?,
         truncated: row.get(14)?,
-        tags: decode_tags(&tags_raw),
+        tags,
         note,
     })
 }
@@ -2006,19 +2082,52 @@ fn extract_header_value<'a>(head: &'a [u8], header_name: &str) -> Option<Cow<'a,
     None
 }
 
+fn push_utf8_lossy_into(out: &mut String, mut bytes: &[u8]) {
+    loop {
+        match std::str::from_utf8(bytes) {
+            Ok(valid) => {
+                out.push_str(valid);
+                return;
+            }
+            Err(err) => {
+                let (valid, after) = bytes.split_at(err.valid_up_to());
+                if !valid.is_empty() {
+                    out.push_str(std::str::from_utf8(valid).expect("valid_up_to prefix"));
+                }
+                out.push('\u{FFFD}');
+                match err.error_len() {
+                    Some(len) => bytes = &after[len..],
+                    None => return,
+                }
+            }
+        }
+    }
+}
+
 fn append_capped_text(out: &mut String, bytes: &[u8]) {
     let capped = &bytes[..bytes.len().min(MAX_SEARCH_DECOMPRESS_BYTES)];
     if !out.is_empty() {
         out.push('\n');
     }
-    out.push_str(&String::from_utf8_lossy(capped));
+    push_utf8_lossy_into(out, capped);
 }
 
 fn build_request_search_text(request_raw: &[u8]) -> String {
     let (head, body) = split_head_and_body(request_raw).unwrap_or((&[], request_raw));
-    let mut out = String::from_utf8_lossy(head).into_owned();
     let content_type = extract_header_value(head, "content-type");
-    if !body.is_empty() && content_type.as_deref().is_none_or(is_text_like_mime) {
+    let include_body = !body.is_empty()
+        && match content_type.as_deref() {
+            Some(ct) => is_text_like_mime(ct),
+            None => !crate::search::looks_binary(body),
+        };
+    let extra = if include_body {
+        1 + body.len().min(MAX_SEARCH_DECOMPRESS_BYTES)
+    } else {
+        0
+    };
+    let mut out = String::with_capacity(head.len() + extra);
+    push_utf8_lossy_into(&mut out, head);
+    if include_body {
         append_capped_text(&mut out, body);
     }
     out
@@ -2030,18 +2139,26 @@ fn build_response_search_text(
     content_encoding: Option<&str>,
 ) -> String {
     let (head, body) = split_head_and_body(response_raw).unwrap_or((&[], response_raw));
-    let mut out = String::from_utf8_lossy(head).into_owned();
     if !body.is_empty() && is_text_like_mime(mime_type) {
         if has_non_identity_encoding(content_encoding) {
             if let Some(decompressed) =
                 decompress_body_prefix(body, content_encoding, MAX_SEARCH_DECOMPRESS_BYTES)
             {
+                let mut out = String::with_capacity(head.len() + 1 + decompressed.len());
+                push_utf8_lossy_into(&mut out, head);
                 append_capped_text(&mut out, &decompressed);
+                return out;
             }
         } else {
+            let capped_len = body.len().min(MAX_SEARCH_DECOMPRESS_BYTES);
+            let mut out = String::with_capacity(head.len() + 1 + capped_len);
+            push_utf8_lossy_into(&mut out, head);
             append_capped_text(&mut out, body);
+            return out;
         }
     }
+    let mut out = String::with_capacity(head.len());
+    push_utf8_lossy_into(&mut out, head);
     out
 }
 
@@ -2156,7 +2273,7 @@ fn build_ws_preview(opcode: WsOpcode, payload: &[u8]) -> String {
     } else {
         let sample = &payload[..payload.len().min(512)];
         let text = String::from_utf8_lossy(sample);
-        let mut out = String::new();
+        let mut out = String::with_capacity(sample.len().min(164));
         let mut prev_ws = false;
         let mut count = 0usize;
         for ch in text.chars() {
@@ -2467,7 +2584,7 @@ impl HistoryStore {
         let mut rows = stmt
             .query(params_from_iter(args.iter()))
             .map_err(map_query_sqlite_err)?;
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity((limit as usize).min(1024));
         while let Some(row) = rows.next().map_err(map_query_sqlite_err)? {
             check_cancelled(cancel)?;
             out.push(WsMessageSummary {

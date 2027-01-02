@@ -15,10 +15,41 @@ use portable_pty::ChildKiller;
 use thiserror::Error;
 
 const DEFAULT_SCROLLBACK: usize = 10_000;
-const READ_BUFFER_BYTES: usize = 32 * 1024;
+const READ_BUFFER_BYTES: usize = 64 * 1024;
 const WAKE_COALESCE_INTERVAL: Duration = Duration::from_millis(8);
 const READER_JOIN_TIMEOUT: Duration = Duration::from_millis(200);
 const WRITER_CHANNEL_CAP: usize = 256;
+
+/// Small-buffer-optimized PTY write payload so interactive keystrokes, mouse reports, and
+/// VT100 DSR/DA replies (<= 32 bytes) incur zero heap allocations.
+enum WriteChunk {
+    Inline { len: u8, buf: [u8; 32] },
+    Heap(Vec<u8>),
+}
+
+impl WriteChunk {
+    #[inline]
+    fn from_slice(bytes: &[u8]) -> Self {
+        if bytes.len() <= 32 {
+            let mut buf = [0u8; 32];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Self::Inline {
+                len: bytes.len() as u8,
+                buf,
+            }
+        } else {
+            Self::Heap(bytes.to_vec())
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, buf } => &buf[..usize::from(*len)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
 
 struct ReaderDoneSignal(Arc<(Mutex<bool>, Condvar)>);
 
@@ -312,7 +343,7 @@ struct TerminalCallbacks {
     shared_title: Arc<Mutex<String>>,
     title_revision: Arc<AtomicU64>,
     scrollback_rev: Arc<AtomicU64>,
-    reply_tx: Weak<Mutex<Option<SyncSender<Vec<u8>>>>>,
+    reply_tx: Weak<Mutex<Option<SyncSender<WriteChunk>>>>,
 }
 
 impl TerminalCallbacks {
@@ -320,7 +351,7 @@ impl TerminalCallbacks {
         shared_title: Arc<Mutex<String>>,
         title_revision: Arc<AtomicU64>,
         scrollback_rev: Arc<AtomicU64>,
-        reply_tx: Weak<Mutex<Option<SyncSender<Vec<u8>>>>>,
+        reply_tx: Weak<Mutex<Option<SyncSender<WriteChunk>>>>,
     ) -> Self {
         Self {
             window_title: String::new(),
@@ -332,11 +363,11 @@ impl TerminalCallbacks {
         }
     }
 
-    fn send_reply(&self, bytes: Vec<u8>) {
+    fn send_reply(&self, bytes: &[u8]) {
         if let Some(arc) = self.reply_tx.upgrade()
             && let Some(tx) = arc.lock().unwrap_or_else(PoisonError::into_inner).as_ref()
         {
-            let _ = tx.try_send(bytes);
+            let _ = tx.try_send(WriteChunk::from_slice(bytes));
         }
     }
 
@@ -400,20 +431,27 @@ impl vt100::Callbacks for TerminalCallbacks {
             // Windows ConPTY (`PSEUDOCONSOLE_INHERIT_CURSOR`) blocks all output until `CSI 6 n`
             // receives a `CSI <row>;<col> R` reply.
             (None, 'n') => match first_param {
-                5 => self.send_reply(b"\x1b[0n".to_vec()),
+                5 => self.send_reply(b"\x1b[0n"),
                 6 => {
                     let (row, col) = screen.cursor_position();
-                    self.send_reply(format!("\x1b[{};{}R", row + 1, col + 1).into_bytes());
+                    let mut reply = [0u8; 32];
+                    let mut cursor = std::io::Cursor::new(&mut reply[..]);
+                    let _ = std::io::Write::write_fmt(
+                        &mut cursor,
+                        format_args!("\x1b[{};{}R", row + 1, col + 1),
+                    );
+                    let len = cursor.position() as usize;
+                    self.send_reply(&reply[..len]);
                 }
                 _ => {}
             },
             // DA1 — Primary Device Attributes (`CSI c` or `CSI 0 c`): report VT220 compatible.
             (None, 'c') if first_param == 0 => {
-                self.send_reply(b"\x1b[?62;c".to_vec());
+                self.send_reply(b"\x1b[?62;c");
             }
             // DA2 — Secondary Device Attributes (`CSI > c` or `CSI > 0 c`).
             (Some(b'>'), 'c') if first_param == 0 => {
-                self.send_reply(b"\x1b[>0;10;1c".to_vec());
+                self.send_reply(b"\x1b[>0;10;1c");
             }
             _ => {}
         }
@@ -457,7 +495,7 @@ struct WindowsChildKiller {
 pub struct TerminalSession {
     shell_name: String,
     master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
-    writer_tx: Arc<Mutex<Option<SyncSender<Vec<u8>>>>>,
+    writer_tx: Arc<Mutex<Option<SyncSender<WriteChunk>>>>,
     writer_thread: Mutex<Option<JoinHandle<()>>>,
     #[cfg(not(windows))]
     child: Mutex<Option<Box<dyn Child + Send + Sync>>>,
@@ -535,7 +573,7 @@ impl TerminalSession {
             }
         };
 
-        let (writer_tx, writer_rx) = mpsc::sync_channel::<Vec<u8>>(WRITER_CHANNEL_CAP);
+        let (writer_tx, writer_rx) = mpsc::sync_channel::<WriteChunk>(WRITER_CHANNEL_CAP);
         let writer_tx_shared = Arc::new(Mutex::new(Some(writer_tx)));
         let live_title = Arc::new(Mutex::new(String::new()));
         let title_revision = Arc::new(AtomicU64::new(0));
@@ -569,11 +607,26 @@ impl TerminalSession {
             .name("floatsuite-pty-writer".to_owned())
             .spawn(move || {
                 let mut writer = writer;
-                while let Ok(bytes) = writer_rx.recv() {
+                while let Ok(first) = writer_rx.recv() {
                     if writer_dropped.load(Ordering::Acquire) {
                         break;
                     }
-                    if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
+                    if writer.write_all(first.as_slice()).is_err() {
+                        break;
+                    }
+                    // Coalesce immediately-queued chunks into a single flush during rapid input/paste bursts.
+                    let mut write_failed = false;
+                    while let Ok(next) = writer_rx.try_recv() {
+                        if writer_dropped.load(Ordering::Acquire) {
+                            write_failed = true;
+                            break;
+                        }
+                        if writer.write_all(next.as_slice()).is_err() {
+                            write_failed = true;
+                            break;
+                        }
+                    }
+                    if write_failed || writer.flush().is_err() {
                         break;
                     }
                 }
@@ -724,7 +777,7 @@ impl TerminalSession {
         if bytes.is_empty() {
             return Ok(());
         }
-        match tx.try_send(bytes.to_vec()) {
+        match tx.try_send(WriteChunk::from_slice(bytes)) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => Err(TerminalError::Io(std::io::Error::new(
                 ErrorKind::WouldBlock,
@@ -802,13 +855,12 @@ impl TerminalSession {
         let rows = nz_rows.get();
         let cols = nz_cols.get();
         let cell_count = usize::from(rows) * usize::from(cols);
-        dst.cells.clear();
-        if dst.cells.capacity() < cell_count {
-            dst.cells.reserve(cell_count - dst.cells.capacity());
-        }
+        dst.cells.resize(cell_count, TerminalCell::default());
+        let cols_usize = usize::from(cols);
         for row in 0..rows {
-            for col in 0..cols {
-                dst.cells.push(convert_cell(screen.cell(row, col)));
+            let row_slice = &mut dst.cells[usize::from(row) * cols_usize..][..cols_usize];
+            for (col_idx, slot) in row_slice.iter_mut().enumerate() {
+                *slot = convert_cell(screen.cell(row, col_idx as u16));
             }
         }
         let cursor = screen.cursor_position();
@@ -1138,7 +1190,8 @@ fn convert_cell(cell: Option<&vt100::Cell>) -> TerminalCell {
     let Some(cell) = cell else {
         return TerminalCell::default();
     };
-    let ch = if cell.has_contents() && !cell.is_wide_continuation() {
+    let wide_continuation = cell.is_wide_continuation();
+    let ch = if !wide_continuation && cell.has_contents() {
         let contents = cell.contents();
         let bytes = contents.as_bytes();
         if bytes.first().is_some_and(|&b| b.is_ascii()) {
@@ -1159,7 +1212,7 @@ fn convert_cell(cell: Option<&vt100::Cell>) -> TerminalCell {
         underline: cell.underline(),
         inverse: cell.inverse(),
         wide: cell.is_wide(),
-        wide_continuation: cell.is_wide_continuation(),
+        wide_continuation,
     }
 }
 
@@ -1887,7 +1940,7 @@ mod tests {
 
         // Replace writer_tx with a capacity-1 channel whose receiver is never drained to simulate
         // a stalled PTY (e.g. XOFF / Ctrl+S with full kernel buffer).
-        let (tx, _rx_held) = mpsc::sync_channel::<Vec<u8>>(1);
+        let (tx, _rx_held) = mpsc::sync_channel::<WriteChunk>(1);
         let old_tx = session
             .writer_tx
             .lock()
@@ -1921,7 +1974,7 @@ mod tests {
         let shared_title = Arc::new(Mutex::new(String::new()));
         let title_rev = Arc::new(AtomicU64::new(0));
         let scrollback_rev = Arc::new(AtomicU64::new(0));
-        let (reply_tx, reply_rx) = mpsc::sync_channel::<Vec<u8>>(8);
+        let (reply_tx, reply_rx) = mpsc::sync_channel::<WriteChunk>(8);
         let reply_tx_shared = Arc::new(Mutex::new(Some(reply_tx)));
         let mut parser = vt100::Parser::new_with_callbacks(
             NonZeroU16::new(10).unwrap(),
@@ -1952,9 +2005,9 @@ mod tests {
 
         // DSR Cursor Position Report (`CSI 6 n`) required by Windows ConPTY
         parser.process(b"\x1b[3;6H\x1b[6n\x1b[5n\x1b[c");
-        assert_eq!(reply_rx.try_recv().unwrap(), b"\x1b[3;6R");
-        assert_eq!(reply_rx.try_recv().unwrap(), b"\x1b[0n");
-        assert_eq!(reply_rx.try_recv().unwrap(), b"\x1b[?62;c");
+        assert_eq!(reply_rx.try_recv().unwrap().as_slice(), b"\x1b[3;6R");
+        assert_eq!(reply_rx.try_recv().unwrap().as_slice(), b"\x1b[0n");
+        assert_eq!(reply_rx.try_recv().unwrap().as_slice(), b"\x1b[?62;c");
 
         // Scrollback capacity eviction bumps `scrollback_rev` via `Callbacks::on_scroll`.
         let rev_before = scrollback_rev.load(Ordering::Acquire);

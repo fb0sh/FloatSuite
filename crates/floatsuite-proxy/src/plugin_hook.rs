@@ -125,6 +125,16 @@ pub trait ProxyPluginHook: Send + Sync + 'static {
     fn has_ws_message_hooks(&self) -> bool {
         false
     }
+    fn matches_ws_message(
+        &self,
+        _scheme: &str,
+        _host: &str,
+        _port: u16,
+        _path: &str,
+        _payload_len: usize,
+    ) -> bool {
+        true
+    }
     fn matches_request(&self, meta: &ProxyRequestMeta) -> bool;
     fn matches_response(&self, meta: &ProxyResponseMeta) -> bool;
     fn on_request(&self, input: ProxyRequestHookInput) -> ProxyRequestDecision;
@@ -137,16 +147,19 @@ pub trait ProxyPluginHook: Send + Sync + 'static {
 /// Parses raw HTTP/1.1 header lines (excluding the start-line) into `(name, value)` pairs
 /// preserving original header casing and order.
 pub(crate) fn extract_raw_headers(raw_head: &[u8]) -> Vec<(String, String)> {
-    let text = String::from_utf8_lossy(raw_head);
-    let mut lines = text.split('\n');
+    let mut lines = raw_head.split(|&b| b == b'\n');
     let _start_line = lines.next();
-    let mut out = Vec::new();
-    for line in lines {
-        let trimmed = line.trim_end_matches('\r');
-        if let Some((name, val)) = trimmed.split_once(':') {
-            let k = name.trim();
-            if !k.is_empty() {
-                out.push((k.to_string(), val.trim().to_string()));
+    let mut out = Vec::with_capacity(16);
+    for raw_line in lines {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if let Some(colon) = line.iter().position(|&b| b == b':') {
+            let name = line[..colon].trim_ascii();
+            if !name.is_empty() {
+                let val = line[colon + 1..].trim_ascii();
+                out.push((
+                    String::from_utf8_lossy(name).into_owned(),
+                    String::from_utf8_lossy(val).into_owned(),
+                ));
             }
         }
     }

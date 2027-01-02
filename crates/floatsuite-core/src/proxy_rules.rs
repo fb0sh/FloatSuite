@@ -76,11 +76,13 @@ impl InterceptPolicy {
         if !self.host_allowed(host) {
             return false;
         }
-        if let Some(ext) = extract_path_extension(path) {
+        if (self.ignore_static_assets || !self.exclude_extensions.is_empty())
+            && let Some(ext) = extract_path_extension_str(path)
+        {
             if self.ignore_static_assets
                 && DEFAULT_STATIC_EXTENSIONS
                     .iter()
-                    .any(|s| s.eq_ignore_ascii_case(&ext))
+                    .any(|s| s.eq_ignore_ascii_case(ext))
             {
                 return false;
             }
@@ -89,7 +91,7 @@ impl InterceptPolicy {
                 .iter()
                 .map(|e| e.trim().trim_start_matches('.'))
                 .filter(|e| !e.is_empty())
-                .any(|e| e.eq_ignore_ascii_case(&ext))
+                .any(|e| e.eq_ignore_ascii_case(ext))
             {
                 return false;
             }
@@ -523,8 +525,12 @@ impl ProxyRuntimeRules {
 
     /// Returns `true` if `CONNECT host:port` should bypass TLS MITM and tunnel raw TCP bytes.
     pub fn matches_tls_passthrough(&self, host: &str, port: u16) -> bool {
+        if self.tls_passthrough.is_empty() {
+            return false;
+        }
         let host = strip_brackets(host);
-        let port_str = port.to_string();
+        let mut port_buf = [0u8; 5];
+        let port_str = format_u16_stack(port, &mut port_buf);
         self.tls_passthrough
             .iter()
             .map(|p| p.trim())
@@ -532,7 +538,7 @@ impl ProxyRuntimeRules {
             .any(|pat| {
                 let (pat_host, pat_port) = split_host_port_pattern(pat);
                 host_matches_pattern(host, pat_host)
-                    && pat_port.is_none_or(|pp| wildcard_match(pp, &port_str, false))
+                    && pat_port.is_none_or(|pp| wildcard_match(pp, port_str, false))
             })
     }
 
@@ -555,6 +561,19 @@ impl ProxyRuntimeRules {
         raw_head: &[u8],
         body: &[u8],
     ) -> Option<(Vec<u8>, Vec<u8>)> {
+        if self.match_replace.is_empty()
+            || !self.match_replace.iter().any(|r| {
+                r.enabled
+                    && matches!(
+                        r.scope,
+                        MatchReplaceScope::RequestFirstLine
+                            | MatchReplaceScope::RequestHeader
+                            | MatchReplaceScope::RequestBody
+                    )
+            })
+        {
+            return None;
+        }
         let active: Vec<&MatchReplaceRule> = self
             .match_replace
             .iter()
@@ -568,9 +587,6 @@ impl ProxyRuntimeRules {
                     )
             })
             .collect();
-        if active.is_empty() {
-            return None;
-        }
         apply_match_replace_rules(&active, raw_head, body, true)
     }
 
@@ -582,6 +598,9 @@ impl ProxyRuntimeRules {
         raw_head: &[u8],
         body: &[u8],
     ) -> Option<(Vec<u8>, Vec<u8>)> {
+        if self.match_replace.is_empty() || !self.has_response_match_replace() {
+            return None;
+        }
         let active: Vec<&MatchReplaceRule> = self
             .match_replace
             .iter()
@@ -593,9 +612,6 @@ impl ProxyRuntimeRules {
                     )
             })
             .collect();
-        if active.is_empty() {
-            return None;
-        }
         apply_match_replace_rules(&active, raw_head, body, false)
     }
 }
@@ -875,15 +891,34 @@ fn replace_ascii_case_insensitive(
     (out != text).then_some(out)
 }
 
-/// Extracts the lowercase file extension from a request path (stripping query string and fragment).
-pub fn extract_path_extension(path: &str) -> Option<String> {
+#[inline]
+fn format_u16_stack(mut v: u16, buf: &mut [u8; 5]) -> &str {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&buf[i..]).expect("ASCII digits")
+}
+
+#[inline]
+fn extract_path_extension_str(path: &str) -> Option<&str> {
     let clean = path.split(['?', '#']).next().unwrap_or(path);
     let last_seg = clean.rsplit('/').next()?;
     let (_, ext) = last_seg.rsplit_once('.')?;
     if ext.is_empty() || ext.len() > 16 || !ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return None;
     }
-    Some(ext.to_ascii_lowercase())
+    Some(ext)
+}
+
+/// Extracts the lowercase file extension from a request path (stripping query string and fragment).
+pub fn extract_path_extension(path: &str) -> Option<String> {
+    extract_path_extension_str(path).map(str::to_ascii_lowercase)
 }
 
 /// Matches a host against a Burp-style wildcard pattern (e.g. `"*"`, `"*.example.com"` matches

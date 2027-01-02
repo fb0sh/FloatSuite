@@ -96,11 +96,36 @@ const fn action_target_index(target: ActionTarget) -> usize {
 struct CompiledRegistry {
     generation: u64,
     plugins: Vec<RegisteredPlugin>,
+    /// Pre-filtered indices of enabled plugins exporting `onRequest` with non-empty scopes.
+    request_hook_indices: Vec<usize>,
+    /// Pre-filtered indices of enabled plugins exporting `onResponse` with non-empty scopes.
+    response_hook_indices: Vec<usize>,
+    /// Pre-filtered indices of enabled plugins exporting `onWsMessage` with non-empty scopes.
+    ws_hook_indices: Vec<usize>,
     actions_by_target: [Arc<[ResolvedPluginMenuAction]>; 11],
 }
 
 impl CompiledRegistry {
     fn new(generation: u64, plugins: Vec<RegisteredPlugin>) -> Self {
+        let mut request_hook_indices = Vec::new();
+        let mut response_hook_indices = Vec::new();
+        let mut ws_hook_indices = Vec::new();
+        for (idx, p) in plugins.iter().enumerate() {
+            if !p.enabled || !p.matcher.has_any_scope() {
+                continue;
+            }
+            if let Some(c) = &p.compiled {
+                if c.has_request_hook {
+                    request_hook_indices.push(idx);
+                }
+                if c.has_response_hook {
+                    response_hook_indices.push(idx);
+                }
+                if c.has_ws_message_hook {
+                    ws_hook_indices.push(idx);
+                }
+            }
+        }
         let actions_by_target = std::array::from_fn(|idx| {
             let target = ALL_ACTION_TARGETS[idx];
             let supports_sel = target.supports_selection();
@@ -125,6 +150,9 @@ impl CompiledRegistry {
         Self {
             generation,
             plugins,
+            request_hook_indices,
+            response_hook_indices,
+            ws_hook_indices,
             actions_by_target,
         }
     }
@@ -963,14 +991,11 @@ impl PluginManager {
         if !self.has_request_hooks() {
             return false;
         }
-        let proxy_addr = self.state_store.proxy_addr();
-        let is_self_proxy = is_self_proxy_target(proxy_addr.as_deref(), &meta.host, meta.port);
+        let is_self_proxy = self.state_store.is_self_proxy_target(&meta.host, meta.port);
         let reg = self.snapshot();
-        reg.plugins.iter().any(|p| {
-            p.enabled
-                && !(is_self_proxy && p.manifest.ignore_self_proxy)
-                && p.compiled.as_ref().is_some_and(|c| c.has_request_hook)
-                && p.matcher.matches_request(meta)
+        reg.request_hook_indices.iter().any(|&idx| {
+            let p = &reg.plugins[idx];
+            !(is_self_proxy && p.manifest.ignore_self_proxy) && p.matcher.matches_request(meta)
         })
     }
 
@@ -979,14 +1004,32 @@ impl PluginManager {
         if !self.has_response_hooks() {
             return false;
         }
-        let proxy_addr = self.state_store.proxy_addr();
-        let is_self_proxy = is_self_proxy_target(proxy_addr.as_deref(), &meta.host, meta.port);
+        let is_self_proxy = self.state_store.is_self_proxy_target(&meta.host, meta.port);
         let reg = self.snapshot();
-        reg.plugins.iter().any(|p| {
-            p.enabled
-                && !(is_self_proxy && p.manifest.ignore_self_proxy)
-                && p.compiled.as_ref().is_some_and(|c| c.has_response_hook)
-                && p.matcher.matches_response(meta)
+        reg.response_hook_indices.iter().any(|&idx| {
+            let p = &reg.plugins[idx];
+            !(is_self_proxy && p.manifest.ignore_self_proxy) && p.matcher.matches_response(meta)
+        })
+    }
+
+    /// L1 Rust pre-compiled fast-path check before copying payload / invoking `onWsMessage`.
+    pub fn matches_ws_message(
+        &self,
+        scheme: &str,
+        host: &str,
+        port: u16,
+        path: &str,
+        payload_len: usize,
+    ) -> bool {
+        if !self.has_ws_message_hooks() {
+            return false;
+        }
+        let is_self_proxy = self.state_store.is_self_proxy_target(host, port);
+        let reg = self.snapshot();
+        reg.ws_hook_indices.iter().any(|&idx| {
+            let p = &reg.plugins[idx];
+            !(is_self_proxy && p.manifest.ignore_self_proxy)
+                && p.matcher.matches_ws(scheme, host, port, path, payload_len)
         })
     }
 
@@ -995,22 +1038,21 @@ impl PluginManager {
         if !self.has_request_hooks() {
             return RequestPatch::Pass;
         }
-        let proxy_addr = self.state_store.proxy_addr();
-        let is_self_proxy =
-            is_self_proxy_target(proxy_addr.as_deref(), &input.meta.host, input.meta.port);
+        let is_self_proxy = self
+            .state_store
+            .is_self_proxy_target(&input.meta.host, input.meta.port);
         let reg = self.snapshot();
         let mut shared_input = Arc::new(input);
         let mut modified = false;
         let mut body_modified = false;
         let mut final_auto_cl = true;
 
-        for p in &reg.plugins {
+        for &idx in &reg.request_hook_indices {
+            let p = &reg.plugins[idx];
             let Some(compiled) = &p.compiled else {
                 continue;
             };
-            if !p.enabled
-                || (is_self_proxy && p.manifest.ignore_self_proxy)
-                || !compiled.has_request_hook
+            if (is_self_proxy && p.manifest.ignore_self_proxy)
                 || !p.matcher.matches_request(&shared_input.meta)
             {
                 continue;
@@ -1099,12 +1141,9 @@ impl PluginManager {
         if !self.has_response_hooks() {
             return ResponsePatch::default();
         }
-        let proxy_addr = self.state_store.proxy_addr();
-        let is_self_proxy = is_self_proxy_target(
-            proxy_addr.as_deref(),
-            &input.req_meta.host,
-            input.req_meta.port,
-        );
+        let is_self_proxy = self
+            .state_store
+            .is_self_proxy_target(&input.req_meta.host, input.req_meta.port);
         let reg = self.snapshot();
         let mut wire_modified = false;
         let mut body_modified = false;
@@ -1125,13 +1164,12 @@ impl PluginManager {
         };
         let mut shared_input = Arc::new(input);
 
-        for p in &reg.plugins {
+        for &idx in &reg.response_hook_indices {
+            let p = &reg.plugins[idx];
             let Some(compiled) = &p.compiled else {
                 continue;
             };
-            if !p.enabled
-                || (is_self_proxy && p.manifest.ignore_self_proxy)
-                || !compiled.has_response_hook
+            if (is_self_proxy && p.manifest.ignore_self_proxy)
                 || !p.matcher.matches_response(&meta)
             {
                 continue;
@@ -1264,24 +1302,23 @@ impl PluginManager {
         if !self.has_ws_message_hooks() {
             return crate::types::WsMessagePatch::default();
         }
-        let proxy_addr = self.state_store.proxy_addr();
-        let is_self_proxy = is_self_proxy_target(proxy_addr.as_deref(), &input.host, input.port);
+        let is_self_proxy = self
+            .state_store
+            .is_self_proxy_target(&input.host, input.port);
         let reg = self.snapshot();
         let mut shared_input = Arc::new(input);
         let mut any_payload_edit = false;
         let mut final_opcode: Option<floatsuite_core::ws_wire::WsOpcode> = None;
         let mut notes: Vec<String> = Vec::new();
 
-        for p in &reg.plugins {
-            if !p.enabled || (is_self_proxy && p.manifest.ignore_self_proxy) {
+        for &idx in &reg.ws_hook_indices {
+            let p = &reg.plugins[idx];
+            if is_self_proxy && p.manifest.ignore_self_proxy {
                 continue;
             }
             let Some(compiled) = &p.compiled else {
                 continue;
             };
-            if !compiled.has_ws_message_hook {
-                continue;
-            }
             if !p.matcher.matches_ws(
                 &shared_input.scheme,
                 &shared_input.host,

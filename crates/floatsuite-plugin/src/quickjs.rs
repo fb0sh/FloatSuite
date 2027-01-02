@@ -37,14 +37,33 @@ pub(crate) const VM_STACK_LIMIT_BYTES: usize = 1024 * 1024;
 /// Maximum execution time for initial module load / manifest inspection.
 const LOAD_TIMEOUT_MS: u64 = 1_000;
 
-type BodyOverrideSlot = Arc<std::sync::Mutex<Option<Vec<u8>>>>;
+#[derive(Default)]
+struct BodySlotState {
+    override_body: Option<Vec<u8>>,
+    decoded_cache: Option<Arc<[u8]>>,
+}
+
+type BodyOverrideSlot = Arc<std::sync::Mutex<BodySlotState>>;
+
+/// Cached evaluated ESM namespace plus pre-resolved exported hook functions so hot-path
+/// invocations avoid repeated `ns.get("onRequest")` JS property lookups.
+struct CachedPluginModule {
+    ns: Persistent<Object<'static>>,
+    on_request: Option<Persistent<Function<'static>>>,
+    on_response: Option<Persistent<Function<'static>>>,
+    on_ws_message: Option<Persistent<Function<'static>>>,
+    on_action: Option<Persistent<Function<'static>>>,
+    render: Option<Persistent<Function<'static>>>,
+    on_event: Option<Persistent<Function<'static>>>,
+    on_search: Option<Persistent<Function<'static>>>,
+}
 
 /// Per-worker QuickJS VM instance caching evaluated ESM plugin namespaces for a registry generation.
 ///
-/// Field drop order is critical for QuickJS: `modules` (`Persistent<Object>`) and `get_header_fn`
+/// Field drop order is critical for QuickJS: `modules` (`Persistent<...>`) and `get_header_fn`
 /// (`Persistent<Function>`) must drop before `context`, and `context` must drop before `runtime`.
 pub(crate) struct WorkerVm {
-    modules: HashMap<String, Persistent<Object<'static>>>,
+    modules: HashMap<String, CachedPluginModule>,
     get_header_fn: Option<Persistent<Function<'static>>>,
     context: Option<Context>,
     runtime: Runtime,
@@ -244,7 +263,23 @@ impl WorkerVm {
                 .namespace()
                 .catch(&ctx)
                 .map_err(|e| format_caught(&e))?;
-            Ok::<Persistent<Object<'static>>, String>(Persistent::save(&ctx, ns))
+            let get_fn = |name: &str| -> Option<Persistent<Function<'static>>> {
+                ns.get::<_, Value>(name)
+                    .ok()
+                    .and_then(|v| v.into_function())
+                    .map(|f| Persistent::save(&ctx, f))
+            };
+            let cached = CachedPluginModule {
+                on_request: get_fn("onRequest"),
+                on_response: get_fn("onResponse"),
+                on_ws_message: get_fn("onWsMessage"),
+                on_action: get_fn("onAction"),
+                render: get_fn("render"),
+                on_event: get_fn("onEvent"),
+                on_search: get_fn("onSearch"),
+                ns: Persistent::save(&ctx, ns),
+            };
+            Ok::<CachedPluginModule, String>(cached)
         });
         let hit_timeout = self.timed_out.load(Ordering::Acquire);
         self.clear_timeout();
@@ -252,8 +287,8 @@ impl WorkerVm {
         self.active_plugin.end();
 
         match eval_res {
-            Ok(ns) => {
-                self.modules.insert(plugin.manifest.id.clone(), ns);
+            Ok(cached) => {
+                self.modules.insert(plugin.manifest.id.clone(), cached);
                 Ok(())
             }
             Err(_) if hit_timeout => Err(PluginError::Timeout(LOAD_TIMEOUT_MS)),
@@ -269,9 +304,39 @@ impl WorkerVm {
         log_sink: &LogSink,
         state_store: &PluginStateStore,
     ) -> Result<RequestPatch, PluginError> {
+        self.invoke_request_inner(generation, plugin, input, None, log_sink, state_store)
+    }
+
+    pub(crate) fn invoke_request_arc(
+        &mut self,
+        generation: u64,
+        plugin: &CompiledPlugin,
+        input: &Arc<RequestHookInput>,
+        log_sink: &LogSink,
+        state_store: &PluginStateStore,
+    ) -> Result<RequestPatch, PluginError> {
+        self.invoke_request_inner(
+            generation,
+            plugin,
+            input.as_ref(),
+            Some(input),
+            log_sink,
+            state_store,
+        )
+    }
+
+    fn invoke_request_inner(
+        &mut self,
+        generation: u64,
+        plugin: &CompiledPlugin,
+        input: &RequestHookInput,
+        input_arc: Option<&Arc<RequestHookInput>>,
+        log_sink: &LogSink,
+        state_store: &PluginStateStore,
+    ) -> Result<RequestPatch, PluginError> {
         self.sync_generation(generation, log_sink, state_store)?;
         self.ensure_module_loaded(plugin)?;
-        let Some(ns_handle) = self.modules.get(&plugin.manifest.id) else {
+        let Some(cached_mod) = self.modules.get(&plugin.manifest.id) else {
             return Err(PluginError::NotFound(plugin.manifest.id.clone()));
         };
 
@@ -285,28 +350,36 @@ impl WorkerVm {
         self.arm_timeout(timeout_ms);
         let get_header_fn = self.get_header_fn.as_ref();
         let res = self.context().with(|ctx| {
-            let ns = ns_handle
-                .clone()
-                .restore(&ctx)
-                .map_err(|e| e.to_string())?;
-            let func: Function = ns
-                .get("onRequest")
-                .catch(&ctx)
-                .map_err(|e| format_caught(&e))?;
-            let (req_obj, req_body_slot) = build_js_request(
-                &ctx,
-                &input.meta.scheme,
-                &input.meta.host,
-                input.meta.port,
-                &input.meta.method,
-                &input.meta.path,
-                &input.meta.query,
-                "proxy",
-                &input.headers,
-                Arc::clone(&input.body),
-                None,
-                get_header_fn,
-            )
+            let func: Function = if let Some(cached_fn) = &cached_mod.on_request {
+                cached_fn.clone().restore(&ctx).map_err(|e| e.to_string())?
+            } else {
+                let ns = cached_mod
+                    .ns
+                    .clone()
+                    .restore(&ctx)
+                    .map_err(|e| e.to_string())?;
+                ns.get("onRequest")
+                    .catch(&ctx)
+                    .map_err(|e| format_caught(&e))?
+            };
+            let (req_obj, req_body_slot) = if let Some(arc) = input_arc {
+                build_js_request_from_arc(&ctx, arc, "proxy", get_header_fn)
+            } else {
+                build_js_request(
+                    &ctx,
+                    &input.meta.scheme,
+                    &input.meta.host,
+                    input.meta.port,
+                    &input.meta.method,
+                    &input.meta.path,
+                    &input.meta.query,
+                    "proxy",
+                    &input.headers,
+                    Arc::clone(&input.body),
+                    None,
+                    get_header_fn,
+                )
+            }
             .catch(&ctx)
             .map_err(|e| format_caught(&e))?;
             let orig_req_obj = req_obj.clone();
@@ -350,9 +423,39 @@ impl WorkerVm {
         log_sink: &LogSink,
         state_store: &PluginStateStore,
     ) -> Result<ResponsePatch, PluginError> {
+        self.invoke_response_inner(generation, plugin, input, None, log_sink, state_store)
+    }
+
+    pub(crate) fn invoke_response_arc(
+        &mut self,
+        generation: u64,
+        plugin: &CompiledPlugin,
+        input: &Arc<ResponseHookInput>,
+        log_sink: &LogSink,
+        state_store: &PluginStateStore,
+    ) -> Result<ResponsePatch, PluginError> {
+        self.invoke_response_inner(
+            generation,
+            plugin,
+            input.as_ref(),
+            Some(input),
+            log_sink,
+            state_store,
+        )
+    }
+
+    fn invoke_response_inner(
+        &mut self,
+        generation: u64,
+        plugin: &CompiledPlugin,
+        input: &ResponseHookInput,
+        input_arc: Option<&Arc<ResponseHookInput>>,
+        log_sink: &LogSink,
+        state_store: &PluginStateStore,
+    ) -> Result<ResponsePatch, PluginError> {
         self.sync_generation(generation, log_sink, state_store)?;
         self.ensure_module_loaded(plugin)?;
-        let Some(ns_handle) = self.modules.get(&plugin.manifest.id) else {
+        let Some(cached_mod) = self.modules.get(&plugin.manifest.id) else {
             return Err(PluginError::NotFound(plugin.manifest.id.clone()));
         };
 
@@ -366,42 +469,59 @@ impl WorkerVm {
         self.arm_timeout(timeout_ms);
         let get_header_fn = self.get_header_fn.as_ref();
         let res = self.context().with(|ctx| {
-            let ns = ns_handle
-                .clone()
-                .restore(&ctx)
-                .map_err(|e| e.to_string())?;
-            let func: Function = ns
-                .get("onResponse")
-                .catch(&ctx)
-                .map_err(|e| format_caught(&e))?;
-            let (req_obj, _) = build_js_request(
-                &ctx,
-                &input.req_meta.scheme,
-                &input.req_meta.host,
-                input.req_meta.port,
-                &input.req_meta.method,
-                &input.req_meta.path,
-                &input.req_meta.query,
-                "proxy",
-                &input.req_headers,
-                Arc::clone(&input.req_body),
-                None,
-                get_header_fn,
-            )
-            .catch(&ctx)
-            .map_err(|e| format_caught(&e))?;
-            let (resp_obj, resp_body_slot) = build_js_response(
-                &ctx,
-                input.status,
-                &input.reason,
-                &input.resp_headers,
-                Arc::clone(&input.resp_body),
-                input.content_encoding.clone(),
-                None,
-                get_header_fn,
-            )
-            .catch(&ctx)
-            .map_err(|e| format_caught(&e))?;
+            let func: Function = if let Some(cached_fn) = &cached_mod.on_response {
+                cached_fn.clone().restore(&ctx).map_err(|e| e.to_string())?
+            } else {
+                let ns = cached_mod
+                    .ns
+                    .clone()
+                    .restore(&ctx)
+                    .map_err(|e| e.to_string())?;
+                ns.get("onResponse")
+                    .catch(&ctx)
+                    .map_err(|e| format_caught(&e))?
+            };
+            let ((req_obj, _), (resp_obj, resp_body_slot)) = if let Some(arc) = input_arc {
+                (
+                    build_js_response_req_from_arc(&ctx, arc, get_header_fn)
+                        .catch(&ctx)
+                        .map_err(|e| format_caught(&e))?,
+                    build_js_response_from_arc(&ctx, arc, get_header_fn)
+                        .catch(&ctx)
+                        .map_err(|e| format_caught(&e))?,
+                )
+            } else {
+                (
+                    build_js_request(
+                        &ctx,
+                        &input.req_meta.scheme,
+                        &input.req_meta.host,
+                        input.req_meta.port,
+                        &input.req_meta.method,
+                        &input.req_meta.path,
+                        &input.req_meta.query,
+                        "proxy",
+                        &input.req_headers,
+                        Arc::clone(&input.req_body),
+                        None,
+                        get_header_fn,
+                    )
+                    .catch(&ctx)
+                    .map_err(|e| format_caught(&e))?,
+                    build_js_response(
+                        &ctx,
+                        input.status,
+                        &input.reason,
+                        &input.resp_headers,
+                        Arc::clone(&input.resp_body),
+                        input.content_encoding.clone(),
+                        None,
+                        get_header_fn,
+                    )
+                    .catch(&ctx)
+                    .map_err(|e| format_caught(&e))?,
+                )
+            };
             let orig_resp_obj = resp_obj.clone();
             let ret: Value = func
                 .call((req_obj, resp_obj))
@@ -447,7 +567,7 @@ impl WorkerVm {
     ) -> Result<ActionEffects, PluginError> {
         self.sync_generation(generation, log_sink, state_store)?;
         self.ensure_module_loaded(plugin)?;
-        let Some(ns_handle) = self.modules.get(&plugin.manifest.id) else {
+        let Some(cached_mod) = self.modules.get(&plugin.manifest.id) else {
             return Err(PluginError::NotFound(plugin.manifest.id.clone()));
         };
 
@@ -461,14 +581,18 @@ impl WorkerVm {
         self.arm_timeout(timeout_ms);
         let get_header_fn = self.get_header_fn.as_ref();
         let res = self.context().with(|ctx| {
-            let ns = ns_handle
-                .clone()
-                .restore(&ctx)
-                .map_err(|e| e.to_string())?;
-            let func: Function = ns
-                .get("onAction")
-                .catch(&ctx)
-                .map_err(|e| format_caught(&e))?;
+            let func: Function = if let Some(cached_fn) = &cached_mod.on_action {
+                cached_fn.clone().restore(&ctx).map_err(|e| e.to_string())?
+            } else {
+                let ns = cached_mod
+                    .ns
+                    .clone()
+                    .restore(&ctx)
+                    .map_err(|e| e.to_string())?;
+                ns.get("onAction")
+                    .catch(&ctx)
+                    .map_err(|e| format_caught(&e))?
+            };
             let (js_ctx, action_req_handle) =
                 build_js_action_context(&ctx, action_ctx, get_header_fn)
                 .catch(&ctx)
@@ -519,7 +643,7 @@ impl WorkerVm {
     ) -> Result<PluginUiPage, PluginError> {
         self.sync_generation(generation, log_sink, state_store)?;
         self.ensure_module_loaded(plugin)?;
-        let Some(ns_handle) = self.modules.get(&plugin.manifest.id) else {
+        let Some(cached_mod) = self.modules.get(&plugin.manifest.id) else {
             return Err(PluginError::NotFound(plugin.manifest.id.clone()));
         };
 
@@ -532,11 +656,7 @@ impl WorkerVm {
         );
         self.arm_timeout(timeout_ms);
         let res = self.context().with(|ctx| {
-            let ns = ns_handle
-                .clone()
-                .restore(&ctx)
-                .map_err(|e| e.to_string())?;
-            call_render_on_ns(&ctx, &ns, info, logs, ui_ctx, state_store)
+            call_render_on_cached(&ctx, cached_mod, info, logs, ui_ctx, state_store)
         });
         let hit_timeout = self.timed_out.load(Ordering::Acquire);
         self.clear_timeout();
@@ -571,7 +691,7 @@ impl WorkerVm {
     ) -> Result<Vec<crate::types::RawPluginSearchHit>, PluginError> {
         self.sync_generation(generation, log_sink, state_store)?;
         self.ensure_module_loaded(plugin)?;
-        let Some(ns_handle) = self.modules.get(&plugin.manifest.id) else {
+        let Some(cached_mod) = self.modules.get(&plugin.manifest.id) else {
             return Err(PluginError::NotFound(plugin.manifest.id.clone()));
         };
 
@@ -584,13 +704,9 @@ impl WorkerVm {
             eff_cancel.clone(),
         );
         self.arm_timeout(timeout_ms);
-        let res = self.context().with(|ctx| {
-            let ns = ns_handle
-                .clone()
-                .restore(&ctx)
-                .map_err(|e| e.to_string())?;
-            call_search_on_ns(&ctx, &ns, query)
-        });
+        let res = self
+            .context()
+            .with(|ctx| call_search_on_cached(&ctx, cached_mod, query));
         let hit_timeout = self.timed_out.load(Ordering::Acquire);
         let hit_cancel = eff_cancel
             .as_ref()
@@ -618,7 +734,7 @@ impl WorkerVm {
     ) -> Result<crate::types::WsMessagePatch, PluginError> {
         self.sync_generation(generation, log_sink, state_store)?;
         self.ensure_module_loaded(plugin)?;
-        let Some(ns_handle) = self.modules.get(&plugin.manifest.id) else {
+        let Some(cached_mod) = self.modules.get(&plugin.manifest.id) else {
             return Err(PluginError::NotFound(plugin.manifest.id.clone()));
         };
 
@@ -631,14 +747,18 @@ impl WorkerVm {
         );
         self.arm_timeout(timeout_ms);
         let res = self.context().with(|ctx| {
-            let ns = ns_handle
-                .clone()
-                .restore(&ctx)
-                .map_err(|e| e.to_string())?;
-            let func: Function = ns
-                .get("onWsMessage")
-                .catch(&ctx)
-                .map_err(|e| format_caught(&e))?;
+            let func: Function = if let Some(cached_fn) = &cached_mod.on_ws_message {
+                cached_fn.clone().restore(&ctx).map_err(|e| e.to_string())?
+            } else {
+                let ns = cached_mod
+                    .ns
+                    .clone()
+                    .restore(&ctx)
+                    .map_err(|e| e.to_string())?;
+                ns.get("onWsMessage")
+                    .catch(&ctx)
+                    .map_err(|e| format_caught(&e))?
+            };
 
             let conn = Object::new(ctx.clone()).catch(&ctx).map_err(|e| format_caught(&e))?;
             conn.set("id", input.connection_id as f64).ok();
@@ -647,14 +767,21 @@ impl WorkerVm {
             conn.set("port", i32::from(input.port)).ok();
             conn.set("path", input.path.as_str()).ok();
             conn.set("query", input.query.as_str()).ok();
-            let url = format_request_url(
-                &input.scheme,
-                &input.host,
-                input.port,
-                &input.path,
-                &input.query,
+            let url_input = Arc::clone(input);
+            let _ = conn.prop(
+                "url",
+                Accessor::new_get(move || -> String {
+                    format_request_url(
+                        &url_input.scheme,
+                        &url_input.host,
+                        url_input.port,
+                        &url_input.path,
+                        &url_input.query,
+                    )
+                })
+                .configurable()
+                .enumerable(),
             );
-            conn.set("url", url.as_str()).ok();
 
             let msg = Object::new(ctx.clone()).catch(&ctx).map_err(|e| format_caught(&e))?;
             msg.set(
@@ -753,7 +880,7 @@ impl WorkerVm {
     ) -> Result<(), PluginError> {
         self.sync_generation(generation, log_sink, state_store)?;
         self.ensure_module_loaded(plugin)?;
-        let Some(ns_handle) = self.modules.get(&plugin.manifest.id) else {
+        let Some(cached_mod) = self.modules.get(&plugin.manifest.id) else {
             return Err(PluginError::NotFound(plugin.manifest.id.clone()));
         };
 
@@ -766,7 +893,8 @@ impl WorkerVm {
         );
         self.arm_timeout(timeout_ms);
         let res = self.context().with(|ctx| {
-            let ns = ns_handle
+            let ns = cached_mod
+                .ns
                 .clone()
                 .restore(&ctx)
                 .map_err(|e| e.to_string())?;
@@ -777,9 +905,7 @@ impl WorkerVm {
             let Some(func) = val.as_function() else {
                 return Ok(());
             };
-            let arg_json = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_owned());
-            let arg = ctx
-                .json_parse(arg_json)
+            let arg = json_value_to_js(&ctx, payload)
                 .catch(&ctx)
                 .map_err(|e| format_caught(&e))?;
             let ret: Value = func
@@ -815,7 +941,7 @@ impl WorkerVm {
     ) -> Result<PluginEventOutcome, PluginError> {
         self.sync_generation(generation, log_sink, state_store)?;
         self.ensure_module_loaded(plugin)?;
-        let Some(ns_handle) = self.modules.get(&plugin.manifest.id) else {
+        let Some(cached_mod) = self.modules.get(&plugin.manifest.id) else {
             return Err(PluginError::NotFound(plugin.manifest.id.clone()));
         };
 
@@ -853,26 +979,26 @@ impl WorkerVm {
         let is_internal_state_sync = event_id == "__floatsuite_state_sync";
 
         let event_res = self.context().with(|ctx| {
-            let ns = ns_handle
-                .clone()
-                .restore(&ctx)
-                .map_err(|e| e.to_string())?;
             let mut effects = ActionEffects::default();
             let mut set_values = HashMap::<String, serde_json::Value>::new();
             let mut next_ui_ctx = next_ui_ctx_seed;
 
             if !is_internal_state_sync && plugin.has_event_hook {
-                let func: Function = ns
-                    .get("onEvent")
+                let func: Function = if let Some(cached_fn) = &cached_mod.on_event {
+                    cached_fn.clone().restore(&ctx).map_err(|e| e.to_string())?
+                } else {
+                    let ns = cached_mod
+                        .ns
+                        .clone()
+                        .restore(&ctx)
+                        .map_err(|e| e.to_string())?;
+                    ns.get("onEvent")
+                        .catch(&ctx)
+                        .map_err(|e| format_caught(&e))?
+                };
+                let js_payload = json_value_to_js(&ctx, &js_event_payload)
                     .catch(&ctx)
                     .map_err(|e| format_caught(&e))?;
-                let js_payload = serde_json::to_string(&js_event_payload)
-                    .map_err(|e| e.to_string())
-                    .and_then(|s| {
-                        ctx.json_parse(s)
-                            .catch(&ctx)
-                            .map_err(|e| format_caught(&e))
-                    })?;
                 let js_ctx = build_js_ui_context(&ctx, info, logs, &next_ui_ctx)
                     .catch(&ctx)
                     .map_err(|e| format_caught(&e))?;
@@ -925,11 +1051,14 @@ impl WorkerVm {
                     active_timeout_ms = render_timeout_ms;
                     self.context()
                         .with(|ctx| {
-                            let ns = ns_handle
-                                .clone()
-                                .restore(&ctx)
-                                .map_err(|e| e.to_string())?;
-                            call_render_on_ns(&ctx, &ns, info, logs, &next_ui_ctx, state_store)
+                            call_render_on_cached(
+                                &ctx,
+                                cached_mod,
+                                info,
+                                logs,
+                                &next_ui_ctx,
+                                state_store,
+                            )
                         })
                         .map(|page| PluginEventOutcome {
                             effects,
@@ -977,7 +1106,7 @@ impl WorkerVm {
     ) -> Result<Option<serde_json::Value>, PluginError> {
         self.sync_generation(generation, log_sink, state_store)?;
         self.ensure_module_loaded(plugin)?;
-        let Some(ns_handle) = self.modules.get(&plugin.manifest.id) else {
+        let Some(cached_mod) = self.modules.get(&plugin.manifest.id) else {
             return Err(PluginError::NotFound(plugin.manifest.id.clone()));
         };
 
@@ -992,7 +1121,8 @@ impl WorkerVm {
         let log_sink_c = Arc::clone(log_sink);
         let cancel_js = Arc::clone(&cancel);
         let res = self.context().with(|ctx| {
-            let ns = ns_handle
+            let ns = cached_mod
+                .ns
                 .clone()
                 .restore(&ctx)
                 .map_err(|e| e.to_string())?;
@@ -1000,13 +1130,9 @@ impl WorkerVm {
                 .get("onTask")
                 .catch(&ctx)
                 .map_err(|e| format_caught(&e))?;
-            let js_payload = serde_json::to_string(payload)
-                .map_err(|e| e.to_string())
-                .and_then(|s| {
-                    ctx.json_parse(s)
-                        .catch(&ctx)
-                        .map_err(|e| format_caught(&e))
-                })?;
+            let js_payload = json_value_to_js(&ctx, payload)
+                .catch(&ctx)
+                .map_err(|e| format_caught(&e))?;
 
             let task_obj = Object::new(ctx.clone()).map_err(|e| e.to_string())?;
             task_obj.set("id", task_id).map_err(|e| e.to_string())?;
@@ -1135,6 +1261,39 @@ impl WorkerVm {
     }
 }
 
+/// Converts a `serde_json::Value` directly into a QuickJS `Value` without an intermediate
+/// JSON stringify + parse roundtrip.
+fn json_value_to_js<'js>(ctx: &Ctx<'js>, val: &serde_json::Value) -> rquickjs::Result<Value<'js>> {
+    Ok(match val {
+        serde_json::Value::Null => Value::new_null(ctx.clone()),
+        serde_json::Value::Bool(b) => Value::new_bool(ctx.clone(), *b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64()
+                && let Ok(i32_val) = i32::try_from(i)
+            {
+                Value::new_int(ctx.clone(), i32_val)
+            } else {
+                Value::new_float(ctx.clone(), n.as_f64().unwrap_or(0.0))
+            }
+        }
+        serde_json::Value::String(s) => rquickjs::String::from_str(ctx.clone(), s)?.into_value(),
+        serde_json::Value::Array(items) => {
+            let arr = Array::new(ctx.clone())?;
+            for (idx, item) in items.iter().enumerate() {
+                arr.set(idx, json_value_to_js(ctx, item)?)?;
+            }
+            arr.into_value()
+        }
+        serde_json::Value::Object(map) => {
+            let obj = Object::new(ctx.clone())?;
+            for (k, v) in map {
+                obj.set(k.as_str(), json_value_to_js(ctx, v)?)?;
+            }
+            obj.into_value()
+        }
+    })
+}
+
 fn build_js_ui_context<'js>(
     ctx: &Ctx<'js>,
     info: &PluginInfo,
@@ -1158,13 +1317,11 @@ fn build_js_ui_context<'js>(
     }
     root.set("plugin", plugin_obj)?;
 
-    if ui_ctx.values.is_empty() {
-        root.set("values", Object::new(ctx.clone())?)?;
-    } else {
-        let text = serde_json::to_string(&ui_ctx.values)
-            .map_err(|e| rquickjs::Exception::throw_message(ctx, &e.to_string()))?;
-        root.set("values", ctx.json_parse(text)?)?;
+    let values_obj = Object::new(ctx.clone())?;
+    for (k, v) in &ui_ctx.values {
+        values_obj.set(k.as_str(), json_value_to_js(ctx, v)?)?;
     }
+    root.set("values", values_obj)?;
 
     let logs_arr = Array::new(ctx.clone())?;
     for (idx, entry) in logs.iter().rev().take(50).enumerate() {
@@ -1253,18 +1410,26 @@ fn attach_global_prototype<'js>(ctx: &Ctx<'js>, target: &Object<'js>, global_nam
     }
 }
 
-fn call_render_on_ns<'js>(
+fn call_render_on_cached<'js>(
     ctx: &Ctx<'js>,
-    ns: &Object<'js>,
+    cached_mod: &CachedPluginModule,
     info: &PluginInfo,
     logs: &[PluginLogEntry],
     ui_ctx: &PluginUiContext,
     state_store: &PluginStateStore,
 ) -> Result<PluginUiPage, String> {
-    let func: Function = ns
-        .get("render")
-        .catch(ctx)
-        .map_err(|e| format_caught(&e))?;
+    let func: Function = if let Some(cached_fn) = &cached_mod.render {
+        cached_fn.clone().restore(ctx).map_err(|e| e.to_string())?
+    } else {
+        let ns = cached_mod
+            .ns
+            .clone()
+            .restore(ctx)
+            .map_err(|e| e.to_string())?;
+        ns.get("render")
+            .catch(ctx)
+            .map_err(|e| format_caught(&e))?
+    };
     let js_ctx = build_js_ui_context(ctx, info, logs, ui_ctx)
         .catch(ctx)
         .map_err(|e| format_caught(&e))?;
@@ -1296,21 +1461,25 @@ fn hydrate_page_state_keys(
     plugin_id: &str,
     state_store: &PluginStateStore,
 ) {
-    for node in &mut page.body {
-        hydrate_node_state_keys(node, plugin_id, state_store, None);
-    }
+    state_store.with_ui_state_map(plugin_id, |state_map| {
+        if state_map.is_empty() {
+            return;
+        }
+        for node in &mut page.body {
+            hydrate_node_state_keys(node, state_map, None);
+        }
+    });
 }
 
 fn hydrate_node_state_keys(
     node: &mut crate::types::PluginUiNode,
-    plugin_id: &str,
-    state_store: &PluginStateStore,
+    state_map: &HashMap<String, serde_json::Value>,
     bound_key: Option<&str>,
 ) {
     use crate::types::{PluginUiNode, json_value_to_lenient_string};
     match node {
         PluginUiNode::StateBound { state_key, node } => {
-            hydrate_node_state_keys(node, plugin_id, state_store, Some(state_key.as_str()));
+            hydrate_node_state_keys(node, state_map, Some(state_key.as_str()));
         }
         PluginUiNode::Column { children, .. }
         | PluginUiNode::Row { children, .. }
@@ -1321,39 +1490,39 @@ fn hydrate_node_state_keys(
         | PluginUiNode::Container { children, .. }
         | PluginUiNode::Collapse { children, .. } => {
             for child in children {
-                hydrate_node_state_keys(child, plugin_id, state_store, None);
+                hydrate_node_state_keys(child, state_map, None);
             }
         }
         PluginUiNode::Split { first, second, .. } => {
             for child in first {
-                hydrate_node_state_keys(child, plugin_id, state_store, None);
+                hydrate_node_state_keys(child, state_map, None);
             }
             for child in second {
-                hydrate_node_state_keys(child, plugin_id, state_store, None);
+                hydrate_node_state_keys(child, state_map, None);
             }
         }
         PluginUiNode::Dialog { body, footer, .. }
         | PluginUiNode::Drawer { body, footer, .. } => {
             for child in body {
-                hydrate_node_state_keys(child, plugin_id, state_store, None);
+                hydrate_node_state_keys(child, state_map, None);
             }
             for child in footer {
-                hydrate_node_state_keys(child, plugin_id, state_store, None);
+                hydrate_node_state_keys(child, state_map, None);
             }
         }
         PluginUiNode::Popover { children, .. } => {
             for child in children {
-                hydrate_node_state_keys(child, plugin_id, state_store, None);
+                hydrate_node_state_keys(child, state_map, None);
             }
         }
         PluginUiNode::HoverCard {
             trigger, children, ..
         } => {
             for child in trigger {
-                hydrate_node_state_keys(child, plugin_id, state_store, None);
+                hydrate_node_state_keys(child, state_map, None);
             }
             for child in children {
-                hydrate_node_state_keys(child, plugin_id, state_store, None);
+                hydrate_node_state_keys(child, state_map, None);
             }
         }
         PluginUiNode::Accordion {
@@ -1363,14 +1532,14 @@ fn hydrate_node_state_keys(
             ..
         } => {
             if let Some(sk) = bound_key.or(state_key.as_deref())
-                && let Some(val) = state_store.get_ui_state(plugin_id, sk)
+                && let Some(val) = state_map.get(sk)
                 && !val.is_null()
             {
-                *active = Some(json_value_to_lenient_string(val));
+                *active = Some(json_value_to_lenient_string(val.clone()));
             }
             for item in items {
                 for child in &mut item.children {
-                    hydrate_node_state_keys(child, plugin_id, state_store, None);
+                    hydrate_node_state_keys(child, state_map, None);
                 }
             }
         }
@@ -1378,21 +1547,18 @@ fn hydrate_node_state_keys(
             items, state_key, ..
         } => {
             if let Some(sk) = bound_key.or(state_key.as_deref())
-                && let Some(val) = state_store.get_ui_state(plugin_id, sk)
+                && let Some(val) = state_map.get(sk)
                 && let Some(arr) = val.as_array()
             {
-                let saved_order: Vec<String> = arr
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect();
+                let saved_order: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
                 if !saved_order.is_empty() {
                     let mut reordered = Vec::with_capacity(items.len());
                     let mut remaining: Vec<Option<crate::types::PluginUiReorderItem>> =
                         items.drain(..).map(Some).collect();
-                    for saved_id in &saved_order {
+                    for &saved_id in &saved_order {
                         if let Some(slot) = remaining
                             .iter_mut()
-                            .find(|it| it.as_ref().is_some_and(|x| &x.id == saved_id))
+                            .find(|it| it.as_ref().is_some_and(|x| x.id == saved_id))
                             && let Some(item) = slot.take()
                         {
                             reordered.push(item);
@@ -1406,7 +1572,7 @@ fn hydrate_node_state_keys(
             }
             for item in items {
                 for child in &mut item.children {
-                    hydrate_node_state_keys(child, plugin_id, state_store, None);
+                    hydrate_node_state_keys(child, state_map, None);
                 }
             }
         }
@@ -1415,7 +1581,7 @@ fn hydrate_node_state_keys(
                 for cell in row.cells.values_mut() {
                     if let crate::types::PluginUiCellValue::Nodes(nodes) = cell {
                         for child in nodes {
-                            hydrate_node_state_keys(child, plugin_id, state_store, None);
+                            hydrate_node_state_keys(child, state_map, None);
                         }
                     }
                 }
@@ -1425,7 +1591,7 @@ fn hydrate_node_state_keys(
             for item in items {
                 if let crate::types::PluginUiCellValue::Nodes(nodes) = &mut item.value {
                     for child in nodes {
-                        hydrate_node_state_keys(child, plugin_id, state_store, None);
+                        hydrate_node_state_keys(child, state_map, None);
                     }
                 }
             }
@@ -1437,14 +1603,14 @@ fn hydrate_node_state_keys(
             ..
         } => {
             if let Some(sk) = bound_key.or(state_key.as_deref())
-                && let Some(val) = state_store.get_ui_state(plugin_id, sk)
+                && let Some(val) = state_map.get(sk)
                 && !val.is_null()
             {
-                *active = Some(json_value_to_lenient_string(val));
+                *active = Some(json_value_to_lenient_string(val.clone()));
             }
             for tab in items {
                 for child in &mut tab.children {
-                    hydrate_node_state_keys(child, plugin_id, state_store, None);
+                    hydrate_node_state_keys(child, state_map, None);
                 }
             }
         }
@@ -1452,10 +1618,10 @@ fn hydrate_node_state_keys(
             value, state_key, ..
         } => {
             if let Some(sk) = bound_key.or(state_key.as_deref())
-                && let Some(val) = state_store.get_ui_state(plugin_id, sk)
+                && let Some(val) = state_map.get(sk)
                 && !val.is_null()
             {
-                *value = Some(json_value_to_lenient_string(val));
+                *value = Some(json_value_to_lenient_string(val.clone()));
             }
         }
         PluginUiNode::Switch {
@@ -1465,7 +1631,7 @@ fn hydrate_node_state_keys(
             checked, state_key, ..
         } => {
             if let Some(sk) = bound_key.or(state_key.as_deref())
-                && let Some(val) = state_store.get_ui_state(plugin_id, sk)
+                && let Some(val) = state_map.get(sk)
                 && let Some(b) = val.as_bool()
             {
                 *checked = b;
@@ -1486,7 +1652,7 @@ fn hydrate_node_state_keys(
             ..
         } => {
             if let Some(sk) = bound_key.or(state_key.as_deref())
-                && let Some(val) = state_store.get_ui_state(plugin_id, sk)
+                && let Some(val) = state_map.get(sk)
                 && let Some(n) = val.as_f64()
             {
                 *value = n.clamp(*min, *max);
@@ -1501,7 +1667,7 @@ fn hydrate_node_state_keys(
             ..
         } => {
             if let Some(sk) = bound_key.or(state_key.as_deref())
-                && let Some(val) = state_store.get_ui_state(plugin_id, sk)
+                && let Some(val) = state_map.get(sk)
             {
                 if let Some(arr) = val.as_array()
                     && arr.len() >= 2
@@ -1525,7 +1691,7 @@ fn hydrate_node_state_keys(
             ..
         } => {
             if let Some(sk) = bound_key.or(state_key.as_deref())
-                && let Some(val) = state_store.get_ui_state(plugin_id, sk)
+                && let Some(val) = state_map.get(sk)
                 && let Some(p) = val.as_u64()
             {
                 *page = (p as usize).clamp(1, (*pages).max(1));
@@ -1546,7 +1712,7 @@ fn hydrate_node_state_keys(
             ..
         } => {
             if let Some(sk) = bound_key.or(state_key.as_deref())
-                && let Some(val) = state_store.get_ui_state(plugin_id, sk)
+                && let Some(val) = state_map.get(sk)
                 && !val.is_null()
             {
                 if *multiple {
@@ -1558,7 +1724,7 @@ fn hydrate_node_state_keys(
                             .collect();
                     }
                 } else {
-                    *value = Some(json_value_to_lenient_string(val));
+                    *value = Some(json_value_to_lenient_string(val.clone()));
                 }
             }
         }
@@ -1569,53 +1735,61 @@ fn hydrate_node_state_keys(
             value, state_key, ..
         } => {
             if let Some(sk) = bound_key.or(state_key.as_deref())
-                && let Some(val) = state_store.get_ui_state(plugin_id, sk)
+                && let Some(val) = state_map.get(sk)
                 && !val.is_null()
             {
-                *value = Some(json_value_to_lenient_string(val));
+                *value = Some(json_value_to_lenient_string(val.clone()));
             }
         }
         PluginUiNode::ColorPicker {
             value, state_key, ..
         } => {
             if let Some(sk) = bound_key.or(state_key.as_deref())
-                && let Some(val) = state_store.get_ui_state(plugin_id, sk)
+                && let Some(val) = state_map.get(sk)
                 && !val.is_null()
             {
-                *value = json_value_to_lenient_string(val);
+                *value = json_value_to_lenient_string(val.clone());
             }
         }
         PluginUiNode::RadioGroup {
             value, state_key, ..
         } => {
             if let Some(sk) = bound_key.or(state_key.as_deref())
-                && let Some(val) = state_store.get_ui_state(plugin_id, sk)
+                && let Some(val) = state_map.get(sk)
                 && !val.is_null()
             {
-                *value = Some(json_value_to_lenient_string(val));
+                *value = Some(json_value_to_lenient_string(val.clone()));
             }
         }
         PluginUiNode::Select { value, .. } | PluginUiNode::Segmented { value, .. } => {
             if let Some(sk) = bound_key
-                && let Some(val) = state_store.get_ui_state(plugin_id, sk)
+                && let Some(val) = state_map.get(sk)
                 && !val.is_null()
             {
-                *value = Some(json_value_to_lenient_string(val));
+                *value = Some(json_value_to_lenient_string(val.clone()));
             }
         }
         _ => {}
     }
 }
 
-fn call_search_on_ns<'js>(
+fn call_search_on_cached<'js>(
     ctx: &Ctx<'js>,
-    ns: &Object<'js>,
+    cached_mod: &CachedPluginModule,
     query: &crate::types::PluginSearchQuery,
 ) -> Result<Vec<crate::types::RawPluginSearchHit>, String> {
-    let func: Function = ns
-        .get("onSearch")
-        .catch(ctx)
-        .map_err(|e| format_caught(&e))?;
+    let func: Function = if let Some(cached_fn) = &cached_mod.on_search {
+        cached_fn.clone().restore(ctx).map_err(|e| e.to_string())?
+    } else {
+        let ns = cached_mod
+            .ns
+            .clone()
+            .restore(ctx)
+            .map_err(|e| e.to_string())?;
+        ns.get("onSearch")
+            .catch(ctx)
+            .map_err(|e| format_caught(&e))?
+    };
     let js_ctx = Object::new(ctx.clone()).map_err(|e| e.to_string())?;
     let _ = js_ctx.set("caseSensitive", query.case_sensitive);
     let _ = js_ctx.set("wholeWord", query.whole_word);
@@ -2309,6 +2483,144 @@ fn parse_manifest<'js>(
     })
 }
 
+fn build_js_request_from_arc<'js>(
+    ctx: &Ctx<'js>,
+    input: &Arc<RequestHookInput>,
+    origin: &str,
+    cached_get_header: Option<&Persistent<Function<'static>>>,
+) -> rquickjs::Result<(Object<'js>, BodyOverrideSlot)> {
+    let obj = Object::new(ctx.clone())?;
+    obj.set("scheme", input.meta.scheme.as_str())?;
+    obj.set("host", input.meta.host.as_str())?;
+    obj.set("port", i32::from(input.meta.port))?;
+    obj.set("method", input.meta.method.as_str())?;
+    obj.set("path", input.meta.path.as_str())?;
+    obj.set("query", input.meta.query.as_str())?;
+    obj.set("origin", origin)?;
+    if input.meta.query.is_empty() {
+        obj.set("target", input.meta.path.as_str())?;
+    } else {
+        obj.set(
+            "target",
+            combine_path_and_query(&input.meta.path, &input.meta.query),
+        )?;
+    }
+    let url_in = Arc::clone(input);
+    obj.prop(
+        "url",
+        Accessor::new_get(move || -> String {
+            format_request_url(
+                &url_in.meta.scheme,
+                &url_in.meta.host,
+                url_in.meta.port,
+                &url_in.meta.path,
+                &url_in.meta.query,
+            )
+        })
+        .configurable()
+        .enumerable(),
+    )?;
+    obj.set("bodyLen", input.body.len())?;
+    let hash_in = Arc::clone(input);
+    obj.prop(
+        "headerHash",
+        Accessor::new_get(move || -> String { compute_headers_hash(&hash_in.headers) })
+            .configurable()
+            .enumerable(),
+    )?;
+
+    let hdr_obj = build_js_headers(ctx, &input.headers)?;
+    obj.set("headers", hdr_obj)?;
+    install_get_header(ctx, &obj, cached_get_header)?;
+    let body_slot = install_lazy_body_props(ctx, &obj, Arc::clone(&input.body), None, None)?;
+    attach_global_prototype(ctx, &obj, "__floatsuite_hook_req_proto");
+    Ok((obj, body_slot))
+}
+
+fn build_js_response_req_from_arc<'js>(
+    ctx: &Ctx<'js>,
+    input: &Arc<ResponseHookInput>,
+    cached_get_header: Option<&Persistent<Function<'static>>>,
+) -> rquickjs::Result<(Object<'js>, BodyOverrideSlot)> {
+    let obj = Object::new(ctx.clone())?;
+    obj.set("scheme", input.req_meta.scheme.as_str())?;
+    obj.set("host", input.req_meta.host.as_str())?;
+    obj.set("port", i32::from(input.req_meta.port))?;
+    obj.set("method", input.req_meta.method.as_str())?;
+    obj.set("path", input.req_meta.path.as_str())?;
+    obj.set("query", input.req_meta.query.as_str())?;
+    obj.set("origin", "proxy")?;
+    if input.req_meta.query.is_empty() {
+        obj.set("target", input.req_meta.path.as_str())?;
+    } else {
+        obj.set(
+            "target",
+            combine_path_and_query(&input.req_meta.path, &input.req_meta.query),
+        )?;
+    }
+    let url_in = Arc::clone(input);
+    obj.prop(
+        "url",
+        Accessor::new_get(move || -> String {
+            format_request_url(
+                &url_in.req_meta.scheme,
+                &url_in.req_meta.host,
+                url_in.req_meta.port,
+                &url_in.req_meta.path,
+                &url_in.req_meta.query,
+            )
+        })
+        .configurable()
+        .enumerable(),
+    )?;
+    obj.set("bodyLen", input.req_body.len())?;
+    let hash_in = Arc::clone(input);
+    obj.prop(
+        "headerHash",
+        Accessor::new_get(move || -> String { compute_headers_hash(&hash_in.req_headers) })
+            .configurable()
+            .enumerable(),
+    )?;
+
+    let hdr_obj = build_js_headers(ctx, &input.req_headers)?;
+    obj.set("headers", hdr_obj)?;
+    install_get_header(ctx, &obj, cached_get_header)?;
+    let body_slot = install_lazy_body_props(ctx, &obj, Arc::clone(&input.req_body), None, None)?;
+    attach_global_prototype(ctx, &obj, "__floatsuite_hook_req_proto");
+    Ok((obj, body_slot))
+}
+
+fn build_js_response_from_arc<'js>(
+    ctx: &Ctx<'js>,
+    input: &Arc<ResponseHookInput>,
+    cached_get_header: Option<&Persistent<Function<'static>>>,
+) -> rquickjs::Result<(Object<'js>, BodyOverrideSlot)> {
+    let obj = Object::new(ctx.clone())?;
+    obj.set("status", i32::from(input.status))?;
+    obj.set("reason", input.reason.as_str())?;
+    obj.set("bodyLen", input.resp_body.len())?;
+    let hash_in = Arc::clone(input);
+    obj.prop(
+        "headerHash",
+        Accessor::new_get(move || -> String { compute_headers_hash(&hash_in.resp_headers) })
+            .configurable()
+            .enumerable(),
+    )?;
+
+    let hdr_obj = build_js_headers(ctx, &input.resp_headers)?;
+    obj.set("headers", hdr_obj)?;
+    install_get_header(ctx, &obj, cached_get_header)?;
+    let body_slot = install_lazy_body_props(
+        ctx,
+        &obj,
+        Arc::clone(&input.resp_body),
+        input.content_encoding.clone(),
+        None,
+    )?;
+    attach_global_prototype(ctx, &obj, "__floatsuite_hook_res_proto");
+    Ok((obj, body_slot))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_js_request<'js>(
     ctx: &Ctx<'js>,
@@ -2332,7 +2644,11 @@ fn build_js_request<'js>(
     obj.set("path", path)?;
     obj.set("query", query)?;
     obj.set("origin", origin)?;
-    obj.set("target", combine_path_and_query(path, query))?;
+    if query.is_empty() {
+        obj.set("target", path)?;
+    } else {
+        obj.set("target", combine_path_and_query(path, query))?;
+    }
     obj.set("url", format_request_url(scheme, host, port, path, query))?;
     obj.set("bodyLen", body.len())?;
     obj.set("headerHash", compute_headers_hash(headers))?;
@@ -2375,9 +2691,10 @@ fn build_js_response<'js>(
 /// (lowercased names, trimmed values, preserving multi-value order per name) for zero-JS-loop
 /// fingerprinting in `onRequest` / `onResponse`.
 ///
-/// Zero per-header `String` allocations: sorts borrowed `(&str, &str)` slices using ASCII
-/// case-insensitive name comparison and folds lowercased bytes directly into FNV-1a.
+/// Zero per-header `String` allocations and stack-backed sorting for `<= 32` headers.
 pub(crate) fn compute_headers_hash(headers: &[(String, String)]) -> String {
+    const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
     fn cmp_ascii_icase(a: &str, b: &str) -> std::cmp::Ordering {
         for (&ab, &bb) in a.as_bytes().iter().zip(b.as_bytes().iter()) {
             let ord = ab.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
@@ -2388,27 +2705,46 @@ pub(crate) fn compute_headers_hash(headers: &[(String, String)]) -> String {
         a.len().cmp(&b.len())
     }
 
+    fn hash_sorted(pairs: &[(&str, &str)]) -> String {
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for &(k, v) in pairs {
+            for b in k.as_bytes() {
+                hash ^= u64::from(b.to_ascii_lowercase());
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+            hash ^= u64::from(b':');
+            hash = hash.wrapping_mul(0x100000001b3);
+            for b in v.as_bytes() {
+                hash ^= u64::from(*b);
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+            hash ^= u64::from(b'\n');
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        let mut out = [0u8; 16];
+        for (idx, b) in hash.to_be_bytes().iter().enumerate() {
+            out[idx * 2] = HEX_LOWER[(b >> 4) as usize];
+            out[idx * 2 + 1] = HEX_LOWER[(b & 0x0f) as usize];
+        }
+        std::str::from_utf8(&out).expect("ASCII hex").to_owned()
+    }
+
+    if headers.len() <= 32 {
+        let mut stack = [("", ""); 32];
+        for (slot, (k, v)) in stack.iter_mut().zip(headers.iter()) {
+            *slot = (k.trim(), v.trim());
+        }
+        let slice = &mut stack[..headers.len()];
+        slice.sort_by(|a, b| cmp_ascii_icase(a.0, b.0).then_with(|| a.1.cmp(b.1)));
+        return hash_sorted(slice);
+    }
+
     let mut normalized: Vec<(&str, &str)> = headers
         .iter()
         .map(|(k, v)| (k.trim(), v.trim()))
         .collect();
     normalized.sort_by(|a, b| cmp_ascii_icase(a.0, b.0).then_with(|| a.1.cmp(b.1)));
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for (k, v) in normalized {
-        for b in k.as_bytes() {
-            hash ^= u64::from(b.to_ascii_lowercase());
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-        hash ^= u64::from(b':');
-        hash = hash.wrapping_mul(0x100000001b3);
-        for b in v.as_bytes() {
-            hash ^= u64::from(*b);
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-        hash ^= u64::from(b'\n');
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    format!("{hash:016x}")
+    hash_sorted(&normalized)
 }
 
 fn build_js_headers<'js>(
@@ -2507,40 +2843,36 @@ fn install_lazy_body_props<'js>(
     content_encoding: Option<String>,
     body_accessed_flag: Option<Arc<AtomicBool>>,
 ) -> rquickjs::Result<BodyOverrideSlot> {
-    let override_body: BodyOverrideSlot = Arc::new(std::sync::Mutex::new(None));
-    let decoded_cache: Arc<std::sync::Mutex<Option<Arc<[u8]>>>> =
-        Arc::new(std::sync::Mutex::new(None));
+    let slot: BodyOverrideSlot = Arc::new(std::sync::Mutex::new(BodySlotState::default()));
 
     let resolve_bytes = {
         let raw = Arc::clone(&raw_body);
-        let ov = Arc::clone(&override_body);
-        let cache = Arc::clone(&decoded_cache);
+        let slot = Arc::clone(&slot);
         let enc = content_encoding.clone();
         let flag = body_accessed_flag.clone();
         move || -> Arc<[u8]> {
             if let Some(f) = &flag {
                 f.store(true, Ordering::Release);
             }
-            if let Ok(g) = ov.lock()
-                && let Some(custom) = g.as_ref()
-            {
-                return Arc::from(custom.as_slice());
-            }
-            if let Some(encoding) = enc.as_deref()
-                && !encoding.trim().is_empty()
-                && !encoding.eq_ignore_ascii_case("identity")
-                && let Ok(mut cg) = cache.lock()
-            {
-                if let Some(cached) = cg.as_ref() {
-                    return Arc::clone(cached);
+            if let Ok(mut g) = slot.lock() {
+                if let Some(custom) = g.override_body.as_ref() {
+                    return Arc::from(custom.as_slice());
                 }
-                let decoded = decompress_body_prefix(&raw, Some(encoding), HARD_MAX_BODY_BYTES);
-                let arc: Arc<[u8]> = match decoded {
-                    Some(d) => Arc::from(d.into_boxed_slice()),
-                    None => Arc::clone(&raw),
-                };
-                *cg = Some(Arc::clone(&arc));
-                return arc;
+                if let Some(encoding) = enc.as_deref()
+                    && !encoding.trim().is_empty()
+                    && !encoding.eq_ignore_ascii_case("identity")
+                {
+                    if let Some(cached) = g.decoded_cache.as_ref() {
+                        return Arc::clone(cached);
+                    }
+                    let decoded = decompress_body_prefix(&raw, Some(encoding), HARD_MAX_BODY_BYTES);
+                    let arc: Arc<[u8]> = match decoded {
+                        Some(d) => Arc::from(d.into_boxed_slice()),
+                        None => Arc::clone(&raw),
+                    };
+                    g.decoded_cache = Some(Arc::clone(&arc));
+                    return arc;
+                }
             }
             Arc::clone(&raw)
         }
@@ -2548,7 +2880,7 @@ fn install_lazy_body_props<'js>(
 
     // Getter + setter for `body` (UTF-8 string)
     let get_str_fn = resolve_bytes.clone();
-    let set_str_ov = Arc::clone(&override_body);
+    let set_str_slot = Arc::clone(&slot);
     let set_str_flag = body_accessed_flag.clone();
     target.prop(
         "body",
@@ -2562,8 +2894,8 @@ fn install_lazy_body_props<'js>(
                     f.store(true, Ordering::Release);
                 }
                 let bytes = value_to_bytes(&ctx, val)?;
-                if let Ok(mut g) = set_str_ov.lock() {
-                    *g = Some(bytes);
+                if let Ok(mut g) = set_str_slot.lock() {
+                    g.override_body = Some(bytes);
                 }
                 Ok(())
             },
@@ -2574,7 +2906,7 @@ fn install_lazy_body_props<'js>(
     // Getter + setter for `bodyBytes` (`Uint8Array`)
     let get_bytes_fn = resolve_bytes.clone();
     let get_hash_fn = resolve_bytes;
-    let set_bytes_ov = Arc::clone(&override_body);
+    let set_bytes_slot = Arc::clone(&slot);
     let set_bytes_flag = body_accessed_flag;
     target.prop(
         "bodyBytes",
@@ -2588,8 +2920,8 @@ fn install_lazy_body_props<'js>(
                     f.store(true, Ordering::Release);
                 }
                 let bytes = value_to_bytes(&ctx, val)?;
-                if let Ok(mut g) = set_bytes_ov.lock() {
-                    *g = Some(bytes);
+                if let Ok(mut g) = set_bytes_slot.lock() {
+                    g.override_body = Some(bytes);
                 }
                 Ok(())
             },
@@ -2608,7 +2940,7 @@ fn install_lazy_body_props<'js>(
         .configurable(),
     )?;
 
-    Ok(override_body)
+    Ok(slot)
 }
 
 fn build_js_action_context<'js>(
@@ -3351,7 +3683,7 @@ fn extract_body_edit<'js>(
     if let Some(slot) = snapshot_slot {
         // Only treat body as modified on a snapshot object if JS actually assigned `req.body = ...`
         // or `req.bodyBytes = ...` (preserving lazy body zero-copy semantics!).
-        return Ok(slot.lock().ok().and_then(|g| g.clone()));
+        return Ok(slot.lock().ok().and_then(|mut g| g.override_body.take()));
     }
     if let Ok(v) = obj.get::<_, Value>("bodyBytes")
         && !v.is_null()
@@ -3956,5 +4288,69 @@ mod tests {
                 .unwrap_or_else(|e| panic!("generation {gen_num} OOM/failed: {e}"));
             assert!(matches!(patch, RequestPatch::Modify(_)));
         }
+    }
+
+    #[test]
+    fn invoke_request_arc_and_response_arc_expose_enumerable_lazy_header_hash_and_url() {
+        let sink = noop_sink();
+        let store = PluginStateStore::new();
+        let plugin = inspect_esm_plugin(
+            PathBuf::from("lazy-arc.plugin/index.js"),
+            PluginOrigin::Workspace,
+            r#"
+            export const manifest = { id: "lazy-arc", name: "LazyArc", scopes: ["*"] };
+            export function onRequest(req) {
+                const spread = { ...req };
+                if (!spread.url.includes("api.example.com")) throw new Error("bad url: " + spread.url);
+                if (!spread.headerHash || spread.headerHash.length !== 16) throw new Error("bad hash");
+                return { headers: { "X-Hash": req.headerHash, "X-Url": req.url } };
+            }
+            export function onResponse(req, res) {
+                return { note: `${req.headerHash}:${res.headerHash}` };
+            }
+            "#
+            .to_owned(),
+            Arc::clone(&sink),
+            store.clone(),
+        )
+        .expect("inspect");
+
+        let mut vm = WorkerVm::new(Arc::clone(&sink), store.clone()).expect("vm");
+        let req_arc = Arc::new(sample_req_input());
+        let expected_req_hash = compute_headers_hash(&req_arc.headers);
+        let patch = vm
+            .invoke_request_arc(1, &plugin, &req_arc, &sink, &store)
+            .expect("invoke_request_arc");
+        match patch {
+            RequestPatch::Modify(m) => {
+                let hdrs = match m.headers {
+                    Some(HeaderEdit::Patch(ops)) => ops,
+                    other => panic!("expected patch headers, got {other:?}"),
+                };
+                assert!(hdrs.iter().any(|(k, v)| {
+                    k == "X-Hash" && v.as_deref() == Some(&[expected_req_hash.clone()][..])
+                }));
+            }
+            other => panic!("expected modify, got {other:?}"),
+        }
+
+        let resp_arc = Arc::new(ResponseHookInput {
+            req_meta: req_arc.meta.clone(),
+            req_headers: req_arc.headers.clone(),
+            req_body: Arc::clone(&req_arc.body),
+            status: 200,
+            reason: "OK".to_owned(),
+            resp_headers: vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+            resp_body: Arc::from(b"ok".as_slice()),
+            content_encoding: None,
+        });
+        let expected_resp_hash = compute_headers_hash(&resp_arc.resp_headers);
+        let resp_patch = vm
+            .invoke_response_arc(1, &plugin, &resp_arc, &sink, &store)
+            .expect("invoke_response_arc");
+        assert_eq!(
+            resp_patch.note.as_deref(),
+            Some(format!("{expected_req_hash}:{expected_resp_hash}").as_str())
+        );
     }
 }

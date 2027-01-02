@@ -215,8 +215,8 @@ struct ProxyContext {
     plugin_hook: Option<Arc<dyn ProxyPluginHook>>,
     browser_relay: Option<Arc<dyn ProxyBrowserRelay>>,
     browser_relay_mode: BrowserRelayMode,
-    history_tx: Mutex<Option<mpsc::Sender<NewHistoryEntry>>>,
-    ws_msg_tx: Mutex<Option<mpsc::Sender<NewWsMessage>>>,
+    history_tx: RwLock<Option<mpsc::Sender<NewHistoryEntry>>>,
+    ws_msg_tx: RwLock<Option<mpsc::Sender<NewWsMessage>>>,
     history_store: Option<Arc<HistoryStore>>,
     events: Sender<ProxyEvent>,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -226,14 +226,6 @@ impl ProxyContext {
     fn rules_snapshot(&self) -> (Arc<ProxyRuntimeRules>, u64) {
         let guard = self.rules.read().unwrap_or_else(|e| e.into_inner());
         (Arc::clone(&guard.0), guard.1)
-    }
-
-    fn is_plugin_internal_request(&self, raw_head: &[u8]) -> bool {
-        has_plugin_internal_header(
-            raw_head,
-            &self.plugin_internal_token,
-            self.enforce_plugin_internal_token.load(Ordering::Acquire),
-        )
     }
 
     fn emit(&self, event: ProxyEvent) {
@@ -246,24 +238,36 @@ impl ProxyContext {
     }
 
     fn close_history_writer(&self) {
-        if let Ok(mut slot) = self.history_tx.lock() {
+        if let Ok(mut slot) = self.history_tx.write() {
             slot.take();
         }
     }
 
     fn close_ws_writer(&self) {
-        if let Ok(mut slot) = self.ws_msg_tx.lock() {
+        if let Ok(mut slot) = self.ws_msg_tx.write() {
             slot.take();
         }
     }
 
     async fn record_history(&self, entry: NewHistoryEntry) {
-        let tx = self
-            .history_tx
-            .lock()
-            .ok()
-            .and_then(|slot| slot.as_ref().cloned());
-        if let Some(tx) = tx
+        // Fast path: non-blocking `try_send` under shared read lock (zero `Sender` clone, zero
+        // mutex contention across concurrent connections when the 4096-entry channel has room).
+        let pending = {
+            let guard = self.history_tx.read().unwrap_or_else(|e| e.into_inner());
+            let Some(tx) = guard.as_ref() else {
+                return;
+            };
+            match tx.try_send(entry) {
+                Ok(()) => return,
+                Err(mpsc::error::TrySendError::Full(e)) => Some((tx.clone(), e)),
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    drop(guard);
+                    self.emit_error("history writer channel closed".to_owned());
+                    return;
+                }
+            }
+        };
+        if let Some((tx, entry)) = pending
             && tx.send(entry).await.is_err()
         {
             self.emit_error("history writer channel closed".to_owned());
@@ -302,12 +306,8 @@ impl ProxyContext {
         if entry.connection_id <= 0 {
             return;
         }
-        let tx = self
-            .ws_msg_tx
-            .lock()
-            .ok()
-            .and_then(|slot| slot.as_ref().cloned());
-        if let Some(tx) = tx {
+        let guard = self.ws_msg_tx.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = guard.as_ref() {
             let _ = tx.try_send(entry);
         }
     }
@@ -411,6 +411,58 @@ struct UpstreamPoolKey {
     rules_version: u64,
 }
 
+trait UpstreamPoolKeyLookup {
+    fn key_parts(&self) -> (&str, &str, u16, u64);
+}
+
+impl UpstreamPoolKeyLookup for UpstreamPoolKey {
+    fn key_parts(&self) -> (&str, &str, u16, u64) {
+        (
+            self.scheme.as_str(),
+            self.host.as_str(),
+            self.port,
+            self.rules_version,
+        )
+    }
+}
+
+struct UpstreamPoolKeyRef<'a> {
+    scheme: &'a str,
+    host: &'a str,
+    port: u16,
+    rules_version: u64,
+}
+
+impl UpstreamPoolKeyLookup for UpstreamPoolKeyRef<'_> {
+    fn key_parts(&self) -> (&str, &str, u16, u64) {
+        (self.scheme, self.host, self.port, self.rules_version)
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn UpstreamPoolKeyLookup + 'a> for UpstreamPoolKey {
+    fn borrow(&self) -> &(dyn UpstreamPoolKeyLookup + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn UpstreamPoolKeyLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for dyn UpstreamPoolKeyLookup + '_ {}
+
+impl std::hash::Hash for dyn UpstreamPoolKeyLookup + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let (scheme, host, port, rules_version) = self.key_parts();
+        scheme.hash(state);
+        host.hash(state);
+        port.hash(state);
+        rules_version.hash(state);
+    }
+}
+
 impl UpstreamPoolKey {
     fn from_target(target: &TargetEndpoint, rules_version: u64) -> Self {
         Self {
@@ -448,31 +500,53 @@ impl UpstreamPool {
     }
 
     fn take(&self, target: &TargetEndpoint, rules_version: u64) -> Option<UpstreamConn> {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let UpstreamPoolInner { buckets, total } = &mut *inner;
-        if *total == 0 {
-            return None;
-        }
-        let key = UpstreamPoolKey::from_target(target, rules_version);
+        let key_ref = UpstreamPoolKeyRef {
+            scheme: target.scheme.as_str(),
+            host: target.host.as_str(),
+            port: target.port,
+            rules_version,
+        };
+        let lookup: &dyn UpstreamPoolKeyLookup = &key_ref;
         let now = Instant::now();
-        let mut result = None;
-        let mut remove_bucket = false;
-        if let Some(bucket) = buckets.get_mut(&key) {
-            while let Some(entry) = bucket.pop_back() {
-                *total = total.saturating_sub(1);
-                if now.saturating_duration_since(entry.idle_since) <= UPSTREAM_POOL_IDLE_TTL
-                    && !is_upstream_idle_dead(&entry.conn)
-                {
-                    result = Some(entry.conn);
+        let mut expired: Vec<UpstreamConn> = Vec::new();
+        loop {
+            let candidate = {
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let UpstreamPoolInner { buckets, total } = &mut *inner;
+                if *total == 0 {
                     break;
                 }
+                let mut popped = None;
+                let mut remove_bucket = false;
+                if let Some(bucket) = buckets.get_mut(lookup) {
+                    while let Some(entry) = bucket.pop_back() {
+                        *total = total.saturating_sub(1);
+                        if now.saturating_duration_since(entry.idle_since) <= UPSTREAM_POOL_IDLE_TTL
+                        {
+                            popped = Some(entry.conn);
+                            break;
+                        }
+                        expired.push(entry.conn);
+                    }
+                    remove_bucket = bucket.is_empty();
+                }
+                if remove_bucket {
+                    buckets.remove(lookup);
+                }
+                popped
+            };
+            let Some(conn) = candidate else {
+                break;
+            };
+            // Probe socket liveness outside the pool mutex so `poll_peek` never blocks peers.
+            if !is_upstream_idle_dead(&conn) {
+                drop(expired);
+                return Some(conn);
             }
-            remove_bucket = bucket.is_empty();
+            expired.push(conn);
         }
-        if remove_bucket {
-            buckets.remove(&key);
-        }
-        result
+        drop(expired);
+        None
     }
 
     fn put(&self, conn: UpstreamConn) {
@@ -480,63 +554,94 @@ impl UpstreamPool {
             return;
         }
         let now = Instant::now();
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let UpstreamPoolInner { buckets, total } = &mut *inner;
-        if *total >= UPSTREAM_POOL_MAX_TOTAL {
-            let mut evicted = 0usize;
-            buckets.retain(|_, bucket| {
-                let before = bucket.len();
-                bucket.retain(|entry| {
-                    now.saturating_duration_since(entry.idle_since) <= UPSTREAM_POOL_IDLE_TTL
-                });
-                evicted += before - bucket.len();
-                !bucket.is_empty()
-            });
-            *total = total.saturating_sub(evicted);
-
-            while *total >= UPSTREAM_POOL_MAX_TOTAL {
-                let oldest_key = buckets
-                    .iter()
-                    .filter_map(|(k, q)| q.front().map(|e| (k.clone(), e.idle_since)))
-                    .min_by_key(|(_, ts)| *ts)
-                    .map(|(k, _)| k);
-                let Some(key) = oldest_key else {
-                    break;
-                };
-                let mut remove_bucket = false;
-                if let Some(bucket) = buckets.get_mut(&key) {
-                    if bucket.pop_front().is_some() {
-                        *total = total.saturating_sub(1);
-                    }
-                    remove_bucket = bucket.is_empty();
-                }
-                if remove_bucket {
-                    buckets.remove(&key);
-                }
-            }
-        }
-
-        let key = UpstreamPoolKey::from_target(&conn.target, conn.rules_version);
-        let mut popped = 0usize;
+        let mut evicted_conns: Vec<UpstreamConn> = Vec::new();
         {
-            let bucket = buckets.entry(key).or_default();
-            while bucket.len() >= UPSTREAM_POOL_MAX_PER_TARGET {
-                if bucket.pop_front().is_some() {
-                    popped += 1;
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let UpstreamPoolInner { buckets, total } = &mut *inner;
+            if *total >= UPSTREAM_POOL_MAX_TOTAL {
+                let mut evicted = 0usize;
+                buckets.retain(|_, bucket| {
+                    let mut i = 0usize;
+                    while i < bucket.len() {
+                        if now.saturating_duration_since(bucket[i].idle_since)
+                            > UPSTREAM_POOL_IDLE_TTL
+                        {
+                            if let Some(stale) = bucket.remove(i) {
+                                evicted_conns.push(stale.conn);
+                                evicted += 1;
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    !bucket.is_empty()
+                });
+                *total = total.saturating_sub(evicted);
+
+                while *total >= UPSTREAM_POOL_MAX_TOTAL {
+                    let oldest_key = buckets
+                        .iter()
+                        .filter_map(|(k, q)| q.front().map(|e| (k.clone(), e.idle_since)))
+                        .min_by_key(|(_, ts)| *ts)
+                        .map(|(k, _)| k);
+                    let Some(key) = oldest_key else {
+                        break;
+                    };
+                    let mut remove_bucket = false;
+                    if let Some(bucket) = buckets.get_mut(&key) {
+                        if let Some(stale) = bucket.pop_front() {
+                            evicted_conns.push(stale.conn);
+                            *total = total.saturating_sub(1);
+                        }
+                        remove_bucket = bucket.is_empty();
+                    }
+                    if remove_bucket {
+                        buckets.remove(&key);
+                    }
                 }
             }
-            bucket.push_back(PooledUpstream {
-                conn,
-                idle_since: now,
-            });
+
+            let key_ref = UpstreamPoolKeyRef {
+                scheme: conn.target.scheme.as_str(),
+                host: conn.target.host.as_str(),
+                port: conn.target.port,
+                rules_version: conn.rules_version,
+            };
+            let lookup: &dyn UpstreamPoolKeyLookup = &key_ref;
+            let mut popped = 0usize;
+            if let Some(bucket) = buckets.get_mut(lookup) {
+                while bucket.len() >= UPSTREAM_POOL_MAX_PER_TARGET {
+                    if let Some(stale) = bucket.pop_front() {
+                        evicted_conns.push(stale.conn);
+                        popped += 1;
+                    }
+                }
+                bucket.push_back(PooledUpstream {
+                    conn,
+                    idle_since: now,
+                });
+            } else {
+                let key = UpstreamPoolKey::from_target(&conn.target, conn.rules_version);
+                let mut q = VecDeque::with_capacity(2);
+                q.push_back(PooledUpstream {
+                    conn,
+                    idle_since: now,
+                });
+                buckets.insert(key, q);
+            }
+            *total = total.saturating_sub(popped) + 1;
         }
-        *total = total.saturating_sub(popped) + 1;
+        // Close evicted sockets outside the pool mutex.
+        drop(evicted_conns);
     }
 
     fn clear(&self) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.buckets.clear();
-        inner.total = 0;
+        let drained = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.total = 0;
+            std::mem::take(&mut inner.buckets)
+        };
+        drop(drained);
     }
 }
 
@@ -564,6 +669,7 @@ struct ResponseHookCtx<'a> {
     method: &'a str,
     eff_target: &'a str,
     req_head: &'a [u8],
+    req_content_type: Option<&'a str>,
     req_body: Option<&'a Arc<[u8]>>,
 }
 
@@ -766,8 +872,8 @@ async fn start_proxy_inner(
         plugin_hook: cfg.plugin_hook,
         browser_relay: cfg.browser_relay,
         browser_relay_mode: cfg.browser_relay_mode,
-        history_tx: Mutex::new(history_tx),
-        ws_msg_tx: Mutex::new(ws_msg_tx),
+        history_tx: RwLock::new(history_tx),
+        ws_msg_tx: RwLock::new(ws_msg_tx),
         history_store: history_store_for_ctx,
         events,
         wake,
@@ -979,17 +1085,29 @@ where
                 }
             };
 
-        let is_plugin_internal = ctx.is_plugin_internal_request(&req_head.raw_head);
-        let relay_header = parse_browser_relay_header(&req_head.raw_head);
+        let has_req_body = req_head.parsed.framing.is_chunked
+            || req_head
+                .parsed
+                .framing
+                .content_length
+                .is_some_and(|len| len > 0);
+        let head_flags = scan_request_head_flags(
+            &req_head.raw_head,
+            &ctx.plugin_internal_token,
+            ctx.enforce_plugin_internal_token.load(Ordering::Acquire),
+            req_head.parsed.minor_version >= 1 && has_req_body,
+            ctx.browser_relay.is_some(),
+        );
+        let is_plugin_internal = head_flags.is_plugin_internal;
         let active_browser_relay = ctx.browser_relay.as_ref().and_then(|relay| {
             match ctx.browser_relay_mode {
                 BrowserRelayMode::Always => {
-                    let transport_override = relay_header.flatten();
+                    let transport_override = head_flags.browser_relay.flatten();
                     Some((Arc::clone(relay), transport_override, true))
                 }
                 BrowserRelayMode::HeaderTriggered => {
                     if !is_plugin_internal
-                        && let Some(transport_override) = relay_header
+                        && let Some(transport_override) = head_flags.browser_relay
                         && relay.should_relay_on_header()
                     {
                         Some((Arc::clone(relay), transport_override, false))
@@ -1000,15 +1118,7 @@ where
             }
         });
         let (rules_snap, rules_ver) = ctx.rules_snapshot();
-        let has_req_body = req_head.parsed.framing.is_chunked
-            || req_head
-                .parsed
-                .framing
-                .content_length
-                .is_some_and(|len| len > 0);
-        let sent_100_continue = req_head.parsed.minor_version >= 1
-            && has_req_body
-            && has_expect_100_continue(&req_head.raw_head);
+        let sent_100_continue = head_flags.has_expect_100_continue;
         if sent_100_continue {
             client
                 .get_mut()
@@ -1016,13 +1126,14 @@ where
                 .await?;
             client.get_mut().flush().await?;
         }
-        let forward_head = rewrite_request_head_owned(
+        let forward_head = rewrite_request_head_with_flag(
             req_head.raw_head,
             if !is_tls && is_absolute_http_target(&req_head.parsed.target) {
                 Some(origin_target.as_str())
             } else {
                 None
             },
+            head_flags.needs_rewrite,
         );
 
         if let Some((relay, transport_override, via_dedicated_tunnel)) = active_browser_relay {
@@ -1196,6 +1307,7 @@ where
                             method: &req_head.parsed.method,
                             eff_target: &origin_target,
                             req_head: &forward_head,
+                            req_content_type: req_head.parsed.framing.content_type.as_deref(),
                             req_body: req_prefix_arc.as_ref(),
                         })
                     },
@@ -1280,6 +1392,7 @@ where
                     minor_version,
                     effective_upstream_target,
                     force_intercept_response,
+                    mut req_content_type,
                 ) = match decision {
                     Some(InterceptDecision::Drop) => {
                         let _ = client.get_mut().shutdown().await;
@@ -1297,6 +1410,7 @@ where
                         req_head.parsed.minor_version,
                         target.clone(),
                         true,
+                        req_head.parsed.framing.content_type,
                     ),
                     Some(InterceptDecision::ForwardModified {
                         head_text,
@@ -1324,14 +1438,23 @@ where
                         } else {
                             Vec::new()
                         };
-                        let (method, eff_target, keep_alive, minor_ver) = parsed_final
-                            .map(|h| (h.method, h.target, h.keep_alive, h.minor_version))
+                        let (method, eff_target, keep_alive, minor_ver, ct) = parsed_final
+                            .map(|h| {
+                                (
+                                    h.method,
+                                    h.target,
+                                    h.keep_alive,
+                                    h.minor_version,
+                                    h.framing.content_type,
+                                )
+                            })
                             .unwrap_or_else(|_| {
                                 (
                                     req_head.parsed.method.clone(),
                                     origin_target.clone(),
                                     false,
                                     req_head.parsed.minor_version,
+                                    None,
                                 )
                             });
                         let eff_upstream = target_override.unwrap_or_else(|| target.clone());
@@ -1347,6 +1470,7 @@ where
                             minor_ver,
                             eff_upstream,
                             intercept_response,
+                            ct,
                         )
                     }
                     Some(InterceptDecision::ForwardOriginal) | None => (
@@ -1361,6 +1485,7 @@ where
                         req_head.parsed.minor_version,
                         target.clone(),
                         false,
+                        req_head.parsed.framing.content_type,
                     ),
                 };
 
@@ -1389,6 +1514,7 @@ where
                         eff_target = parsed_mr.target;
                         keep_alive = parsed_mr.keep_alive;
                         final_chunked = parsed_mr.framing.is_chunked;
+                        req_content_type = parsed_mr.framing.content_type;
                     }
                     edited = true;
                 }
@@ -1401,9 +1527,6 @@ where
                     && hook.has_request_hooks()
                 {
                     let (req_path, req_query) = split_path_and_query(&eff_target);
-                    let content_type = parse_request_head(&final_head)
-                        .ok()
-                        .and_then(|h| h.framing.content_type);
                     let meta = ProxyRequestMeta {
                         scheme: effective_upstream_target.scheme.clone(),
                         host: effective_upstream_target.host.clone(),
@@ -1411,7 +1534,7 @@ where
                         method: method.clone(),
                         path: req_path,
                         query: req_query,
-                        content_type,
+                        content_type: req_content_type.clone(),
                         body_len: final_body.len(),
                     };
                     if hook.matches_request(&meta) {
@@ -1454,6 +1577,7 @@ where
                                     && parsed_mod.as_ref().is_ok_and(|h| h.framing.is_chunked);
                                 if let Ok(h) = parsed_mod {
                                     keep_alive = h.keep_alive;
+                                    req_content_type = h.framing.content_type;
                                 }
                                 edited = true;
                             }
@@ -1528,6 +1652,7 @@ where
                                     method: &method,
                                     eff_target: &eff_target,
                                     req_head: &final_head,
+                                    req_content_type: req_content_type.as_deref(),
                                     req_body: req_body_arc.as_ref(),
                                 })
                             },
@@ -2312,9 +2437,7 @@ where
         let (req_path, req_query) = split_path_and_query(hc.eff_target);
         let req_headers = extract_raw_headers(hc.req_head);
         let resp_headers = extract_raw_headers(&raw_head);
-        let req_ct = parse_request_head(hc.req_head)
-            .ok()
-            .and_then(|h| h.framing.content_type);
+        let req_ct = hc.req_content_type.map(str::to_owned);
         let req_body = hc
             .req_body
             .map(Arc::clone)
@@ -2734,10 +2857,7 @@ where
 }
 
 async fn write_head_block<W: AsyncWrite + Unpin>(writer: &mut W, head: &[u8]) -> io::Result<()> {
-    let mut buf = Vec::with_capacity(head.len() + 4);
-    buf.extend_from_slice(head);
-    buf.extend_from_slice(b"\r\n\r\n");
-    writer.write_all(&buf).await
+    write_two_slices_all(writer, head, b"\r\n\r\n").await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2849,13 +2969,39 @@ where
                 .await?;
         let chunk_size = parse_chunk_size(&size_line)?;
         size_line.extend_from_slice(b"\r\n");
-        writer.write_all(&size_line).await?;
 
         if chunk_size == 0 {
+            writer.write_all(&size_line).await?;
             stream_trailers(reader, writer).await?;
             return Ok(());
         }
 
+        // Fast path: when the full chunk + terminator is already buffered in `reader`, coalesce
+        // `size_line + payload + "\r\n"` into a single vectored write (3x fewer syscalls / TLS
+        // records on small SSE & chunked JSON responses).
+        let buf = reader.fill_buf().await?;
+        let term_len = if buf.len() >= chunk_size + 2
+            && buf[chunk_size] == b'\r'
+            && buf[chunk_size + 1] == b'\n'
+        {
+            Some(2usize)
+        } else if buf.len() > chunk_size && buf[chunk_size] == b'\n' {
+            Some(1usize)
+        } else {
+            None
+        };
+        if let Some(tlen) = term_len {
+            let payload = &buf[..chunk_size];
+            record_capture_slice(captured, truncated, payload);
+            write_three_slices_all(writer, &size_line, payload, b"\r\n").await?;
+            reader.consume(chunk_size + tlen);
+            if flush_each_chunk {
+                writer.flush().await?;
+            }
+            continue;
+        }
+
+        writer.write_all(&size_line).await?;
         stream_exact_bytes(
             reader,
             writer,
@@ -3311,13 +3457,107 @@ fn resolve_target(
     ))
 }
 
+struct RequestHeadFlags {
+    is_plugin_internal: bool,
+    browser_relay: Option<Option<BrowserRelayTransport>>,
+    has_expect_100_continue: bool,
+    needs_rewrite: bool,
+}
+
+/// Scans `raw_head` in a single pass to extract plugin-internal auth, browser-relay header,
+/// `Expect: 100-continue`, and whether any hop-by-hop header stripping or CRLF normalization is
+/// needed (replacing 4 separate header scans + 4 colon searches per line).
+fn scan_request_head_flags(
+    raw_head: &[u8],
+    expected_token: &str,
+    strict_token: bool,
+    check_expect: bool,
+    check_relay: bool,
+) -> RequestHeadFlags {
+    let expected = expected_token.as_bytes();
+    let mut flags = RequestHeadFlags {
+        is_plugin_internal: false,
+        browser_relay: None,
+        has_expect_100_continue: false,
+        needs_rewrite: false,
+    };
+    let mut pos = 0usize;
+    let mut line_index = 0usize;
+    while pos <= raw_head.len() {
+        let rel_nl = raw_head[pos..].iter().position(|&b| b == b'\n');
+        let (line_end, next_pos) = match rel_nl {
+            Some(off) => {
+                let end = pos + off;
+                if end == pos || raw_head[end - 1] != b'\r' {
+                    flags.needs_rewrite = true;
+                    (end, end + 1)
+                } else {
+                    (end - 1, end + 1)
+                }
+            }
+            None => (raw_head.len(), raw_head.len() + 1),
+        };
+        if line_index > 0 {
+            let line = &raw_head[pos..line_end];
+            if let Some(colon) = line.iter().position(|&b| b == b':') {
+                let name = line[..colon].trim_ascii();
+                if name.eq_ignore_ascii_case(b"proxy-connection")
+                    || name.eq_ignore_ascii_case(b"proxy-authorization")
+                {
+                    flags.needs_rewrite = true;
+                } else if name.eq_ignore_ascii_case(PLUGIN_INTERNAL_HEADER.as_bytes()) {
+                    flags.needs_rewrite = true;
+                    let value = line[colon + 1..].trim_ascii();
+                    if constant_time_eq(value, expected) || (!strict_token && value == b"1") {
+                        flags.is_plugin_internal = true;
+                    }
+                } else if name.eq_ignore_ascii_case(BROWSER_RELAY_HEADER.as_bytes()) {
+                    flags.needs_rewrite = true;
+                    if check_relay && flags.browser_relay.is_none() {
+                        let value = line[colon + 1..].trim_ascii();
+                        if !(value.eq_ignore_ascii_case(b"0")
+                            || value.eq_ignore_ascii_case(b"false")
+                            || value.eq_ignore_ascii_case(b"off"))
+                        {
+                            if value.eq_ignore_ascii_case(b"xhr")
+                                || value.eq_ignore_ascii_case(b"xmlhttprequest")
+                            {
+                                flags.browser_relay = Some(Some(BrowserRelayTransport::Xhr));
+                            } else if value.eq_ignore_ascii_case(b"fetch") {
+                                flags.browser_relay = Some(Some(BrowserRelayTransport::Fetch));
+                            } else {
+                                flags.browser_relay = Some(None);
+                            }
+                        }
+                    }
+                } else if check_expect
+                    && !flags.has_expect_100_continue
+                    && name.eq_ignore_ascii_case(b"expect")
+                    && line[colon + 1..]
+                        .split(|&b| b == b',')
+                        .any(|tok| tok.trim_ascii().eq_ignore_ascii_case(b"100-continue"))
+                {
+                    flags.has_expect_100_continue = true;
+                }
+            }
+        }
+        line_index += 1;
+        pos = next_pos;
+    }
+    flags
+}
+
 /// Rewrites only the request-line target (when `new_target` is `Some`) and strips hop-by-hop
 /// `Proxy-Connection` headers while preserving all remaining header bytes verbatim.
 ///
 /// Takes ownership of `raw_head` so the common HTTPS/origin-form case with already-CRLF line
-/// endings and no `Proxy-Connection` header performs zero allocations and zero copies.
-fn rewrite_request_head_owned(raw_head: Vec<u8>, new_target: Option<&str>) -> Vec<u8> {
-    if new_target.is_none() && !needs_head_rewrite(&raw_head) {
+/// endings and no stripped headers performs zero allocations and zero copies.
+fn rewrite_request_head_with_flag(
+    raw_head: Vec<u8>,
+    new_target: Option<&str>,
+    needs_rewrite: bool,
+) -> Vec<u8> {
+    if new_target.is_none() && !needs_rewrite {
         return raw_head;
     }
 
@@ -3358,28 +3598,10 @@ fn rewrite_request_head_owned(raw_head: Vec<u8>, new_target: Option<&str>) -> Ve
     out
 }
 
-fn needs_head_rewrite(raw_head: &[u8]) -> bool {
-    let mut pos = 0usize;
-    let mut line_index = 0usize;
-    while pos <= raw_head.len() {
-        let rel_nl = raw_head[pos..].iter().position(|&b| b == b'\n');
-        let (line_end, next_pos) = match rel_nl {
-            Some(off) => {
-                let end = pos + off;
-                if end == pos || raw_head[end - 1] != b'\r' {
-                    return true;
-                }
-                (end - 1, end + 1)
-            }
-            None => (raw_head.len(), raw_head.len() + 1),
-        };
-        if line_index > 0 && is_stripped_proxy_header(&raw_head[pos..line_end]) {
-            return true;
-        }
-        line_index += 1;
-        pos = next_pos;
-    }
-    false
+#[cfg(test)]
+fn rewrite_request_head_owned(raw_head: Vec<u8>, new_target: Option<&str>) -> Vec<u8> {
+    let flags = scan_request_head_flags(&raw_head, "", false, false, false);
+    rewrite_request_head_with_flag(raw_head, new_target, flags.needs_rewrite)
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -3393,160 +3615,14 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+#[cfg(test)]
 fn has_plugin_internal_header(raw_head: &[u8], expected_token: &str, strict: bool) -> bool {
-    let expected = expected_token.as_bytes();
-    let mut pos = 0usize;
-    let mut line_index = 0usize;
-    while pos <= raw_head.len() {
-        let rel_nl = raw_head[pos..].iter().position(|&b| b == b'\n');
-        let (line_end, next_pos) = match rel_nl {
-            Some(off) => {
-                let end = pos + off;
-                let trimmed = if end > pos && raw_head[end - 1] == b'\r' {
-                    end - 1
-                } else {
-                    end
-                };
-                (trimmed, end + 1)
-            }
-            None => (raw_head.len(), raw_head.len() + 1),
-        };
-        if line_index > 0 {
-            let line = &raw_head[pos..line_end];
-            if let Some(colon) = line.iter().position(|&b| b == b':')
-                && line[..colon]
-                    .trim_ascii()
-                    .eq_ignore_ascii_case(PLUGIN_INTERNAL_HEADER.as_bytes())
-            {
-                let value = line[colon + 1..].trim_ascii();
-                if constant_time_eq(value, expected) {
-                    return true;
-                }
-                if !strict && value == b"1" {
-                    return true;
-                }
-            }
-        }
-        line_index += 1;
-        pos = next_pos;
-    }
-    false
+    scan_request_head_flags(raw_head, expected_token, strict, false, false).is_plugin_internal
 }
 
+#[cfg(test)]
 fn has_expect_100_continue(raw_head: &[u8]) -> bool {
-    let mut pos = 0usize;
-    let mut line_index = 0usize;
-    while pos <= raw_head.len() {
-        let rel_nl = raw_head[pos..].iter().position(|&b| b == b'\n');
-        let (line_end, next_pos) = match rel_nl {
-            Some(off) => {
-                let end = pos + off;
-                let trimmed = if end > pos && raw_head[end - 1] == b'\r' {
-                    end - 1
-                } else {
-                    end
-                };
-                (trimmed, end + 1)
-            }
-            None => (raw_head.len(), raw_head.len() + 1),
-        };
-        if line_index > 0 {
-            let line = &raw_head[pos..line_end];
-            if let Some(colon) = line.iter().position(|&b| b == b':')
-                && line[..colon].trim_ascii().eq_ignore_ascii_case(b"expect")
-            {
-                let val = &line[colon + 1..];
-                if val
-                    .split(|&b| b == b',')
-                    .any(|tok| tok.trim_ascii().eq_ignore_ascii_case(b"100-continue"))
-                {
-                    return true;
-                }
-            }
-        }
-        line_index += 1;
-        pos = next_pos;
-    }
-    false
-}
-
-fn is_plugin_internal_header_line(line: &[u8]) -> bool {
-    let Some(colon) = line.iter().position(|&b| b == b':') else {
-        return false;
-    };
-    line[..colon]
-        .trim_ascii()
-        .eq_ignore_ascii_case(PLUGIN_INTERNAL_HEADER.as_bytes())
-}
-
-fn is_proxy_authorization_header(line: &[u8]) -> bool {
-    let Some(colon) = line.iter().position(|&b| b == b':') else {
-        return false;
-    };
-    line[..colon]
-        .trim_ascii()
-        .eq_ignore_ascii_case(b"proxy-authorization")
-}
-
-fn is_browser_relay_header_line(line: &[u8]) -> bool {
-    let Some(colon) = line.iter().position(|&b| b == b':') else {
-        return false;
-    };
-    line[..colon]
-        .trim_ascii()
-        .eq_ignore_ascii_case(BROWSER_RELAY_HEADER.as_bytes())
-}
-
-/// Parses [`BROWSER_RELAY_HEADER`] from a raw HTTP request head.
-///
-/// Returns `None` when absent or explicitly disabled (`0` / `false` / `off`), `Some(None)` when
-/// enabled with the default transport (`1` / `true` / `yes` / `auto`), and `Some(Some(t))` when a
-/// specific in-page transport (`fetch` / `xhr`) was requested.
-fn parse_browser_relay_header(raw_head: &[u8]) -> Option<Option<BrowserRelayTransport>> {
-    let mut pos = 0usize;
-    let mut line_index = 0usize;
-    while pos <= raw_head.len() {
-        let rel_nl = raw_head[pos..].iter().position(|&b| b == b'\n');
-        let (line_end, next_pos) = match rel_nl {
-            Some(off) => {
-                let end = pos + off;
-                let trimmed = if end > pos && raw_head[end - 1] == b'\r' {
-                    end - 1
-                } else {
-                    end
-                };
-                (trimmed, end + 1)
-            }
-            None => (raw_head.len(), raw_head.len() + 1),
-        };
-        if line_index > 0 {
-            let line = &raw_head[pos..line_end];
-            if let Some(colon) = line.iter().position(|&b| b == b':')
-                && line[..colon]
-                    .trim_ascii()
-                    .eq_ignore_ascii_case(BROWSER_RELAY_HEADER.as_bytes())
-            {
-                let value = line[colon + 1..].trim_ascii();
-                if value.eq_ignore_ascii_case(b"0")
-                    || value.eq_ignore_ascii_case(b"false")
-                    || value.eq_ignore_ascii_case(b"off")
-                {
-                    return None;
-                }
-                if value.eq_ignore_ascii_case(b"xhr") || value.eq_ignore_ascii_case(b"xmlhttprequest")
-                {
-                    return Some(Some(BrowserRelayTransport::Xhr));
-                }
-                if value.eq_ignore_ascii_case(b"fetch") {
-                    return Some(Some(BrowserRelayTransport::Fetch));
-                }
-                return Some(None);
-            }
-        }
-        line_index += 1;
-        pos = next_pos;
-    }
-    None
+    scan_request_head_flags(raw_head, "", false, true, false).has_expect_100_continue
 }
 
 enum RelayBodyError {
@@ -3632,6 +3708,54 @@ fn default_http_reason_phrase(status: u16) -> &'static str {
         504 => "Gateway Timeout",
         _ => "OK",
     }
+}
+
+async fn write_three_slices_all<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    mut first: &[u8],
+    mut second: &[u8],
+    mut third: &[u8],
+) -> io::Result<()> {
+    if !writer.is_write_vectored() {
+        if !first.is_empty() {
+            writer.write_all(first).await?;
+        }
+        if !second.is_empty() {
+            writer.write_all(second).await?;
+        }
+        if !third.is_empty() {
+            writer.write_all(third).await?;
+        }
+        return Ok(());
+    }
+    while !first.is_empty() || !second.is_empty() || !third.is_empty() {
+        let bufs = [
+            IoSlice::new(first),
+            IoSlice::new(second),
+            IoSlice::new(third),
+        ];
+        let mut n = writer.write_vectored(&bufs).await?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write whole vectored chunk to client",
+            ));
+        }
+        if n < first.len() {
+            first = &first[n..];
+            continue;
+        }
+        n -= first.len();
+        first = &[];
+        if n < second.len() {
+            second = &second[n..];
+            continue;
+        }
+        n -= second.len();
+        second = &[];
+        third = &third[n.min(third.len())..];
+    }
+    Ok(())
 }
 
 async fn write_two_slices_all<W: AsyncWrite + Unpin>(
@@ -4066,58 +4190,87 @@ where
         // Run optional `onWsMessage(conn, msg)` plugin hooks before interactive WS Intercept.
         if let Some(hook) = ctx.plugin_hook.as_ref()
             && hook.has_ws_message_hooks()
+            && (msg_rsv1
+                || hook.matches_ws_message(
+                    ws_scheme,
+                    &target.host,
+                    target.port,
+                    ws_path,
+                    msg_payload.len(),
+                ))
         {
             let hook_payload = if msg_rsv1 {
                 let inflated = inflate_permessage_deflate(&msg_payload, MAX_WS_CAPTURE_BYTES)
                     .unwrap_or_else(|| msg_payload.clone());
                 cached_plain = Some(inflated.clone());
-                inflated
+                if !hook.matches_ws_message(
+                    ws_scheme,
+                    &target.host,
+                    target.port,
+                    ws_path,
+                    inflated.len(),
+                ) {
+                    Vec::new()
+                } else {
+                    inflated
+                }
             } else {
                 msg_payload.clone()
             };
-            let hook_input = crate::plugin_hook::ProxyWsMessageHookInput {
-                connection_id,
-                scheme: ws_scheme.to_owned(),
-                host: target.host.clone(),
-                port: target.port,
-                path: ws_path.to_owned(),
-                query: ws_query.to_owned(),
-                direction,
-                opcode: msg_opcode,
-                payload: hook_payload,
-                truncated: false,
-            };
-            let hook_arc = Arc::clone(hook);
-            let decision = tokio::task::spawn_blocking(move || hook_arc.on_ws_message(hook_input))
-                .await
-                .unwrap_or_default();
-            if let Some(n) = decision.note {
-                plugin_note = n;
-            }
-            if decision.drop {
-                let recorded = cached_plain.take().unwrap_or(msg_payload);
-                ctx.record_ws_message(NewWsMessage {
+            if !msg_rsv1
+                || hook.matches_ws_message(
+                    ws_scheme,
+                    &target.host,
+                    target.port,
+                    ws_path,
+                    hook_payload.len(),
+                )
+            {
+                let hook_input = crate::plugin_hook::ProxyWsMessageHookInput {
                     connection_id,
-                    timestamp_ms: now_unix_ms(),
+                    scheme: ws_scheme.to_owned(),
+                    host: target.host.clone(),
+                    port: target.port,
+                    path: ws_path.to_owned(),
+                    query: ws_query.to_owned(),
                     direction,
                     opcode: msg_opcode,
-                    payload: recorded,
-                    edited: false,
-                    dropped: true,
+                    payload: hook_payload,
                     truncated: false,
-                    note: plugin_note,
-                });
-                continue;
-            }
-            if let Some(new_payload) = decision.payload {
-                msg_payload = new_payload;
-                msg_rsv1 = false;
-                cached_plain = None;
-                plugin_edited = true;
-            }
-            if let Some(new_op) = decision.opcode {
-                msg_opcode = new_op;
-                plugin_edited = true;
+                };
+                let hook_arc = Arc::clone(hook);
+                let decision =
+                    tokio::task::spawn_blocking(move || hook_arc.on_ws_message(hook_input))
+                        .await
+                        .unwrap_or_default();
+                if let Some(n) = decision.note {
+                    plugin_note = n;
+                }
+                if decision.drop {
+                    let recorded = cached_plain.take().unwrap_or(msg_payload);
+                    ctx.record_ws_message(NewWsMessage {
+                        connection_id,
+                        timestamp_ms: now_unix_ms(),
+                        direction,
+                        opcode: msg_opcode,
+                        payload: recorded,
+                        edited: false,
+                        dropped: true,
+                        truncated: false,
+                        note: plugin_note,
+                    });
+                    continue;
+                }
+                if let Some(new_payload) = decision.payload {
+                    msg_payload = new_payload;
+                    msg_rsv1 = false;
+                    cached_plain = None;
+                    plugin_edited = true;
+                }
+                if let Some(new_op) = decision.opcode {
+                    msg_opcode = new_op;
+                    plugin_edited = true;
+                }
             }
         }
 
@@ -4312,10 +4465,14 @@ async fn write_browser_relay_error_response<W: AsyncWrite + Unpin>(
 }
 
 fn is_stripped_proxy_header(line: &[u8]) -> bool {
-    is_proxy_connection_header(line)
-        || is_proxy_authorization_header(line)
-        || is_plugin_internal_header_line(line)
-        || is_browser_relay_header_line(line)
+    let Some(colon) = line.iter().position(|&b| b == b':') else {
+        return false;
+    };
+    let name = line[..colon].trim_ascii();
+    name.eq_ignore_ascii_case(b"proxy-connection")
+        || name.eq_ignore_ascii_case(b"proxy-authorization")
+        || name.eq_ignore_ascii_case(PLUGIN_INTERNAL_HEADER.as_bytes())
+        || name.eq_ignore_ascii_case(BROWSER_RELAY_HEADER.as_bytes())
 }
 
 fn write_rewritten_request_line(out: &mut Vec<u8>, line: &[u8], new_target: &str) {
@@ -4336,15 +4493,6 @@ fn write_rewritten_request_line(out: &mut Vec<u8>, line: &[u8], new_target: &str
     out.extend_from_slice(new_target.as_bytes());
     out.push(b' ');
     out.extend_from_slice(version);
-}
-
-fn is_proxy_connection_header(line: &[u8]) -> bool {
-    let Some(colon) = line.iter().position(|&b| b == b':') else {
-        return false;
-    };
-    line[..colon]
-        .trim_ascii()
-        .eq_ignore_ascii_case(b"proxy-connection")
 }
 
 fn split_path_and_query(origin_target: &str) -> (String, String) {
@@ -4666,5 +4814,29 @@ mod tests {
         let (_, new_body) =
             run_response_mr(&rules, head, large_body.as_bytes(), None, true).expect("body mr");
         assert!(new_body.ends_with(b"FOUND"));
+    }
+
+    #[tokio::test]
+    async fn scan_request_head_flags_and_write_three_slices_match_semantics() {
+        let head = b"POST /api HTTP/1.1\r\nHost: example.com\r\nExpect: 100-continue\r\nX-FloatSuite-Browser: xhr\r\nX-FloatSuite-Plugin-Internal: tok123\r\nProxy-Connection: keep-alive";
+        let flags = scan_request_head_flags(head, "tok123", true, true, true);
+        assert!(flags.is_plugin_internal);
+        assert_eq!(flags.browser_relay, Some(Some(BrowserRelayTransport::Xhr)));
+        assert!(flags.has_expect_100_continue);
+        assert!(flags.needs_rewrite);
+
+        // Clean HTTPS request needs no rewrite and sets no flags.
+        let clean = b"GET /ok HTTP/1.1\r\nHost: example.com\r\nAccept: */*";
+        let clean_flags = scan_request_head_flags(clean, "tok123", true, true, true);
+        assert!(!clean_flags.is_plugin_internal);
+        assert_eq!(clean_flags.browser_relay, None);
+        assert!(!clean_flags.has_expect_100_continue);
+        assert!(!clean_flags.needs_rewrite);
+
+        let mut sink = Vec::new();
+        write_three_slices_all(&mut sink, b"5\r\n", b"hello", b"\r\n")
+            .await
+            .expect("write_three_slices_all");
+        assert_eq!(sink, b"5\r\nhello\r\n");
     }
 }

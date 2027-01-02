@@ -1154,19 +1154,61 @@ where
                             Some(decompressed) => Cow::Owned(decompressed),
                             None => Cow::Borrowed(&resp.body),
                         };
-                    let body_str = String::from_utf8_lossy(&decoded_body);
-                    let word_count = body_str.split_whitespace().count();
-                    let line_count = if body_str.is_empty() {
-                        0
-                    } else {
-                        body_str.lines().count()
-                    };
-                    let grep_matched = if grep_c.is_enabled() {
-                        let head_str = String::from_utf8_lossy(&resp.raw_head);
-                        grep_c.matches(&head_str, &body_str)
-                    } else {
-                        false
-                    };
+                    let (word_count, line_count, grep_matched) =
+                        match std::str::from_utf8(&decoded_body) {
+                            Ok(body_str) => {
+                                let wc = body_str.split_whitespace().count();
+                                let lc = if body_str.is_empty() {
+                                    0
+                                } else {
+                                    body_str.lines().count()
+                                };
+                                let gm = if grep_c.is_enabled() {
+                                    let head_str = String::from_utf8_lossy(&resp.raw_head);
+                                    grep_c.matches(&head_str, body_str)
+                                } else {
+                                    false
+                                };
+                                (wc, lc, gm)
+                            }
+                            Err(_) if !grep_c.is_enabled() => {
+                                // Fast zero-allocation ASCII word/line count for non-UTF-8 binary bodies.
+                                let mut wc = 0usize;
+                                let mut in_word = false;
+                                let mut nl = 0usize;
+                                for &b in decoded_body.as_ref() {
+                                    if b == b'\n' {
+                                        nl += 1;
+                                    }
+                                    if b.is_ascii_whitespace() {
+                                        in_word = false;
+                                    } else if !in_word {
+                                        wc += 1;
+                                        in_word = true;
+                                    }
+                                }
+                                let lc = if decoded_body.is_empty() {
+                                    0
+                                } else if decoded_body.last() == Some(&b'\n') {
+                                    nl
+                                } else {
+                                    nl + 1
+                                };
+                                (wc, lc, false)
+                            }
+                            Err(_) => {
+                                let body_str = String::from_utf8_lossy(&decoded_body);
+                                let wc = body_str.split_whitespace().count();
+                                let lc = if body_str.is_empty() {
+                                    0
+                                } else {
+                                    body_str.lines().count()
+                                };
+                                let head_str = String::from_utf8_lossy(&resp.raw_head);
+                                let gm = grep_c.matches(&head_str, &body_str);
+                                (wc, lc, gm)
+                            }
+                        };
                     let response_len = resp.raw_head.len() + resp.body.len();
                     FuzzResultItem {
                         index: req.index,
