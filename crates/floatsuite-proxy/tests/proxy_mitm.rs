@@ -4802,3 +4802,229 @@ async fn ws_proxy_plugin_hook_modifies_and_drops_live_frames() {
     .await
     .expect("WS plugin hook test timed out");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ws_proxy_plugin_hook_receives_query_and_preserves_plugin_edits_through_intercept() {
+    use floatsuite_core::storage::WsMessageFilter;
+    use floatsuite_core::ws_wire::{
+        MAX_WS_CAPTURE_BYTES, WsDirection, WsOpcode, compute_ws_accept_key, read_ws_frame,
+        write_ws_frame,
+    };
+    use floatsuite_proxy::{
+        ProxyRequestDecision, ProxyRequestHookInput, ProxyRequestMeta, ProxyResponseDecision,
+        ProxyResponseHookInput, ProxyResponseMeta, ProxyWsMessageDecision, ProxyWsMessageHookInput,
+    };
+
+    struct QueryAndNoteWsHook;
+    impl ProxyPluginHook for QueryAndNoteWsHook {
+        fn has_request_hooks(&self) -> bool {
+            false
+        }
+        fn has_response_hooks(&self) -> bool {
+            false
+        }
+        fn matches_request(&self, _: &ProxyRequestMeta) -> bool {
+            false
+        }
+        fn matches_response(&self, _: &ProxyResponseMeta) -> bool {
+            false
+        }
+        fn on_request(&self, _: ProxyRequestHookInput) -> ProxyRequestDecision {
+            ProxyRequestDecision::Pass
+        }
+        fn on_response(&self, _: ProxyResponseHookInput) -> ProxyResponseDecision {
+            ProxyResponseDecision::default()
+        }
+        fn has_ws_message_hooks(&self) -> bool {
+            true
+        }
+        fn on_ws_message(&self, input: ProxyWsMessageHookInput) -> ProxyWsMessageDecision {
+            if input.direction == WsDirection::ClientToServer && input.payload == b"hello" {
+                return ProxyWsMessageDecision {
+                    payload: Some(format!("q={}", input.query).into_bytes()),
+                    note: Some(format!("path={}|query={}", input.path, input.query)),
+                    ..Default::default()
+                };
+            }
+            ProxyWsMessageDecision::default()
+        }
+    }
+
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut sock);
+            let req_head = floatsuite_core::http_wire::read_head_bytes(&mut reader)
+                .await
+                .unwrap()
+                .unwrap();
+            let key = String::from_utf8_lossy(&req_head)
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_owned())
+                })
+                .unwrap();
+            let accept = compute_ws_accept_key(&key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            reader.get_mut().write_all(resp.as_bytes()).await.unwrap();
+            reader.get_mut().flush().await.unwrap();
+
+            let f1 = read_ws_frame(&mut reader, MAX_WS_CAPTURE_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                f1.payload, b"q=room=42&token=abc",
+                "onWsMessage must receive full WS query string and forward plugin rewrite through intercept"
+            );
+            write_ws_frame(reader.get_mut(), WsOpcode::Text, b"ok", false, true, false)
+                .await
+                .unwrap();
+            let _ = read_ws_frame(&mut reader, MAX_WS_CAPTURE_BYTES).await;
+        });
+
+        let env = setup_proxy_with_hook(Some(Arc::new(QueryAndNoteWsHook))).await;
+        let sock = TcpStream::connect(env.proxy.listen_addr).await.unwrap();
+        let mut client = BufReader::new(sock);
+        let upgrade_req = format!(
+            "GET http://127.0.0.1:{}/ws/chat?room=42&token=abc HTTP/1.1\r\n\
+             Host: 127.0.0.1:{}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            up_addr.port(),
+            up_addr.port()
+        );
+        client
+            .get_mut()
+            .write_all(upgrade_req.as_bytes())
+            .await
+            .unwrap();
+        client.get_mut().flush().await.unwrap();
+        let up_resp = read_raw_response(&mut client, "GET", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(up_resp.status_code, 101);
+
+        // Enable WS Intercept AFTER upgrade so ForwardOriginal exercises plugin_edited + plugin_note preservation.
+        env.proxy.intercept.set_enabled(true);
+        write_ws_frame(client.get_mut(), WsOpcode::Text, b"hello", true, true, false)
+            .await
+            .unwrap();
+
+        // Wait for the C->S WS frame to arrive in the Intercept queue and ForwardOriginal.
+        let queued = loop {
+            if let Ok(ProxyEvent::InterceptQueued(item)) = env.events.try_recv()
+                && item.direction.is_ws()
+            {
+                break item;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert!(env.proxy.intercept.decide(queued.id, InterceptDecision::ForwardOriginal));
+        env.proxy.intercept.set_enabled(false);
+
+        let reply = read_ws_frame(&mut client, MAX_WS_CAPTURE_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.payload, b"ok");
+
+        let _ = write_ws_frame(client.get_mut(), WsOpcode::Close, &[], true, true, false).await;
+        drop(client);
+        server.await.unwrap();
+        env.proxy.stop().await;
+
+        let msgs = env
+            .store
+            .query_ws_messages(&WsMessageFilter::default())
+            .unwrap();
+        assert!(
+            msgs.iter().any(|m| {
+                m.edited
+                    && m.note == "path=/ws/chat|query=room=42&token=abc"
+                    && m.preview.contains("q=room=42&token=abc")
+            }),
+            "ForwardOriginal after WS plugin edit must preserve edited=true and plugin_note: {msgs:?}"
+        );
+    })
+    .await
+    .expect("WS query + intercept preservation test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mitm_proxy_streams_content_length_sse_chunks_immediately() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut sock);
+            let _ = floatsuite_core::http_wire::read_head_bytes(&mut reader)
+                .await
+                .unwrap();
+            let chunk1 = b"data: first\n\n";
+            let chunk2 = b"data: second\n\n";
+            let total_len = chunk1.len() + chunk2.len();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n"
+            );
+            reader.get_mut().write_all(head.as_bytes()).await.unwrap();
+            reader.get_mut().write_all(chunk1).await.unwrap();
+            reader.get_mut().flush().await.unwrap();
+
+            // Hold chunk 2 until client confirms chunk 1 arrived immediately!
+            let _ = release_rx.await;
+            reader.get_mut().write_all(chunk2).await.unwrap();
+            reader.get_mut().flush().await.unwrap();
+        });
+
+        let env = setup_proxy_with_hook(None).await;
+        let mut client = TcpStream::connect(env.proxy.listen_addr).await.unwrap();
+        let req = format!(
+            "GET http://127.0.0.1:{}/sse-cl HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            up_addr.port(),
+            up_addr.port()
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        client.flush().await.unwrap();
+
+        let mut received = Vec::new();
+        let mut buf = [0u8; 512];
+        loop {
+            let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
+                .await
+                .expect("Content-Length SSE first chunk must flush immediately without waiting for second chunk")
+                .unwrap();
+            assert!(n > 0);
+            received.extend_from_slice(&buf[..n]);
+            if String::from_utf8_lossy(&received).contains("data: first\n\n") {
+                break;
+            }
+        }
+        let _ = release_tx.send(());
+        loop {
+            let n = client.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            received.extend_from_slice(&buf[..n]);
+        }
+        let full = String::from_utf8_lossy(&received);
+        assert!(full.contains("data: first\n\n") && full.contains("data: second\n\n"));
+
+        server.await.unwrap();
+        env.proxy.stop().await;
+    })
+    .await
+    .expect("Content-Length SSE streaming test timed out");
+}

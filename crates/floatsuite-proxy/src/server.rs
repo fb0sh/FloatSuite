@@ -1676,7 +1676,7 @@ where
                         host: effective_target_endpoint.host.clone(),
                         port: effective_target_endpoint.port,
                         path: ws_path_copy.clone(),
-                        query: ws_query_copy,
+                        query: ws_query_copy.clone(),
                         tls: ws_tls,
                         request_head: ws_upgrade_req_head,
                         response_head: ws_upgrade_resp_head,
@@ -1688,6 +1688,7 @@ where
                     conn_id,
                     effective_target_endpoint,
                     ws_path_copy,
+                    ws_query_copy,
                     Arc::clone(&ctx),
                 )
                 .await;
@@ -1973,12 +1974,27 @@ where
             }
         })?;
         if remaining > 0 {
-            stream_exact_bytes(upstream, client, remaining, &mut raw_message, &mut truncated)
-                .await
-                .map_err(|err| ResponseFailure::AfterUpstreamBytes {
-                    err,
-                    client_head_sent: true,
+            if is_sse {
+                client.flush().await.map_err(|e| {
+                    ResponseFailure::AfterUpstreamBytes {
+                        err: ConnError::Io(e),
+                        client_head_sent: true,
+                    }
                 })?;
+            }
+            stream_exact_bytes(
+                upstream,
+                client,
+                remaining,
+                &mut raw_message,
+                &mut truncated,
+                is_sse,
+            )
+            .await
+            .map_err(|err| ResponseFailure::AfterUpstreamBytes {
+                err,
+                client_head_sent: true,
+            })?;
         }
     } else {
         // RFC 9112 §6.3: non-chunked final Transfer-Encoding or absent CL/TE is close-delimited.
@@ -2102,12 +2118,19 @@ where
 
                 let mut captured = build_capped_raw_message(&raw_head, &body);
                 let mut truncated = true;
-                stream_exact_bytes(upstream, client, chunk_size, &mut captured, &mut truncated)
-                    .await
-                    .map_err(|err| ResponseFailure::AfterUpstreamBytes {
-                        err,
-                        client_head_sent: true,
-                    })?;
+                stream_exact_bytes(
+                    upstream,
+                    client,
+                    chunk_size,
+                    &mut captured,
+                    &mut truncated,
+                    false,
+                )
+                .await
+                .map_err(|err| ResponseFailure::AfterUpstreamBytes {
+                    err,
+                    client_head_sent: true,
+                })?;
                 consume_chunk_terminator(upstream).await.map_err(|err| {
                     ResponseFailure::AfterUpstreamBytes {
                         err: err.into(),
@@ -2690,6 +2713,7 @@ where
             content_length,
             &mut captured_prefix,
             &mut truncated,
+            false,
         )
         .await?;
         upstream.reader.get_mut().flush().await?;
@@ -2788,7 +2812,8 @@ where
 
             let mut truncated = true;
             // Stream the chunk that pushed us over MAX_CAPTURE_BODY_BYTES.
-            stream_exact_bytes(client, writer, chunk_size, &mut body, &mut truncated).await?;
+            stream_exact_bytes(client, writer, chunk_size, &mut body, &mut truncated, false)
+                .await?;
             consume_chunk_terminator(client).await?;
             writer.write_all(b"\r\n").await?;
 
@@ -2831,7 +2856,15 @@ where
             return Ok(());
         }
 
-        stream_exact_bytes(reader, writer, chunk_size, captured, truncated).await?;
+        stream_exact_bytes(
+            reader,
+            writer,
+            chunk_size,
+            captured,
+            truncated,
+            flush_each_chunk,
+        )
+        .await?;
         consume_chunk_terminator(reader).await?;
         writer.write_all(b"\r\n").await?;
         if flush_each_chunk {
@@ -2857,6 +2890,7 @@ async fn stream_exact_bytes<R, W>(
     mut remaining: usize,
     captured: &mut Vec<u8>,
     truncated: &mut bool,
+    flush_each_chunk: bool,
 ) -> Result<(), ConnError>
 where
     R: AsyncBufRead + Unpin,
@@ -2870,6 +2904,9 @@ where
         let take = chunk.len().min(remaining);
         record_capture_slice(captured, truncated, &chunk[..take]);
         writer.write_all(&chunk[..take]).await?;
+        if flush_each_chunk {
+            writer.flush().await?;
+        }
         reader.consume(take);
         remaining -= take;
     }
@@ -3757,6 +3794,7 @@ async fn relay_websocket_session<S, U>(
     connection_id: i64,
     target: TargetEndpoint,
     ws_path: String,
+    ws_query: String,
     ctx: Arc<ProxyContext>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -3782,6 +3820,7 @@ async fn relay_websocket_session<S, U>(
         connection_id,
         &target,
         &ws_path,
+        &ws_query,
         &ctx,
     );
     let s2c = relay_ws_half(
@@ -3791,6 +3830,7 @@ async fn relay_websocket_session<S, U>(
         connection_id,
         &target,
         &ws_path,
+        &ws_query,
         &ctx,
     );
     tokio::pin!(c2s);
@@ -3818,12 +3858,20 @@ async fn relay_ws_half<R, W>(
     connection_id: i64,
     target: &TargetEndpoint,
     ws_path: &str,
+    ws_query: &str,
     ctx: &Arc<ProxyContext>,
 ) -> WsHalfExit
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    let ws_scheme = if target.scheme.eq_ignore_ascii_case("https")
+        || target.scheme.eq_ignore_ascii_case("wss")
+    {
+        "wss"
+    } else {
+        "ws"
+    };
     let mut frag_opcode: Option<WsOpcode> = None;
     let mut frag_rsv1 = false;
     let mut frag_masked = direction == WsDirection::ClientToServer;
@@ -3880,7 +3928,9 @@ where
         let (msg_opcode, msg_rsv1, msg_masked, msg_payload) =
             if frame.opcode == WsOpcode::Continuation {
                 let Some(op) = frag_opcode else {
-                    continue;
+                    // RFC 6455 §5.4: unsolicited continuation frame without an initial fragment.
+                    let _ = writer.shutdown().await;
+                    return WsHalfExit::Aborted;
                 };
                 if frag_streaming {
                     if write_ws_frame(
@@ -3985,7 +4035,8 @@ where
                 frag_rsv1 = false;
                 (op, rsv1, masked, std::mem::take(&mut frag_buf))
             } else if !frame.fin {
-                if frag_streaming {
+                // RFC 6455 §5.4: a new data frame cannot start while a fragmented message is open.
+                if frag_opcode.is_some() || frag_streaming {
                     let _ = writer.shutdown().await;
                     return WsHalfExit::Aborted;
                 }
@@ -3995,51 +4046,45 @@ where
                 frag_buf = frame.payload;
                 continue;
             } else {
-                if frag_streaming {
+                // RFC 6455 §5.4: a new data frame cannot interleave an active fragmented message.
+                if frag_opcode.is_some() || frag_streaming {
                     let _ = writer.shutdown().await;
                     return WsHalfExit::Aborted;
                 }
                 (frame.opcode, frame.rsv1, frame.masked, frame.payload)
             };
 
-        let (rules, _) = ctx.rules_snapshot();
         let mut msg_opcode = msg_opcode;
         let mut msg_rsv1 = msg_rsv1;
         let mut msg_payload = msg_payload;
         let mut plugin_edited = false;
         let mut plugin_note = String::new();
+        // Lazily cached plaintext payload so compressed frames are inflated at most once per
+        // message even when `onWsMessage`, Intercept, and History capture all inspect it.
+        let mut cached_plain: Option<Vec<u8>> = None;
 
         // Run optional `onWsMessage(conn, msg)` plugin hooks before interactive WS Intercept.
         if let Some(hook) = ctx.plugin_hook.as_ref()
             && hook.has_ws_message_hooks()
         {
-            let plain_payload = if msg_rsv1 {
-                inflate_permessage_deflate(&msg_payload, MAX_WS_CAPTURE_BYTES)
-                    .unwrap_or_else(|| msg_payload.clone())
+            let hook_payload = if msg_rsv1 {
+                let inflated = inflate_permessage_deflate(&msg_payload, MAX_WS_CAPTURE_BYTES)
+                    .unwrap_or_else(|| msg_payload.clone());
+                cached_plain = Some(inflated.clone());
+                inflated
             } else {
                 msg_payload.clone()
             };
-            let (path_only, query_only) = match ws_path.split_once('?') {
-                Some((p, q)) => (p.to_owned(), q.to_owned()),
-                None => (ws_path.to_owned(), String::new()),
-            };
-            let ws_scheme = if target.scheme.eq_ignore_ascii_case("https")
-                || target.scheme.eq_ignore_ascii_case("wss")
-            {
-                "wss".to_owned()
-            } else {
-                "ws".to_owned()
-            };
             let hook_input = crate::plugin_hook::ProxyWsMessageHookInput {
                 connection_id,
-                scheme: ws_scheme,
+                scheme: ws_scheme.to_owned(),
                 host: target.host.clone(),
                 port: target.port,
-                path: path_only,
-                query: query_only,
+                path: ws_path.to_owned(),
+                query: ws_query.to_owned(),
                 direction,
                 opcode: msg_opcode,
-                payload: plain_payload.clone(),
+                payload: hook_payload,
                 truncated: false,
             };
             let hook_arc = Arc::clone(hook);
@@ -4050,12 +4095,13 @@ where
                 plugin_note = n;
             }
             if decision.drop {
+                let recorded = cached_plain.take().unwrap_or(msg_payload);
                 ctx.record_ws_message(NewWsMessage {
                     connection_id,
                     timestamp_ms: now_unix_ms(),
                     direction,
                     opcode: msg_opcode,
-                    payload: plain_payload,
+                    payload: recorded,
                     edited: false,
                     dropped: true,
                     truncated: false,
@@ -4066,6 +4112,7 @@ where
             if let Some(new_payload) = decision.payload {
                 msg_payload = new_payload;
                 msg_rsv1 = false;
+                cached_plain = None;
                 plugin_edited = true;
             }
             if let Some(new_op) = decision.opcode {
@@ -4074,17 +4121,22 @@ where
             }
         }
 
-        let should_intercept = ctx.intercept.is_enabled()
-            && rules
+        let should_intercept = if ctx.intercept.is_enabled() {
+            let (rules, _) = ctx.rules_snapshot();
+            rules
                 .intercept
-                .should_intercept_ws_frame(&target.host, ws_path, direction);
+                .should_intercept_ws_frame(&target.host, ws_path, direction)
+        } else {
+            false
+        };
+
+        let out_masked = if plugin_edited {
+            direction == WsDirection::ClientToServer
+        } else {
+            msg_masked
+        };
 
         if !should_intercept {
-            let out_masked = if plugin_edited {
-                direction == WsDirection::ClientToServer
-            } else {
-                msg_masked
-            };
             if write_ws_frame(
                 writer,
                 msg_opcode,
@@ -4099,7 +4151,9 @@ where
                 let _ = writer.shutdown().await;
                 return WsHalfExit::Aborted;
             }
-            let recorded_payload = if msg_rsv1 {
+            let recorded_payload = if let Some(plain) = cached_plain {
+                plain
+            } else if msg_rsv1 {
                 inflate_permessage_deflate(&msg_payload, MAX_WS_CAPTURE_BYTES)
                     .unwrap_or(msg_payload)
             } else {
@@ -4120,7 +4174,9 @@ where
         }
 
         // Intercept path: prepare readable copy for UI editing/inspection.
-        let display_payload = if msg_rsv1 {
+        let display_payload = if let Some(plain) = cached_plain.take() {
+            plain
+        } else if msg_rsv1 {
             inflate_permessage_deflate(&msg_payload, MAX_WS_CAPTURE_BYTES)
                 .unwrap_or_else(|| msg_payload.clone())
         } else {
@@ -4159,10 +4215,10 @@ where
                     direction,
                     opcode: msg_opcode,
                     payload: display_payload,
-                    edited: false,
+                    edited: plugin_edited,
                     dropped: true,
                     truncated: false,
-                    note: String::new(),
+                    note: plugin_note,
                 });
             }
             Some(InterceptDecision::ForwardModified { body, .. }) => {
@@ -4170,8 +4226,8 @@ where
                     RequestBody::Utf8(s) => s.into_bytes(),
                     RequestBody::RawBytes(b) => b,
                 };
-                let out_masked = direction == WsDirection::ClientToServer;
-                if write_ws_frame(writer, msg_opcode, &mod_bytes, out_masked, true, false)
+                let mod_masked = direction == WsDirection::ClientToServer;
+                if write_ws_frame(writer, msg_opcode, &mod_bytes, mod_masked, true, false)
                     .await
                     .is_err()
                 {
@@ -4187,7 +4243,7 @@ where
                     edited: true,
                     dropped: false,
                     truncated: false,
-                    note: String::new(),
+                    note: plugin_note,
                 });
             }
             Some(InterceptDecision::ForwardOriginal)
@@ -4197,7 +4253,7 @@ where
                     writer,
                     msg_opcode,
                     &msg_payload,
-                    msg_masked,
+                    out_masked,
                     true,
                     msg_rsv1,
                 )
@@ -4213,10 +4269,10 @@ where
                     direction,
                     opcode: msg_opcode,
                     payload: display_payload,
-                    edited: false,
+                    edited: plugin_edited,
                     dropped: false,
                     truncated: false,
-                    note: String::new(),
+                    note: plugin_note,
                 });
             }
         }

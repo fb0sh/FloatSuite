@@ -3277,6 +3277,9 @@ fn build_history_obj<'js>(
         history.set(
             "get",
             Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: f64| -> Result<Value<'js>> {
+                if !id.is_finite() || id <= 0.0 {
+                    return Ok(Value::new_null(ctx));
+                }
                 let Some(store) = state.history_store() else {
                     return Ok(Value::new_null(ctx));
                 };
@@ -3504,11 +3507,17 @@ fn build_history_obj<'js>(
                                 filter.connection_id = Some(f as i64);
                             }
                         }
-                        if let Ok(lv) = obj.get::<_, Value>("limit")
-                            && let Some(i) = lv.as_int()
-                            && i > 0
-                        {
-                            filter.limit = Some((i as usize).min(2_000));
+                        if let Ok(lv) = obj.get::<_, Value>("limit") {
+                            if let Some(i) = lv.as_int()
+                                && i > 0
+                            {
+                                filter.limit = Some((i as usize).min(2_000));
+                            } else if let Some(f) = lv.as_float()
+                                && f.is_finite()
+                                && f >= 1.0
+                            {
+                                filter.limit = Some((f as usize).min(2_000));
+                            }
                         }
                     }
                     let rows = store
@@ -3552,6 +3561,9 @@ fn build_history_obj<'js>(
         history.set(
             "wsGet",
             Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: f64| -> Result<Value<'js>> {
+                if !id.is_finite() || id <= 0.0 {
+                    return Ok(Value::new_null(ctx));
+                }
                 let Some(store) = state.history_store() else {
                     return Ok(Value::new_null(ctx));
                 };
@@ -4167,78 +4179,96 @@ fn build_repeater_obj<'js>(
         })?,
     )?;
 
-    // fs.repeater.openWs(urlOrSpec)
+    // fs.repeater.openWs(urlOrSpec, opts?)
     {
         let inv_ws = inv.clone();
         let state_ws = state.clone();
         rep.set(
             "openWs",
-            Function::new(ctx.clone(), move |ctx: Ctx<'js>, val: Value<'js>| -> Result<bool> {
-                inv_ws
-                    .ensure_not_render("floatsuite.repeater.openWs")
-                    .map_err(|e| throw_err(&ctx, e))?;
-                let mut spec = NewWsRepeaterSpec::default();
-                if let Some(s) = val.as_string() {
-                    spec.url = s.to_string()?.trim().to_owned();
-                } else if let Some(obj) = val.as_object() {
-                    if let Ok(uv) = obj.get::<_, Value>("url")
-                        && let Some(s) = uv.as_string()
-                    {
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, val: Value<'js>, opts: Opt<Value<'js>>| -> Result<bool> {
+                    inv_ws
+                        .ensure_not_render("floatsuite.repeater.openWs")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let mut spec = NewWsRepeaterSpec::default();
+                    let opts_obj = if let Some(s) = val.as_string() {
                         spec.url = s.to_string()?.trim().to_owned();
-                    }
-                    if let Ok(nv) = obj.get::<_, Value>("name").or_else(|_| obj.get::<_, Value>("title"))
-                        && let Some(s) = nv.as_string()
-                    {
-                        let t = s.to_string()?.trim().to_owned();
-                        if !t.is_empty() {
+                        opts.0.and_then(|v| v.as_object().cloned())
+                    } else if let Some(obj) = val.as_object() {
+                        if let Ok(uv) = obj.get::<_, Value>("url")
+                            && let Some(s) = uv.as_string()
+                        {
+                            spec.url = s.to_string()?.trim().to_owned();
+                        }
+                        Some(obj.clone())
+                    } else {
+                        None
+                    };
+                    if let Some(obj) = opts_obj {
+                        let name_val = obj
+                            .get::<_, Value>("name")
+                            .ok()
+                            .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()))
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                obj.get::<_, Value>("title")
+                                    .ok()
+                                    .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()))
+                                    .map(|s| s.trim().to_owned())
+                                    .filter(|s| !s.is_empty())
+                            });
+                        if let Some(t) = name_val {
                             spec.name = Some(t);
                         }
-                    }
-                    if let Ok(hv) = obj.get::<_, Value>("headers") {
-                        if let Some(arr) = hv.as_array() {
+                        if let Ok(hv) = obj.get::<_, Value>("headers") {
+                            if let Some(arr) = hv.as_array() {
+                                for idx in 0..arr.len() {
+                                    if let Ok(pair) = arr.get::<Value>(idx)
+                                        && let Some(pa) = pair.as_array()
+                                        && pa.len() >= 2
+                                    {
+                                        let k = js_scalar_to_string(&ctx, pa.get(0)?)?;
+                                        let v = js_scalar_to_string(&ctx, pa.get(1)?)?;
+                                        spec.headers.push((k, v));
+                                    }
+                                }
+                            } else if let Some(hobj) = hv.as_object() {
+                                for prop in hobj.props::<String, Value>() {
+                                    let (k, v) = prop?;
+                                    if !v.is_undefined() && !v.is_null() {
+                                        spec.headers.push((k, js_scalar_to_string(&ctx, v)?));
+                                    }
+                                }
+                            }
+                        }
+                        if let Ok(sv) = obj.get::<_, Value>("subprotocols")
+                            && let Some(arr) = sv.as_array()
+                        {
                             for idx in 0..arr.len() {
-                                if let Ok(pair) = arr.get::<Value>(idx)
-                                    && let Some(pa) = pair.as_array()
-                                    && pa.len() >= 2
+                                if let Ok(el) = arr.get::<Value>(idx)
+                                    && let Some(s) = el.as_string()
                                 {
-                                    let k = js_scalar_to_string(&ctx, pa.get(0)?)?;
-                                    let v = js_scalar_to_string(&ctx, pa.get(1)?)?;
-                                    spec.headers.push((k, v));
-                                }
-                            }
-                        } else if let Some(hobj) = hv.as_object() {
-                            for prop in hobj.props::<String, Value>() {
-                                let (k, v) = prop?;
-                                if !v.is_undefined() && !v.is_null() {
-                                    spec.headers.push((k, js_scalar_to_string(&ctx, v)?));
+                                    let proto = s.to_string()?.trim().to_owned();
+                                    if !proto.is_empty() {
+                                        spec.subprotocols.push(proto);
+                                    }
                                 }
                             }
                         }
                     }
-                    if let Ok(sv) = obj.get::<_, Value>("subprotocols")
-                        && let Some(arr) = sv.as_array()
-                    {
-                        for idx in 0..arr.len() {
-                            if let Ok(el) = arr.get::<Value>(idx)
-                                && let Some(s) = el.as_string()
-                            {
-                                let proto = s.to_string()?.trim().to_owned();
-                                if !proto.is_empty() {
-                                    spec.subprotocols.push(proto);
-                                }
-                            }
-                        }
+                    let lower_url = spec.url.to_ascii_lowercase();
+                    if !(lower_url.starts_with("ws://") || lower_url.starts_with("wss://")) {
+                        return Err(throw_err(
+                            &ctx,
+                            "floatsuite.repeater.openWs requires a ws:// or wss:// url",
+                        ));
                     }
-                }
-                if spec.url.is_empty() {
-                    return Err(throw_err(
-                        &ctx,
-                        "floatsuite.repeater.openWs requires a ws:// or wss:// url",
-                    ));
-                }
-                state_ws.emit_host_event(PluginHostEvent::OpenWsRepeater(spec));
-                Ok(true)
-            })?,
+                    state_ws.emit_host_event(PluginHostEvent::OpenWsRepeater(spec));
+                    Ok(true)
+                },
+            )?,
         )?;
     }
     Ok(rep)
@@ -4274,7 +4304,16 @@ fn parse_dialog_request<'js>(
     {
         let d = s.to_string()?.trim().to_owned();
         if !d.is_empty() {
-            req.default_dir = Some(PathBuf::from(d));
+            let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+            let path = if d == "~" {
+                home.map(PathBuf::from).unwrap_or_else(|| PathBuf::from(&d))
+            } else if let Some(rest) = d.strip_prefix("~/").or_else(|| d.strip_prefix("~\\")) {
+                home.map(|h| PathBuf::from(h).join(rest))
+                    .unwrap_or_else(|| PathBuf::from(&d))
+            } else {
+                PathBuf::from(d)
+            };
+            req.default_dir = Some(path);
         }
     }
     if let Ok(nv) = obj.get::<_, Value>("defaultName")

@@ -251,8 +251,8 @@ fn compute_hotp(
         | (u32::from(hash[offset + 2]) << 8)
         | u32::from(hash[offset + 3]);
     let digits = digits.clamp(4, 10);
-    let modulus = 10u32.saturating_pow(digits);
-    let code = bin_code % modulus;
+    let modulus = 10u64.pow(digits);
+    let code = u64::from(bin_code) % modulus;
     Ok(format!("{code:0width$}", width = digits as usize))
 }
 
@@ -263,9 +263,6 @@ pub(crate) fn install_crypto_ext<'js>(ctx: &Ctx<'js>, crypto: &Object<'js>) -> R
         "rsaGenerateKeyPair",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, bits_opt: Opt<i32>| -> Result<Value<'js>> {
             let bits = bits_opt.0.unwrap_or(2048).clamp(1024, 4096) as usize;
-            let mut rng = rand::rng();
-            // rsa 0.9 uses rand_core 0.6; bridge via thread-local OsRng from rsa's rand_core
-            let _ = &mut rng;
             let mut os_rng = rsa::rand_core::OsRng;
             let priv_key = RsaPrivateKey::new(&mut os_rng, bits)
                 .map_err(|e| throw_err(&ctx, format!("rsaGenerateKeyPair failed: {e}")))?;
@@ -764,7 +761,7 @@ pub(crate) fn install_crypto_ext<'js>(ctx: &Ctx<'js>, crypto: &Object<'js>) -> R
         Function::new(
             ctx.clone(),
             |ctx: Ctx<'js>, secret_b32: String, counter: f64, opts: Opt<Value<'js>>| -> Result<Value<'js>> {
-                if !counter.is_finite() || counter < 0.0 {
+                if !counter.is_finite() || counter < 0.0 || counter.fract() != 0.0 || counter > u64::MAX as f64 {
                     return Err(throw_err(&ctx, "hotp: counter must be a non-negative integer"));
                 }
                 let secret = decode_base32(&secret_b32).map_err(|e| throw_err(&ctx, e))?;
@@ -893,6 +890,16 @@ mod tests {
                         const t = c.totp(b32, { timestampMs: 59000, digits: 8 });
                         if (t.code !== "94287082" || t.remainingSecs !== 1) {
                             throw new Error("totp rfc6238 mismatch: " + JSON.stringify(t));
+                        }
+                        // 10-digit HOTP must not overflow 32-bit modulus; fractional/negative counters must throw.
+                        const h10 = c.hotp(b32, 0, { digits: 10 });
+                        if (h10.code.length !== 10 || !/^\d{10}$/.test(h10.code)) {
+                            throw new Error("bad 10-digit hotp: " + JSON.stringify(h10));
+                        }
+                        for (const bad of [-1, 1.5, NaN, Infinity]) {
+                            let threw = false;
+                            try { c.hotp(b32, bad); } catch (_) { threw = true; }
+                            if (!threw) throw new Error("hotp must reject invalid counter: " + bad);
                         }
                         return true;
                     })()"#,

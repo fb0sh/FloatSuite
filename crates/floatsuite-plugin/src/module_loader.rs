@@ -270,6 +270,7 @@ export function basename(p, ext) {
 }
 export function extname(p) {
   const b = basename(p);
+  if (b === "." || b === "..") return "";
   const idx = b.lastIndexOf(".");
   if (idx <= 0) return "";
   return b.slice(idx);
@@ -296,7 +297,7 @@ export function relative(from, to) {
   let i = 0;
   while (i < a.length && i < b.length && a[i] === b[i]) i++;
   const up = Array(a.length - i).fill("..");
-  return up.concat(b.slice(i)).join("/") || ".";
+  return up.concat(b.slice(i)).join("/");
 }
 export const posix = { sep, delimiter, isAbsolute, normalize, join, resolve, dirname, basename, extname, parse, format, relative };
 export default { sep, delimiter, isAbsolute, normalize, join, resolve, dirname, basename, extname, parse, format, relative, posix };
@@ -386,6 +387,7 @@ function basename(p, ext) {
 }
 function extname(p) {
   const b = basename(p);
+  if (b === "." || b === "..") return "";
   const idx = b.lastIndexOf(".");
   return idx <= 0 ? "" : b.slice(idx);
 }
@@ -409,7 +411,7 @@ function relative(from, to) {
   const b = resolve(to).split("/").filter(Boolean);
   let i = 0;
   while (i < a.length && i < b.length && a[i] === b[i]) i++;
-  return Array(a.length - i).fill("..").concat(b.slice(i)).join("/") || ".";
+  return Array(a.length - i).fill("..").concat(b.slice(i)).join("/");
 }
 const api = { sep: "/", delimiter: ":", isAbsolute, normalize, join, resolve, dirname, basename, extname, parse, format, relative };
 api.posix = api;
@@ -1056,7 +1058,9 @@ fn resolve_exports_field(
                 if let Some(entry) = map.get(subpath_key) {
                     return resolve_export_conditions(entry, mode);
                 }
-                // Wildcard pattern match (e.g. `"./*" -> "./dist/*.js"`)
+                // Wildcard pattern match (e.g. `"./*" -> "./dist/*.js"`), preferring the most
+                // specific pattern (longest prefix, then longest suffix) per Node.js spec.
+                let mut best: Option<(usize, usize, String)> = None;
                 for (pattern, entry) in map {
                     if let Some((prefix, suffix)) = pattern.split_once('*')
                         && subpath_key.starts_with(prefix)
@@ -1066,11 +1070,20 @@ fn resolve_exports_field(
                         let matched =
                             &subpath_key[prefix.len()..subpath_key.len() - suffix.len()];
                         if let Some(template) = resolve_export_conditions(entry, mode) {
-                            return Some(template.replace('*', matched));
+                            let is_better = best.as_ref().is_none_or(|(bp, bs, _)| {
+                                prefix.len() > *bp || (prefix.len() == *bp && suffix.len() > *bs)
+                            });
+                            if is_better {
+                                best = Some((
+                                    prefix.len(),
+                                    suffix.len(),
+                                    template.replace('*', matched),
+                                ));
+                            }
                         }
                     }
                 }
-                None
+                best.map(|(_, _, resolved)| resolved)
             } else if subpath_key == "." {
                 resolve_export_conditions(exports, mode)
             } else {
@@ -1360,6 +1373,23 @@ fn extract_shallow_object_keys(body: &str, out: &mut BTreeSet<String>) {
             continue;
         }
         match b {
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                // Skip single-line comment `// ...` so quotes/braces inside comments cannot desync.
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                // Skip block comment `/* ... */`.
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
             b'"' | b'\'' | b'`' => {
                 in_str = Some(b);
                 if depth == 1 {
@@ -1640,5 +1670,52 @@ export const result = greet(String(compute(MAGIC))) + "|" + String(calcDefault.c
             node_err.contains("floatsuite.http") && node_err.contains("node:fs"),
             "node builtin error should guide user to floatsuite.*: {node_err}"
         );
+    }
+
+    #[test]
+    fn path_shim_edge_cases_cjs_comments_and_exports_wildcard_specificity() {
+        // 1) CJS export extractor must ignore comments containing quotes or braces.
+        let cjs_src = r#"
+module.exports = {
+  // don't break on single quote or { brace
+  alpha: 1,
+  /* block { comment 'with' quotes */
+  beta: 2,
+};
+"#;
+        let names = extract_cjs_named_exports(cjs_src);
+        assert_eq!(names, vec!["alpha".to_owned(), "beta".to_owned()]);
+
+        // 2) `exports` wildcard resolution must prefer longest matching prefix over generic `./*`.
+        let exports_val: serde_json::Value = serde_json::json!({
+            "./*": "./generic/*.js",
+            "./sub/*": "./specific/*.mjs"
+        });
+        let resolved =
+            resolve_exports_field(&exports_val, "./sub/item", ResolutionMode::EsmImport);
+        assert_eq!(resolved.as_deref(), Some("./specific/item.mjs"));
+
+        // 3) ESM & CJS `node:path` shims handle `extname("..") === ""` and `relative(a, a) === ""`.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bundle = tmp.path().join("path-edge.plugin");
+        fs::create_dir_all(&bundle).unwrap();
+        fs::write(
+            bundle.join("check.cjs"),
+            r#"
+const p = require("node:path");
+exports.ok = p.extname("..") === "" && p.extname(".") === "" && p.relative("/a/b", "/a/b") === "" && p.relative("/a/b", "/a/c") === "../c";
+"#,
+        )
+        .unwrap();
+        let entry = bundle.join("index.js");
+        let src = r#"
+import path from "node:path";
+import { ok as cjsOk } from "./check.cjs";
+const esmOk = path.extname("..") === "" && path.extname(".") === "" && path.relative("/a/b", "/a/b") === "" && path.relative("/a/b", "/a/c") === "../c";
+export const result = (esmOk && cjsOk) ? "ok" : "fail";
+"#;
+        fs::write(&entry, src).unwrap();
+        let (_rt, ctx, _st) = make_vm_for_bundle(&bundle);
+        assert_eq!(eval_entry_on_context(&ctx, &entry, src).unwrap(), "ok");
     }
 }

@@ -151,7 +151,7 @@ pub struct PluginManager {
     state_store: PluginStateStore,
     task_manager: Arc<PluginTaskManager>,
     last_fingerprint: Mutex<Vec<(PathBuf, u64, u64)>>,
-    tick_state: Mutex<HashMap<String, (Instant, u64)>>,
+    tick_state: Mutex<HashMap<String, (Option<Instant>, u64)>>,
 }
 
 impl PluginManager {
@@ -1264,14 +1264,16 @@ impl PluginManager {
         if !self.has_ws_message_hooks() {
             return crate::types::WsMessagePatch::default();
         }
+        let proxy_addr = self.state_store.proxy_addr();
+        let is_self_proxy = is_self_proxy_target(proxy_addr.as_deref(), &input.host, input.port);
         let reg = self.snapshot();
-        let mut current = input;
+        let mut shared_input = Arc::new(input);
         let mut any_payload_edit = false;
         let mut final_opcode: Option<floatsuite_core::ws_wire::WsOpcode> = None;
         let mut notes: Vec<String> = Vec::new();
 
         for p in &reg.plugins {
-            if !p.enabled {
+            if !p.enabled || (is_self_proxy && p.manifest.ignore_self_proxy) {
                 continue;
             }
             let Some(compiled) = &p.compiled else {
@@ -1280,24 +1282,20 @@ impl PluginManager {
             if !compiled.has_ws_message_hook {
                 continue;
             }
-            let req_meta = RequestHookMeta {
-                scheme: current.scheme.clone(),
-                host: current.host.clone(),
-                port: current.port,
-                method: "GET".to_owned(),
-                path: current.path.clone(),
-                query: current.query.clone(),
-                content_type: None,
-                body_len: current.payload.len(),
-            };
-            if !p.matcher.matches_request(&req_meta) {
+            if !p.matcher.matches_ws(
+                &shared_input.scheme,
+                &shared_input.host,
+                shared_input.port,
+                &shared_input.path,
+                shared_input.payload.len(),
+            ) {
                 continue;
             }
             let started = Instant::now();
             let res = self.runtime.invoke_ws_message_shared(
                 reg.generation,
                 compiled,
-                Arc::new(current.clone()),
+                Arc::clone(&shared_input),
             );
             let elapsed_us = started.elapsed().as_micros() as u64;
             p.metrics.hits.fetch_add(1, Ordering::Relaxed);
@@ -1319,13 +1317,16 @@ impl PluginManager {
                                 note: (!notes.is_empty()).then(|| notes.join("; ")),
                             };
                         }
-                        if let Some(new_payload) = patch.payload {
-                            current.payload = new_payload;
-                            any_payload_edit = true;
-                        }
-                        if let Some(new_op) = patch.opcode {
-                            current.opcode = new_op;
-                            final_opcode = Some(new_op);
+                        if patch.payload.is_some() || patch.opcode.is_some() {
+                            let input_mut = Arc::make_mut(&mut shared_input);
+                            if let Some(new_payload) = patch.payload {
+                                input_mut.payload = new_payload;
+                                any_payload_edit = true;
+                            }
+                            if let Some(new_op) = patch.opcode {
+                                input_mut.opcode = new_op;
+                                final_opcode = Some(new_op);
+                            }
                         }
                     }
                 }
@@ -1346,9 +1347,16 @@ impl PluginManager {
             }
         }
 
+        let final_payload = if any_payload_edit {
+            let owned = Arc::try_unwrap(shared_input).unwrap_or_else(|a| (*a).clone());
+            Some(owned.payload)
+        } else {
+            None
+        };
+
         crate::types::WsMessagePatch {
             drop: false,
-            payload: any_payload_edit.then_some(current.payload),
+            payload: final_payload,
             opcode: final_opcode,
             note: (!notes.is_empty()).then(|| notes.join("; ")),
         }
@@ -1397,9 +1405,16 @@ impl PluginManager {
                 };
                 let entry = guard
                     .entry(p.manifest.id.clone())
-                    .or_insert_with(|| (now - std::time::Duration::from_secs(interval_secs), 0));
-                if now.duration_since(entry.0) >= std::time::Duration::from_secs(interval_secs) {
-                    entry.0 = now;
+                    .or_insert((None, 0));
+                let is_due = match entry.0 {
+                    None => true,
+                    Some(last) => {
+                        now.saturating_duration_since(last)
+                            >= std::time::Duration::from_secs(interval_secs)
+                    }
+                };
+                if is_due {
+                    entry.0 = Some(now);
                     entry.1 = entry.1.saturating_add(1);
                     due.push((Arc::clone(compiled), entry.1, interval_secs));
                 }
@@ -1693,6 +1708,15 @@ impl PluginManager {
                 && p.matcher.has_any_scope()
                 && p.compiled.as_ref().is_some_and(|c| c.has_ws_message_hook)
         });
+        let active_tick_ids: HashSet<&str> = snapshot
+            .plugins
+            .iter()
+            .filter(|p| p.compiled.as_ref().is_some_and(|c| c.has_tick_hook))
+            .map(|p| p.manifest.id.as_str())
+            .collect();
+        if let Ok(mut tick_guard) = self.tick_state.lock() {
+            tick_guard.retain(|id, _| active_tick_ids.contains(id.as_str()));
+        }
         if let Ok(mut guard) = self.registry.write() {
             *guard = snapshot;
         }

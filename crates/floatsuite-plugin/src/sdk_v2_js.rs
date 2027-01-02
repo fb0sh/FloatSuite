@@ -2537,9 +2537,61 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
       return out;
     }
 
+    function clampIndex(val, fallback, max) {
+      if (val === undefined) return fallback;
+      const n = Math.floor(Number(val));
+      if (!Number.isFinite(n) || n <= 0) return 0;
+      return n >= max ? max : n;
+    }
+
+    function utf8SafePrefixLen(bytes, cap) {
+      if (cap >= bytes.length) return bytes.length;
+      if (cap <= 0) return 0;
+      // Back off if `cap` lands on a UTF-8 continuation byte (10xxxxxx).
+      let i = cap;
+      while (i > 0 && (bytes[i] & 0xc0) === 0x80) i--;
+      // Check if the leading byte at `i` starts a multi-byte sequence extending past `cap`.
+      const lead = bytes[i];
+      let seqLen = 1;
+      if ((lead & 0xe0) === 0xc0) seqLen = 2;
+      else if ((lead & 0xf0) === 0xe0) seqLen = 3;
+      else if ((lead & 0xf8) === 0xf0) seqLen = 4;
+      return i + seqLen <= cap ? cap : i;
+    }
+
+    function bytesToLatin1(view, mask) {
+      const len = view.length;
+      if (len === 0) return "";
+      const CHUNK = 8192;
+      let out = "";
+      for (let off = 0; off < len; off += CHUNK) {
+        const end = Math.min(len, off + CHUNK);
+        const codes = new Array(end - off);
+        for (let i = off; i < end; i++) {
+          codes[i - off] = view[i] & mask;
+        }
+        out += String.fromCharCode.apply(null, codes);
+      }
+      return out;
+    }
+
     class Buffer extends Uint8Array {
       static isBuffer(obj) {
         return obj instanceof Buffer;
+      }
+
+      static isEncoding(enc) {
+        if (typeof enc !== "string") return false;
+        const e = enc.trim().toLowerCase().replace(/[-_]/g, "");
+        return (
+          e === "utf8" ||
+          e === "hex" ||
+          e === "base64" ||
+          e === "base64url" ||
+          e === "latin1" ||
+          e === "binary" ||
+          e === "ascii"
+        );
       }
 
       static from(value, encodingOrOffset, length) {
@@ -2619,19 +2671,16 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
       }
 
       toString(encoding, start, end) {
-        const s = start === undefined ? 0 : Math.max(0, Math.floor(Number(start) || 0));
-        const e = end === undefined ? this.length : Math.min(this.length, Math.floor(Number(end)));
+        const s = clampIndex(start, 0, this.length);
+        const e = clampIndex(end, this.length, this.length);
+        if (e <= s) return "";
         const view = s === 0 && e === this.length ? this : this.subarray(s, e);
         const enc = normEnc(encoding);
         if (enc === "utf8") return fs.encoding.utf8Decode(view);
         if (enc === "hex") return fs.encoding.hexEncode(view);
         if (enc === "base64") return fs.encoding.base64Encode(view);
         if (enc === "base64url") return fs.encoding.base64UrlEncode(view);
-        let out = "";
-        for (let i = 0; i < view.length; i++) {
-          out += String.fromCharCode(enc === "ascii" ? (view[i] & 0x7f) : view[i]);
-        }
-        return out;
+        return bytesToLatin1(view, enc === "ascii" ? 0x7f : 0xff);
       }
 
       equals(other) {
@@ -2642,18 +2691,58 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
         return Buffer.compare(this, other);
       }
 
+      indexOf(val, byteOffset, encoding) {
+        if (typeof byteOffset === "string") {
+          encoding = byteOffset;
+          byteOffset = 0;
+        }
+        let start = byteOffset === undefined ? 0 : Math.floor(Number(byteOffset) || 0);
+        if (start < 0) start = Math.max(0, this.length + start);
+        if (typeof val === "number") {
+          const b = val & 0xff;
+          for (let i = start; i < this.length; i++) {
+            if (this[i] === b) return i;
+          }
+          return -1;
+        }
+        const needle = typeof val === "string" ? encodeStr(val, encoding) : Buffer.from(val);
+        if (needle.length === 0) return Math.min(start, this.length);
+        if (needle.length > this.length - start) return -1;
+        const limit = this.length - needle.length;
+        outer: for (let i = start; i <= limit; i++) {
+          for (let j = 0; j < needle.length; j++) {
+            if (this[i + j] !== needle[j]) continue outer;
+          }
+          return i;
+        }
+        return -1;
+      }
+
+      includes(val, byteOffset, encoding) {
+        return this.indexOf(val, byteOffset, encoding) !== -1;
+      }
+
       copy(target, targetStart, sourceStart, sourceEnd) {
-        const ts = Math.max(0, Math.floor(Number(targetStart) || 0));
-        const ss = Math.max(0, Math.floor(Number(sourceStart) || 0));
-        const se = sourceEnd === undefined ? this.length : Math.min(this.length, Math.floor(Number(sourceEnd)));
+        const ts = clampIndex(targetStart, 0, target.length);
+        const ss = clampIndex(sourceStart, 0, this.length);
+        const se = clampIndex(sourceEnd, this.length, this.length);
         const count = Math.max(0, Math.min(se - ss, target.length - ts));
         if (count > 0) target.set(this.subarray(ss, ss + count), ts);
         return count;
       }
 
       fill(val, offset, end, encoding) {
-        const s = offset === undefined ? 0 : Math.max(0, Math.floor(Number(offset) || 0));
-        const e = end === undefined ? this.length : Math.min(this.length, Math.floor(Number(end)));
+        if (typeof offset === "string") {
+          encoding = offset;
+          offset = 0;
+          end = this.length;
+        } else if (typeof end === "string") {
+          encoding = end;
+          end = this.length;
+        }
+        const s = clampIndex(offset, 0, this.length);
+        const e = clampIndex(end, this.length, this.length);
+        if (e <= s) return this;
         if (typeof val === "number") {
           return super.fill(val & 0xff, s, e);
         }
@@ -2670,11 +2759,18 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
           length = this.length;
         } else if (typeof length === "string") {
           encoding = length;
-          length = this.length - (Number(offset) || 0);
+          length = this.length - clampIndex(offset, 0, this.length);
         }
-        const off = Math.max(0, Math.floor(Number(offset) || 0));
-        const raw = encodeStr(String(str), encoding);
-        const cap = Math.min(raw.length, length === undefined ? this.length - off : Math.max(0, Number(length)));
+        const off = clampIndex(offset, 0, this.length);
+        const avail = Math.max(0, this.length - off);
+        if (avail === 0) return 0;
+        const enc = normEnc(encoding);
+        const raw = encodeStr(String(str), enc);
+        const reqLen = length === undefined ? avail : Math.max(0, Math.floor(Number(length) || 0));
+        let cap = Math.min(raw.length, avail, reqLen);
+        if (enc === "utf8" && cap < raw.length) {
+          cap = utf8SafePrefixLen(raw, cap);
+        }
         if (cap > 0) this.set(raw.subarray(0, cap), off);
         return cap;
       }
@@ -2683,15 +2779,22 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
       readInt8(off = 0) { const v = this[off]; return v > 127 ? v - 256 : v; }
       readUInt16BE(off = 0) { return ((this[off] << 8) | this[off + 1]) >>> 0; }
       readUInt16LE(off = 0) { return (this[off] | (this[off + 1] << 8)) >>> 0; }
+      readInt16BE(off = 0) { const v = (this[off] << 8) | this[off + 1]; return (v & 0x8000) ? (v | 0xffff0000) : v; }
+      readInt16LE(off = 0) { const v = this[off] | (this[off + 1] << 8); return (v & 0x8000) ? (v | 0xffff0000) : v; }
       readUInt32BE(off = 0) { return (((this[off] << 24) | (this[off + 1] << 16) | (this[off + 2] << 8) | this[off + 3]) >>> 0); }
       readUInt32LE(off = 0) { return ((this[off] | (this[off + 1] << 8) | (this[off + 2] << 16) | (this[off + 3] << 24)) >>> 0); }
       readInt32BE(off = 0) { return (this[off] << 24) | (this[off + 1] << 16) | (this[off + 2] << 8) | this[off + 3]; }
       readInt32LE(off = 0) { return this[off] | (this[off + 1] << 8) | (this[off + 2] << 16) | (this[off + 3] << 24); }
       writeUInt8(v, off = 0) { this[off] = v & 0xff; return off + 1; }
+      writeInt8(v, off = 0) { this[off] = v & 0xff; return off + 1; }
       writeUInt16BE(v, off = 0) { this[off] = (v >>> 8) & 0xff; this[off + 1] = v & 0xff; return off + 2; }
       writeUInt16LE(v, off = 0) { this[off] = v & 0xff; this[off + 1] = (v >>> 8) & 0xff; return off + 2; }
+      writeInt16BE(v, off = 0) { this[off] = (v >>> 8) & 0xff; this[off + 1] = v & 0xff; return off + 2; }
+      writeInt16LE(v, off = 0) { this[off] = v & 0xff; this[off + 1] = (v >>> 8) & 0xff; return off + 2; }
       writeUInt32BE(v, off = 0) { this[off] = (v >>> 24) & 0xff; this[off + 1] = (v >>> 16) & 0xff; this[off + 2] = (v >>> 8) & 0xff; this[off + 3] = v & 0xff; return off + 4; }
       writeUInt32LE(v, off = 0) { this[off] = v & 0xff; this[off + 1] = (v >>> 8) & 0xff; this[off + 2] = (v >>> 16) & 0xff; this[off + 3] = (v >>> 24) & 0xff; return off + 4; }
+      writeInt32BE(v, off = 0) { this[off] = (v >>> 24) & 0xff; this[off + 1] = (v >>> 16) & 0xff; this[off + 2] = (v >>> 8) & 0xff; this[off + 3] = v & 0xff; return off + 4; }
+      writeInt32LE(v, off = 0) { this[off] = v & 0xff; this[off + 1] = (v >>> 8) & 0xff; this[off + 2] = (v >>> 16) & 0xff; this[off + 3] = (v >>> 24) & 0xff; return off + 4; }
 
       toJSON() {
         return { type: "Buffer", data: Array.from(this) };

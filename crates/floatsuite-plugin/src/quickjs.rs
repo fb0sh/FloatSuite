@@ -612,7 +612,7 @@ impl WorkerVm {
         &mut self,
         generation: u64,
         plugin: &CompiledPlugin,
-        input: &crate::types::WsMessageHookInput,
+        input: &Arc<crate::types::WsMessageHookInput>,
         log_sink: &LogSink,
         state_store: &PluginStateStore,
     ) -> Result<crate::types::WsMessagePatch, PluginError> {
@@ -676,11 +676,7 @@ impl WorkerVm {
             .ok();
             msg.set("size", input.payload.len() as f64).ok();
             msg.set("truncated", input.truncated).ok();
-            msg.set("text", String::from_utf8_lossy(&input.payload).as_ref())
-                .ok();
-            if let Ok(js_bytes) = crate::host_api::bytes_to_js(&ctx, &input.payload) {
-                let _ = msg.set("bytes", js_bytes);
-            }
+            let _ = install_lazy_ws_payload_props(&msg, input);
 
             let ret: Value = func
                 .call((conn, msg))
@@ -2378,16 +2374,29 @@ fn build_js_response<'js>(
 /// Computes a fast, order-insensitive 64-bit FNV-1a lowercase hex digest of HTTP headers
 /// (lowercased names, trimmed values, preserving multi-value order per name) for zero-JS-loop
 /// fingerprinting in `onRequest` / `onResponse`.
+///
+/// Zero per-header `String` allocations: sorts borrowed `(&str, &str)` slices using ASCII
+/// case-insensitive name comparison and folds lowercased bytes directly into FNV-1a.
 pub(crate) fn compute_headers_hash(headers: &[(String, String)]) -> String {
-    let mut normalized: Vec<(String, &str)> = headers
+    fn cmp_ascii_icase(a: &str, b: &str) -> std::cmp::Ordering {
+        for (&ab, &bb) in a.as_bytes().iter().zip(b.as_bytes().iter()) {
+            let ord = ab.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        a.len().cmp(&b.len())
+    }
+
+    let mut normalized: Vec<(&str, &str)> = headers
         .iter()
-        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim()))
+        .map(|(k, v)| (k.trim(), v.trim()))
         .collect();
-    normalized.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    normalized.sort_by(|a, b| cmp_ascii_icase(a.0, b.0).then_with(|| a.1.cmp(b.1)));
     let mut hash: u64 = 0xcbf29ce484222325;
     for (k, v) in normalized {
         for b in k.as_bytes() {
-            hash ^= u64::from(*b);
+            hash ^= u64::from(b.to_ascii_lowercase());
             hash = hash.wrapping_mul(0x100000001b3);
         }
         hash ^= u64::from(b':');
@@ -2462,6 +2471,33 @@ fn install_get_header<'js>(
     Ok(())
 }
 
+/// Defines zero-copy lazy `text` and `bytes` getters on a WebSocket `msg` object sharing
+/// `Arc<WsMessageHookInput>` so binary or skipped frames never copy or UTF-8 decode payload bytes.
+fn install_lazy_ws_payload_props<'js>(
+    target: &Object<'js>,
+    input: &Arc<crate::types::WsMessageHookInput>,
+) -> rquickjs::Result<()> {
+    let text_input = Arc::clone(input);
+    target.prop(
+        "text",
+        Accessor::new_get(move || -> String {
+            String::from_utf8_lossy(&text_input.payload).into_owned()
+        })
+        .configurable()
+        .enumerable(),
+    )?;
+    let bytes_input = Arc::clone(input);
+    target.prop(
+        "bytes",
+        Accessor::new_get(move |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
+            crate::host_api::bytes_to_js(&ctx, &bytes_input.payload)
+        })
+        .configurable()
+        .enumerable(),
+    )?;
+    Ok(())
+}
+
 /// Defines lazy `body` and `bodyBytes` getters/setters on `target` so the underlying byte buffer
 /// is never copied or UTF-8 decoded unless JS actually reads or writes those properties.
 fn install_lazy_body_props<'js>(
@@ -2481,14 +2517,14 @@ fn install_lazy_body_props<'js>(
         let cache = Arc::clone(&decoded_cache);
         let enc = content_encoding.clone();
         let flag = body_accessed_flag.clone();
-        move || -> Vec<u8> {
+        move || -> Arc<[u8]> {
             if let Some(f) = &flag {
                 f.store(true, Ordering::Release);
             }
             if let Ok(g) = ov.lock()
                 && let Some(custom) = g.as_ref()
             {
-                return custom.clone();
+                return Arc::from(custom.as_slice());
             }
             if let Some(encoding) = enc.as_deref()
                 && !encoding.trim().is_empty()
@@ -2496,15 +2532,17 @@ fn install_lazy_body_props<'js>(
                 && let Ok(mut cg) = cache.lock()
             {
                 if let Some(cached) = cg.as_ref() {
-                    return cached.to_vec();
+                    return Arc::clone(cached);
                 }
-                let decoded = decompress_body_prefix(&raw, Some(encoding), HARD_MAX_BODY_BYTES)
-                    .unwrap_or_else(|| raw.to_vec());
-                let arc: Arc<[u8]> = Arc::from(decoded.as_slice());
-                *cg = Some(arc);
-                return decoded;
+                let decoded = decompress_body_prefix(&raw, Some(encoding), HARD_MAX_BODY_BYTES);
+                let arc: Arc<[u8]> = match decoded {
+                    Some(d) => Arc::from(d.into_boxed_slice()),
+                    None => Arc::clone(&raw),
+                };
+                *cg = Some(Arc::clone(&arc));
+                return arc;
             }
-            raw.to_vec()
+            Arc::clone(&raw)
         }
     };
 

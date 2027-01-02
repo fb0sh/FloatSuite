@@ -30,9 +30,32 @@ const DEFAULT_STREAM_TIMEOUT_MS: u64 = 60_000;
 const MAX_STREAM_TIMEOUT_MS: u64 = 600_000;
 const DEFAULT_WS_CONNECT_TIMEOUT_MS: u64 = 15_000;
 const DEFAULT_WS_RECV_TIMEOUT_MS: u64 = 10_000;
+const MAX_WS_CONTROL_PAYLOAD_BYTES: usize = 125;
+
+struct CancelOnDrop(tokio::sync::watch::Sender<bool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &[u8] {
+    if s.len() <= max_bytes {
+        return s.as_bytes();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s.as_bytes()[..end]
+}
 
 fn parse_url_parts(raw: &str) -> std::result::Result<(String, String, u16, String), String> {
     let trimmed = raw.trim();
+    if trimmed.contains('\r') || trimmed.contains('\n') || trimmed.contains('\0') {
+        return Err(format!("URL contains illegal control characters: '{raw}'"));
+    }
     let (scheme_raw, rest) = trimmed
         .split_once("://")
         .ok_or_else(|| format!("URL missing scheme://: '{raw}'"))?;
@@ -53,13 +76,28 @@ fn parse_url_parts(raw: &str) -> std::result::Result<(String, String, u16, Strin
             .find(']')
             .ok_or_else(|| format!("invalid IPv6 host in URL '{raw}'"))?;
         let h = after[..end].to_owned();
-        let p = after[end + 1..]
-            .strip_prefix(':')
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(default_port);
+        let tail = &after[end + 1..];
+        let p = if tail.is_empty() {
+            default_port
+        } else if let Some(port_s) = tail.strip_prefix(':') {
+            let parsed = port_s
+                .parse::<u16>()
+                .map_err(|_| format!("invalid port '{port_s}' in URL '{raw}'"))?;
+            if parsed == 0 {
+                return Err(format!("invalid port 0 in URL '{raw}'"));
+            }
+            parsed
+        } else {
+            return Err(format!("invalid IPv6 authority in URL '{raw}'"));
+        };
         (h, p)
     } else if let Some((h, p)) = auth_clean.rsplit_once(':') {
-        let port = p.parse::<u16>().unwrap_or(default_port);
+        let port = p
+            .parse::<u16>()
+            .map_err(|_| format!("invalid port '{p}' in URL '{raw}'"))?;
+        if port == 0 {
+            return Err(format!("invalid port 0 in URL '{raw}'"));
+        }
         (h.to_owned(), port)
     } else {
         (auth_clean.to_owned(), default_port)
@@ -290,17 +328,20 @@ fn run_http_stream<'js>(
             .map(|m| m.headers.clone())
             .unwrap_or_else(|| vec![("content-type".to_owned(), "text/event-stream".to_owned())]);
         let mock_body = mock.map(|m| m.body).unwrap_or_default();
+        let mut parser = SseParser::new();
+        let mut event_count = 0usize;
+        let mut aborted = false;
         if let Some(ref f) = on_head {
             let ho = Object::new(ctx.clone())?;
             ho.set("status", i32::from(status))?;
             ho.set("statusText", "OK")?;
             ho.set("headers", headers_to_js_obj(ctx, &mock_headers)?)?;
-            let _ = f.call::<_, Value>((ho,))?;
+            let ret: Value = f.call((ho,))?;
+            if ret.as_bool() == Some(false) {
+                aborted = true;
+            }
         }
-        let mut parser = SseParser::new();
-        let mut event_count = 0usize;
-        let mut aborted = false;
-        if !mock_body.is_empty() {
+        if !aborted && !mock_body.is_empty() {
             if let Some(ref f) = on_chunk {
                 let co = Object::new(ctx.clone())?;
                 co.set("text", mock_body.as_str())?;
@@ -367,16 +408,33 @@ fn run_http_stream<'js>(
     if !has_accept {
         raw.extend_from_slice(b"Accept: text/event-stream, */*\r\n");
     }
+    if method.contains(['\r', '\n', ' ']) || method.is_empty() {
+        return Err(throw_err(ctx, format!("floatsuite.http.stream: invalid HTTP method '{method}'")));
+    }
+    for (k, v) in &headers {
+        if k.contains(['\r', '\n', ':']) || v.contains(['\r', '\n']) {
+            return Err(throw_err(
+                ctx,
+                format!("floatsuite.http.stream: header '{k}' contains illegal CRLF characters"),
+            ));
+        }
+    }
     let has_cl = headers
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("content-length"));
+    let has_conn = headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("connection"));
     for (k, v) in &headers {
         raw.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
     }
     if !body_bytes.is_empty() && !has_cl {
         raw.extend_from_slice(format!("Content-Length: {}\r\n", body_bytes.len()).as_bytes());
     }
-    raw.extend_from_slice(b"Connection: close\r\n\r\n");
+    if !has_conn {
+        raw.extend_from_slice(b"Connection: close\r\n");
+    }
+    raw.extend_from_slice(b"\r\n");
     raw.extend_from_slice(&body_bytes);
 
     let target = TargetEndpoint { scheme, host, port };
@@ -389,6 +447,7 @@ fn run_http_stream<'js>(
 
     let (tx, rx) = crossbeam_channel::bounded::<StreamMsg>(64);
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let cancel_guard = CancelOnDrop(cancel_tx);
     let started = Instant::now();
     let deadline = started + eff_timeout;
 
@@ -402,20 +461,26 @@ fn run_http_stream<'js>(
             cancel_rx,
             |head| {
                 let (reason, headers) = parse_raw_head_reason_and_headers(&head.raw_head);
-                let _ = tx_head.send(StreamMsg::Head {
-                    status: head.status_code,
-                    reason,
-                    headers,
+                let _ = tokio::task::block_in_place(|| {
+                    tx_head.send(StreamMsg::Head {
+                        status: head.status_code,
+                        reason,
+                        headers,
+                    })
                 });
             },
             |_head, chunk| {
                 if !chunk.is_empty() {
-                    let _ = tx_chunk.send(StreamMsg::Chunk(chunk.to_vec()));
+                    let _ = tokio::task::block_in_place(|| {
+                        tx_chunk.send(StreamMsg::Chunk(chunk.to_vec()))
+                    });
                 }
             },
         )
         .await;
-        let _ = tx.send(StreamMsg::Done(res.map(|_| ()).map_err(|e| e.to_string())));
+        let _ = tokio::task::block_in_place(|| {
+            tx.send(StreamMsg::Done(res.map(|_| ()).map_err(|e| e.to_string())))
+        });
     });
 
     let mut status: u16 = 0;
@@ -429,13 +494,13 @@ fn run_http_stream<'js>(
 
     loop {
         if inv.is_cancelled() {
-            let _ = cancel_tx.send(true);
+            let _ = cancel_guard.0.send(true);
             aborted = true;
             break;
         }
         let now = Instant::now();
         if now >= deadline {
-            let _ = cancel_tx.send(true);
+            let _ = cancel_guard.0.send(true);
             stream_err = Some(format!("http.stream timed out after {}ms", eff_timeout.as_millis()));
             break;
         }
@@ -458,7 +523,7 @@ fn run_http_stream<'js>(
                     ho.set("headers", headers_to_js_obj(ctx, &resp_headers)?)?;
                     let ret: Value = f.call((ho,))?;
                     if ret.as_bool() == Some(false) {
-                        let _ = cancel_tx.send(true);
+                        let _ = cancel_guard.0.send(true);
                         aborted = true;
                         break;
                     }
@@ -474,7 +539,7 @@ fn run_http_stream<'js>(
                     co.set("totalBytes", total_bytes as f64)?;
                     let ret: Value = f.call((co,))?;
                     if ret.as_bool() == Some(false) {
-                        let _ = cancel_tx.send(true);
+                        let _ = cancel_guard.0.send(true);
                         aborted = true;
                         break;
                     }
@@ -485,7 +550,7 @@ fn run_http_stream<'js>(
                         let ev_js = build_sse_event_js(ctx, &ev)?;
                         let ret: Value = f.call((ev_js,))?;
                         if ret.as_bool() == Some(false) {
-                            let _ = cancel_tx.send(true);
+                            let _ = cancel_guard.0.send(true);
                             aborted = true;
                             break;
                         }
@@ -506,7 +571,11 @@ fn run_http_stream<'js>(
                     for ev in sse_parser.finish(elapsed) {
                         event_count += 1;
                         let ev_js = build_sse_event_js(ctx, &ev)?;
-                        let _ = f.call::<_, Value>((ev_js,))?;
+                        let ret: Value = f.call((ev_js,))?;
+                        if ret.as_bool() == Some(false) {
+                            aborted = true;
+                            break;
+                        }
                     }
                 }
                 break;
@@ -515,6 +584,7 @@ fn run_http_stream<'js>(
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
         }
     }
+    drop(cancel_guard);
 
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let out = Object::new(ctx.clone())?;
@@ -804,6 +874,14 @@ fn run_ws_connect<'js>(
                         Some(v) if !v.is_undefined() && !v.is_null() => value_to_bytes(&ctx, v)?,
                         _ => Vec::new(),
                     };
+                    if bytes.len() > MAX_WS_CONTROL_PAYLOAD_BYTES {
+                        return Err(throw_err(
+                            &ctx,
+                            format!(
+                                "ws.ping payload exceeds RFC 6455 limit of {MAX_WS_CONTROL_PAYLOAD_BYTES} bytes"
+                            ),
+                        ));
+                    }
                     let slot_c = Arc::clone(&slot);
                     let f_c = Arc::clone(&f);
                     shared_tokio_runtime()
@@ -849,6 +927,7 @@ fn run_ws_connect<'js>(
                         .map_err(|e| throw_err(&ctx, e))?;
                     let slot_c = Arc::clone(&slot);
                     let f_c = Arc::clone(&f);
+                    let inv_cancel = inv_r.clone();
                     let frame_opt = shared_tokio_runtime()
                         .block_on(async move {
                             let mut guard = slot_c.lock().await;
@@ -856,24 +935,121 @@ fn run_ws_connect<'js>(
                                 return Ok(None);
                             };
                             let deadline = tokio::time::Instant::now() + eff;
+                            let mut frag_opcode: Option<WsOpcode> = None;
+                            let mut frag_buf: Vec<u8> = Vec::new();
                             loop {
-                                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                                if inv_cancel.is_cancelled() {
+                                    *guard = None;
+                                    f_c.store(false, Ordering::Release);
+                                    return Err("ws.recv cancelled".to_owned());
+                                }
+                                let rem = deadline
+                                    .saturating_duration_since(tokio::time::Instant::now());
                                 if rem.is_zero() {
+                                    if frag_opcode.is_some() {
+                                        *guard = None;
+                                        f_c.store(false, Ordering::Release);
+                                        return Err(
+                                            "ws.recv timed out mid-fragmented message".to_owned()
+                                        );
+                                    }
                                     return Ok(None);
                                 }
-                                match tokio::time::timeout(rem, read_ws_frame(ws, MAX_WS_CAPTURE_BYTES)).await {
+                                // Keep `read_ws_frame` pinned across 50ms cancellation ticks so
+                                // cancel checks never drop a partially-read frame mid-stream.
+                                let read_res = {
+                                    let mut read_fut =
+                                        std::pin::pin!(read_ws_frame(ws, MAX_WS_CAPTURE_BYTES));
+                                    loop {
+                                        let now = tokio::time::Instant::now();
+                                        if inv_cancel.is_cancelled() {
+                                            break Err("cancelled");
+                                        }
+                                        if now >= deadline {
+                                            break Err("timeout");
+                                        }
+                                        let step = deadline
+                                            .saturating_duration_since(now)
+                                            .min(Duration::from_millis(50));
+                                        tokio::select! {
+                                            res = &mut read_fut => break Ok(res),
+                                            () = tokio::time::sleep(step) => {}
+                                        }
+                                    }
+                                };
+                                match read_res {
                                     Ok(Ok(Some(frame))) => {
                                         if frame.opcode == WsOpcode::Ping {
-                                            let _ = write_ws_frame(ws, WsOpcode::Pong, &frame.payload, true, true, false).await;
+                                            let _ = write_ws_frame(
+                                                ws,
+                                                WsOpcode::Pong,
+                                                &frame.payload,
+                                                true,
+                                                true,
+                                                false,
+                                            )
+                                            .await;
                                             continue;
                                         }
                                         if frame.opcode == WsOpcode::Pong {
                                             continue;
                                         }
                                         if frame.opcode == WsOpcode::Close {
+                                            let echo_code = if frame.payload.len() >= 2 {
+                                                &frame.payload[..2]
+                                            } else {
+                                                &1000u16.to_be_bytes()[..]
+                                            };
+                                            let _ = write_ws_frame(
+                                                ws,
+                                                WsOpcode::Close,
+                                                echo_code,
+                                                true,
+                                                true,
+                                                false,
+                                            )
+                                            .await;
                                             *guard = None;
                                             f_c.store(false, Ordering::Release);
                                             return Ok(Some((WsOpcode::Close, frame.payload)));
+                                        }
+                                        if frame.opcode == WsOpcode::Continuation {
+                                            let Some(op) = frag_opcode else {
+                                                *guard = None;
+                                                f_c.store(false, Ordering::Release);
+                                                return Err(
+                                                    "ws.recv protocol error: unexpected continuation frame"
+                                                        .to_owned(),
+                                                );
+                                            };
+                                            if frag_buf.len().saturating_add(frame.payload.len())
+                                                > MAX_WS_CAPTURE_BYTES
+                                            {
+                                                *guard = None;
+                                                f_c.store(false, Ordering::Release);
+                                                return Err(
+                                                    "ws.recv fragmented message exceeded max size"
+                                                        .to_owned(),
+                                                );
+                                            }
+                                            frag_buf.extend_from_slice(&frame.payload);
+                                            if frame.fin {
+                                                return Ok(Some((op, frag_buf)));
+                                            }
+                                            continue;
+                                        }
+                                        if frag_opcode.is_some() {
+                                            *guard = None;
+                                            f_c.store(false, Ordering::Release);
+                                            return Err(
+                                                "ws.recv protocol error: interleaved data frame during fragmentation"
+                                                    .to_owned(),
+                                            );
+                                        }
+                                        if !frame.fin {
+                                            frag_opcode = Some(frame.opcode);
+                                            frag_buf = frame.payload;
+                                            continue;
                                         }
                                         return Ok(Some((frame.opcode, frame.payload)));
                                     }
@@ -887,7 +1063,22 @@ fn run_ws_connect<'js>(
                                         f_c.store(false, Ordering::Release);
                                         return Err(format!("ws.recv failed: {e}"));
                                     }
-                                    Err(_) => return Ok(None),
+                                    Err("cancelled") => {
+                                        *guard = None;
+                                        f_c.store(false, Ordering::Release);
+                                        return Err("ws.recv cancelled".to_owned());
+                                    }
+                                    Err(_) => {
+                                        if frag_opcode.is_some() {
+                                            *guard = None;
+                                            f_c.store(false, Ordering::Release);
+                                            return Err(
+                                                "ws.recv timed out mid-fragmented message"
+                                                    .to_owned(),
+                                            );
+                                        }
+                                        return Ok(None);
+                                    }
                                 }
                             }
                         })
@@ -927,7 +1118,11 @@ fn run_ws_connect<'js>(
                     let code = code_opt.0.unwrap_or(1000).clamp(1000, 4999) as u16;
                     let reason = reason_opt.0.unwrap_or_default();
                     let mut payload = code.to_be_bytes().to_vec();
-                    payload.extend_from_slice(reason.as_bytes());
+                    // RFC 6455 §5.5: control frame payload max is 125 bytes (2B status code + <= 123B UTF-8 reason).
+                    payload.extend_from_slice(truncate_utf8_bytes(
+                        &reason,
+                        MAX_WS_CONTROL_PAYLOAD_BYTES - 2,
+                    ));
                     let slot_c = Arc::clone(&slot);
                     let f_c = Arc::clone(&f);
                     shared_tokio_runtime().block_on(async move {
@@ -1224,6 +1419,144 @@ export function onEvent(id) {{
             )
             .expect("ws run event");
         assert_eq!(eff.effects.notify.as_deref(), Some("ws-live-ok"));
+
+        let _ = server.join();
+    }
+
+    #[test]
+    fn ws_connect_reassembles_fragmented_frames_with_interleaved_ping_and_caps_control_payloads() {
+        let std_listener = TcpListener::bind("127.0.0.1:0").expect("bind ws frag");
+        let port = std_listener.local_addr().expect("addr").port();
+        std_listener.set_nonblocking(true).expect("nonblocking");
+
+        let server = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio rt");
+            rt.block_on(async move {
+                let listener =
+                    tokio::net::TcpListener::from_std(std_listener).expect("tokio listener");
+                let (mut sock, _) = listener.accept().await.expect("accept ws");
+                let mut reader = BufReader::new(&mut sock);
+                let req_head = floatsuite_core::http_wire::read_head_bytes(&mut reader)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let key = String::from_utf8_lossy(&req_head)
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("sec-websocket-key")
+                            .then(|| v.trim().to_owned())
+                    })
+                    .expect("sec-websocket-key");
+                let accept = compute_ws_accept_key(&key);
+                let resp = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                );
+                reader.get_mut().write_all(resp.as_bytes()).await.unwrap();
+                reader.get_mut().flush().await.unwrap();
+
+                // Send 3-fragment Text message with an interleaved Ping frame.
+                write_ws_frame(reader.get_mut(), WsOpcode::Text, b"part1-", false, false, false)
+                    .await
+                    .unwrap();
+                write_ws_frame(reader.get_mut(), WsOpcode::Ping, b"hb", false, true, false)
+                    .await
+                    .unwrap();
+                write_ws_frame(
+                    reader.get_mut(),
+                    WsOpcode::Continuation,
+                    b"part2-",
+                    false,
+                    false,
+                    false,
+                )
+                .await
+                .unwrap();
+                write_ws_frame(
+                    reader.get_mut(),
+                    WsOpcode::Continuation,
+                    b"part3",
+                    false,
+                    true,
+                    false,
+                )
+                .await
+                .unwrap();
+
+                // Client must reply with Pong("hb"), then a truncated <= 125-byte Close frame.
+                let pong = read_ws_frame(&mut reader, MAX_WS_CAPTURE_BYTES)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(pong.opcode, WsOpcode::Pong);
+                assert_eq!(pong.payload, b"hb");
+
+                let close = read_ws_frame(&mut reader, MAX_WS_CAPTURE_BYTES)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(close.opcode, WsOpcode::Close);
+                assert!(
+                    close.payload.len() <= 125,
+                    "close payload must respect RFC 6455 125B limit, got {}",
+                    close.payload.len()
+                );
+                assert!(
+                    std::str::from_utf8(&close.payload[2..]).is_ok(),
+                    "truncated close reason must remain valid UTF-8"
+                );
+            });
+        });
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let global_dir = tmp.path().join("global");
+        let ws_dir = tmp.path().join("ws_plugins");
+        std::fs::create_dir_all(&global_dir).unwrap();
+        std::fs::create_dir_all(&ws_dir).unwrap();
+
+        let code = format!(
+            r#"
+export const manifest = {{ id: "ws-frag-test", name: "WS Frag Test" }};
+export function onEvent(id) {{
+  if (id !== "run") return {{}};
+  const ws = floatsuite.ws.connect("ws://127.0.0.1:{port}/frag", {{ timeoutMs: 3000 }});
+  const msg = ws.recv(2000);
+  if (!msg || msg.opcode !== "text" || msg.text !== "part1-part2-part3") {{
+    throw new Error("fragment reassembly failed: " + JSON.stringify(msg));
+  }}
+  let pingRejected = false;
+  try {{ ws.ping("x".repeat(126)); }} catch (_) {{ pingRejected = true; }}
+  if (!pingRejected) throw new Error("ws.ping > 125B must throw");
+  // Multi-byte UTF-8 close reason > 123 bytes must truncate cleanly on char boundary.
+  ws.close(1000, "中".repeat(60));
+
+  let badPortThrew = false;
+  try {{ floatsuite.http.stream("http://127.0.0.1:notaport/sse"); }} catch (_) {{ badPortThrew = true; }}
+  if (!badPortThrew) throw new Error("invalid port must throw");
+
+  return {{ notify: "ws-frag-ok" }};
+}}
+"#
+        );
+        write_bundle(&ws_dir, "ws-frag-test", &code);
+
+        let mgr = PluginManager::new(global_dir);
+        let rep = mgr.reload(Some(&ws_dir), &[]);
+        assert_eq!(rep.errors, 0, "reload errors: {rep:?}");
+
+        let eff = mgr
+            .dispatch_plugin_event(
+                "ws-frag-test",
+                "run",
+                serde_json::json!({}),
+                crate::types::PluginUiContext::default(),
+            )
+            .expect("ws frag run");
+        assert_eq!(eff.effects.notify.as_deref(), Some("ws-frag-ok"));
 
         let _ = server.join();
     }

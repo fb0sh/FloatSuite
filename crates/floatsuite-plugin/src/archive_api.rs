@@ -137,6 +137,30 @@ fn copy_capped<R: Read, W: Write>(
     Ok(written)
 }
 
+fn ensure_no_symlink_escape(dest_root: &Path, rel: &Path) -> std::result::Result<(), String> {
+    let mut cur = dest_root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "archive extraction blocked: destination component '{}' is a symlink",
+                    cur.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => {
+                return Err(format!(
+                    "archive extraction failed checking '{}': {e}",
+                    cur.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn unzip_impl(
     zip_path: &Path,
     dest_dir: &Path,
@@ -150,6 +174,7 @@ fn unzip_impl(
         .map_err(|e| format!("archive.unzip: invalid zip '{}': {e}", zip_path.display()))?;
     fs::create_dir_all(dest_dir)
         .map_err(|e| format!("archive.unzip: cannot create '{}': {e}", dest_dir.display()))?;
+    let dest_canon = fs::canonicalize(dest_dir).unwrap_or_else(|_| dest_dir.to_path_buf());
 
     let mut file_count = 0usize;
     let mut total_bytes = 0u64;
@@ -166,7 +191,8 @@ fn unzip_impl(
         let Some(rel) = sanitize_archive_rel_path(&raw_name, strip_components)? else {
             continue;
         };
-        let target = dest_dir.join(&rel);
+        ensure_no_symlink_escape(&dest_canon, &rel)?;
+        let target = dest_canon.join(&rel);
         if entry.is_dir() {
             fs::create_dir_all(&target)
                 .map_err(|e| format!("archive.unzip: mkdir '{}' failed: {e}", target.display()))?;
@@ -185,7 +211,14 @@ fn unzip_impl(
         let mut out = File::create(&target)
             .map_err(|e| format!("archive.unzip: create '{}' failed: {e}", target.display()))?;
         let budget = max_bytes.saturating_sub(total_bytes);
-        let written = copy_capped(&mut entry, &mut out, budget, &raw_name)?;
+        let written = match copy_capped(&mut entry, &mut out, budget, &raw_name) {
+            Ok(w) => w,
+            Err(e) => {
+                drop(out);
+                let _ = fs::remove_file(&target);
+                return Err(e);
+            }
+        };
         total_bytes = total_bytes.saturating_add(written);
         entries.push(rel.to_string_lossy().replace('\\', "/"));
     }
@@ -245,7 +278,7 @@ fn parse_pax_path(data: &[u8]) -> Option<String> {
         let sp = rest.iter().position(|&b| b == b' ')?;
         let len_str = std::str::from_utf8(&rest[..sp]).ok()?;
         let rec_len: usize = len_str.parse().ok()?;
-        if rec_len == 0 || rec_len > rest.len() {
+        if rec_len <= sp + 1 || rec_len > rest.len() {
             break;
         }
         let rec = &rest[sp + 1..rec_len];
@@ -270,6 +303,7 @@ fn untar_gz_impl(
     let mut gz = GzDecoder::new(file);
     fs::create_dir_all(dest_dir)
         .map_err(|e| format!("archive.untarGz: cannot create '{}': {e}", dest_dir.display()))?;
+    let dest_canon = fs::canonicalize(dest_dir).unwrap_or_else(|_| dest_dir.to_path_buf());
 
     let mut header = [0u8; 512];
     let mut next_long_name: Option<String> = None;
@@ -284,6 +318,9 @@ fn untar_gz_impl(
         }
         let size = parse_tar_octal(&header[124..136])?;
         let pad = (512 - (size % 512)) % 512;
+        let padded_skip = size
+            .checked_add(pad)
+            .ok_or_else(|| "archive.untarGz: tar entry size overflow".to_owned())?;
         let typeflag = header[156];
 
         match typeflag {
@@ -292,7 +329,9 @@ fn untar_gz_impl(
                     return Err("archive.untarGz: GNU long name exceeds 64 KiB".to_owned());
                 }
                 let mut buf = vec![0u8; size as usize];
-                read_exact_or_eof(&mut gz, &mut buf)?;
+                if size > 0 && !read_exact_or_eof(&mut gz, &mut buf)? {
+                    return Err("truncated tar.gz GNU long name".to_owned());
+                }
                 skip_exact(&mut gz, pad)?;
                 next_long_name = Some(read_cstr(&buf));
                 continue;
@@ -302,7 +341,9 @@ fn untar_gz_impl(
                     return Err("archive.untarGz: PAX header exceeds 64 KiB".to_owned());
                 }
                 let mut buf = vec![0u8; size as usize];
-                read_exact_or_eof(&mut gz, &mut buf)?;
+                if size > 0 && !read_exact_or_eof(&mut gz, &mut buf)? {
+                    return Err("truncated tar.gz PAX header".to_owned());
+                }
                 skip_exact(&mut gz, pad)?;
                 if let Some(p) = parse_pax_path(&buf) {
                     next_pax_path = Some(p);
@@ -310,7 +351,7 @@ fn untar_gz_impl(
                 continue;
             }
             b'g' => {
-                skip_exact(&mut gz, size + pad)?;
+                skip_exact(&mut gz, padded_skip)?;
                 continue;
             }
             b'1' | b'2' | b'3' | b'4' | b'6' => {
@@ -328,33 +369,55 @@ fn untar_gz_impl(
                         let prefix = read_cstr(&header[345..500]);
                         if prefix.is_empty() { name } else { format!("{prefix}/{name}") }
                     });
+                next_long_name = None;
                 if let Some(rel) = sanitize_archive_rel_path(&raw_name, strip_components)? {
-                    let _ = fs::create_dir_all(dest_dir.join(&rel));
+                    ensure_no_symlink_escape(&dest_canon, &rel)?;
+                    fs::create_dir_all(dest_canon.join(&rel)).map_err(|e| {
+                        format!(
+                            "archive.untarGz: mkdir '{}' failed: {e}",
+                            dest_canon.join(&rel).display()
+                        )
+                    })?;
                 }
-                skip_exact(&mut gz, size + pad)?;
+                skip_exact(&mut gz, padded_skip)?;
                 continue;
             }
             b'0' | 0 => {}
             _ => {
                 next_long_name = None;
                 next_pax_path = None;
-                skip_exact(&mut gz, size + pad)?;
+                skip_exact(&mut gz, padded_skip)?;
                 continue;
             }
         }
 
-        let raw_name = next_pax_path
-            .take()
-            .or_else(|| next_long_name.take())
-            .unwrap_or_else(|| {
-                let name = read_cstr(&header[0..100]);
-                let prefix = read_cstr(&header[345..500]);
-                if prefix.is_empty() { name } else { format!("{prefix}/{name}") }
-            });
+        let raw_name = if let Some(p) = next_pax_path.take() {
+            next_long_name = None;
+            p
+        } else if let Some(p) = next_long_name.take() {
+            p
+        } else {
+            let name = read_cstr(&header[0..100]);
+            let prefix = read_cstr(&header[345..500]);
+            if prefix.is_empty() { name } else { format!("{prefix}/{name}") }
+        };
         let Some(rel) = sanitize_archive_rel_path(&raw_name, strip_components)? else {
-            skip_exact(&mut gz, size + pad)?;
+            skip_exact(&mut gz, padded_skip)?;
             continue;
         };
+        ensure_no_symlink_escape(&dest_canon, &rel)?;
+
+        // Legacy tar archives encode directories with typeflag `0` / `'0'` and a trailing `/`.
+        if raw_name.ends_with('/') && size == 0 {
+            fs::create_dir_all(dest_canon.join(&rel)).map_err(|e| {
+                format!(
+                    "archive.untarGz: mkdir '{}' failed: {e}",
+                    dest_canon.join(&rel).display()
+                )
+            })?;
+            skip_exact(&mut gz, padded_skip)?;
+            continue;
+        }
 
         file_count += 1;
         if file_count > max_files {
@@ -362,7 +425,7 @@ fn untar_gz_impl(
                 "archive.untarGz: exceeded max file limit ({max_files})"
             ));
         }
-        let target = dest_dir.join(&rel);
+        let target = dest_canon.join(&rel);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("archive.untarGz: mkdir '{}' failed: {e}", parent.display()))?;
@@ -370,7 +433,21 @@ fn untar_gz_impl(
         let mut out = File::create(&target)
             .map_err(|e| format!("archive.untarGz: create '{}' failed: {e}", target.display()))?;
         let budget = max_bytes.saturating_sub(total_bytes);
-        let written = copy_capped((&mut gz).take(size), &mut out, budget, &raw_name)?;
+        let written = match copy_capped((&mut gz).take(size), &mut out, budget, &raw_name) {
+            Ok(w) => w,
+            Err(e) => {
+                drop(out);
+                let _ = fs::remove_file(&target);
+                return Err(e);
+            }
+        };
+        if written < size {
+            drop(out);
+            let _ = fs::remove_file(&target);
+            return Err(format!(
+                "archive.untarGz: truncated payload for '{raw_name}' (expected {size} bytes, got {written})"
+            ));
+        }
         total_bytes = total_bytes.saturating_add(written);
         skip_exact(&mut gz, pad)?;
         entries.push(rel.to_string_lossy().replace('\\', "/"));
@@ -394,6 +471,7 @@ fn zip_impl(
     }
     let out_file = File::create(dest_zip_path)
         .map_err(|e| format!("archive.zip: create '{}' failed: {e}", dest_zip_path.display()))?;
+    let dest_canon = fs::canonicalize(dest_zip_path).ok();
     let mut writer = ZipWriter::new(out_file);
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
@@ -418,6 +496,7 @@ fn zip_impl(
         fn walk_zip(
             root: &Path,
             cur: &Path,
+            dest_canon: Option<&Path>,
             writer: &mut ZipWriter<File>,
             options: SimpleFileOptions,
             max_files: usize,
@@ -432,6 +511,11 @@ fn zip_impl(
             entries.sort_by_key(|e| e.file_name());
             for entry in entries {
                 let p = entry.path();
+                if let Some(dc) = dest_canon
+                    && fs::canonicalize(&p).ok().as_deref() == Some(dc)
+                {
+                    continue;
+                }
                 let Ok(meta) = fs::symlink_metadata(&p) else {
                     continue;
                 };
@@ -442,6 +526,7 @@ fn zip_impl(
                     walk_zip(
                         root,
                         &p,
+                        dest_canon,
                         writer,
                         options,
                         max_files,
@@ -474,6 +559,7 @@ fn zip_impl(
         walk_zip(
             src_path,
             src_path,
+            dest_canon.as_deref(),
             &mut writer,
             options,
             max_files,
@@ -514,6 +600,15 @@ pub(crate) fn install_archive_api<'js>(
                 let mut z = ZipArchive::new(file).map_err(|e| {
                     throw_err(&ctx, format!("archive.listZip: invalid zip '{}': {e}", path.display()))
                 })?;
+                if z.len() > HARD_MAX_FILES {
+                    return Err(throw_err(
+                        &ctx,
+                        format!(
+                            "archive.listZip: archive entry count ({}) exceeds limit ({HARD_MAX_FILES})",
+                            z.len()
+                        ),
+                    ));
+                }
                 let arr = Array::new(ctx.clone())?;
                 for i in 0..z.len() {
                     let entry = z
@@ -759,5 +854,103 @@ mod tests {
                 .expect("archive eval");
             assert!(ok);
         });
+    }
+
+    #[test]
+    fn archive_handles_malformed_pax_truncated_tar_legacy_dirs_self_zip_and_symlink_dest() {
+        // 1) Malformed PAX records with len <= sp + 1 must never panic.
+        assert_eq!(parse_pax_path(b"1 path=evil\n"), None);
+        assert_eq!(parse_pax_path(b"0 \n"), None);
+        assert_eq!(parse_pax_path(b"2 path=x\n"), None);
+        let valid_pax = b"18 path=dir/ok.txt\n";
+        assert_eq!(parse_pax_path(valid_pax).as_deref(), Some("dir/ok.txt"));
+
+        let tmp = tempfile::tempdir().expect("tmp");
+
+        // 2) Self-inclusion: zipping a directory into a zip file inside that same directory
+        //    must skip the output zip instead of recursing infinitely.
+        let self_dir = tmp.path().join("self_src");
+        fs::create_dir_all(&self_dir).unwrap();
+        fs::write(self_dir.join("a.txt"), "alpha").unwrap();
+        let inside_zip = self_dir.join("nested.zip");
+        let (files, bytes) = zip_impl(&self_dir, &inside_zip, 100, 1024 * 1024).expect("self zip");
+        assert_eq!(files, 1);
+        assert_eq!(bytes, 5);
+
+        // 3) Legacy tar directory entry (`typeflag = b'0'` + trailing `/`) followed by nested file.
+        let legacy_tgz = tmp.path().join("legacy.tar.gz");
+        {
+            let mut tar = Vec::new();
+            let push_hdr = |tar: &mut Vec<u8>, name: &[u8], size: usize| {
+                let mut hdr = [0u8; 512];
+                hdr[..name.len()].copy_from_slice(name);
+                let size_oct = format!("{size:011o}\0");
+                hdr[124..136].copy_from_slice(size_oct.as_bytes());
+                hdr[156] = b'0';
+                hdr[148..156].fill(b' ');
+                let csum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+                hdr[148..156].copy_from_slice(format!("{csum:06o}\0 ").as_bytes());
+                tar.extend_from_slice(&hdr);
+            };
+            push_hdr(&mut tar, b"legacy/", 0);
+            let payload = b"inside-legacy-dir";
+            push_hdr(&mut tar, b"legacy/item.txt", payload.len());
+            tar.extend_from_slice(payload);
+            let pad = (512 - (payload.len() % 512)) % 512;
+            tar.resize(tar.len() + pad + 1024, 0);
+            let mut enc = GzEncoder::new(File::create(&legacy_tgz).unwrap(), flate2::Compression::default());
+            enc.write_all(&tar).unwrap();
+            enc.finish().unwrap();
+        }
+        let legacy_out = tmp.path().join("legacy_out");
+        let (n_files, _, entries) =
+            untar_gz_impl(&legacy_tgz, &legacy_out, 0, 100, 1024 * 1024).expect("legacy untar");
+        assert_eq!(n_files, 1);
+        assert_eq!(entries, vec!["legacy/item.txt"]);
+        assert_eq!(
+            fs::read_to_string(legacy_out.join("legacy/item.txt")).unwrap(),
+            "inside-legacy-dir"
+        );
+
+        // 4) Truncated tar payload (header claims 512 bytes, stream ends after 10 bytes) must error
+        //    and remove the partial file.
+        let trunc_tgz = tmp.path().join("trunc.tar.gz");
+        {
+            let mut tar = Vec::new();
+            let mut hdr = [0u8; 512];
+            hdr[..9].copy_from_slice(b"short.txt");
+            hdr[124..136].copy_from_slice(format!("{:011o}\0", 512).as_bytes());
+            hdr[156] = b'0';
+            hdr[148..156].fill(b' ');
+            let csum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+            hdr[148..156].copy_from_slice(format!("{csum:06o}\0 ").as_bytes());
+            tar.extend_from_slice(&hdr);
+            tar.extend_from_slice(b"only10byte");
+            let mut enc = GzEncoder::new(File::create(&trunc_tgz).unwrap(), flate2::Compression::default());
+            enc.write_all(&tar).unwrap();
+            enc.finish().unwrap();
+        }
+        let trunc_out = tmp.path().join("trunc_out");
+        let trunc_err = untar_gz_impl(&trunc_tgz, &trunc_out, 0, 100, 1024 * 1024)
+            .expect_err("truncated tar payload must fail");
+        assert!(trunc_err.contains("truncated"), "unexpected err: {trunc_err}");
+        assert!(
+            !trunc_out.join("short.txt").exists(),
+            "partial file must be cleaned up on truncated tar failure"
+        );
+
+        // 5) Destination containing pre-existing symlink pointing outside dest_dir must be blocked.
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            let sym_dest = tmp.path().join("sym_dest");
+            fs::create_dir_all(&sym_dest).unwrap();
+            std::os::unix::fs::symlink(&outside, sym_dest.join("legacy")).unwrap();
+            let err = untar_gz_impl(&legacy_tgz, &sym_dest, 0, 100, 1024 * 1024)
+                .expect_err("symlinked destination component must be rejected");
+            assert!(err.contains("symlink"), "unexpected err: {err}");
+            assert!(!outside.join("item.txt").exists());
+        }
     }
 }

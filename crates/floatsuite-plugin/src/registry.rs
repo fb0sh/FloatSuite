@@ -396,7 +396,10 @@ impl<'a> BoundedTarReader<'a> {
         while filled < 512 {
             let n = self.read_chunk(&mut header[filled..])?;
             if n == 0 {
-                return Ok(false);
+                if filled == 0 {
+                    return Ok(false);
+                }
+                return Err("tar 归档截断或条目长度越界".to_owned());
             }
             filled += n;
         }
@@ -579,7 +582,7 @@ pub fn extract_plugin_tar_gz(
             };
             rest
         };
-        if rel_str.is_empty() {
+        if rel_str.is_empty() || (entry_name.ends_with('/') && size == 0) {
             reader.skip_exact(padded, &mut copy_buf)?;
             continue;
         }
@@ -669,18 +672,18 @@ fn parse_tar_size(field: &[u8]) -> Result<usize, String> {
 }
 
 fn parse_pax_path(data: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(data).ok()?;
-    let mut rest = text;
+    let mut rest = data;
     while !rest.is_empty() {
-        let space = rest.find(' ')?;
-        let len: usize = rest[..space].parse().ok()?;
-        if len == 0 || len > rest.len() {
+        let space = rest.iter().position(|&b| b == b' ')?;
+        let len_str = std::str::from_utf8(&rest[..space]).ok()?;
+        let len: usize = len_str.parse().ok()?;
+        if len <= space + 1 || len > rest.len() {
             break;
         }
         let record = &rest[space + 1..len];
-        let record = record.strip_suffix('\n').unwrap_or(record);
-        if let Some(path) = record.strip_prefix("path=") {
-            return Some(path.to_owned());
+        let record = record.strip_suffix(b"\n").unwrap_or(record);
+        if let Some(path) = record.strip_prefix(b"path=") {
+            return Some(String::from_utf8_lossy(path).into_owned());
         }
         rest = &rest[len..];
     }
@@ -1640,5 +1643,43 @@ export function render() {
             "expected explicit caution warning for exec usage, got {:?}",
             report.warnings
         );
+    }
+
+    #[test]
+    fn parse_pax_path_and_extract_handle_malformed_pax_multibyte_and_legacy_dir() {
+        // Malformed short PAX lengths & non-UTF8 char boundaries must never panic.
+        assert_eq!(parse_pax_path(b"1 path=a\n"), None);
+        assert_eq!(parse_pax_path(b"0 \n"), None);
+        let utf8_path = "repo/中文.js";
+        let rec_body = format!(" path={utf8_path}\n");
+        let rec_len = rec_body.len() + 2; // 2-digit length prefix
+        let pax_rec = format!("{rec_len}{rec_body}");
+        assert_eq!(
+            parse_pax_path(pax_rec.as_bytes()).as_deref(),
+            Some(utf8_path)
+        );
+        // Deliberately point `len` into the middle of a multi-byte UTF-8 sequence.
+        let bad_boundary = format!("13 path={utf8_path}\n");
+        let _ = parse_pax_path(bad_boundary.as_bytes());
+
+        // Legacy tar directory entry (`typeflag = b'0'` + trailing `/`) must not block nested files.
+        let tgz = build_tar_gz(&[
+            ("repo-main/lib/", b'0', b""),
+            ("repo-main/lib/helper.js", b'0', b"export const ok = 1;"),
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let (count, _) = extract_plugin_tar_gz(&tgz, "", tmp.path()).expect("extract legacy dir");
+        assert_eq!(count, 1);
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("lib/helper.js")).unwrap(),
+            "export const ok = 1;"
+        );
+
+        // Truncated partial 512-byte header block must error instead of silently returning EOF.
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&[b'x'; 100]).unwrap();
+        let bad_gz = enc.finish().unwrap();
+        let tmp2 = tempfile::tempdir().unwrap();
+        assert!(extract_plugin_tar_gz(&bad_gz, "", tmp2.path()).is_err());
     }
 }

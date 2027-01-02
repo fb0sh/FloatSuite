@@ -638,9 +638,11 @@ pub fn check_plugin_source(
     };
 
     let matcher = ScopeMatcher::from_manifest(&compiled.manifest);
-    if (compiled.has_request_hook || compiled.has_response_hook) && !matcher.has_any_scope() {
+    if (compiled.has_request_hook || compiled.has_response_hook || compiled.has_ws_message_hook)
+        && !matcher.has_any_scope()
+    {
         report.warnings.push(
-            "插件导出了 onRequest/onResponse，但 manifest.scopes 为空，代理流量不会触发该钩子（如需全量匹配请设为 [\"*\"]）".to_owned(),
+            "插件导出了 onRequest/onResponse/onWsMessage，但 manifest.scopes 为空，代理流量不会触发该钩子（如需全量匹配请设为 [\"*\"]）".to_owned(),
         );
     }
     if !compiled.manifest.actions.is_empty() && !compiled.has_action_hook {
@@ -876,6 +878,7 @@ pub fn check_plugin_source(
     }
 
     // 4.4 Optional onWsMessage(conn, msg) dry-run.
+    let mut ran_ws_message_hook = false;
     if let Some(ws_msg) = opts.test_ws_message {
         if !compiled.has_ws_message_hook {
             report.warnings.push(
@@ -906,7 +909,7 @@ pub fn check_plugin_source(
                 "binary" => floatsuite_core::ws_wire::WsOpcode::Binary,
                 _ => floatsuite_core::ws_wire::WsOpcode::Text,
             };
-            let input = crate::types::WsMessageHookInput {
+            let input = Arc::new(crate::types::WsMessageHookInput {
                 connection_id: 1,
                 scheme,
                 host: ws_msg.host.unwrap_or_else(|| "ws.example.test".to_owned()),
@@ -917,8 +920,9 @@ pub fn check_plugin_source(
                 opcode,
                 payload: ws_msg.text.unwrap_or_default().into_bytes(),
                 truncated: false,
-            };
+            });
             ran_traffic_hook = true;
+            ran_ws_message_hook = true;
             info.hits += 1;
             if let Err(err) = vm.invoke_ws_message(1, &compiled, &input, &log_sink, &state_store) {
                 report.ok = false;
@@ -1535,6 +1539,9 @@ pub fn check_plugin_source(
     }
     if compiled.has_response_hook && report.response_check.is_none() {
         report.unreached_hooks.push("onResponse".to_owned());
+    }
+    if compiled.has_ws_message_hook && !ran_ws_message_hook {
+        report.unreached_hooks.push("onWsMessage".to_owned());
     }
     if compiled.has_action_hook && report.action_check.is_none() {
         report.unreached_hooks.push("onAction".to_owned());
@@ -4872,5 +4879,181 @@ export function onEvent(id) {
             )
             .expect("inspect event");
         assert_eq!(eff.effects.notify.as_deref(), Some("demo-ws|127.0.0.1:8080|1"));
+    }
+
+    #[test]
+    fn regression_buffer_openws_ws_message_scope_self_proxy_and_large_tick_interval() {
+        use std::sync::{Arc, Mutex};
+        use crate::host_api::PluginHostEvent;
+        use crate::manager::PluginManager;
+        use crate::types::{PluginUiContext, WsMessageHookInput};
+        use floatsuite_core::ws_wire::{WsDirection, WsOpcode};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let global_dir = tmp.path().join("global");
+        let ws_dir = tmp.path().join("ws_plugins");
+        let pdir = ws_dir.join("r7-regress.plugin");
+        std::fs::create_dir_all(&global_dir).unwrap();
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(
+            pdir.join("index.js"),
+            r#"
+export const manifest = {
+  id: "r7-regress",
+  name: "R7 Regression",
+  scopes: ["https://*.example.test/*", "ws://127.0.0.1/*"],
+  methods: ["POST"],
+  contentTypes: ["application/json"],
+  ignoreSelfProxy: true,
+  tickIntervalSecs: 864000,
+};
+
+export function onWsMessage(conn, msg) {
+  if (msg.opcode === "binary") return { note: "bin-size:" + msg.size };
+  if (msg.text === "echo") return { text: "ok:" + conn.query, note: "matched" };
+  return {};
+}
+
+export function onTick(t) {
+  floatsuite.cache.set("big_tick", t.count);
+}
+
+export function onEvent(id) {
+  if (id === "check-buffer") {
+    // OOB write length clamping & UTF-8 multi-byte boundary safety
+    const b = Buffer.alloc(6);
+    const n1 = b.write("abcdef", 4, 10);
+    if (n1 !== 2 || b.toString("utf8", 4, 6) !== "ab") throw new Error("write OOB clamp: " + n1);
+    const u = Buffer.alloc(4);
+    const n2 = u.write("中文"); // 6 UTF-8 bytes; only 1 char (3 bytes) fits cleanly
+    if (n2 !== 3 || u.toString("utf8", 0, n2) !== "中") throw new Error("utf8 write boundary: " + n2);
+    // Negative/NaN end in toString, fill(val, encoding), indexOf/includes, int16/int32, large latin1
+    if (Buffer.from("hello").toString("utf8", 0, -1) !== "") throw new Error("negative end");
+    const f = Buffer.alloc(4).fill("6162", "hex");
+    if (f.toString("ascii") !== "abab") throw new Error("fill(str, enc): " + f.toString("hex"));
+    if (!Buffer.isEncoding("base64url") || Buffer.isEncoding("bogus")) throw new Error("isEncoding");
+    const num = Buffer.alloc(8);
+    num.writeInt16BE(-1234, 0);
+    num.writeInt16LE(-5678, 2);
+    num.writeInt8(-42, 4);
+    if (num.readInt16BE(0) !== -1234 || num.readInt16LE(2) !== -5678 || num.readInt8(4) !== -42) {
+      throw new Error("signed int read/write mismatch");
+    }
+    const hay = Buffer.from("hello world");
+    if (hay.indexOf("world") !== 6 || !hay.includes(0x77)) throw new Error("indexOf/includes");
+    const big = Buffer.alloc(20000, 0x41);
+    if (big.toString("latin1").length !== 20000) throw new Error("chunked latin1 failed");
+
+    // repeater.openWs 2-arg form, title fallback, and scheme validation
+    floatsuite.repeater.openWs("wss://api.test/ws", { name: "two-arg" });
+    floatsuite.repeater.openWs({ url: "ws://api.test/ws2", title: "title-fallback" });
+    let badSchemeThrew = false;
+    try { floatsuite.repeater.openWs("http://api.test/not-ws"); } catch (_) { badSchemeThrew = true; }
+    if (!badSchemeThrew) throw new Error("openWs must reject non-ws scheme");
+
+    return { notify: "buffer-openws-ok" };
+  }
+  return {};
+}
+"#,
+        )
+        .unwrap();
+
+        let captured_events: Arc<Mutex<Vec<PluginHostEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_sink = Arc::clone(&captured_events);
+
+        let mgr = PluginManager::new(global_dir);
+        mgr.set_proxy_addr(Some("127.0.0.1:8080".to_owned()));
+        mgr.set_host_event_sink(Some(Arc::new(move |ev| {
+            ev_sink.lock().unwrap().push(ev);
+        })));
+        let rep = mgr.reload(Some(&ws_dir), &[]);
+        assert_eq!(rep.errors, 0, "reload errors: {rep:?}");
+
+        // 1) onWsMessage matches wss:// against https:// scope even with HTTP POST + JSON filters!
+        let ws_ok = mgr.run_ws_message_hooks(WsMessageHookInput {
+            connection_id: 1,
+            scheme: "wss".to_owned(),
+            host: "ws.example.test".to_owned(),
+            port: 443,
+            path: "/live".to_owned(),
+            query: "k=v".to_owned(),
+            direction: WsDirection::ClientToServer,
+            opcode: WsOpcode::Text,
+            payload: b"echo".to_vec(),
+            truncated: false,
+        });
+        assert_eq!(ws_ok.payload.as_deref(), Some(b"ok:k=v".as_slice()));
+        assert_eq!(ws_ok.note.as_deref(), Some("matched"));
+
+        // 2) Binary frame skips UTF-8 decode via lazy getters while still reading msg.size.
+        let ws_bin = mgr.run_ws_message_hooks(WsMessageHookInput {
+            connection_id: 1,
+            scheme: "wss".to_owned(),
+            host: "ws.example.test".to_owned(),
+            port: 443,
+            path: "/live".to_owned(),
+            query: String::new(),
+            direction: WsDirection::ServerToClient,
+            opcode: WsOpcode::Binary,
+            payload: vec![0xff, 0x00, 0xfe, 0x01],
+            truncated: false,
+        });
+        assert_eq!(ws_bin.note.as_deref(), Some("bin-size:4"));
+
+        // 3) ignoreSelfProxy blocks onWsMessage targeting the proxy's own listen address.
+        let ws_self = mgr.run_ws_message_hooks(WsMessageHookInput {
+            connection_id: 2,
+            scheme: "ws".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port: 8080,
+            path: "/self".to_owned(),
+            query: String::new(),
+            direction: WsDirection::ClientToServer,
+            opcode: WsOpcode::Text,
+            payload: b"echo".to_vec(),
+            truncated: false,
+        });
+        assert!(ws_self.payload.is_none() && ws_self.note.is_none());
+
+        // 4) Large tickIntervalSecs (10 days) must never panic on Instant subtraction underflow.
+        assert_eq!(mgr.dispatch_due_ticks(), 1);
+        assert_eq!(mgr.dispatch_due_ticks(), 0);
+
+        // 5) Buffer shim & repeater.openWs checks.
+        let eff = mgr
+            .dispatch_plugin_event(
+                "r7-regress",
+                "check-buffer",
+                serde_json::json!({}),
+                PluginUiContext::default(),
+            )
+            .expect("check-buffer event");
+        assert_eq!(eff.effects.notify.as_deref(), Some("buffer-openws-ok"));
+
+        let open_ws_names: Vec<Option<String>> = captured_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                PluginHostEvent::OpenWsRepeater(spec) => Some(spec.name.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            open_ws_names,
+            vec![Some("two-arg".to_owned()), Some("title-fallback".to_owned())]
+        );
+
+        // 6) check_plugin reports unreached onWsMessage when test_ws_message is omitted.
+        let entry_path = pdir.join("index.js");
+        let src = std::fs::read_to_string(&entry_path).unwrap();
+        let chk = check_plugin_source(entry_path, src, PluginCheckOptions::default());
+        assert!(chk.ok);
+        assert!(
+            chk.unreached_hooks.iter().any(|h| h == "onWsMessage"),
+            "expected onWsMessage in unreached_hooks: {:?}",
+            chk.unreached_hooks
+        );
     }
 }
