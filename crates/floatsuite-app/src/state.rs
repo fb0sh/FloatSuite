@@ -794,7 +794,7 @@ fn decode_hex_bytes(hex_str: &str) -> Result<Vec<u8>, String> {
     }
     let bytes = hex_str.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let hi = (pair[0] as char)
             .to_digit(16)
             .ok_or_else(|| format!("非法十六进制字符: '{}'", pair[0] as char))?;

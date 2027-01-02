@@ -212,7 +212,7 @@ fn hex_decode(input: &str) -> Result<String, String> {
     }
     let b = cleaned.as_bytes();
     let mut out = Vec::with_capacity(b.len() / 2);
-    for chunk in b.chunks_exact(2) {
+    for chunk in b.as_chunks::<2>().0 {
         let hi = from_hex_digit(chunk[0]).ok_or_else(|| "包含非法十六进制字符".to_owned())?;
         let lo = from_hex_digit(chunk[1]).ok_or_else(|| "包含非法十六进制字符".to_owned())?;
         out.push((hi << 4) | lo);

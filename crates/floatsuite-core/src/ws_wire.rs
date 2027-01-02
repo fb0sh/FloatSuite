@@ -227,14 +227,12 @@ pub fn apply_ws_mask_in_place(buf: &mut [u8], mask: [u8; 4]) {
     let mask64 = u64::from_ne_bytes([
         mask[0], mask[1], mask[2], mask[3], mask[0], mask[1], mask[2], mask[3],
     ]);
-    let mut chunks = buf.chunks_exact_mut(8);
-    for chunk in &mut chunks {
-        let v = u64::from_ne_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
-        chunk.copy_from_slice(&(v ^ mask64).to_ne_bytes());
+    let (chunks, remainder) = buf.as_chunks_mut::<8>();
+    for chunk in chunks {
+        let v = u64::from_ne_bytes(*chunk);
+        *chunk = (v ^ mask64).to_ne_bytes();
     }
-    for (i, b) in chunks.into_remainder().iter_mut().enumerate() {
+    for (i, b) in remainder.iter_mut().enumerate() {
         *b ^= mask[i & 3];
     }
 }

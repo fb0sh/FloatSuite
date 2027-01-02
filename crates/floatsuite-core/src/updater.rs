@@ -1234,6 +1234,9 @@ fn sync_parent_dir(path: &Path) {
     }
 }
 
+#[cfg(not(unix))]
+fn sync_parent_dir(_path: &Path) {}
+
 #[cfg(target_os = "macos")]
 enum SwapError {
     Unsupported,
@@ -2394,6 +2397,7 @@ fn extract_tar_gz_safe(tar_gz_path: &Path, dest: &Path) -> Result<(), String> {
         let raw_size = parse_tar_octal(&header[124..136])
             .ok_or_else(|| "tar.gz 头部长度字段无效".to_owned())?;
         let typeflag = header[156];
+        #[cfg(unix)]
         let mode = parse_tar_octal(&header[100..108]).unwrap_or(0o644) as u32;
 
         // Handle GNU LongName ('L'), GNU LongLink ('K'), and PAX extended header ('x').
