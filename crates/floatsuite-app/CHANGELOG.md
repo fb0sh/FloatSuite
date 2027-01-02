@@ -1,5 +1,24 @@
 # Changelog
 
+<!-- semifold:release version=0.2.3 -->
+## v0.2.3
+
+### New Features
+
+- **关于与更新页升级 & GPL-3.0 + Commercial 双协议**：在「关于与更新」设置页新增常驻手动检查更新/重新检查、GPL-3.0-only + Commercial 商业授权说明与快捷入口，以及内存缓存的本地 HTTPS Root CA 证书主体/路径/SHA-256 指纹与一键复制/导出（零 UI 线程磁盘 IO）；仓库正式采用 GPL-3.0-only + Commercial License 双协议并同步中英文 README。
+
+### Performance Improvements
+
+- **R8 全栈性能与流畅度优化**：UI 层消除终端滚轮惯性重复步进与无上限重绘、词法分析器 O(1) 分发及各视图零分配缓存渲染（1 MiB 编辑器 0.67 ms/frame）；事件管线引入无锁 SeqCst 唤醒合并、16ms 定时器去重、突发事件批合并与增量 O(delta) AI Token 缓存；底层引擎实现 SQLite 32 MiB 缓存/联合索引/零拷贝摘录（5 万条入库提速 3.65x、FTS5 与筛选提速 2x-2.9x、PluginStorage 达 609k rec/s）、Proxy 向量化零拷贝写出与借用连接池、QuickJS 持久化钩子句柄与直转对象、终端 64 KiB 读缓冲与小缓冲写合并。
+
+### Dependencies
+
+- Update floatsuite-core to 0.2.3.
+- Update floatsuite-plugin to 0.2.3.
+- Update floatsuite-proxy to 0.2.3.
+- Update floatsuite-terminal to 0.2.3.
+<!-- semifold:release:end -->
+
 <!-- semifold:release version=0.2.2 -->
 ## v0.2.2
 
