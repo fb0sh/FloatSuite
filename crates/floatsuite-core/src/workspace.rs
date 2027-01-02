@@ -389,7 +389,7 @@ items = ["@slot:updates.about_and_status"]
 
 [layout.groups.strategy]
 title = "自动更新策略"
-description = "默认仅提醒（点击状态栏或上方按钮后才下载），也可切换为后台静默下载就绪后提示重启"
+description = "默认后台自动下载并校验，就绪后在底部状态栏提示「重启以更新」；也可切换为仅提醒，点击后再下载"
 items = ["auto_check", "mode", "check_interval", "channel"]
 
 [layout.groups.network]
@@ -408,14 +408,14 @@ default = true
 
 [layout.fields.mode]
 label = "发现新版本时的动作"
-description = "仅提醒：在底部状态栏亮出轻提示，点击才下载；自动下载：后台下载并校验完成后直接提示重启"
+description = "自动下载并提醒重启：后台下载并校验完成后在底部状态栏提示重启；仅提醒：仅亮出提示，点击后才下载"
 widget = "segmented"
 options = [
+  "自动下载并提醒重启 | download",
   "仅提醒 | notify",
-  "后台自动下载 | download",
 ]
 locked = true
-default = "notify"
+default = "download"
 
 [layout.fields.check_interval]
 label = "后台检查周期"
@@ -451,7 +451,7 @@ default = ""
 
 [layout.fields.update_proxy]
 label = "独立更新代理（可选）"
-description = "支持 http:// / https:// / socks5:// 或 direct（强制直连）；留空继承全局上游代理规则"
+description = "支持 http:// / https:// / socks5:// 或 direct（强制直连）；留空优先继承全局上游代理，否则自动识别系统代理"
 placeholder = "http://127.0.0.1:7890"
 widget = "text"
 locked = true

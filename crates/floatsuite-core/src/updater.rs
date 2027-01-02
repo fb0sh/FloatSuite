@@ -75,14 +75,14 @@ const MAX_EXTRACT_BYTES: u64 = 384 * 1024 * 1024;
 /// Persisted state file tracking last automatic check time & post-update error diagnostics.
 pub const UPDATE_STATE_FILENAME: &str = "update-state.json";
 
-/// How FloatSuite reacts when a background check discovers a newer version.
+/// How FloatSuite reacts when a check discovers a newer version.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UpdateMode {
-    /// Only highlight the subtle status-bar pill; download starts only when the user clicks (default).
-    #[default]
+    /// Only highlight the subtle status-bar pill; download starts only when the user clicks.
     Notify,
-    /// Download and verify in the background so the status bar jumps straight to "重启以更新".
+    /// Download and verify in the background so the status bar jumps straight to "重启以更新" (default).
+    #[default]
     Download,
 }
 
@@ -133,7 +133,7 @@ pub struct UpdatesFileConfig {
     /// Check cadence: `"30m"`, `"1h"`, `"6h"` (default), or `"24h"`.
     #[serde(default = "default_check_interval")]
     pub check_interval: String,
-    /// `"notify"` (default: prompt only) or `"download"` (auto-download in background).
+    /// `"download"` (default: auto-download & verify, prompt to restart) or `"notify"` (prompt only).
     #[serde(default)]
     pub mode: UpdateMode,
     /// `"stable"` (default) or `"prerelease"`.
@@ -154,7 +154,7 @@ impl Default for UpdatesFileConfig {
         Self {
             auto_check: true,
             check_interval: default_check_interval(),
-            mode: UpdateMode::Notify,
+            mode: UpdateMode::Download,
             channel: UpdateChannel::Stable,
             mirror_url: String::new(),
             update_proxy: String::new(),
@@ -873,13 +873,6 @@ where
             cancelled: false,
         });
     }
-    if release.asset_sha256.len() != 64 {
-        return Err(UpdateDownloadError {
-            message: "该版本缺少有效的 SHA256SUMS.txt 校验摘要，拒绝自动安装".to_owned(),
-            used_mirror: None,
-            cancelled: false,
-        });
-    }
     let Some(parent_dir) = target.parent_dir() else {
         return Err(UpdateDownloadError {
             message: "无法定位目标安装目录".to_owned(),
@@ -895,6 +888,48 @@ where
             cancelled: false,
         }
     })?;
+
+    // If the initial check discovered the release tag but failed transiently while fetching
+    // `SHA256SUMS.txt`, retry fetching the canonical checksum file right here before downloading
+    // so valid release builds never silently degrade into opening a browser page.
+    let expected_sha256 = if release.asset_sha256.len() == 64 {
+        release.asset_sha256.clone()
+    } else {
+        on_progress(0, release.asset_size, "正在获取官方 SHA-256 校验清单...");
+        let sums_url = derive_canonical_sums_url(release);
+        let (status, bytes) =
+            http_get_small(&sums_url, &transport, &[], Duration::from_secs(20))
+                .await
+                .map_err(|e| UpdateDownloadError {
+                    message: format!(
+                        "获取官方 SHA256SUMS.txt 失败（可检查网络或配置独立更新代理）: {e}"
+                    ),
+                    used_mirror: None,
+                    cancelled: cancel.load(Ordering::Acquire),
+                })?;
+        if status != 200 {
+            return Err(UpdateDownloadError {
+                message: format!("获取官方 SHA256SUMS.txt 失败：HTTP {status}"),
+                used_mirror: None,
+                cancelled: false,
+            });
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let sums = parse_sha256sums(&text);
+        match sums.get(&release.asset_name) {
+            Some(h) if h.len() == 64 => h.clone(),
+            _ => {
+                return Err(UpdateDownloadError {
+                    message: format!(
+                        "官方 SHA256SUMS.txt 中未包含 {} 的校验摘要，拒绝自动安装",
+                        release.asset_name
+                    ),
+                    used_mirror: None,
+                    cancelled: false,
+                });
+            }
+        }
+    };
 
     let (download_url, used_mirror_flag) = if bypass_mirror {
         (release.asset_url.clone(), false)
@@ -951,7 +986,7 @@ where
         }
     })?;
 
-    if !actual_hash.eq_ignore_ascii_case(&release.asset_sha256) {
+    if !actual_hash.eq_ignore_ascii_case(&expected_sha256) {
         let _ = fs::remove_dir_all(&staging_dir);
         let msg = if let Some(ref m) = used_mirror {
             format!(
@@ -960,7 +995,7 @@ where
         } else {
             format!(
                 "下载文件 SHA-256 校验不匹配（期望 {}，实际 {}），已拒绝安装",
-                &release.asset_sha256[..12],
+                &expected_sha256[..12],
                 &actual_hash[..12.min(actual_hash.len())]
             )
         };
@@ -1405,6 +1440,299 @@ struct ExplicitProxy {
     password: String,
 }
 
+fn derive_canonical_sums_url(release: &ReleaseInfo) -> String {
+    if let Some((prefix, _)) = release.asset_url.rsplit_once('/')
+        && !prefix.is_empty()
+    {
+        return format!("{prefix}/SHA256SUMS.txt");
+    }
+    let tag = if release.tag.trim().is_empty() {
+        format!("v{}", release.version.trim())
+    } else {
+        release.tag.trim().to_owned()
+    };
+    format!("{DEFAULT_GITHUB_WEB_BASE}/{GITHUB_REPO}/releases/download/{tag}/SHA256SUMS.txt")
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().trim_matches(|c| c == '[' || c == ']');
+    h.eq_ignore_ascii_case("localhost")
+        || h.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn matches_no_proxy(host: &str, no_proxy_list: &str) -> bool {
+    let host_l = host
+        .trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
+    if host_l.is_empty() {
+        return false;
+    }
+    for raw in no_proxy_list.split([',', ';']) {
+        let pat = raw.trim().to_ascii_lowercase();
+        if pat.is_empty() {
+            continue;
+        }
+        if pat == "*" {
+            return true;
+        }
+        if pat == "<local>" {
+            if !host_l.contains('.') || is_loopback_host(&host_l) {
+                return true;
+            }
+            continue;
+        }
+        let pat_host = pat
+            .split_once(':')
+            .filter(|(h, p)| !h.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+            .map_or(pat.as_str(), |(h, _)| h);
+        if let Some(suffix) = pat_host.strip_prefix("*.") {
+            if host_l == suffix
+                || (host_l.ends_with(suffix)
+                    && host_l.as_bytes().get(host_l.len().saturating_sub(suffix.len() + 1))
+                        == Some(&b'.'))
+            {
+                return true;
+            }
+        } else if let Some(suffix) = pat_host.strip_prefix('.') {
+            if host_l == suffix
+                || (host_l.ends_with(suffix)
+                    && host_l.as_bytes().get(host_l.len().saturating_sub(suffix.len() + 1))
+                        == Some(&b'.'))
+            {
+                return true;
+            }
+        } else if host_l == pat_host
+            || (host_l.ends_with(pat_host)
+                && host_l.as_bytes().get(host_l.len().saturating_sub(pat_host.len() + 1))
+                    == Some(&b'.'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parses a Windows `Internet Settings\ProxyServer` registry value such as:
+/// - `127.0.0.1:7890`
+/// - `http=127.0.0.1:7890;https=127.0.0.1:7890`
+/// - `socks=127.0.0.1:7891`
+#[cfg(any(windows, test))]
+fn parse_windows_proxy_server(raw: &str, target_scheme: &str) -> Option<ExplicitProxy> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.contains('=') {
+        let with_scheme = if trimmed.contains("://") {
+            trimmed.to_owned()
+        } else {
+            format!("http://{trimmed}")
+        };
+        return parse_proxy_spec(&with_scheme).ok();
+    }
+    let mut http_entry = None;
+    let mut https_entry = None;
+    let mut socks_entry = None;
+    for part in trimmed.split(';') {
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        let v = v.trim();
+        if v.is_empty() {
+            continue;
+        }
+        match k.trim().to_ascii_lowercase().as_str() {
+            "https" => https_entry = Some(v),
+            "http" => http_entry = Some(v),
+            "socks" | "socks5" => socks_entry = Some(v),
+            _ => {}
+        }
+    }
+    let chosen = if target_scheme.eq_ignore_ascii_case("https") {
+        https_entry
+            .map(|v| ("http://", v))
+            .or_else(|| http_entry.map(|v| ("http://", v)))
+            .or_else(|| socks_entry.map(|v| ("socks5://", v)))
+    } else {
+        http_entry
+            .map(|v| ("http://", v))
+            .or_else(|| socks_entry.map(|v| ("socks5://", v)))
+    }?;
+    let spec = if chosen.1.contains("://") {
+        chosen.1.to_owned()
+    } else {
+        format!("{}{}", chosen.0, chosen.1)
+    };
+    parse_proxy_spec(&spec).ok()
+}
+
+#[cfg(windows)]
+fn read_windows_system_proxy(url: &ParsedUrl) -> Option<ExplicitProxy> {
+    const HKEY_CURRENT_USER: isize = -2147483647isize; // 0x80000001
+    const KEY_READ: u32 = 0x0002_0019;
+    const REG_DWORD: u32 = 4;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegOpenKeyExW(
+            hkey: isize,
+            sub_key: *const u16,
+            options: u32,
+            sam_desired: u32,
+            result: *mut isize,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: isize,
+            value_name: *const u16,
+            reserved: *mut u32,
+            value_type: *mut u32,
+            data: *mut u8,
+            data_len: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain([0]).collect()
+    }
+
+    fn read_dword(hkey: isize, name: &str) -> Option<u32> {
+        let wname = to_wide(name);
+        let mut ty = 0u32;
+        let mut val = 0u32;
+        let mut len = std::mem::size_of::<u32>() as u32;
+        // SAFETY: `hkey` is an open registry handle; `val` is a valid 4-byte out buffer.
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                wname.as_ptr(),
+                std::ptr::null_mut(),
+                &mut ty,
+                (&mut val as *mut u32).cast::<u8>(),
+                &mut len,
+            )
+        };
+        (rc == 0 && ty == REG_DWORD).then_some(val)
+    }
+
+    fn read_string(hkey: isize, name: &str) -> Option<String> {
+        let wname = to_wide(name);
+        let mut ty = 0u32;
+        let mut len = 0u32;
+        // SAFETY: first call queries required byte length with null data pointer.
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                wname.as_ptr(),
+                std::ptr::null_mut(),
+                &mut ty,
+                std::ptr::null_mut(),
+                &mut len,
+            )
+        };
+        if rc != 0 || !(ty == REG_SZ || ty == REG_EXPAND_SZ) || len == 0 || len > 8192 {
+            return None;
+        }
+        let mut buf = vec![0u16; (len as usize).div_ceil(2)];
+        let mut out_len = (buf.len() * 2) as u32;
+        // SAFETY: `buf` is allocated with `out_len` writable bytes.
+        let rc2 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                wname.as_ptr(),
+                std::ptr::null_mut(),
+                &mut ty,
+                buf.as_mut_ptr().cast::<u8>(),
+                &mut out_len,
+            )
+        };
+        if rc2 != 0 {
+            return None;
+        }
+        let units = (out_len as usize / 2).min(buf.len());
+        let slice = &buf[..units];
+        let trimmed = match slice.iter().position(|&c| c == 0) {
+            Some(nul) => &slice[..nul],
+            None => slice,
+        };
+        Some(String::from_utf16_lossy(trimmed))
+    }
+
+    let sub = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+    let mut hkey: isize = 0;
+    // SAFETY: `sub` is NUL-terminated UTF-16; `hkey` receives the opened handle on success.
+    let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if rc != 0 {
+        return None;
+    }
+    struct KeyGuard(isize);
+    impl Drop for KeyGuard {
+        fn drop(&mut self) {
+            // SAFETY: closes handle opened by `RegOpenKeyExW`.
+            unsafe {
+                RegCloseKey(self.0);
+            }
+        }
+    }
+    let _guard = KeyGuard(hkey);
+
+    if read_dword(hkey, "ProxyEnable").unwrap_or(0) == 0 {
+        return None;
+    }
+    if let Some(bypass) = read_string(hkey, "ProxyOverride")
+        && matches_no_proxy(&url.host, &bypass)
+    {
+        return None;
+    }
+    let server = read_string(hkey, "ProxyServer")?;
+    parse_windows_proxy_server(&server, &url.scheme)
+}
+
+fn detect_system_proxy_for_url(url: &ParsedUrl) -> Option<ExplicitProxy> {
+    if is_loopback_host(&url.host) {
+        return None;
+    }
+    let no_proxy = std::env::var("NO_PROXY")
+        .or_else(|_| std::env::var("no_proxy"))
+        .unwrap_or_default();
+    if !no_proxy.is_empty() && matches_no_proxy(&url.host, &no_proxy) {
+        return None;
+    }
+    let keys: &[&str] = if url.scheme.eq_ignore_ascii_case("https") {
+        &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+    } else {
+        &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+    };
+    for key in keys {
+        if let Ok(raw) = std::env::var(key) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let normalized = if trimmed.contains("://") {
+                trimmed.to_owned()
+            } else {
+                format!("http://{trimmed}")
+            };
+            if let Ok(proxy) = parse_proxy_spec(&normalized) {
+                return Some(proxy);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        read_windows_system_proxy(url)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 fn resolve_transport(
     update_proxy: &str,
     global_rules: &ProxyRuntimeRules,
@@ -1710,10 +2038,59 @@ async fn open_http_conn(
                     }
                 }
                 _ => {
-                    let s = connect_direct_with_overrides(&url.host, url.port, Some(rules))
-                        .await
-                        .map_err(|e| format!("连接 {} 失败: {e}", url.host))?;
-                    Ok((s, false, None))
+                    if let Some(sys) = detect_system_proxy_for_url(url) {
+                        match sys.kind {
+                            UpstreamProxyKind::Socks5 => {
+                                let s = connect_via_socks5_direct(
+                                    &url.host,
+                                    url.port,
+                                    &sys.host,
+                                    sys.port,
+                                    &sys.username,
+                                    &sys.password,
+                                )
+                                .await
+                                .map_err(|e| format!("系统 SOCKS5 代理连接失败: {e}"))?;
+                                Ok((s, false, None))
+                            }
+                            UpstreamProxyKind::Http => {
+                                if use_tls {
+                                    let s = connect_via_http_proxy_direct(
+                                        &url.host,
+                                        url.port,
+                                        &sys.host,
+                                        sys.port,
+                                        &sys.username,
+                                        &sys.password,
+                                    )
+                                    .await
+                                    .map_err(|e| format!("系统 HTTP 代理 CONNECT 失败: {e}"))?;
+                                    Ok((s, false, None))
+                                } else {
+                                    let s = TcpStream::connect((sys.host.as_str(), sys.port))
+                                        .await
+                                        .map_err(|e| format!("系统 HTTP 代理连接失败: {e}"))?;
+                                    let auth = format_proxy_authorization_basic(
+                                        &sys.username,
+                                        &sys.password,
+                                    );
+                                    Ok((s, true, auth))
+                                }
+                            }
+                            UpstreamProxyKind::Direct => {
+                                let s =
+                                    connect_direct_with_overrides(&url.host, url.port, Some(rules))
+                                        .await
+                                        .map_err(|e| format!("连接 {} 失败: {e}", url.host))?;
+                                Ok((s, false, None))
+                            }
+                        }
+                    } else {
+                        let s = connect_direct_with_overrides(&url.host, url.port, Some(rules))
+                            .await
+                            .map_err(|e| format!("连接 {} 失败: {e}", url.host))?;
+                        Ok((s, false, None))
+                    }
                 }
             },
         }
@@ -3328,5 +3705,140 @@ mod tests {
         }
         let loaded = UpdateCheckState::load(&cfg_dir);
         assert!(loaded.last_seen_remote_version.is_some());
+    }
+
+    #[test]
+    fn default_update_mode_is_download_and_system_proxy_parsers_work() {
+        assert_eq!(UpdateMode::default(), UpdateMode::Download);
+        assert_eq!(UpdatesFileConfig::default().mode, UpdateMode::Download);
+
+        // Windows registry ProxyServer formats
+        let p1 = parse_windows_proxy_server("127.0.0.1:7890", "https").expect("plain host:port");
+        assert_eq!(p1.kind, UpstreamProxyKind::Http);
+        assert_eq!(p1.host, "127.0.0.1");
+        assert_eq!(p1.port, 7890);
+
+        let p2 = parse_windows_proxy_server("http=127.0.0.1:7890;https=127.0.0.1:7891", "https")
+            .expect("scheme-mapped https");
+        assert_eq!(p2.kind, UpstreamProxyKind::Http);
+        assert_eq!(p2.port, 7891);
+
+        let p3 = parse_windows_proxy_server("socks=127.0.0.1:10808", "https")
+            .expect("socks fallback");
+        assert_eq!(p3.kind, UpstreamProxyKind::Socks5);
+        assert_eq!(p3.port, 10808);
+
+        // NO_PROXY / ProxyOverride matching
+        assert!(matches_no_proxy("localhost", "<local>;*.corp.internal"));
+        assert!(matches_no_proxy("intranet", "<local>;*.corp.internal"));
+        assert!(matches_no_proxy("api.corp.internal", "<local>;*.corp.internal"));
+        assert!(!matches_no_proxy("github.com", "<local>;*.corp.internal"));
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("localhost"));
+        assert!(!is_loopback_host("github.com"));
+    }
+
+    #[tokio::test]
+    async fn download_fetches_sha256sums_on_demand_when_initial_check_missed_it() {
+        let bin_name = if cfg!(windows) {
+            "floatsuite.exe"
+        } else {
+            "floatsuite"
+        };
+        let archive_bytes = make_tar_gz_with_file(bin_name, b"#!/bin/sh\necho v2.0.0\n", true);
+        let archive_hash = sha256_hex(&archive_bytes);
+        let sums_body = format!("{archive_hash}  floatsuite-linux-x86_64.tar.gz\n");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let archive_srv = archive_bytes.clone();
+        let sums_srv = sums_body.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let archive_c = archive_srv.clone();
+                let sums_c = sums_srv.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut sock);
+                    let mut req_head = String::new();
+                    loop {
+                        let mut line = String::new();
+                        let Ok(n) = reader.read_line(&mut line).await else {
+                            return;
+                        };
+                        if n == 0 || line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        req_head.push_str(&line);
+                    }
+                    let path = req_head
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let w = reader.get_mut();
+                    if path.ends_with("/SHA256SUMS.txt") {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            sums_c.len(),
+                            sums_c
+                        );
+                        let _ = w.write_all(resp.as_bytes()).await;
+                    } else if path.ends_with("/floatsuite-linux-x86_64.tar.gz") {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            archive_c.len()
+                        );
+                        let _ = w.write_all(resp.as_bytes()).await;
+                        let _ = w.write_all(&archive_c).await;
+                    } else {
+                        let _ = w
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    }
+                    let _ = w.flush().await;
+                });
+            }
+        });
+
+        // Simulate a release where the initial check failed to fetch SHA256SUMS.txt (`asset_sha256` empty).
+        let rel = ReleaseInfo {
+            version: "2.0.0".to_owned(),
+            tag: "v2.0.0".to_owned(),
+            prerelease: false,
+            notes: String::new(),
+            html_url: format!("http://127.0.0.1:{port}/fb0sh/FloatSuite/releases/tag/v2.0.0"),
+            asset_name: "floatsuite-linux-x86_64.tar.gz".to_owned(),
+            asset_url: format!(
+                "http://127.0.0.1:{port}/fb0sh/FloatSuite/releases/download/v2.0.0/floatsuite-linux-x86_64.tar.gz"
+            ),
+            asset_sha256: String::new(),
+            asset_size: Some(archive_bytes.len() as u64),
+            published_at: None,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let installed_bin = tmp.path().join(bin_name);
+        fs::write(&installed_bin, b"old-binary").unwrap();
+        let target = InstallTarget::StandaloneBinary(installed_bin);
+
+        let staged = download_and_stage_update(
+            &rel,
+            &target,
+            &UpdatesFileConfig::default(),
+            &ProxyRuntimeRules::default(),
+            false,
+            Arc::new(AtomicBool::new(false)),
+            |_, _, _| {},
+        )
+        .await
+        .expect("on-demand SHA256SUMS.txt fetch + download must succeed");
+        assert!(staged.staged_payload.is_file());
+
+        server.abort();
     }
 }

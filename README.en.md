@@ -255,7 +255,7 @@ mkdir -p ~/.local/share
 cp -R share/. ~/.local/share/
 ```
 
-- **In-App Self-Updater**: Official builds include an in-app updater in **Settings → About & Updates** with both manual checks and configurable background checks (notify-only by default). Downloads support `Range` resume, optional HTTPS mirrors and dedicated update proxies, strict verification against official `SHA256SUMS.txt`, and atomic in-place replacement + relaunch on macOS, Linux, and Windows.
+- **In-App Self-Updater**: Official builds automatically check, download, verify against canonical `SHA256SUMS.txt` in the background, and prompt **Restart to Update** in the status bar when ready (manual checks and notify-only mode are also available in **Settings → About & Updates**). Downloads support `Range` resume, automatic OS/env proxy fallback, optional HTTPS mirrors and dedicated update proxies, and atomic in-place replacement + relaunch on macOS, Linux, and Windows.
 
 ### Proxy & HTTPS Setup
 

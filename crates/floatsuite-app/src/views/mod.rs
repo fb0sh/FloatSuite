@@ -4335,8 +4335,7 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     crate::state::AppUpdateStatus::Available(rel) => {
                         let ver = rel.version.as_str();
                         let html_url = rel.html_url.as_str();
-                        let can_self = app.updater.delivery.can_self_replace()
-                            && !rel.asset_sha256.is_empty();
+                        let can_self = app.updater.delivery.can_self_replace();
                         let hover_bg = t.accent.alpha(if is_dark { 0.30 } else { 0.20 });
                         let up_btn = ui
                             .row()

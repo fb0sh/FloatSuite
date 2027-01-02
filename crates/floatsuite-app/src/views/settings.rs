@@ -1031,7 +1031,7 @@ fn show_updates_about_slot(
                                 .text_size(13)
                                 .font_semibold()
                                 .text_color(t.accent);
-                            if can_self_replace && !rel.asset_sha256.is_empty() {
+                            if can_self_replace {
                                 ui.text(format_args!(
                                     "更新包：{} · 支持断点续传与 SHA-256 校验",
                                     rel.asset_name
@@ -1144,7 +1144,7 @@ fn show_updates_about_slot(
                                 .aria_label("正在检查更新");
                         }
                         AppUpdateStatus::Available(rel) => {
-                            if can_self_replace && !rel.asset_sha256.is_empty() {
+                            if can_self_replace {
                                 if ui
                                     .button(format_args!("更新到 v{}", rel.version))
                                     .icon(IconName::Download)

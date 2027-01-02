@@ -2226,9 +2226,9 @@ fn winc_magpie_updater_status_bar_about_settings_and_state_transitions() {
     h.app.trust_current_workspace();
     h.frame();
 
-    // 1) Factory defaults: auto_check = true, mode = Notify (仅提醒), channel = Stable, interval = 6h
+    // 1) Factory defaults: auto_check = true, mode = Download (默认后台自动下载并提醒重启), channel = Stable, interval = 6h
     assert!(h.app.global_dir.config.updates.auto_check);
-    assert_eq!(h.app.global_dir.config.updates.mode, UpdateMode::Notify);
+    assert_eq!(h.app.global_dir.config.updates.mode, UpdateMode::Download);
     assert_eq!(h.app.global_dir.config.updates.channel, UpdateChannel::Stable);
     assert_eq!(h.app.global_dir.config.updates.check_interval, "6h");
 
@@ -2340,8 +2340,11 @@ fn winc_magpie_updater_status_bar_about_settings_and_state_transitions() {
         published_at: None,
     };
 
-    // 4) Available -> lights up subtle status bar pill & About "立即更新" button
-    h.app.updater.status = AppUpdateStatus::Available(Box::new(release.clone()));
+    // 4) Available -> lights up subtle status bar pill & About "立即更新" button (even if initial
+    //    check left `asset_sha256` empty, SelfReplace still triggers in-app download rather than browser)
+    let mut release_no_sum = release.clone();
+    release_no_sum.asset_sha256.clear();
+    h.app.updater.status = AppUpdateStatus::Available(Box::new(release_no_sum));
     h.frame();
     assert!(
         h.find(Role::Button, "状态栏更新按钮").is_some(),
@@ -2349,8 +2352,10 @@ fn winc_magpie_updater_status_bar_about_settings_and_state_transitions() {
     );
     assert!(
         h.find(Role::Button, "立即更新").is_some(),
-        "About card must render '立即更新' button when SelfReplace delivery is available"
+        "About card must render '立即更新' button when SelfReplace delivery is available even before SHA256SUMS retry"
     );
+    h.app.updater.status = AppUpdateStatus::Available(Box::new(release.clone()));
+    h.frame();
 
     // 5) Downloading -> displays progress & cancel returns cleanly to Available
     let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

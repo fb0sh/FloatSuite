@@ -10523,14 +10523,15 @@ impl FloatSuiteApp {
                 }
 
                 let ver = release.version.clone();
-                let auto_dl = !manual
-                    && self.global_dir.config.updates.mode
-                        == floatsuite_core::updater::UpdateMode::Download
-                    && self.updater.delivery.can_self_replace()
-                    && !release.asset_sha256.is_empty();
+                let auto_dl = self.global_dir.config.updates.mode
+                    == floatsuite_core::updater::UpdateMode::Download
+                    && self.updater.delivery.can_self_replace();
                 self.updater.status = AppUpdateStatus::Available(Box::new(release));
                 if auto_dl {
                     self.start_update_download(false);
+                    if manual {
+                        self.set_status_message(format!("发现新版本 v{ver}，正在自动下载并校验..."));
+                    }
                 } else if manual {
                     self.set_status_message(format!("发现新版本 v{ver}"));
                 }
@@ -10574,12 +10575,8 @@ impl FloatSuiteApp {
             _ => return,
         };
         let target = match &self.updater.delivery {
-            floatsuite_core::updater::UpdateDelivery::SelfReplace(t)
-                if !release.asset_sha256.is_empty() =>
-            {
-                t.clone()
-            }
-            _ => {
+            floatsuite_core::updater::UpdateDelivery::SelfReplace(t) => t.clone(),
+            floatsuite_core::updater::UpdateDelivery::DownloadOnly { .. } => {
                 self.open_external_url(&release.html_url);
                 return;
             }
@@ -10701,7 +10698,7 @@ impl FloatSuiteApp {
     pub fn trigger_status_bar_update_action(&mut self) {
         match &self.updater.status {
             AppUpdateStatus::Available(r) => {
-                if self.updater.delivery.can_self_replace() && !r.asset_sha256.is_empty() {
+                if self.updater.delivery.can_self_replace() {
                     self.start_update_download(false);
                 } else {
                     let url = r.html_url.clone();
