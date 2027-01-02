@@ -1,5 +1,13 @@
 # Changelog
 
+<!-- semifold:release version=0.2.5 -->
+## v0.2.5
+
+### Dependencies
+
+- Update floatsuite-core to 0.2.5.
+<!-- semifold:release:end -->
+
 <!-- semifold:release version=0.2.4 -->
 ## v0.2.4
 

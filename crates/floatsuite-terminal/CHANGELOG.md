@@ -1,5 +1,15 @@
 # Changelog
 
+<!-- semifold:release version=0.2.5 -->
+## v0.2.5
+
+### New Features
+
+- **零窗口插件测试 CLI 与 Agent 三层自动发现**：主程序内置 `floatsuite plugin check|run|screenshot` 零窗口子命令（隔离 QuickJS-NG 沙箱运行外部测试 JS、内置 `floatsuite:plugin` 与 `assert.*`、纯 CPU 无头渲染真实插件 UI PNG 截图），`check_plugin` 新增 `test_script` 参数；内置 `run_shell`、PTY 终端与 Agent System Prompt 自动注入 `FLOATSUITE_BIN`，桌面启动原子写入 `~/.floatsuite/runtime.json` 供外部 Agent 自动定位。
+
+    **Pi 对齐上下文自动压缩与工具步动画 & /btw 弹窗临时提问**：重构前置与循环内自动压缩引擎（`min(auto_compact_percent, contextWindow - 16384)`、倒推保留 `20k` tokens 尾部、读写文件追踪与 6 节迭代摘要、持久化前后 Token 统计）；移除突兀可关闭横幅，改为对话流内静音灰色工具步动画与 `compact_context` 轨迹记录；新增 `/btw` 弹窗临时提问（主 Agent 流式生成期间亦可随时提问，不写入 `.chat` 历史、不调用工具）。
+<!-- semifold:release:end -->
+
 <!-- semifold:release version=0.2.4 -->
 ## v0.2.4
 
