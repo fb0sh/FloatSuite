@@ -829,6 +829,7 @@ fn dispatch_ai_sidebar_action(
             app.send_ai_prompt(prompt, ctx);
         }
         ai_sidebar::AiSidebarAction::Stop => app.stop_ai_chat(),
+        ai_sidebar::AiSidebarAction::RetryNow => app.trigger_ai_retry_now(),
         ai_sidebar::AiSidebarAction::Clear => app.clear_ai_chat(),
         ai_sidebar::AiSidebarAction::Regenerate => app.regenerate_last_ai_message(),
         ai_sidebar::AiSidebarAction::ToggleContext => app.toggle_attach_ai_context(),

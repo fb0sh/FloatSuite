@@ -4409,6 +4409,15 @@ const AI_LIVE_CHECKPOINT_INTERVAL: Duration = Duration::from_millis(2_500);
 /// switching back shortly after completion preserves banners without unbounded memory growth.
 const MAX_IDLE_BACKGROUND_AI_SESSIONS: usize = 8;
 
+/// Live infinite-retry backoff status displayed when an AI request hits a remote/stream error.
+#[derive(Debug, Clone)]
+pub struct AiRetryNotice {
+    pub attempt: usize,
+    pub delay_secs: u64,
+    pub retry_at: Instant,
+    pub error: String,
+}
+
 /// Snapshot of a background AI conversation session that was parked when the user switched to
 /// another `.chat` file or opened a fresh chat, allowing its in-flight agent loop (and pending
 /// disk saves) to keep running uninterrupted without losing tool calls or streaming replies.
@@ -4437,6 +4446,7 @@ pub struct ParkedAiSession {
     pub shell_exec_approved_for_session: bool,
     pub compact_earlier_expanded: bool,
     pub compact_notice: Option<String>,
+    pub retry_notice: Option<AiRetryNotice>,
     pub hit_tool_round_limit: bool,
     pub last_rounds_used: usize,
     pub truncated_by_length: bool,
@@ -4686,6 +4696,8 @@ pub struct AiState {
     pub compact_earlier_expanded: bool,
     /// Subtle status pill shown after context compaction (kept for compatibility, no longer rendered as a dismissible banner).
     pub compact_notice: Option<String>,
+    /// Live retry countdown & error banner while an active AI turn is waiting in backoff retry.
+    pub retry_notice: Option<AiRetryNotice>,
     /// Ephemeral `/btw` side-question floating modal state.
     pub btw: AiBtwModalState,
     /// True when the latest assistant turn stopped because it exhausted `max_tool_rounds`.
@@ -9590,6 +9602,7 @@ impl FloatSuiteApp {
             shell_exec_approved_for_session: self.ai.shell_exec_approved_for_session,
             compact_earlier_expanded: self.ai.compact_earlier_expanded,
             compact_notice: self.ai.compact_notice.take(),
+            retry_notice: self.ai.retry_notice.take(),
             hit_tool_round_limit: self.ai.hit_tool_round_limit,
             last_rounds_used: self.ai.last_rounds_used,
             truncated_by_length: self.ai.truncated_by_length,
@@ -9645,6 +9658,7 @@ impl FloatSuiteApp {
         self.ai.shell_exec_approved_for_session = parked.shell_exec_approved_for_session;
         self.ai.compact_earlier_expanded = parked.compact_earlier_expanded;
         self.ai.compact_notice = parked.compact_notice;
+        self.ai.retry_notice = parked.retry_notice;
         self.ai.hit_tool_round_limit = parked.hit_tool_round_limit;
         self.ai.last_rounds_used = parked.last_rounds_used;
         self.ai.truncated_by_length = parked.truncated_by_length;
@@ -9876,6 +9890,7 @@ impl FloatSuiteApp {
         self.ai.pending_images.clear();
         self.ai.queued_prompts.clear();
         self.ai.last_error = None;
+        self.ai.retry_notice = None;
         self.ai.plugin_draft = None;
         self.ai.sending = false;
         self.ai.thinking_started_at = None;
@@ -13843,6 +13858,7 @@ impl FloatSuiteApp {
         self.ai.pending_images.clear();
         self.ai.queued_prompts.clear();
         self.ai.last_error = None;
+        self.ai.retry_notice = None;
         self.ai.plugin_draft = None;
         self.ai.sending = false;
         self.ai.thinking_started_at = None;
@@ -14929,6 +14945,7 @@ impl FloatSuiteApp {
             created_at: None,
         });
         self.ai.last_error = None;
+        self.ai.retry_notice = None;
         self.ai.plugin_draft = None;
         self.ai.sending = true;
         self.ai.stream_speed.reset_turn();
@@ -14987,6 +15004,17 @@ impl FloatSuiteApp {
     }
 
     /// Stops an in-flight AI streaming response immediately, keeping any partial output received.
+    /// Skips any remaining backoff countdown for the active AI turn and retries immediately.
+    pub fn trigger_ai_retry_now(&mut self) {
+        if !self.ai.sending {
+            return;
+        }
+        self.backend.trigger_ai_retry_now(self.ai.request_id);
+        if let Some(rn) = self.ai.retry_notice.as_mut() {
+            rn.retry_at = Instant::now();
+        }
+    }
+
     pub fn stop_ai_chat(&mut self) {
         let active_req_id = self.ai.request_id;
         if self
@@ -15002,6 +15030,7 @@ impl FloatSuiteApp {
         }
         self.backend.cancel_ai_chat_request(active_req_id);
         self.ai.sending = false;
+        self.ai.retry_notice = None;
         self.ai.stream_speed.reset_turn();
         let thinking_elapsed = self
             .ai
@@ -24897,6 +24926,7 @@ impl FloatSuiteApp {
                 } => {
                     let now = batch_now.unwrap_or_else(Instant::now);
                     if request_id == self.ai.request_id {
+                        self.ai.retry_notice = None;
                         let mut changed = false;
                         if tool_est_tokens > 0.0 {
                             self.ai
@@ -25477,6 +25507,29 @@ impl FloatSuiteApp {
                         }
                     }
                 }
+                BackendEvent::AiChatRetrying {
+                    request_id,
+                    attempt,
+                    delay_secs,
+                    error,
+                } => {
+                    let notice = AiRetryNotice {
+                        attempt,
+                        delay_secs,
+                        retry_at: Instant::now() + Duration::from_secs(delay_secs),
+                        error,
+                    };
+                    if request_id == self.ai.request_id {
+                        self.ai.retry_notice = Some(notice);
+                    } else if let Some(bg) = self
+                        .ai
+                        .background_sessions
+                        .iter_mut()
+                        .find(|b| b.request_id == request_id)
+                    {
+                        bg.retry_notice = Some(notice);
+                    }
+                }
                 BackendEvent::AiChatFinished {
                     request_id,
                     cancelled,
@@ -25488,6 +25541,7 @@ impl FloatSuiteApp {
                     let finish_route = self.ai_notice_route_for_request(request_id);
                     if request_id == self.ai.request_id {
                         self.ai.sending = false;
+                        self.ai.retry_notice = None;
                         Self::finalize_incomplete_ai_tool_calls(&mut self.ai.messages);
                         if let Some(started) = self.ai.thinking_started_at.take()
                             && let Some(msg) = self.ai.messages.last_mut()

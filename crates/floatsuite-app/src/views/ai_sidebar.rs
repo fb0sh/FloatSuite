@@ -40,6 +40,7 @@ pub enum AiSidebarAction {
     DeleteSession(i64),
     SendStarter { prompt: String, attach_context: bool },
     Stop,
+    RetryNow,
     Clear,
     Regenerate,
     ToggleContext,
@@ -620,6 +621,7 @@ fn show_ai_surface(
     let compacting_msg_count = ai.compacting_msg_count;
     let compacting_started_at = ai.compacting_started_at;
     let compact_earlier_expanded = ai.compact_earlier_expanded;
+    let retry_notice = ai.retry_notice.as_ref();
     let hit_tool_round_limit = ai.hit_tool_round_limit;
     let last_rounds_used = ai.last_rounds_used;
     let truncated_by_length = ai.truncated_by_length;
@@ -2116,6 +2118,94 @@ fn show_ai_surface(
                                 {
                                     action = Some(AiSidebarAction::ContinueAfterLimit);
                                 }
+                            });
+                    });
+            }
+
+            // 4.1) Live infinite-retry backoff notice (clearly reports the error + countdown + immediate retry)
+            if let Some(rn) = retry_notice {
+                let now_inst = std::time::Instant::now();
+                let rem_secs = rn
+                    .retry_at
+                    .checked_duration_since(now_inst)
+                    .map(|d| d.as_secs().saturating_add(u64::from(d.subsec_millis() > 0)))
+                    .unwrap_or(0);
+                if rem_secs > 0 {
+                    ui.request_repaint_after(Duration::from_millis(250));
+                }
+                let wait_label = if rem_secs == 0 {
+                    "正在重试…".to_owned()
+                } else if rem_secs >= 60 {
+                    let mins = rem_secs / 60;
+                    let secs = rem_secs % 60;
+                    if secs == 0 {
+                        format!("{mins}m 后重试")
+                    } else {
+                        format!("{mins}m {secs}s 后重试")
+                    }
+                } else {
+                    format!("{rem_secs}s 后重试")
+                };
+                let warn_bg = t.warning.alpha(if is_dark { 0.14 } else { 0.08 });
+                let warn_border = t.warning.alpha(if is_dark { 0.34 } else { 0.24 });
+                ui.column()
+                    .w_fill()
+                    .min_w(0)
+                    .px(if is_main_tab { 24 } else { 12 })
+                    .pb(6)
+                    .when(is_main_tab, |c| c.items_center())
+                    .children(|ui| {
+                        ui.column()
+                            .w_fill()
+                            .min_w(0)
+                            .when(is_main_tab, |c| c.max_w(main_col_max_w))
+                            .px(10)
+                            .py(7)
+                            .gap(4)
+                            .rounded(8)
+                            .bg(warn_bg)
+                            .border(1, warn_border)
+                            .children(|ui| {
+                                ui.row()
+                                    .w_fill()
+                                    .min_w(0)
+                                    .gap(6)
+                                    .items_center()
+                                    .justify_between()
+                                    .children(|ui| {
+                                        ui.row()
+                                            .gap(6)
+                                            .items_center()
+                                            .min_w(0)
+                                            .w_fill()
+                                            .children(|ui| {
+                                                ui.spinner();
+                                                ui.text(format_args!(
+                                                    "第 {} 次自动重试 · {wait_label}",
+                                                    rn.attempt
+                                                ))
+                                                .text_size(11.5)
+                                                .font_medium()
+                                                .tabular_nums(true)
+                                                .text_color(t.warning)
+                                                .truncate();
+                                            });
+                                        if rem_secs > 0
+                                            && ui
+                                                .button("立即重试")
+                                                .icon(IconName::Refresh)
+                                                .small()
+                                                .ghost()
+                                                .aria_label("跳过倒计时立即重试")
+                                                .clicked()
+                                        {
+                                            action = Some(AiSidebarAction::RetryNow);
+                                        }
+                                    });
+                                ui.text(format_args!("{}", rn.error))
+                                    .text_size(11.5)
+                                    .text_color(t.muted_foreground)
+                                    .w_fill();
                             });
                     });
             }

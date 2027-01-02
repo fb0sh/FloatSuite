@@ -343,3 +343,67 @@ fn ai_btw_slash_command_opens_modal_while_busy_without_polluting_chat_history() 
         "Closing /btw modal must leave main conversation history untouched"
     );
 }
+
+#[test]
+fn ai_infinite_retry_backoff_schedule_and_live_retry_banner_ui() {
+    use floatsuite_app::backend::ai_retry_backoff_secs;
+
+    // 1) Exact backoff ladder: 1s, 3s, 5s, 10s, 15s, 30s, 1m, 2m, 3m, 3m, 3m, 3m, 3m...
+    let ladder: Vec<u64> = (1..=13).map(ai_retry_backoff_secs).collect();
+    assert_eq!(
+        ladder,
+        vec![1, 3, 5, 10, 15, 30, 60, 120, 180, 180, 180, 180, 180]
+    );
+
+    // 2) Live retry banner surfaces exact error + countdown + "立即重试" button, and clears on delta.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut app = FloatSuiteApp::new_headless_for_test(Some(tmp.path().to_path_buf()));
+    app.ai_panel_visible = true;
+    app.ai.sending = true;
+    app.ai.request_id = 88;
+    app.ai.messages.push(AiChatMessage {
+        id: 1,
+        role: AiRole::Assistant,
+        content: "我先查看当前插件状态。".to_owned(),
+        reasoning: String::new(),
+        thinking_secs: None,
+        reasoning_expanded: false,
+        context_label: None,
+        wire_content: String::new(),
+        images: Vec::new(),
+        tool_calls: Vec::new(),
+        interrupted: false,
+        compacted_count: 0,
+        compact_tokens_before: 0,
+        compact_tokens_after: 0,
+        compact_auto: false,
+        compact_expanded: false,
+        created_at: None,
+    });
+    app.backend.push_backend_event(BackendEvent::AiChatRetrying {
+        request_id: 88,
+        attempt: 7,
+        delay_secs: 60,
+        error: "Command Code: the reply ended before it was complete".to_owned(),
+    });
+    app.poll_backend();
+
+    let mut h = test_harness(app);
+    h.frame();
+    assert!(h.app.ai.retry_notice.is_some());
+    assert!(
+        h.find(Role::Button, "跳过倒计时立即重试").is_some(),
+        "Retry banner must expose immediate retry button while counting down"
+    );
+
+    // Next delta clears the retry banner automatically.
+    h.app.backend.push_backend_event(BackendEvent::AiChatDelta {
+        request_id: 88,
+        content: "已恢复继续执行。".to_owned(),
+        reasoning: String::new(),
+        tool_est_tokens: 0.0,
+    });
+    h.app.poll_backend();
+    h.frame();
+    assert!(h.app.ai.retry_notice.is_none());
+}

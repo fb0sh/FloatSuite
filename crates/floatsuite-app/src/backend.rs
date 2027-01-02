@@ -707,6 +707,14 @@ pub enum BackendEvent {
         freed_tokens: u64,
         compacted_messages: usize,
     },
+    /// Emitted when an AI chat round encountered a remote/stream error and is waiting before
+    /// retrying automatically with the infinite backoff ladder (1s, 3s, 5s, 10s, 15s, 30s, 1m, 2m, 3m…).
+    AiChatRetrying {
+        request_id: u64,
+        attempt: usize,
+        delay_secs: u64,
+        error: String,
+    },
     /// Streaming chunk for an ephemeral `/btw` side-question modal (never persisted to `.chat`).
     AiBtwDelta {
         request_id: u64,
@@ -2034,8 +2042,17 @@ fn build_local_wire_summary(slice: &[serde_json::Value]) -> String {
 const DEFAULT_AI_AUTO_MAX_TOKENS: u64 = 32_768;
 /// Generous streaming timeout per LLM round (aligned with Pi so deep reasoning never aborts at 90s).
 const AI_CHAT_STREAM_TIMEOUT_SECS: u64 = 300;
-/// Maximum automatic recovery retries per round for transient gateway/empty-reasoning errors.
-const MAX_AI_ROUND_RETRIES: usize = 3;
+/// Infinite retry backoff ladder (seconds): 1s, 3s, 5s, 10s, 15s, 30s, 1m, 2m, 3m, 3m, ...
+pub const AI_RETRY_BACKOFF_SECS: &[u64] = &[1, 3, 5, 10, 15, 30, 60, 120, 180];
+
+/// Returns the backoff delay in seconds for 1-based retry `attempt`, repeating `180s` (3m)
+/// indefinitely once the tail of [`AI_RETRY_BACKOFF_SECS`] is reached.
+pub fn ai_retry_backoff_secs(attempt: usize) -> u64 {
+    let idx = attempt
+        .saturating_sub(1)
+        .min(AI_RETRY_BACKOFF_SECS.len() - 1);
+    AI_RETRY_BACKOFF_SECS[idx]
+}
 /// Pi-aligned reserve token headroom for auto-compaction trigger (`contextWindow - reserveTokens`).
 pub const PI_COMPACT_RESERVE_TOKENS: u64 = 16_384;
 /// Pi-aligned verbatim tail token budget preserved untouched during compaction.
@@ -2322,9 +2339,17 @@ async fn compact_wire_messages_in_loop(
     })
 }
 
+fn looks_like_non_retryable_local_error(status: Option<u16>, detail: &str) -> bool {
+    status.is_none()
+        && (detail.starts_with("AI 接口地址")
+            || detail.starts_with("API Key 包含非法")
+            || detail.starts_with("序列化 AI 请求失败"))
+}
+
+#[cfg(test)]
 fn looks_like_transient_retryable_error(status: Option<u16>, detail: &str) -> bool {
     if let Some(code) = status {
-        return matches!(code, 429 | 500 | 502 | 503 | 504 | 529);
+        return matches!(code, 408 | 429 | 500 | 502 | 503 | 504 | 520 | 522 | 524 | 529);
     }
     let lower = detail.to_ascii_lowercase();
     lower.contains("timed out")
@@ -2336,17 +2361,32 @@ fn looks_like_transient_retryable_error(status: Option<u16>, detail: &str) -> bo
         || lower.contains("connection closed")
         || lower.contains("overloaded")
         || lower.contains("rate limit")
+        || lower.contains("reply ended")
+        || lower.contains("before it was complete")
+        || lower.contains("incomplete")
+        || lower.contains("bad gateway")
+        || lower.contains("unavailable")
+        || lower.contains("temporarily")
 }
 
 async fn cancellable_retry_sleep(
     delay: Duration,
     cancel_rx: &mut watch::Receiver<bool>,
+    retry_now_rx: &mut watch::Receiver<u64>,
 ) -> bool {
     if *cancel_rx.borrow() {
         return false;
     }
     tokio::select! {
         _ = tokio::time::sleep(delay) => !*cancel_rx.borrow(),
+        res = retry_now_rx.changed() => {
+            if res.is_ok() {
+                !*cancel_rx.borrow()
+            } else {
+                tokio::time::sleep(delay).await;
+                !*cancel_rx.borrow()
+            }
+        }
         _ = async {
             while !*cancel_rx.borrow() {
                 if cancel_rx.changed().await.is_err() {
@@ -2704,18 +2744,20 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn send_ai_chat_agent_loop_async<F, U, T, M, C>(
+async fn send_ai_chat_agent_loop_async<F, U, T, M, C, R>(
     cfg: &AiChatConfig,
     messages: &[AiWireMessage],
     workspace_ctx: Option<AiWorkspaceContext>,
     mcp_manager: Option<Arc<McpManager>>,
     upstream_rules: Option<floatsuite_core::proxy_rules::ProxyRuntimeRules>,
     cancel_rx: watch::Receiver<bool>,
+    retry_now_rx: watch::Receiver<u64>,
     mut on_delta: F,
     mut on_usage: U,
     mut on_tool: T,
     mut on_mutated: M,
     mut on_in_loop_compact: C,
+    mut on_retrying: R,
 ) -> Result<AiAgentLoopOutcome, (bool, String)>
 where
     F: FnMut(String, String, f32),
@@ -2723,6 +2765,7 @@ where
     T: FnMut(String, String, String, String, String, bool, bool),
     M: FnMut(PathBuf),
     C: FnMut(InLoopCompactStats),
+    R: FnMut(usize, u64, String),
 {
     let mcp_tools: Vec<serde_json::Value> = if let Some(ref mgr) = mcp_manager {
         mgr.openai_tool_definitions().await
@@ -2755,10 +2798,11 @@ where
         }
         payload_opts.reasoning_effort_override = None;
         let mut round_opts = payload_opts.clone();
-        let mut transient_retries = 0usize;
+        let mut retry_attempt = 0usize;
         let mut compat_negotiations = 0usize;
         let mut overflow_compactions = 0usize;
         let mut cancel_watch = cancel_rx.clone();
+        let mut retry_now_watch = retry_now_rx.clone();
 
         let outcome = loop {
             let prompt_tokens_hint = last_reported_tokens
@@ -2802,12 +2846,10 @@ where
                 Ok(o) => {
                     // Pi-style recovery: if the model spent the entire output budget on reasoning
                     // and emitted neither content nor tool calls, bump output budget + step down
-                    // reasoning effort one notch and retry automatically.
-                    if o.content.trim().is_empty()
-                        && o.tool_calls.is_empty()
-                        && transient_retries < MAX_AI_ROUND_RETRIES
-                    {
-                        transient_retries += 1;
+                    // reasoning effort one notch and retry with the infinite backoff ladder.
+                    if o.content.trim().is_empty() && o.tool_calls.is_empty() {
+                        retry_attempt = retry_attempt.saturating_add(1);
+                        let delay_secs = ai_retry_backoff_secs(retry_attempt);
                         let cur_max = compute_effective_max_tokens(
                             cfg,
                             prompt_tokens_hint,
@@ -2822,9 +2864,15 @@ where
                         if let Some(lower) = step_down_reasoning_effort(cur_eff) {
                             round_opts.reasoning_effort_override = Some(lower.to_owned());
                         }
+                        on_retrying(
+                            retry_attempt,
+                            delay_secs,
+                            "模型返回空回复（输出预算可能被思考耗尽），已自动调优预算准备重试".to_owned(),
+                        );
                         if !cancellable_retry_sleep(
-                            Duration::from_millis(500 * (1u64 << (transient_retries - 1))),
+                            Duration::from_secs(delay_secs),
                             &mut cancel_watch,
+                            &mut retry_now_watch,
                         )
                         .await
                         {
@@ -2913,75 +2961,79 @@ where
                         compat_negotiations += 1;
                         continue;
                     }
-                    // Transient HTTP 429/5xx or empty-reasoning gateway error -> retry with backoff.
-                    if !emitted_content_this_attempt
-                        && transient_retries < MAX_AI_ROUND_RETRIES
-                        && (looks_like_empty_reasoning_exhaustion(&msg)
-                            || looks_like_transient_retryable_error(Some(status), &msg))
-                    {
-                        transient_retries += 1;
-                        if looks_like_empty_reasoning_exhaustion(&msg) {
-                            let cur_max = compute_effective_max_tokens(
-                                cfg,
-                                prompt_tokens_hint,
-                                round_opts.max_tokens_override,
-                            );
-                            round_opts.max_tokens_override =
-                                Some(cur_max.saturating_mul(2).clamp(32_768, 65_536));
-                            let cur_eff = round_opts
-                                .reasoning_effort_override
-                                .as_deref()
-                                .unwrap_or(cfg.reasoning_effort.as_str());
-                            if let Some(lower) = step_down_reasoning_effort(cur_eff) {
-                                round_opts.reasoning_effort_override = Some(lower.to_owned());
-                            }
+                    // Infinite backoff retry for remote HTTP errors: report error & sleep on
+                    // 1s, 3s, 5s, 10s, 15s, 30s, 1m, 2m, 3m, 3m, ... until success or user cancel.
+                    retry_attempt = retry_attempt.saturating_add(1);
+                    let delay_secs = ai_retry_backoff_secs(retry_attempt);
+                    if looks_like_empty_reasoning_exhaustion(&msg) {
+                        let cur_max = compute_effective_max_tokens(
+                            cfg,
+                            prompt_tokens_hint,
+                            round_opts.max_tokens_override,
+                        );
+                        round_opts.max_tokens_override =
+                            Some(cur_max.saturating_mul(2).clamp(32_768, 65_536));
+                        let cur_eff = round_opts
+                            .reasoning_effort_override
+                            .as_deref()
+                            .unwrap_or(cfg.reasoning_effort.as_str());
+                        if let Some(lower) = step_down_reasoning_effort(cur_eff) {
+                            round_opts.reasoning_effort_override = Some(lower.to_owned());
                         }
-                        if !cancellable_retry_sleep(
-                            Duration::from_secs(1u64 << (transient_retries - 1)),
-                            &mut cancel_watch,
-                        )
-                        .await
-                        {
-                            return Err((true, String::new()));
-                        }
-                        continue;
                     }
-                    return Err((false, msg));
+                    if emitted_content_this_attempt {
+                        emitted_content_before = true;
+                    }
+                    on_retrying(retry_attempt, delay_secs, msg);
+                    if !cancellable_retry_sleep(
+                        Duration::from_secs(delay_secs),
+                        &mut cancel_watch,
+                        &mut retry_now_watch,
+                    )
+                    .await
+                    {
+                        return Err((true, String::new()));
+                    }
+                    continue;
                 }
                 Err((false, status, msg)) => {
-                    if !emitted_content_this_attempt
-                        && transient_retries < MAX_AI_ROUND_RETRIES
-                        && (looks_like_empty_reasoning_exhaustion(&msg)
-                            || looks_like_transient_retryable_error(status, &msg))
-                    {
-                        transient_retries += 1;
-                        if looks_like_empty_reasoning_exhaustion(&msg) {
-                            let cur_max = compute_effective_max_tokens(
-                                cfg,
-                                prompt_tokens_hint,
-                                round_opts.max_tokens_override,
-                            );
-                            round_opts.max_tokens_override =
-                                Some(cur_max.saturating_mul(2).clamp(32_768, 65_536));
-                            let cur_eff = round_opts
-                                .reasoning_effort_override
-                                .as_deref()
-                                .unwrap_or(cfg.reasoning_effort.as_str());
-                            if let Some(lower) = step_down_reasoning_effort(cur_eff) {
-                                round_opts.reasoning_effort_override = Some(lower.to_owned());
-                            }
-                        }
-                        if !cancellable_retry_sleep(
-                            Duration::from_secs(1u64 << (transient_retries - 1)),
-                            &mut cancel_watch,
-                        )
-                        .await
-                        {
-                            return Err((true, String::new()));
-                        }
-                        continue;
+                    if looks_like_non_retryable_local_error(status, &msg) {
+                        return Err((false, msg));
                     }
-                    return Err((false, msg));
+                    // Infinite backoff retry for all remote/stream/gateway errors (including
+                    // mid-stream cutoffs such as "the reply ended before it was complete").
+                    retry_attempt = retry_attempt.saturating_add(1);
+                    let delay_secs = ai_retry_backoff_secs(retry_attempt);
+                    if looks_like_empty_reasoning_exhaustion(&msg) {
+                        let cur_max = compute_effective_max_tokens(
+                            cfg,
+                            prompt_tokens_hint,
+                            round_opts.max_tokens_override,
+                        );
+                        round_opts.max_tokens_override =
+                            Some(cur_max.saturating_mul(2).clamp(32_768, 65_536));
+                        let cur_eff = round_opts
+                            .reasoning_effort_override
+                            .as_deref()
+                            .unwrap_or(cfg.reasoning_effort.as_str());
+                        if let Some(lower) = step_down_reasoning_effort(cur_eff) {
+                            round_opts.reasoning_effort_override = Some(lower.to_owned());
+                        }
+                    }
+                    if emitted_content_this_attempt {
+                        emitted_content_before = true;
+                    }
+                    on_retrying(retry_attempt, delay_secs, msg);
+                    if !cancellable_retry_sleep(
+                        Duration::from_secs(delay_secs),
+                        &mut cancel_watch,
+                        &mut retry_now_watch,
+                    )
+                    .await
+                    {
+                        return Err((true, String::new()));
+                    }
+                    continue;
                 }
             }
         };
@@ -5092,6 +5144,7 @@ pub struct BackendBridge {
     global_watch_cancel: Option<Arc<AtomicBool>>,
     models_dev_cache: ModelsDevCache,
     ai_cancel_txs: Arc<Mutex<HashMap<u64, watch::Sender<bool>>>>,
+    ai_retry_now_txs: Arc<Mutex<HashMap<u64, watch::Sender<u64>>>>,
     btw_cancel_tx: BtwCancelSlot,
     mcp_manager: Arc<McpManager>,
     managed_moli: Arc<Mutex<Option<ManagedMoliServer>>>,
@@ -5250,6 +5303,7 @@ impl BackendBridge {
             global_watch_cancel: None,
             models_dev_cache: Arc::new(Mutex::new(None)),
             ai_cancel_txs: Arc::new(Mutex::new(HashMap::new())),
+            ai_retry_now_txs: Arc::new(Mutex::new(HashMap::new())),
             btw_cancel_tx: Arc::new(Mutex::new(None)),
             mcp_manager: Arc::new(McpManager::new()),
             managed_moli: Arc::new(Mutex::new(None)),
@@ -7064,6 +7118,7 @@ impl BackendBridge {
         workspace_ctx: Option<AiWorkspaceContext>,
     ) {
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (retry_now_tx, retry_now_rx) = watch::channel(0u64);
         {
             let mut guard = self
                 .ai_cancel_txs
@@ -7073,7 +7128,15 @@ impl BackendBridge {
                 let _ = prev.send(true);
             }
         }
+        {
+            let mut guard = self
+                .ai_retry_now_txs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.insert(request_id, retry_now_tx);
+        }
         let cancel_map = Arc::clone(&self.ai_cancel_txs);
+        let retry_now_map = Arc::clone(&self.ai_retry_now_txs);
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
         let workspace_gen = self.workspace_gen();
@@ -7189,6 +7252,8 @@ impl BackendBridge {
             let mut_wake = Arc::clone(&wake);
             let compact_tx = event_tx.clone();
             let compact_wake = Arc::clone(&wake);
+            let retry_tx = event_tx.clone();
+            let retry_wake = Arc::clone(&wake);
             let outcome = send_ai_chat_agent_loop_async(
                 &cfg,
                 &messages,
@@ -7196,6 +7261,7 @@ impl BackendBridge {
                 Some(mcp_manager),
                 upstream_rules,
                 cancel_rx,
+                retry_now_rx,
                 move |content, reasoning, tool_est_tokens| {
                     let _ = delta_tx.send(RawBackendEvent::Other(BackendEvent::AiChatDelta {
                         request_id,
@@ -7244,10 +7310,25 @@ impl BackendBridge {
                     ));
                     compact_wake();
                 },
+                move |attempt, delay_secs, error| {
+                    let _ = retry_tx.send(RawBackendEvent::Other(BackendEvent::AiChatRetrying {
+                        request_id,
+                        attempt,
+                        delay_secs,
+                        error,
+                    }));
+                    retry_wake();
+                },
             )
             .await;
             {
                 let mut guard = cancel_map
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                guard.remove(&request_id);
+            }
+            {
+                let mut guard = retry_now_map
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 guard.remove(&request_id);
@@ -7697,6 +7778,19 @@ impl BackendBridge {
         });
     }
 
+    /// Immediately wakes a sleeping retry backoff timer for `request_id` so the next attempt
+    /// runs without waiting for the remaining countdown.
+    pub fn trigger_ai_retry_now(&self, request_id: u64) {
+        let guard = self
+            .ai_retry_now_txs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(tx) = guard.get(&request_id) {
+            let next = tx.borrow().wrapping_add(1);
+            let _ = tx.send(next);
+        }
+    }
+
     /// Cancels a specific in-flight AI chat completion request by `request_id`.
     pub fn cancel_ai_chat_request(&self, request_id: u64) {
         let mut guard = self
@@ -7706,6 +7800,11 @@ impl BackendBridge {
         if let Some(tx) = guard.remove(&request_id) {
             let _ = tx.send(true);
         }
+        let mut retry_guard = self
+            .ai_retry_now_txs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        retry_guard.remove(&request_id);
     }
 
     /// Cancels all currently active AI chat completion requests (used on workspace close/switch).
@@ -7717,6 +7816,11 @@ impl BackendBridge {
         for (_, tx) in guard.drain() {
             let _ = tx.send(true);
         }
+        let mut retry_guard = self
+            .ai_retry_now_txs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        retry_guard.clear();
     }
 
     /// Tests connectivity to `{base_url}/models` with `cfg` and reports `(models, elapsed_ms)`.
@@ -11733,6 +11837,7 @@ mod tests {
             images: Vec::new(),
         }];
         let (_tx, cancel_rx) = watch::channel(false);
+        let (_retry_tx, retry_now_rx) = watch::channel(0u64);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -11747,11 +11852,13 @@ mod tests {
                 None,
                 None,
                 cancel_rx,
+                retry_now_rx,
                 |c, _, _| final_content.push_str(&c),
                 |u| last_usage = u.total_tokens,
                 |_, _, _, _, _, _, _| {},
                 |_| {},
                 |_| {},
+                |_, _, _| {},
             ))
             .expect("agent loop must recover and succeed");
         let _ = srv.join();
@@ -11957,6 +12064,7 @@ mod tests {
             .expect("rt");
         let mut final_text = String::new();
         let mut compact_events = 0usize;
+        let (_retry_tx, retry_now_rx) = watch::channel(0u64);
         let out = rt
             .block_on(send_ai_chat_agent_loop_async(
                 &cfg,
@@ -11965,11 +12073,13 @@ mod tests {
                 None,
                 None,
                 cancel_rx,
+                retry_now_rx,
                 |c, _, _| final_text.push_str(&c),
                 |_| {},
                 |_, _, _, _, _, _, _| {},
                 |_| {},
                 |_| compact_events += 1,
+                |_, _, _| {},
             ))
             .expect("loop must recover from truncated tool call and context overflow");
         let _ = srv.join();
