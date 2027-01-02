@@ -321,8 +321,18 @@ const MAX_WRITE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SEARCH_HITS: usize = 60;
 const MAX_SEARCH_FILE_BYTES: u64 = 1024 * 1024;
 
+/// Returns a reference to the cached OpenAI-compatible `tools` schema array advertised to the model.
+pub fn tool_definitions_json_ref() -> &'static serde_json::Value {
+    static CACHED: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+    CACHED.get_or_init(build_tool_definitions_json)
+}
+
 /// OpenAI-compatible `tools` schema array advertised to the model.
 pub fn tool_definitions_json() -> serde_json::Value {
+    tool_definitions_json_ref().clone()
+}
+
+fn build_tool_definitions_json() -> serde_json::Value {
     let mut base = serde_json::json!([
         {
             "type": "function",
@@ -3595,6 +3605,21 @@ fn search_dir_recursive(
     }
 }
 
+/// Zero-allocation ASCII case-insensitive substring check where `needle_lower` is already
+/// ASCII-lowercased.
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    let h = haystack.as_bytes();
+    if h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len())
+        .any(|w| w.iter().zip(n).all(|(&hb, &nb)| hb.to_ascii_lowercase() == nb))
+}
+
 fn search_one_file(path: &Path, rel: &Path, needle: &str, hits: &mut Vec<String>) {
     if hits.len() >= MAX_SEARCH_HITS {
         return;
@@ -3614,7 +3639,7 @@ fn search_one_file(path: &Path, rel: &Path, needle: &str, hits: &mut Vec<String>
     let text = String::from_utf8_lossy(&bytes);
     let display_rel = rel.to_string_lossy().replace('\\', "/");
     for (idx, line) in text.lines().enumerate() {
-        if line.to_ascii_lowercase().contains(needle) {
+        if contains_ascii_case_insensitive(line, needle) {
             let snippet: String = line.trim().chars().take(160).collect();
             hits.push(format!("{display_rel}:{}: {snippet}", idx + 1));
             if hits.len() >= MAX_SEARCH_HITS {

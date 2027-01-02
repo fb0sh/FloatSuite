@@ -1446,10 +1446,10 @@ fn estimate_fractional_tokens_str(text: &str) -> f32 {
     }
     let mut ascii = 0u64;
     let mut non_ascii = 0u64;
-    for ch in text.chars() {
-        if ch.is_ascii() {
+    for &b in text.as_bytes() {
+        if b < 0x80 {
             ascii += 1;
-        } else {
+        } else if b >= 0xC0 {
             non_ascii += 1;
         }
     }
@@ -1890,10 +1890,10 @@ fn estimate_wire_text_tokens(text: &str) -> u64 {
     }
     let mut ascii_bytes = 0u64;
     let mut non_ascii_chars = 0u64;
-    for ch in text.chars() {
-        if ch.is_ascii() {
+    for &b in text.as_bytes() {
+        if b < 0x80 {
             ascii_bytes += 1;
-        } else {
+        } else if b >= 0xC0 {
             non_ascii_chars += 1;
         }
     }
@@ -2381,7 +2381,7 @@ where
     if opts.include_tools || !extra_tools.is_empty() {
         let mut all_tools = Vec::new();
         if opts.include_tools
-            && let Some(arr) = ai_tools::tool_definitions_json().as_array()
+            && let Some(arr) = ai_tools::tool_definitions_json_ref().as_array()
         {
             all_tools.extend(arr.iter().cloned());
         }
@@ -4669,7 +4669,7 @@ pub struct PendingPluginDialog {
 /// native `file_dialog` dispatcher on the UI thread without blocking UI responsiveness.
 struct WorkbenchDialogProvider {
     req_tx: Sender<PendingPluginDialog>,
-    waker: Arc<Mutex<Option<Waker>>>,
+    wake_cb: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl floatsuite_plugin::DialogProvider for WorkbenchDialogProvider {
@@ -4684,11 +4684,7 @@ impl floatsuite_plugin::DialogProvider for WorkbenchDialogProvider {
                 reply_tx,
             })
             .map_err(|_| "workbench dialog channel closed".to_owned())?;
-        if let Ok(guard) = self.waker.lock()
-            && let Some(w) = guard.as_ref()
-        {
-            w.wake();
-        }
+        (self.wake_cb)();
         reply_rx
             .recv_timeout(std::time::Duration::from_secs(300))
             .map_err(|_| "dialog timed out or cancelled".to_owned())
@@ -4705,6 +4701,12 @@ pub struct BackendBridge {
     plugin_dialog_tx: Sender<PendingPluginDialog>,
     plugin_dialog_rx: Receiver<PendingPluginDialog>,
     waker: Arc<Mutex<Option<Waker>>>,
+    wake_pending: Arc<AtomicBool>,
+    wake_cb: Arc<dyn Fn() + Send + Sync>,
+    wake_epoch: Instant,
+    scheduled_wakes: Arc<Mutex<Vec<Instant>>>,
+    #[cfg(test)]
+    wake_dispatch_count: Arc<AtomicU64>,
     ca: Option<Arc<CaAuthority>>,
     ca_cert_sha256: Option<String>,
     history_store: Option<Arc<HistoryStore>>,
@@ -4771,6 +4773,30 @@ impl BackendBridge {
         let plugin_manager = Arc::new(PluginManager::new(global_plugins_dir));
         let _ = std::fs::create_dir_all(&global_root);
         let waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+        let wake_pending = Arc::new(AtomicBool::new(false));
+        #[cfg(test)]
+        let wake_dispatch_count = Arc::new(AtomicU64::new(0));
+        let wake_cb: Arc<dyn Fn() + Send + Sync> = {
+            let slot = Arc::clone(&waker);
+            let pending = Arc::clone(&wake_pending);
+            #[cfg(test)]
+            let dispatch_count = Arc::clone(&wake_dispatch_count);
+            Arc::new(move || {
+                // Lock-free atomic wake coalescing: paired with `wake_pending.store(false, SeqCst)`
+                // at the start of `drain_events()`, bursts of thousands of background events incur
+                // at most one `Mutex` lock and one OS event-loop wakeup per UI drain cycle.
+                if !pending.swap(true, Ordering::SeqCst) {
+                    #[cfg(test)]
+                    dispatch_count.fetch_add(1, Ordering::Relaxed);
+                    let guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(w) = guard.as_ref() {
+                        w.wake();
+                    } else {
+                        pending.store(false, Ordering::SeqCst);
+                    }
+                }
+            })
+        };
         let workspace_gen = Arc::new(AtomicU64::new(0));
         let proxy_latest_gen = Arc::new(AtomicU64::new(0));
         let (proxy_actor_tx, proxy_actor_rx) = mpsc::unbounded_channel();
@@ -4786,15 +4812,7 @@ impl BackendBridge {
         {
             let latest_gen = Arc::clone(&proxy_latest_gen);
             let ctl_tx = proxy_ctl_tx.clone();
-            let actor_waker = Arc::clone(&waker);
-            let wake_ctl: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                let guard = actor_waker
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if let Some(w) = guard.as_ref() {
-                    w.wake();
-                }
-            });
+            let wake_ctl = Arc::clone(&wake_cb);
             runtime.spawn(run_proxy_actor(
                 proxy_actor_rx,
                 latest_gen,
@@ -4804,7 +4822,7 @@ impl BackendBridge {
         }
         {
             let state_tx = event_tx.clone();
-            let state_waker = Arc::clone(&waker);
+            let state_wake = Arc::clone(&wake_cb);
             let state_ws_gen = Arc::clone(&workspace_gen);
             plugin_manager.set_state_change_sink(Some(Arc::new(move |plugin_id, revision| {
                 let _ = state_tx.send(RawBackendEvent::Other(BackendEvent::PluginStateChanged {
@@ -4812,29 +4830,19 @@ impl BackendBridge {
                     plugin_id: plugin_id.to_owned(),
                     revision,
                 }));
-                let guard = state_waker
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if let Some(w) = guard.as_ref() {
-                    w.wake();
-                }
+                state_wake();
             })));
         }
         {
             let host_tx = event_tx.clone();
-            let host_waker = Arc::clone(&waker);
+            let host_wake = Arc::clone(&wake_cb);
             let host_ws_gen = Arc::clone(&workspace_gen);
             plugin_manager.set_host_event_sink(Some(Arc::new(move |ev| {
                 let _ = host_tx.send(RawBackendEvent::Other(BackendEvent::PluginHost {
                     workspace_gen: host_ws_gen.load(Ordering::Acquire),
                     event: ev,
                 }));
-                let guard = host_waker
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if let Some(w) = guard.as_ref() {
-                    w.wake();
-                }
+                host_wake();
             })));
         }
         let (plugin_dialog_tx, plugin_dialog_rx) = unbounded();
@@ -4850,6 +4858,12 @@ impl BackendBridge {
             plugin_dialog_tx,
             plugin_dialog_rx,
             waker,
+            wake_pending,
+            wake_cb,
+            wake_epoch: Instant::now(),
+            scheduled_wakes: Arc::new(Mutex::new(Vec::new())),
+            #[cfg(test)]
+            wake_dispatch_count,
             ca: None,
             ca_cert_sha256,
             history_store: None,
@@ -5206,7 +5220,7 @@ impl BackendBridge {
         self.plugin_manager
             .set_dialog_provider(Arc::new(WorkbenchDialogProvider {
                 req_tx: self.plugin_dialog_tx.clone(),
-                waker: Arc::clone(&self.waker),
+                wake_cb: Arc::clone(&self.wake_cb),
             }));
     }
 
@@ -6614,26 +6628,23 @@ impl BackendBridge {
 
     /// Installs the `cpui::Waker` used by background workers to schedule UI wakeups.
     pub fn set_waker(&self, waker: Waker) {
-        let mut guard = self.waker.lock().unwrap_or_else(PoisonError::into_inner);
-        *guard = Some(waker);
+        {
+            let mut guard = self.waker.lock().unwrap_or_else(PoisonError::into_inner);
+            *guard = Some(waker);
+        }
+        if !self.event_rx.is_empty() || !self.proxy_ctl_rx.is_empty() {
+            (self.wake_cb)();
+        }
     }
 
-    /// Returns a thread-safe callback that wakes the `cpui` event loop.
+    /// Returns a shared, lock-free coalescing callback that wakes the `cpui` event loop
+    /// at most once per UI drain cycle (zero heap allocation per call).
     pub fn wake_callback(&self) -> Arc<dyn Fn() + Send + Sync> {
-        let slot = Arc::clone(&self.waker);
-        Arc::new(move || {
-            let guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(waker) = guard.as_ref() {
-                waker.wake();
-            }
-        })
+        Arc::clone(&self.wake_cb)
     }
 
     fn wake_now(&self) {
-        let guard = self.waker.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(waker) = guard.as_ref() {
-            waker.wake();
-        }
+        (self.wake_cb)();
     }
 
     /// Returns the global configuration directory managed by this bridge.
@@ -7596,8 +7607,17 @@ impl BackendBridge {
         let wake = self.wake_callback();
         let forward_wake = Arc::clone(&wake);
         self.runtime.spawn_blocking(move || {
-            while let Ok(event) = proxy_ev_rx.recv() {
-                let _ = event_tx.send(RawBackendEvent::Proxy { generation, event });
+            while let Ok(first) = proxy_ev_rx.recv() {
+                let _ = event_tx.send(RawBackendEvent::Proxy {
+                    generation,
+                    event: first,
+                });
+                while let Ok(more) = proxy_ev_rx.try_recv() {
+                    let _ = event_tx.send(RawBackendEvent::Proxy {
+                        generation,
+                        event: more,
+                    });
+                }
                 forward_wake();
             }
         });
@@ -8614,7 +8634,6 @@ impl BackendBridge {
             let mut truncated = false;
             let mut sse_parser = SseParser::new();
             let mut sse_decompressed_offset = 0usize;
-            let mut last_wake = Instant::now() - Duration::from_secs(1);
 
             let stream_res = send_raw_request_streaming_with_head(
                 &target,
@@ -8675,10 +8694,7 @@ impl BackendBridge {
                                 elapsed_ms,
                             },
                         ));
-                        if last_wake.elapsed() >= Duration::from_millis(16) {
-                            last_wake = Instant::now();
-                            wake();
-                        }
+                        wake();
                     }
                 },
             )
@@ -9672,8 +9688,13 @@ impl BackendBridge {
         .map_err(|err| format!("启动终端失败: {err}"))
     }
 
-    /// Drains all pending proxy control messages and backend events without blocking.
+    /// Drains all pending proxy control messages and backend events without blocking,
+    /// coalescing consecutive high-frequency stream/progress events to avoid UI-thread storms.
     pub fn drain_events(&mut self) -> Vec<BackendEvent> {
+        // Clear coalesced wake flag BEFORE draining channels (`SeqCst` pairs with `swap(true, SeqCst)`
+        // in `wake_cb` so any event pushed concurrently either appears in this drain or triggers a
+        // fresh OS wakeup).
+        self.wake_pending.store(false, Ordering::SeqCst);
         let mut events = Vec::new();
         while let Ok(ctl) = self.proxy_ctl_rx.try_recv() {
             match ctl {
@@ -9754,11 +9775,153 @@ impl BackendBridge {
                     {
                         self.fuzz_controls.remove(rep_id);
                     }
-                    events.push(ev);
+                    Self::push_coalesced_backend_event(&mut events, ev);
                 }
             }
         }
         events
+    }
+
+    /// Merges adjacent high-frequency events of the same stream into the tail of `events` to
+    /// eliminate redundant per-chunk allocations and UI-thread updates under bursts.
+    fn push_coalesced_backend_event(events: &mut Vec<BackendEvent>, ev: BackendEvent) {
+        match ev {
+            BackendEvent::TerminalOutput => {
+                if !matches!(events.last(), Some(BackendEvent::TerminalOutput)) {
+                    events.push(BackendEvent::TerminalOutput);
+                }
+            }
+            BackendEvent::AiChatDelta {
+                request_id,
+                content,
+                reasoning,
+                tool_est_tokens,
+            } => {
+                if let Some(BackendEvent::AiChatDelta {
+                    request_id: prev_id,
+                    content: prev_content,
+                    reasoning: prev_reasoning,
+                    tool_est_tokens: prev_est,
+                }) = events.last_mut()
+                    && *prev_id == request_id
+                {
+                    prev_content.push_str(&content);
+                    prev_reasoning.push_str(&reasoning);
+                    *prev_est += tool_est_tokens;
+                    return;
+                }
+                events.push(BackendEvent::AiChatDelta {
+                    request_id,
+                    content,
+                    reasoning,
+                    tool_est_tokens,
+                });
+            }
+            BackendEvent::RepeaterStreamChunk {
+                tab_id,
+                send_id,
+                chunk,
+                events: sse_evs,
+                elapsed_ms,
+            } => {
+                if let Some(BackendEvent::RepeaterStreamChunk {
+                    tab_id: prev_tab,
+                    send_id: prev_send,
+                    chunk: prev_chunk,
+                    events: prev_evs,
+                    elapsed_ms: prev_elapsed,
+                }) = events.last_mut()
+                    && *prev_tab == tab_id
+                    && *prev_send == send_id
+                {
+                    // Cap buffered raw chunk bytes at `MAX_CAPTURE_BODY_BYTES + 1` so truncation
+                    // detection stays exact without unbounded memory growth during a burst.
+                    let cap = MAX_CAPTURE_BODY_BYTES.saturating_add(1);
+                    let room = cap.saturating_sub(prev_chunk.len());
+                    if room > 0 && !chunk.is_empty() {
+                        let take = chunk.len().min(room);
+                        prev_chunk.extend_from_slice(&chunk[..take]);
+                    }
+                    let ev_room = floatsuite_core::sse::MAX_SSE_EVENTS.saturating_sub(prev_evs.len());
+                    if ev_room > 0 && !sse_evs.is_empty() {
+                        prev_evs.extend(sse_evs.into_iter().take(ev_room));
+                    }
+                    *prev_elapsed = elapsed_ms;
+                    return;
+                }
+                events.push(BackendEvent::RepeaterStreamChunk {
+                    tab_id,
+                    send_id,
+                    chunk,
+                    events: sse_evs,
+                    elapsed_ms,
+                });
+            }
+            BackendEvent::PluginStateChanged {
+                workspace_gen,
+                plugin_id,
+                revision,
+            } => {
+                if let Some(BackendEvent::PluginStateChanged {
+                    workspace_gen: prev_gen,
+                    plugin_id: prev_pid,
+                    revision: prev_rev,
+                }) = events.last_mut()
+                    && *prev_gen == workspace_gen
+                    && *prev_pid == plugin_id
+                {
+                    *prev_rev = (*prev_rev).max(revision);
+                    return;
+                }
+                events.push(BackendEvent::PluginStateChanged {
+                    workspace_gen,
+                    plugin_id,
+                    revision,
+                });
+            }
+            BackendEvent::FuzzBatch {
+                rep_id,
+                run_id,
+                items,
+                total,
+                completed,
+                finished,
+                error,
+            } => {
+                if let Some(BackendEvent::FuzzBatch {
+                    rep_id: prev_rep,
+                    run_id: prev_run,
+                    items: prev_items,
+                    total: prev_total,
+                    completed: prev_comp,
+                    finished: prev_fin,
+                    error: prev_err,
+                }) = events.last_mut()
+                    && *prev_rep == rep_id
+                    && *prev_run == run_id
+                    && !*prev_fin
+                {
+                    prev_items.extend(items);
+                    *prev_total = (*prev_total).max(total);
+                    *prev_comp = (*prev_comp).max(completed);
+                    *prev_fin |= finished;
+                    if prev_err.is_none() {
+                        *prev_err = error;
+                    }
+                    return;
+                }
+                events.push(BackendEvent::FuzzBatch {
+                    rep_id,
+                    run_id,
+                    items,
+                    total,
+                    completed,
+                    finished,
+                    error,
+                });
+            }
+            other => events.push(other),
+        }
     }
 
     /// Starts a non-blocking cancelable multi-source workspace search on the background pool.
@@ -10143,17 +10306,57 @@ impl BackendBridge {
         let _ = self.event_tx.send(RawBackendEvent::Other(ev));
     }
 
-    /// Triggers an immediate wake notification if a waker is installed.
+    /// Triggers an immediate unconditional wake notification if a waker is installed.
     pub fn notify_wake(&self) {
-        self.wake_now();
+        self.wake_pending.store(true, Ordering::SeqCst);
+        let guard = self.waker.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(waker) = guard.as_ref() {
+            waker.wake();
+        } else {
+            self.wake_pending.store(false, Ordering::SeqCst);
+        }
     }
 
-    /// Schedules a single lightweight UI wakeup after `delay` (used to auto-hide transient
-    /// bottom-right notice popups without busy-polling).
+    /// Schedules a single lightweight UI wakeup after `delay` (used for throttle flushes and
+    /// auto-hiding transient notices without busy-polling), snapping delays >= 50ms up to 16ms
+    /// boundaries and deduplicating overlapping timers so bursts spawn at most one task per bucket.
     pub fn schedule_wake_after(&self, delay: Duration) {
+        let now = Instant::now();
+        const COALESCE_WINDOW: Duration = Duration::from_millis(16);
+        let deadline = if delay >= Duration::from_millis(50) {
+            let now_ms = now.saturating_duration_since(self.wake_epoch).as_millis() as u64;
+            let raw_ms = now_ms.saturating_add(delay.as_millis() as u64);
+            let bucket_ms = raw_ms.div_ceil(16).saturating_mul(16);
+            self.wake_epoch + Duration::from_millis(bucket_ms)
+        } else {
+            now + delay
+        };
+        {
+            let mut list = self
+                .scheduled_wakes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            list.retain(|&t| t > now);
+            if list
+                .iter()
+                .any(|&existing| existing >= deadline && existing <= deadline + COALESCE_WINDOW)
+            {
+                return;
+            }
+            list.push(deadline);
+        }
+        let sleep_dur = deadline.saturating_duration_since(now);
+        let scheduled_wakes = Arc::clone(&self.scheduled_wakes);
         let wake = self.wake_callback();
         self.runtime.spawn(async move {
-            tokio::time::sleep(delay).await;
+            tokio::time::sleep(sleep_dur).await;
+            {
+                let now = Instant::now();
+                let mut list = scheduled_wakes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                list.retain(|&t| t > now && t != deadline);
+            }
             wake();
         });
     }
@@ -12124,5 +12327,206 @@ mod tests {
         assert_eq!(s3.mode, floatsuite_core::site::SiteCaptureMode::InScope);
         assert!(s3.should_auto_capture("api.example.com", 443, "/v1/users"));
         assert!(!s3.should_auto_capture("other.example.com", 443, "/v1/users"));
+    }
+
+    #[test]
+    fn wake_callback_coalesces_bursts_and_resets_on_drain() {
+        struct WakerGrabber(Option<Waker>);
+        impl cpui::App for WakerGrabber {
+            fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+                self.0 = Some(ui.waker());
+            }
+        }
+        let h = cpui_test::Harness::new(WakerGrabber(None));
+        let waker = h.app.0.clone().expect("grabbed waker");
+
+        let cfg_dir = tempfile::tempdir().expect("temp config dir");
+        let mut bridge = BackendBridge::new(cfg_dir.path().to_path_buf());
+        bridge.set_waker(waker);
+
+        // `wake_callback()` must share a single Arc without per-call heap allocations.
+        let cb1 = bridge.wake_callback();
+        let cb2 = bridge.wake_callback();
+        assert!(Arc::ptr_eq(&cb1, &cb2));
+
+        // Reset baseline counter after any startup events.
+        let _ = bridge.drain_events();
+        let base = bridge.wake_dispatch_count.load(Ordering::Relaxed);
+
+        // 500 rapid wake calls before a UI drain must coalesce into exactly 1 OS wakeup.
+        for _ in 0..500 {
+            cb1();
+        }
+        assert_eq!(
+            bridge.wake_dispatch_count.load(Ordering::Relaxed) - base,
+            1,
+            "burst wakes must coalesce into a single wakeup until drain_events()"
+        );
+
+        // After drain_events() clears `wake_pending`, the next burst triggers exactly 1 more wake.
+        let _ = bridge.drain_events();
+        for _ in 0..500 {
+            cb2();
+        }
+        assert_eq!(
+            bridge.wake_dispatch_count.load(Ordering::Relaxed) - base,
+            2,
+            "drain_events() must re-arm coalesced wakeup"
+        );
+    }
+
+    #[test]
+    fn drain_events_coalesces_ai_deltas_sse_chunks_plugin_state_fuzz_and_terminal_output() {
+        let cfg_dir = tempfile::tempdir().expect("temp config dir");
+        let mut bridge = BackendBridge::new(cfg_dir.path().to_path_buf());
+
+        for i in 0..40 {
+            bridge.inject_event_for_test(BackendEvent::AiChatDelta {
+                request_id: 9,
+                content: format!("c{i}-"),
+                reasoning: if i % 2 == 0 { "r".to_owned() } else { String::new() },
+                tool_est_tokens: 0.5,
+            });
+        }
+        for _ in 0..25 {
+            bridge.inject_event_for_test(BackendEvent::TerminalOutput);
+        }
+        for i in 1..=15u64 {
+            bridge.inject_event_for_test(BackendEvent::PluginStateChanged {
+                workspace_gen: 1,
+                plugin_id: "demo".to_owned(),
+                revision: i,
+            });
+        }
+        for i in 0..10u64 {
+            bridge.inject_event_for_test(BackendEvent::RepeaterStreamChunk {
+                tab_id: 3,
+                send_id: 4,
+                chunk: vec![b'a' + (i as u8)],
+                events: vec![floatsuite_core::sse::SseEvent {
+                    seq: (i + 1) as usize,
+                    elapsed_ms: i * 10,
+                    event_type: "message".to_owned(),
+                    id: None,
+                    retry_ms: None,
+                    data: format!("d{i}"),
+                    raw_frame: format!("data: d{i}\n\n"),
+                }],
+                elapsed_ms: i * 10,
+            });
+        }
+        for i in 0..4 {
+            bridge.inject_event_for_test(BackendEvent::FuzzBatch {
+                rep_id: 7,
+                run_id: 8,
+                items: Vec::new(),
+                total: 4,
+                completed: i + 1,
+                finished: i == 3,
+                error: None,
+            });
+        }
+
+        let drained = bridge.drain_events();
+        assert_eq!(
+            drained.len(),
+            5,
+            "all 5 consecutive bursts must coalesce to 1 event each, got {}",
+            drained.len()
+        );
+        match &drained[0] {
+            BackendEvent::AiChatDelta {
+                request_id: 9,
+                content,
+                reasoning,
+                tool_est_tokens,
+            } => {
+                assert!(content.starts_with("c0-c1-"));
+                assert!(content.ends_with("c39-"));
+                assert_eq!(reasoning.len(), 20);
+                assert!((*tool_est_tokens - 20.0).abs() < 0.01);
+            }
+            other => panic!("expected coalesced AiChatDelta, got {other:?}"),
+        }
+        assert!(matches!(drained[1], BackendEvent::TerminalOutput));
+        assert!(matches!(
+            &drained[2],
+            BackendEvent::PluginStateChanged {
+                workspace_gen: 1,
+                plugin_id,
+                revision: 15,
+            } if plugin_id == "demo"
+        ));
+        match &drained[3] {
+            BackendEvent::RepeaterStreamChunk {
+                tab_id: 3,
+                send_id: 4,
+                chunk,
+                events,
+                elapsed_ms: 90,
+            } => {
+                assert_eq!(chunk, b"abcdefghij");
+                assert_eq!(events.len(), 10);
+            }
+            other => panic!("expected coalesced RepeaterStreamChunk, got {other:?}"),
+        }
+        assert!(matches!(
+            &drained[4],
+            BackendEvent::FuzzBatch {
+                rep_id: 7,
+                run_id: 8,
+                total: 4,
+                completed: 4,
+                finished: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn schedule_wake_after_coalesces_overlapping_deadlines() {
+        let cfg_dir = tempfile::tempdir().expect("temp config dir");
+        let bridge = BackendBridge::new(cfg_dir.path().to_path_buf());
+        for _ in 0..25 {
+            bridge.schedule_wake_after(Duration::from_millis(250));
+        }
+        let scheduled = bridge
+            .scheduled_wakes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        assert!(
+            scheduled <= 2,
+            "overlapping schedule_wake_after calls should coalesce (got {scheduled} timers)"
+        );
+    }
+
+    #[test]
+    fn byte_level_token_estimators_match_char_iteration() {
+        let samples = [
+            "",
+            "hello world 12345",
+            "你好世界，FloatSuite 抓包调试工具！",
+            "mixed ASCII + 中文 + emoji 🚀🔥✨ + JSON {\"k\": \"值\"}",
+        ];
+        for s in samples {
+            let mut ascii = 0u64;
+            let mut non_ascii = 0u64;
+            for ch in s.chars() {
+                if ch.is_ascii() {
+                    ascii += 1;
+                } else {
+                    non_ascii += 1;
+                }
+            }
+            let expected_wire = if s.is_empty() {
+                0
+            } else {
+                (ascii.div_ceil(4) + (non_ascii * 2).div_ceil(3)).max(1)
+            };
+            let expected_frac = ((ascii as f64) * 0.25 + (non_ascii as f64) * 0.67) as f32;
+            assert_eq!(estimate_wire_text_tokens(s), expected_wire);
+            assert!((estimate_fractional_tokens_str(s) - expected_frac).abs() < 1e-5);
+        }
     }
 }

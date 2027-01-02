@@ -645,6 +645,20 @@ impl WsRepeaterTabState {
         opcode: floatsuite_core::ws_wire::WsOpcode,
         payload: Vec<u8>,
     ) {
+        self.push_frame_untrimmed(timestamp_ms, direction, opcode, payload);
+        self.trim_frames_to_cap();
+    }
+
+    /// Appends a single frame without trimming `self.frames` yet (paired with
+    /// [`Self::trim_frames_to_cap`] at the end of an event batch to replace O(B * N) per-frame
+    /// `remove(0)` shifts with a single O(N) `drain`).
+    pub(crate) fn push_frame_untrimmed(
+        &mut self,
+        timestamp_ms: i64,
+        direction: floatsuite_core::ws_wire::WsDirection,
+        opcode: floatsuite_core::ws_wire::WsOpcode,
+        payload: Vec<u8>,
+    ) {
         let seq = self.next_frame_seq;
         self.next_frame_seq = self.next_frame_seq.saturating_add(1);
         let preview = crate::views::ws_repeater::ws_frame_preview(opcode, &payload);
@@ -656,12 +670,17 @@ impl WsRepeaterTabState {
             payload,
             preview,
         });
-        if self.frames.len() > MAX_WS_REPEATER_FRAMES {
-            self.frames.remove(0);
-        }
         self.frames_rev = self.frames_rev.saturating_add(1);
         if self.selected_seq.is_none() {
             self.selected_seq = Some(seq);
+        }
+    }
+
+    /// Enforces [`MAX_WS_REPEATER_FRAMES`] in one O(N) shift rather than per-frame `remove(0)`.
+    pub(crate) fn trim_frames_to_cap(&mut self) {
+        if self.frames.len() > MAX_WS_REPEATER_FRAMES {
+            let overflow = self.frames.len() - MAX_WS_REPEATER_FRAMES;
+            self.frames.drain(0..overflow);
         }
     }
 
@@ -2313,20 +2332,22 @@ impl RepeaterFuzzState {
                 if needle.is_empty() {
                     return true;
                 }
+                let mut status_buf = [0u8; 8];
+                let status_str = format_u16_stack(item.status_code, &mut status_buf);
                 item.payloads
                     .iter()
-                    .any(|p| p.to_ascii_lowercase().contains(&needle))
-                    || item.status_code.to_string().contains(&needle)
-                    || item.note.to_ascii_lowercase().contains(&needle)
+                    .any(|p| contains_ascii_case_insensitive(p, &needle))
+                    || status_str.contains(&needle)
+                    || contains_ascii_case_insensitive(&item.note, &needle)
                     || item
                         .error
                         .as_deref()
-                        .is_some_and(|e| e.to_ascii_lowercase().contains(&needle))
+                        .is_some_and(|e| contains_ascii_case_insensitive(e, &needle))
             })
             .map(|(i, _)| i)
             .collect();
 
-        indices.sort_by(|&a, &b| {
+        indices.sort_unstable_by(|&a, &b| {
             let ia = &self.results[a];
             let ib = &self.results[b];
             let ord = match self.sort_col {
@@ -4299,15 +4320,64 @@ pub struct AiSettingsDraft {
     pub save_notice: Option<String>,
 }
 
-/// Cached per-message / draft token estimates for O(1) `ai_context_usage()`.
+/// Incrementally-updatable `(ascii, non_ascii)` byte counter cached per message / draft so
+/// live AI streaming and typing in large prompts run in O(delta) instead of O(N) per frame.
+#[derive(Debug, Clone, Copy, Default)]
+struct CachedTokenCount {
+    sample_hash: u64,
+    byte_len: usize,
+    ascii: u64,
+    non_ascii: u64,
+}
+
+impl CachedTokenCount {
+    fn tokens(self) -> u64 {
+        if self.byte_len == 0 {
+            0
+        } else {
+            (self.ascii.div_ceil(4) + (self.non_ascii * 2).div_ceil(3)).max(1)
+        }
+    }
+
+    fn update(&mut self, text: &str) -> u64 {
+        let bytes = text.as_bytes();
+        let len = bytes.len();
+        if len == 0 {
+            *self = Self::default();
+            return 0;
+        }
+        if len == self.byte_len && fast_content_sample_hash(bytes) == self.sample_hash {
+            return self.tokens();
+        }
+        if self.byte_len > 0
+            && len > self.byte_len
+            && text.is_char_boundary(self.byte_len)
+            && fast_content_sample_hash(&bytes[..self.byte_len]) == self.sample_hash
+        {
+            let (da, dn) = count_ascii_and_non_ascii_bytes(&bytes[self.byte_len..]);
+            self.ascii += da;
+            self.non_ascii += dn;
+            self.byte_len = len;
+            self.sample_hash = fast_content_sample_hash(bytes);
+            return self.tokens();
+        }
+        let (ascii, non_ascii) = count_ascii_and_non_ascii_bytes(bytes);
+        self.ascii = ascii;
+        self.non_ascii = non_ascii;
+        self.byte_len = len;
+        self.sample_hash = fast_content_sample_hash(bytes);
+        self.tokens()
+    }
+}
+
+/// Cached per-message / draft / queued token estimates for O(1) / O(delta) `ai_context_usage()`.
 #[derive(Debug, Clone, Default)]
 struct AiTokenCache {
-    /// `msg_id -> (text_ptr, text_len, est_tokens)`
-    msg_tokens: HashMap<u64, (usize, usize, u64)>,
-    attached_key: (usize, usize),
-    attached_tokens: u64,
-    draft_key: (usize, usize),
-    draft_tokens: u64,
+    msg_tokens: HashMap<u64, CachedTokenCount>,
+    attached: CachedTokenCount,
+    draft: CachedTokenCount,
+    queued_fingerprint: u64,
+    queued_tokens: u64,
 }
 
 /// Interval between incremental disk checkpoints while an AI agent is actively streaming text.
@@ -4418,15 +4488,7 @@ impl AiStreamSpeed {
         if text.is_empty() {
             return;
         }
-        let mut ascii = 0u64;
-        let mut non_ascii = 0u64;
-        for ch in text.chars() {
-            if ch.is_ascii() {
-                ascii += 1;
-            } else {
-                non_ascii += 1;
-            }
-        }
+        let (ascii, non_ascii) = count_ascii_and_non_ascii_bytes(text.as_bytes());
         let delta_raw = (ascii as f64) * 0.25 + (non_ascii as f64) * 0.67;
         self.record_raw_tokens(delta_raw, now);
     }
@@ -4643,20 +4705,60 @@ pub struct AiContextUsage {
     pub session_cache_hit_rate: Option<f32>,
 }
 
+/// Counts ASCII bytes (`< 0x80`) and UTF-8 non-ASCII leading bytes (`>= 0xC0`) directly on raw
+/// bytes, avoiding UTF-8 char decoding while producing identical counts to iterating `.chars()`.
+#[inline]
+fn count_ascii_and_non_ascii_bytes(bytes: &[u8]) -> (u64, u64) {
+    let mut ascii = 0u64;
+    let mut non_ascii = 0u64;
+    for &b in bytes {
+        if b < 0x80 {
+            ascii += 1;
+        } else if b >= 0xC0 {
+            non_ascii += 1;
+        }
+    }
+    (ascii, non_ascii)
+}
+
+/// Zero-allocation ASCII case-insensitive substring check where `needle_lower` is already
+/// ASCII-lowercased.
+#[inline]
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    let h = haystack.as_bytes();
+    if h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len())
+        .any(|w| w.iter().zip(n).all(|(&hb, &nb)| hb.to_ascii_lowercase() == nb))
+}
+
+/// Formats a `u16` into a stack buffer with zero heap allocation.
+#[inline]
+fn format_u16_stack(mut value: u16, buf: &mut [u8; 8]) -> &str {
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    // SAFETY: `buf[pos..]` contains only ASCII digits `'0'..='9'`.
+    std::str::from_utf8(&buf[pos..]).unwrap_or("0")
+}
+
 /// Fast, dependency-free token estimator tuned for mixed Chinese / ASCII code prompts.
 pub fn estimate_tokens(text: &str) -> u64 {
     if text.is_empty() {
         return 0;
     }
-    let mut ascii = 0u64;
-    let mut non_ascii = 0u64;
-    for ch in text.chars() {
-        if ch.is_ascii() {
-            ascii += 1;
-        } else {
-            non_ascii += 1;
-        }
-    }
+    let (ascii, non_ascii) = count_ascii_and_non_ascii_bytes(text.as_bytes());
     let est = ascii.div_ceil(4) + (non_ascii * 2).div_ceil(3);
     est.max(1)
 }
@@ -5347,6 +5449,8 @@ pub struct FloatSuiteApp {
     pending_replace_clean_tabs: Vec<(u64, PathBuf, u64)>,
     last_live_history_requery_at: Option<Instant>,
     pending_live_history_requery: bool,
+    last_live_ws_history_requery_at: Option<Instant>,
+    pending_live_ws_history_requery: bool,
     last_live_plugin_refresh_at: Option<Instant>,
     pending_live_plugin_refresh: bool,
     last_site_tree_refresh_at: Option<Instant>,
@@ -5663,6 +5767,8 @@ impl FloatSuiteApp {
             pending_replace_clean_tabs: Vec::new(),
             last_live_history_requery_at: None,
             pending_live_history_requery: false,
+            last_live_ws_history_requery_at: None,
+            pending_live_ws_history_requery: false,
             last_live_plugin_refresh_at: None,
             pending_live_plugin_refresh: false,
             last_site_tree_refresh_at: None,
@@ -5994,6 +6100,8 @@ impl FloatSuiteApp {
         self.pending_replace_clean_tabs.clear();
         self.last_live_history_requery_at = None;
         self.pending_live_history_requery = false;
+        self.last_live_ws_history_requery_at = None;
+        self.pending_live_ws_history_requery = false;
         self.last_live_plugin_refresh_at = None;
         self.pending_live_plugin_refresh = false;
         self.ai_request_seq = self.ai_request_seq.max(self.ai.request_id).saturating_add(1);
@@ -7518,19 +7626,94 @@ impl FloatSuiteApp {
         }
     }
 
+    fn find_file_tree_node<'a>(nodes: &'a [FileTreeNode], target: &Path) -> Option<&'a FileTreeNode> {
+        for n in nodes {
+            if n.path == target {
+                return Some(n);
+            }
+            if n.is_dir
+                && target.starts_with(&n.path)
+                && let Some(found) = Self::find_file_tree_node(&n.children, target)
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// Resolves `(exists, is_dir)` for a pinned path from already-scanned in-memory file trees
+    /// (zero UI-thread `stat` syscalls for paths covered by the workspace or global tree).
+    fn resolve_pin_in_memory(&self, target: &Path) -> Option<(bool, bool)> {
+        if target == self.global_dir.root() {
+            return Some((true, true));
+        }
+        if target.starts_with(self.global_dir.root()) {
+            return Some(match Self::find_file_tree_node(&self.global_tree, target) {
+                Some(n) => (true, n.is_dir),
+                None => (false, false),
+            });
+        }
+        if let Some(ws) = self.workspace.as_ref() {
+            if target == ws.root {
+                return Some((true, true));
+            }
+            let fs_dir = ws.floatsuite_dir();
+            if target == fs_dir {
+                return Some((true, true));
+            }
+            if target.starts_with(&fs_dir) {
+                return Some(match Self::find_file_tree_node(&self.floatsuite_tree, target) {
+                    Some(n) => (true, n.is_dir),
+                    None => (false, false),
+                });
+            }
+            if target.starts_with(&ws.root) {
+                return Some(match Self::find_file_tree_node(&self.file_tree, target) {
+                    Some(n) => (true, n.is_dir),
+                    None => (false, false),
+                });
+            }
+        }
+        None
+    }
+
     fn refresh_sidebar_pins_meta(&mut self) {
+        if self.tree_pinned.is_empty() {
+            return;
+        }
         let builtins: Vec<PathBuf> = self
             .workspace
             .as_ref()
             .map(SidebarPins::default_paths_for)
             .unwrap_or_default();
         let before = self.tree_pinned.len();
+        let mut updated: Vec<(usize, bool, bool)> = Vec::with_capacity(self.tree_pinned.len());
+        for (idx, item) in self.tree_pinned.iter().enumerate() {
+            let is_builtin = builtins.iter().any(|b| b == &item.path);
+            let (exists, is_dir) = if let Some((found, dir)) = self.resolve_pin_in_memory(&item.path)
+            {
+                if found {
+                    (true, dir)
+                } else if is_builtin {
+                    (true, item.is_dir)
+                } else {
+                    // Fallback for hidden/ignored entries or symlinks not listed in the tree.
+                    let disk_exists = item.path.exists() || is_path_symlink(&item.path);
+                    (disk_exists, disk_exists && item.path.is_dir())
+                }
+            } else {
+                let disk_exists =
+                    item.path.exists() || is_path_symlink(&item.path) || is_builtin;
+                (disk_exists, disk_exists && item.path.is_dir())
+            };
+            updated.push((idx, exists, is_dir));
+        }
+        let mut idx = 0usize;
         self.tree_pinned.retain_mut(|item| {
-            let exists = item.path.exists()
-                || is_path_symlink(&item.path)
-                || builtins.iter().any(|b| b == &item.path);
+            let (_, exists, is_dir) = updated[idx];
+            idx += 1;
             if exists {
-                item.is_dir = item.path.is_dir();
+                item.is_dir = is_dir;
             }
             exists
         });
@@ -10886,7 +11069,7 @@ impl FloatSuiteApp {
     /// no workspace is open or the workspace is untrusted).
     pub fn reload_plugins_with_workspace_config(&mut self) {
         self.refresh_installed_plugin_provenance();
-        let disabled = self.effective_config().disabled_plugins;
+        let disabled = self.effective_config_ref().disabled_plugins.clone();
         self.backend.reload_plugins(
             self.active_plugins_dir(),
             self.catalog_plugins_dir(),
@@ -10902,11 +11085,11 @@ impl FloatSuiteApp {
 
     /// Returns the effective plugin registry index URL (from `plugins.toml` or official default).
     pub fn effective_plugin_registry_url(&self) -> String {
-        let configured = self.effective_config().plugin_registry_url;
-        if configured.trim().is_empty() {
+        let configured = self.effective_config_ref().plugin_registry_url.trim();
+        if configured.is_empty() {
             floatsuite_core::workspace::DEFAULT_PLUGIN_REGISTRY_URL.to_owned()
         } else {
-            configured.trim().to_owned()
+            configured.to_owned()
         }
     }
 
@@ -10923,7 +11106,7 @@ impl FloatSuiteApp {
             .root
             .join("cache")
             .join("registry-index.json");
-        let proxy_rules = self.effective_config().proxy_rules;
+        let proxy_rules = self.effective_config_ref().proxy_rules.clone();
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.backend
             .fetch_plugin_store_index(req_id, url, cache_path, proxy_rules, cancel);
@@ -10945,7 +11128,7 @@ impl FloatSuiteApp {
         self.plugins.store.error = None;
         self.plugins.store.notice = None;
         self.plugins.store.install_cancel = Some(Arc::clone(&cancel));
-        let proxy_rules = self.effective_config().proxy_rules;
+        let proxy_rules = self.effective_config_ref().proxy_rules.clone();
         self.backend.install_registry_plugin(
             key,
             item,
@@ -10977,7 +11160,7 @@ impl FloatSuiteApp {
         self.plugins.store.error = None;
         self.plugins.store.notice = None;
         self.plugins.store.install_cancel = Some(Arc::clone(&cancel));
-        let proxy_rules = self.effective_config().proxy_rules;
+        let proxy_rules = self.effective_config_ref().proxy_rules.clone();
         self.backend.install_github_plugin_url(
             key,
             spec,
@@ -11670,26 +11853,32 @@ impl FloatSuiteApp {
             self.refresh_stream_proxy_template();
         }
 
+        let changed_set: HashSet<&Path> = changed_paths.iter().map(PathBuf::as_path).collect();
+
         // Sync clean open File tabs (including TOML source / visual editors & symlinked global plugins).
-        // Skip `fs::canonicalize` loops when `self.files` is empty or all paths are under `.floatsuite/site/`.
-        if !self.files.is_empty() {
-            let changed_canon: Vec<PathBuf> = if all_under_site {
-                Vec::new()
-            } else {
-                changed_paths
-                    .iter()
-                    .filter_map(|p| fs::canonicalize(p).ok())
-                    .collect()
-            };
+        // Skip `fs::canonicalize` loops unless at least one clean file misses exact lookup.
+        if self.files.values().any(|f| !f.dirty) {
+            let mut changed_canon: Option<HashSet<PathBuf>> = None;
             for file in self.files.values_mut() {
                 if file.dirty {
                     continue;
                 }
-                let file_matched = changed_paths.iter().any(|p| p == &file.path)
-                    || (!changed_canon.is_empty()
+                let mut file_matched = changed_set.contains(file.path.as_path());
+                if !file_matched && !all_under_site {
+                    let canon_set = changed_canon.get_or_insert_with(|| {
+                        changed_paths
+                            .iter()
+                            .filter_map(|p| fs::canonicalize(p).ok())
+                            .collect()
+                    });
+                    if !canon_set.is_empty()
                         && fs::canonicalize(&file.path)
                             .ok()
-                            .is_some_and(|fp| changed_canon.iter().any(|cp| cp == &fp)));
+                            .is_some_and(|fp| canon_set.contains(&fp))
+                    {
+                        file_matched = true;
+                    }
+                }
                 if !file_matched {
                     continue;
                 }
@@ -11737,7 +11926,7 @@ impl FloatSuiteApp {
             let Some(path) = rep.path.clone() else {
                 continue;
             };
-            if !changed_paths.iter().any(|p| p == &path) || rep.dirty || rep.sending {
+            if !changed_set.contains(path.as_path()) || rep.dirty || rep.sending {
                 continue;
             }
             match fs::read_to_string(&path) {
@@ -11765,8 +11954,7 @@ impl FloatSuiteApp {
             let Some(path) = ws.path.clone() else {
                 continue;
             };
-            if !changed_paths.iter().any(|p| p == &path) || ws.dirty || ws.connected || ws.connecting
-            {
+            if !changed_set.contains(path.as_path()) || ws.dirty || ws.connected || ws.connecting {
                 continue;
             }
             match fs::read_to_string(&path) {
@@ -11832,52 +12020,67 @@ impl FloatSuiteApp {
             .iter()
             .any(|p| p == &self.global_dir.agents_mcp_path());
 
-        let changed_canon: Vec<PathBuf> = changed_paths
-            .iter()
-            .filter_map(|p| fs::canonicalize(p).ok())
-            .collect();
-        for file in self.files.values_mut() {
-            let file_matched = changed_paths.iter().any(|p| p == &file.path)
-                || fs::canonicalize(&file.path)
-                    .ok()
-                    .is_some_and(|fp| changed_canon.iter().any(|cp| cp == &fp));
-            if !file_matched || file.dirty {
-                continue;
-            }
-            if file.rich_preview.is_some() {
-                match crate::views::rich_preview::load_rich_file_preview(&file.path) {
-                    Ok(prev) => {
-                        file.rich_preview = Some(prev);
-                        file.error = None;
-                        file.load_failed = true;
+        if self.files.values().any(|f| !f.dirty) {
+            let changed_set: HashSet<&Path> = changed_paths.iter().map(PathBuf::as_path).collect();
+            let mut changed_canon: Option<HashSet<PathBuf>> = None;
+            for file in self.files.values_mut() {
+                if file.dirty {
+                    continue;
+                }
+                let mut file_matched = changed_set.contains(file.path.as_path());
+                if !file_matched {
+                    let canon_set = changed_canon.get_or_insert_with(|| {
+                        changed_paths
+                            .iter()
+                            .filter_map(|p| fs::canonicalize(p).ok())
+                            .collect()
+                    });
+                    if !canon_set.is_empty()
+                        && fs::canonicalize(&file.path)
+                            .ok()
+                            .is_some_and(|fp| canon_set.contains(&fp))
+                    {
+                        file_matched = true;
+                    }
+                }
+                if !file_matched {
+                    continue;
+                }
+                if file.rich_preview.is_some() {
+                    match crate::views::rich_preview::load_rich_file_preview(&file.path) {
+                        Ok(prev) => {
+                            file.rich_preview = Some(prev);
+                            file.error = None;
+                            file.load_failed = true;
+                        }
+                        Err(err) => {
+                            file.rich_preview = None;
+                            file.error = Some(err);
+                            file.load_failed = true;
+                        }
+                    }
+                    continue;
+                }
+                match fs::read_to_string(&file.path) {
+                    Ok(disk) => {
+                        if disk != file.content || file.load_failed || file.error.is_some() {
+                            file.content = disk.clone();
+                            file.saved_content = disk;
+                            file.bump_content_rev();
+                            file.error = None;
+                            file.load_failed = false;
+                            file.undo_stack.clear();
+                            file.redo_stack.clear();
+                            file.toml_array_drafts.clear();
+                            file.md_editing_block = None;
+                            file.md_editing_draft.clear();
+                            file.clamp_offsets();
+                        }
                     }
                     Err(err) => {
-                        file.rich_preview = None;
-                        file.error = Some(err);
                         file.load_failed = true;
+                        file.error = Some(format!("文件已在磁盘上删除或不可读: {err}"));
                     }
-                }
-                continue;
-            }
-            match fs::read_to_string(&file.path) {
-                Ok(disk) => {
-                    if disk != file.content || file.load_failed || file.error.is_some() {
-                        file.content = disk.clone();
-                        file.saved_content = disk;
-                        file.bump_content_rev();
-                        file.error = None;
-                        file.load_failed = false;
-                        file.undo_stack.clear();
-                        file.redo_stack.clear();
-                        file.toml_array_drafts.clear();
-                        file.md_editing_block = None;
-                        file.md_editing_draft.clear();
-                        file.clamp_offsets();
-                    }
-                }
-                Err(err) => {
-                    file.load_failed = true;
-                    file.error = Some(format!("文件已在磁盘上删除或不可读: {err}"));
                 }
             }
         }
@@ -12017,7 +12220,11 @@ impl FloatSuiteApp {
     /// Pushes the detected GUI browsers, Moli snapshot, and active Browser Console CDP session
     /// into `PluginManager` and `BackendBridge` for `floatsuite.browser.*` & AI Agent tools.
     pub fn sync_plugin_browser_config(&self) {
-        let eff = self.effective_config();
+        let preferred_browser = self
+            .effective_config_ref()
+            .browser
+            .preferred_browser
+            .clone();
         let active = self.browser_console_active_ws_and_title();
         let selected_id = self
             .browser_console
@@ -12048,7 +12255,7 @@ impl FloatSuiteApp {
         self.backend
             .set_plugin_browser_config(floatsuite_plugin::PluginBrowserHostConfig {
                 browsers: self.browser.detected.clone(),
-                preferred_browser: eff.browser.preferred_browser,
+                preferred_browser,
                 active_cdp_url: cdp_url,
                 active_cdp_target_id: selected_id,
                 active_cdp_ws_url: ws_url,
@@ -12072,10 +12279,10 @@ impl FloatSuiteApp {
 
     /// Triggers an asynchronous scan of installed system browsers and Moli.
     pub fn refresh_detected_browsers(&mut self) {
-        let eff = self.effective_config();
+        let browser_cfg = self.effective_config_ref().browser.clone();
         self.browser.scanning = true;
         self.backend
-            .scan_browsers(eff.browser, self.global_dir.root.clone());
+            .scan_browsers(browser_cfg, self.global_dir.root.clone());
     }
 
     /// Downloads Moli headless browser on demand into `~/.floatsuite/bin/moli(.exe)`.
@@ -12091,13 +12298,14 @@ impl FloatSuiteApp {
         self.browser.download_cancel = Some(Arc::clone(&cancel));
         self.browser.last_error = None;
         self.browser.status_notice = None;
-        let eff = self.effective_config();
-        self.backend.download_moli(
-            self.global_dir.root.clone(),
-            eff.browser.moli_release_base_url,
-            eff.proxy_rules,
-            cancel,
-        );
+        let moli_url = self
+            .effective_config_ref()
+            .browser
+            .moli_release_base_url
+            .clone();
+        let proxy_rules = self.effective_config_ref().proxy_rules.clone();
+        self.backend
+            .download_moli(self.global_dir.root.clone(), moli_url, proxy_rules, cancel);
     }
 
     /// Cancels an in-flight on-demand Moli download.
@@ -12394,10 +12602,14 @@ impl FloatSuiteApp {
     /// Fetches models.dev metadata for the configured `base_url` + `model` (cached per URL in
     /// backend) to auto-fill `max_tokens` / `reasoning_effort` and show parameter hints.
     pub fn lookup_ai_model_info(&mut self) {
-        let eff = self.effective_config();
-        let models_dev_url = eff.ai_models_dev_url.trim().to_owned();
-        let base_url = eff.ai_base_url.trim().to_owned();
-        let model = eff.ai_model.trim().to_owned();
+        let (models_dev_url, base_url, model) = {
+            let eff = self.effective_config_ref();
+            (
+                eff.ai_models_dev_url.trim().to_owned(),
+                eff.ai_base_url.trim().to_owned(),
+                eff.ai_model.trim().to_owned(),
+            )
+        };
         self.ai.model_info_error = None;
         self.ai.model_info_not_found = false;
         if models_dev_url.is_empty() || model.is_empty() {
@@ -12427,14 +12639,18 @@ impl FloatSuiteApp {
     /// Called when the AI panel becomes visible: lazily fetches models / model metadata if the
     /// current effective config changed since the last fetch.
     pub fn on_ai_panel_opened(&mut self) {
-        let eff = self.effective_config();
-        let models_key = format!("{}|{}", eff.ai_base_url.trim(), eff.ai_api_key.trim());
-        let info_key = format!(
-            "{}|{}|{}",
-            eff.ai_base_url.trim(),
-            eff.ai_model.trim(),
-            eff.ai_models_dev_url.trim()
-        );
+        let (models_key, info_key) = {
+            let eff = self.effective_config_ref();
+            (
+                format!("{}|{}", eff.ai_base_url.trim(), eff.ai_api_key.trim()),
+                format!(
+                    "{}|{}|{}",
+                    eff.ai_base_url.trim(),
+                    eff.ai_model.trim(),
+                    eff.ai_models_dev_url.trim()
+                ),
+            )
+        };
         if self.ai.models_key.as_deref() != Some(models_key.as_str()) {
             self.refresh_ai_models();
         }
@@ -12675,19 +12891,10 @@ impl FloatSuiteApp {
             } else {
                 msg.content.as_str()
             };
-            let ptr = body.as_ptr() as usize;
-            let len = body.len();
-            let text_tok = match cache.msg_tokens.get(&msg.id) {
-                Some(&(c_ptr, c_len, tok)) if c_ptr == ptr && c_len == len => tok,
-                _ => {
-                    let tok = estimate_tokens(body);
-                    if cache.msg_tokens.len() > 256 {
-                        cache.msg_tokens.clear();
-                    }
-                    cache.msg_tokens.insert(msg.id, (ptr, len, tok));
-                    tok
-                }
-            };
+            if cache.msg_tokens.len() > 256 && !cache.msg_tokens.contains_key(&msg.id) {
+                cache.msg_tokens.clear();
+            }
+            let text_tok = cache.msg_tokens.entry(msg.id).or_default().update(body);
             history_tokens +=
                 text_tok + (msg.images.len() as u64) * ESTIMATED_TOKENS_PER_IMAGE + 4;
         };
@@ -12709,46 +12916,54 @@ impl FloatSuiteApp {
             }
         }
         let attached_text_tokens = match self.ai.attached_context.as_ref() {
-            Some(c) => {
-                let key = (c.payload.as_ptr() as usize, c.payload.len());
-                if cache.attached_key != key {
-                    cache.attached_key = key;
-                    cache.attached_tokens = estimate_tokens(&c.payload);
-                }
-                cache.attached_tokens
+            Some(c) => cache.attached.update(&c.payload),
+            None => {
+                cache.attached = CachedTokenCount::default();
+                0
             }
-            None => 0,
         };
         let attached_tokens =
             attached_text_tokens + (self.ai.pending_images.len() as u64) * ESTIMATED_TOKENS_PER_IMAGE;
-        let queued_tokens: u64 = self
-            .ai
-            .queued_prompts
-            .iter()
-            .map(|q| {
-                estimate_tokens(q.prompt.trim())
-                    + q.attached_context
-                        .as_ref()
-                        .map_or(0, |c| estimate_tokens(&c.payload))
-                    + (q.images.len() as u64) * ESTIMATED_TOKENS_PER_IMAGE
-            })
-            .sum();
-        let trimmed_input = self.ai.input.trim();
-        let draft_key = (trimmed_input.as_ptr() as usize, trimmed_input.len());
-        let input_tokens = if trimmed_input.is_empty() {
+        let queued_tokens: u64 = if self.ai.queued_prompts.is_empty() {
+            cache.queued_fingerprint = 0;
+            cache.queued_tokens = 0;
             0
-        } else if cache.draft_key == draft_key {
-            cache.draft_tokens
         } else {
-            let tok = estimate_tokens(trimmed_input);
-            cache.draft_key = draft_key;
-            cache.draft_tokens = tok;
-            tok
+            let mut qfp = self.ai.queued_prompts.len() as u64;
+            for q in &self.ai.queued_prompts {
+                qfp = qfp
+                    .wrapping_mul(0x0000_0100_0000_01b3)
+                    .wrapping_add(fast_content_sample_hash(q.prompt.as_bytes()))
+                    .wrapping_add(q.images.len() as u64);
+                if let Some(ctx) = q.attached_context.as_ref() {
+                    qfp = qfp
+                        .wrapping_mul(0x0000_0100_0000_01b3)
+                        .wrapping_add(fast_content_sample_hash(ctx.payload.as_bytes()));
+                }
+            }
+            if cache.queued_fingerprint != qfp {
+                cache.queued_fingerprint = qfp;
+                cache.queued_tokens = self
+                    .ai
+                    .queued_prompts
+                    .iter()
+                    .map(|q| {
+                        estimate_tokens(q.prompt.trim())
+                            + q.attached_context
+                                .as_ref()
+                                .map_or(0, |c| estimate_tokens(&c.payload))
+                            + (q.images.len() as u64) * ESTIMATED_TOKENS_PER_IMAGE
+                    })
+                    .sum();
+            }
+            cache.queued_tokens
         };
+        let trimmed_input = self.ai.input.trim();
+        let input_tokens = cache.draft.update(trimmed_input);
         let draft_tokens = input_tokens + queued_tokens;
         static AI_TOOLS_SCHEMA_TOKENS: OnceLock<u64> = OnceLock::new();
         let tools_schema_tokens = *AI_TOOLS_SCHEMA_TOKENS.get_or_init(|| {
-            estimate_tokens(&crate::ai_tools::tool_definitions_json().to_string())
+            estimate_tokens(&crate::ai_tools::tool_definitions_json_ref().to_string())
         });
         let (base_total, tools_overhead_tokens, from_api) = match self.ai.last_usage_tokens {
             Some(api_total) if self.ai.last_usage_msg_count == self.ai.messages.len() => {
@@ -19007,15 +19222,18 @@ impl FloatSuiteApp {
 
     /// Synchronizes the Proxy intercept editor buffers with the selected item in `proxy.queue`.
     pub fn sync_proxy_editor(&mut self) {
+        let Some(req_id) = self.proxy.selected_request().map(|r| r.id) else {
+            self.proxy.clear_editor();
+            return;
+        };
+        self.proxy.selected_id = Some(req_id);
+        if self.proxy.editor_req_id == Some(req_id) {
+            return;
+        }
         let Some(selected) = self.proxy.selected_request().cloned() else {
             self.proxy.clear_editor();
             return;
         };
-        self.proxy.selected_id = Some(selected.id);
-        if self.proxy.editor_req_id == Some(selected.id) {
-            return;
-        }
-        let req_id = selected.id;
         let target_display = format!(
             "{}://{}:{}",
             selected.target.scheme, selected.target.host, selected.target.port
@@ -23538,6 +23756,26 @@ impl FloatSuiteApp {
         }
     }
 
+    fn prepend_batch_capped<T>(rows: &mut Vec<T>, pending: &mut Vec<T>, cap: usize) {
+        let mut batch = std::mem::take(pending);
+        batch.reverse();
+        if batch.len() > cap {
+            batch.truncate(cap);
+        }
+        let added = batch.len();
+        let keep_existing = cap.saturating_sub(added);
+        if rows.len() > keep_existing {
+            rows.truncate(keep_existing);
+        }
+        if rows.is_empty() {
+            *rows = batch;
+        } else {
+            rows.reserve(added);
+            rows.extend(batch);
+            rows.rotate_right(added);
+        }
+    }
+
     fn flush_pending_history_added(
         &mut self,
         pending: &mut Vec<HistorySummary>,
@@ -23563,25 +23801,33 @@ impl FloatSuiteApp {
         let batch_len = pending.len();
         self.history.total_count = self.history.total_count.saturating_add(batch_len);
         if self.history.filter == HistoryFilter::default() {
-            let mut batch = std::mem::take(pending);
-            batch.reverse();
-            if batch.len() > MAX_LIVE_HISTORY_ROWS {
-                batch.truncate(MAX_LIVE_HISTORY_ROWS);
-            }
-            let keep_existing = MAX_LIVE_HISTORY_ROWS.saturating_sub(batch.len());
-            if self.history.rows.len() > keep_existing {
-                self.history.rows.truncate(keep_existing);
-            }
-            let old = std::mem::take(&mut self.history.rows);
-            batch.reserve(old.len());
-            batch.extend(old);
-            self.history.rows = batch;
+            Self::prepend_batch_capped(&mut self.history.rows, pending, MAX_LIVE_HISTORY_ROWS);
         } else {
             pending.clear();
             *needs_filtered_requery = true;
         }
         if !self.plugins.list.is_empty() {
             *needs_plugin_refresh = true;
+        }
+    }
+
+    fn flush_pending_ws_added(
+        &mut self,
+        pending: &mut Vec<floatsuite_core::storage::WsMessageSummary>,
+        needs_ws_filtered_requery: &mut bool,
+    ) {
+        if pending.is_empty() {
+            return;
+        }
+        let batch_len = pending.len();
+        self.history.ws_total_count = self.history.ws_total_count.saturating_add(batch_len);
+        if self.history.ws_filter == floatsuite_core::storage::WsMessageFilter::default() {
+            Self::prepend_batch_capped(&mut self.history.ws_rows, pending, MAX_LIVE_HISTORY_ROWS);
+        } else {
+            pending.clear();
+            if self.history.mode == HistoryMode::WebSocket {
+                *needs_ws_filtered_requery = true;
+            }
         }
     }
 
@@ -23605,8 +23851,8 @@ impl FloatSuiteApp {
         self.tick_status_message_timeout();
         self.sync_live_terminal_titles();
 
-        // Flush any previously throttled live History requery / plugin stats refresh once the
-        // throttle window has elapsed.
+        // Flush any previously throttled live History / WS History requery & plugin stats refresh
+        // once the throttle window has elapsed.
         if self.pending_live_history_requery
             && self
                 .last_live_history_requery_at
@@ -23617,6 +23863,19 @@ impl FloatSuiteApp {
             if self.history.filter != HistoryFilter::default() {
                 self.active_history_req_id =
                     self.backend.query_history(self.history.filter.clone());
+            }
+        }
+        if self.pending_live_ws_history_requery
+            && self
+                .last_live_ws_history_requery_at
+                .is_none_or(|t| t.elapsed() >= LIVE_HISTORY_THROTTLE)
+        {
+            self.pending_live_ws_history_requery = false;
+            self.last_live_ws_history_requery_at = Some(Instant::now());
+            if self.history.mode == HistoryMode::WebSocket
+                && self.history.ws_filter != floatsuite_core::storage::WsMessageFilter::default()
+            {
+                self.refresh_ws_history();
             }
         }
         if self.pending_live_plugin_refresh
@@ -23655,13 +23914,25 @@ impl FloatSuiteApp {
         }
 
         let events = self.backend.drain_events();
+        let batch_now = (!events.is_empty()).then(Instant::now);
         let mut pending_history_added: Vec<HistorySummary> = Vec::new();
+        let mut pending_ws_added: Vec<floatsuite_core::storage::WsMessageSummary> = Vec::new();
         let mut needs_filtered_requery = false;
+        let mut needs_ws_filtered_requery = false;
         let mut needs_plugin_refresh = false;
+        let mut dirty_ws_repeater_tabs: Vec<u64> = Vec::new();
+        let mut dirty_repeater_stream_views: Vec<u64> = Vec::new();
+        let mut active_ai_delta_dirty = false;
+        let mut parked_ai_delta_gens: Vec<u64> = Vec::new();
+        let mut needs_plugin_page_fresh = false;
 
         for ev in events {
             if let BackendEvent::Proxy(ProxyEvent::HistoryAdded(summary)) = ev {
                 pending_history_added.push(summary);
+                continue;
+            }
+            if let BackendEvent::Proxy(ProxyEvent::WsMessageAdded(summary)) = ev {
+                pending_ws_added.push(summary);
                 continue;
             }
             if !pending_history_added.is_empty() {
@@ -23670,6 +23941,9 @@ impl FloatSuiteApp {
                     &mut needs_filtered_requery,
                     &mut needs_plugin_refresh,
                 );
+            }
+            if !pending_ws_added.is_empty() {
+                self.flush_pending_ws_added(&mut pending_ws_added, &mut needs_ws_filtered_requery);
             }
             match ev {
                 BackendEvent::Proxy(proxy_ev) => self.apply_proxy_event(proxy_ev),
@@ -23892,7 +24166,10 @@ impl FloatSuiteApp {
                     if let Some(ws) = self.ws_repeaters.get_mut(&tab_id)
                         && ws.active_session_id == session_id
                     {
-                        ws.push_frame(timestamp_ms, direction, opcode, payload);
+                        ws.push_frame_untrimmed(timestamp_ms, direction, opcode, payload);
+                        if !dirty_ws_repeater_tabs.contains(&tab_id) {
+                            dirty_ws_repeater_tabs.push(tab_id);
+                        }
                     }
                 }
                 BackendEvent::WsSessionClosed {
@@ -24006,8 +24283,10 @@ impl FloatSuiteApp {
                         if rep.cached_render_item_id == Some(item_id) {
                             rep.cached_render_item_id = None;
                         }
-                        if rep.view_mode != PayloadViewMode::Sse {
-                            rep.sync_response_view_preserving_scroll();
+                        if rep.view_mode != PayloadViewMode::Sse
+                            && !dirty_repeater_stream_views.contains(&tab_id)
+                        {
+                            dirty_repeater_stream_views.push(tab_id);
                         }
                     }
                 }
@@ -24278,9 +24557,9 @@ impl FloatSuiteApp {
                     reasoning,
                     tool_est_tokens,
                 } => {
+                    let now = batch_now.unwrap_or_else(Instant::now);
                     if request_id == self.ai.request_id {
                         let mut changed = false;
-                        let now = std::time::Instant::now();
                         if tool_est_tokens > 0.0 {
                             self.ai
                                 .stream_speed
@@ -24311,7 +24590,7 @@ impl FloatSuiteApp {
                             }
                         }
                         if changed {
-                            self.maybe_checkpoint_active_ai_session(false);
+                            active_ai_delta_dirty = true;
                         }
                     } else if let Some(bg_idx) = self
                         .ai
@@ -24320,6 +24599,7 @@ impl FloatSuiteApp {
                         .position(|b| b.request_id == request_id)
                     {
                         let mut changed = false;
+                        let mut bg_gen = None;
                         if let Some(bg) = self.ai.background_sessions.get_mut(bg_idx)
                             && let Some(msg) = bg.messages.last_mut()
                             && msg.role == AiRole::Assistant
@@ -24328,7 +24608,7 @@ impl FloatSuiteApp {
                                 msg.reasoning.push_str(&reasoning);
                                 changed = true;
                                 if bg.thinking_started_at.is_none() {
-                                    bg.thinking_started_at = Some(std::time::Instant::now());
+                                    bg.thinking_started_at = Some(now);
                                 }
                             }
                             if !content.is_empty() {
@@ -24342,9 +24622,14 @@ impl FloatSuiteApp {
                                 msg.content.push_str(&content);
                                 changed = true;
                             }
+                            if changed {
+                                bg_gen = Some(bg.session_gen);
+                            }
                         }
-                        if changed {
-                            self.maybe_checkpoint_parked_ai_session(bg_idx, false);
+                        if let Some(g) = bg_gen
+                            && !parked_ai_delta_gens.contains(&g)
+                        {
+                            parked_ai_delta_gens.push(g);
                         }
                     }
                 }
@@ -25928,9 +26213,14 @@ impl FloatSuiteApp {
                                     self.refresh_file_tree_async_scoped(
                                         crate::backend::FileTreeScanScope::FLOATSUITE_ONLY,
                                     );
-                                } else {
+                                } else if !self.pending_site_tree_refresh {
                                     self.pending_site_tree_refresh = true;
-                                    self.backend.schedule_wake_after(SITE_SYNC_COALESCE);
+                                    let wait = self
+                                        .last_site_tree_refresh_at
+                                        .map_or(SITE_SYNC_COALESCE, |t| {
+                                            SITE_SYNC_COALESCE.saturating_sub(t.elapsed())
+                                        });
+                                    self.backend.schedule_wake_after(wait);
                                 }
                                 if !self.site_tabs.is_empty() {
                                     if self
@@ -25944,9 +26234,14 @@ impl FloatSuiteApp {
                                         for sid in ids {
                                             self.refresh_site_node_tab(sid);
                                         }
-                                    } else {
+                                    } else if !self.pending_site_tabs_refresh {
                                         self.pending_site_tabs_refresh = true;
-                                        self.backend.schedule_wake_after(SITE_SYNC_COALESCE);
+                                        let wait = self
+                                            .last_site_tabs_refresh_at
+                                            .map_or(SITE_SYNC_COALESCE, |t| {
+                                                SITE_SYNC_COALESCE.saturating_sub(t.elapsed())
+                                            });
+                                        self.backend.schedule_wake_after(wait);
                                     }
                                 }
                             }
@@ -26110,7 +26405,7 @@ impl FloatSuiteApp {
                     }
                     let entry = self.plugin_pages.entry(plugin_id).or_default();
                     entry.latest_state_rev = entry.latest_state_rev.max(revision);
-                    self.ensure_active_plugin_page_fresh();
+                    needs_plugin_page_fresh = true;
                 }
                 BackendEvent::PluginHost {
                     workspace_gen,
@@ -26305,9 +26600,35 @@ impl FloatSuiteApp {
                 &mut needs_plugin_refresh,
             );
         }
+        if !pending_ws_added.is_empty() {
+            self.flush_pending_ws_added(&mut pending_ws_added, &mut needs_ws_filtered_requery);
+        }
+        for tab_id in dirty_ws_repeater_tabs {
+            if let Some(ws) = self.ws_repeaters.get_mut(&tab_id) {
+                ws.trim_frames_to_cap();
+            }
+        }
+        for tab_id in dirty_repeater_stream_views {
+            if let Some(rep) = self.repeaters.get_mut(&tab_id)
+                && rep.view_mode != PayloadViewMode::Sse
+            {
+                rep.sync_response_view_preserving_scroll();
+            }
+        }
+        if active_ai_delta_dirty {
+            self.maybe_checkpoint_active_ai_session(false);
+        }
+        for session_gen in parked_ai_delta_gens {
+            if let Some(bg_idx) = self.find_parked_ai_session_by_gen(session_gen) {
+                self.maybe_checkpoint_parked_ai_session(bg_idx, false);
+            }
+        }
+        if needs_plugin_page_fresh {
+            self.ensure_active_plugin_page_fresh();
+        }
 
-        // Throttle filtered History requery & plugin stats refresh to at most once per batch
-        // (and at most once per 100ms under high-rate live capture).
+        // Throttle filtered History / WS History requery & plugin stats refresh to at most once
+        // per batch (and at most once per 100ms under high-rate live capture).
         if needs_filtered_requery {
             if self
                 .last_live_history_requery_at
@@ -26317,9 +26638,32 @@ impl FloatSuiteApp {
                 self.last_live_history_requery_at = Some(Instant::now());
                 self.active_history_req_id =
                     self.backend.query_history(self.history.filter.clone());
-            } else {
+            } else if !self.pending_live_history_requery {
                 self.pending_live_history_requery = true;
-                self.backend.schedule_wake_after(LIVE_HISTORY_THROTTLE);
+                let wait = self
+                    .last_live_history_requery_at
+                    .map_or(LIVE_HISTORY_THROTTLE, |t| {
+                        LIVE_HISTORY_THROTTLE.saturating_sub(t.elapsed())
+                    });
+                self.backend.schedule_wake_after(wait);
+            }
+        }
+        if needs_ws_filtered_requery {
+            if self
+                .last_live_ws_history_requery_at
+                .is_none_or(|t| t.elapsed() >= LIVE_HISTORY_THROTTLE)
+            {
+                self.pending_live_ws_history_requery = false;
+                self.last_live_ws_history_requery_at = Some(Instant::now());
+                self.refresh_ws_history();
+            } else if !self.pending_live_ws_history_requery {
+                self.pending_live_ws_history_requery = true;
+                let wait = self
+                    .last_live_ws_history_requery_at
+                    .map_or(LIVE_HISTORY_THROTTLE, |t| {
+                        LIVE_HISTORY_THROTTLE.saturating_sub(t.elapsed())
+                    });
+                self.backend.schedule_wake_after(wait);
             }
         }
         if needs_plugin_refresh {
@@ -26331,9 +26675,14 @@ impl FloatSuiteApp {
                 self.last_live_plugin_refresh_at = Some(Instant::now());
                 self.plugins.list = self.backend.plugin_manager().list_plugins();
                 self.refresh_selected_plugin_logs();
-            } else {
+            } else if !self.pending_live_plugin_refresh {
                 self.pending_live_plugin_refresh = true;
-                self.backend.schedule_wake_after(LIVE_HISTORY_THROTTLE);
+                let wait = self
+                    .last_live_plugin_refresh_at
+                    .map_or(LIVE_HISTORY_THROTTLE, |t| {
+                        LIVE_HISTORY_THROTTLE.saturating_sub(t.elapsed())
+                    });
+                self.backend.schedule_wake_after(wait);
             }
         }
 
@@ -26450,6 +26799,9 @@ impl FloatSuiteApp {
             ProxyEvent::WsMessageAdded(summary) => {
                 self.history.ws_total_count = self.history.ws_total_count.saturating_add(1);
                 if self.history.ws_filter == floatsuite_core::storage::WsMessageFilter::default() {
+                    if self.history.ws_rows.len() >= MAX_LIVE_HISTORY_ROWS {
+                        self.history.ws_rows.truncate(MAX_LIVE_HISTORY_ROWS - 1);
+                    }
                     self.history.ws_rows.insert(0, summary);
                 } else if self.history.mode == HistoryMode::WebSocket {
                     self.refresh_ws_history();
@@ -29245,5 +29597,246 @@ mod tests {
                 .map(|p| p.latest_state_rev),
             Some(7)
         );
+    }
+
+    #[test]
+    fn ws_history_live_ingest_batches_and_throttles_filtered_requery() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+
+        let sample_ws = |id: i64| floatsuite_core::storage::WsMessageSummary {
+            id,
+            connection_id: 1,
+            timestamp_ms: 1_700_000_000_000 + id,
+            scheme: "wss".to_owned(),
+            host: "ws.example.com".to_owned(),
+            port: 443,
+            path: "/socket".to_owned(),
+            direction: floatsuite_core::ws_wire::WsDirection::ServerToClient,
+            opcode: floatsuite_core::ws_wire::WsOpcode::Text,
+            payload_len: 12,
+            preview: format!("msg-{id}"),
+            edited: false,
+            dropped: false,
+            truncated: false,
+            note: String::new(),
+        };
+
+        // Default (unfiltered) burst: newest-first in-place prepend without per-frame shifts.
+        for id in 1..=200 {
+            app.backend.inject_event_for_test(BackendEvent::Proxy(
+                ProxyEvent::WsMessageAdded(sample_ws(id)),
+            ));
+        }
+        app.poll_backend();
+        assert_eq!(app.history.ws_total_count, 200);
+        assert_eq!(app.history.ws_rows.len(), 200);
+        assert_eq!(app.history.ws_rows.first().map(|r| r.id), Some(200));
+        assert_eq!(app.history.ws_rows.last().map(|r| r.id), Some(1));
+
+        // Second burst prepends ahead of existing rows in exact newest-first order.
+        for id in 201..=210 {
+            app.backend.inject_event_for_test(BackendEvent::Proxy(
+                ProxyEvent::WsMessageAdded(sample_ws(id)),
+            ));
+        }
+        app.poll_backend();
+        assert_eq!(app.history.ws_rows.len(), 210);
+        assert_eq!(app.history.ws_rows[0].id, 210);
+        assert_eq!(app.history.ws_rows[9].id, 201);
+        assert_eq!(app.history.ws_rows[10].id, 200);
+
+        // Filtered burst in WebSocket mode must throttle SQLite requeries to at most 1 per window.
+        app.history.mode = HistoryMode::WebSocket;
+        app.history.ws_filter.search = "needle".to_owned();
+        let req_before = app.history.active_ws_req_id;
+        for id in 300..=350 {
+            app.backend.inject_event_for_test(BackendEvent::Proxy(
+                ProxyEvent::WsMessageAdded(sample_ws(id)),
+            ));
+        }
+        app.poll_backend();
+        assert_eq!(
+            app.history.active_ws_req_id,
+            req_before + 1,
+            "51 WS frames in one burst must trigger at most 1 filtered requery"
+        );
+
+        // Immediate second burst within LIVE_HISTORY_THROTTLE must defer instead of re-querying.
+        for id in 351..=400 {
+            app.backend.inject_event_for_test(BackendEvent::Proxy(
+                ProxyEvent::WsMessageAdded(sample_ws(id)),
+            ));
+        }
+        app.poll_backend();
+        assert_eq!(app.history.active_ws_req_id, req_before + 1);
+        assert!(app.pending_live_ws_history_requery);
+    }
+
+    #[test]
+    fn ws_repeater_batch_trim_and_repeater_stream_deferred_sync() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+
+        // 1) WS Repeater batch trimming caps at MAX_WS_REPEATER_FRAMES in a single drain.
+        let ws_tab_id = app.alloc_tab_id();
+        let mut ws_state = WsRepeaterTabState::from_doc(
+            None,
+            floatsuite_core::ws_file::WsFileDoc {
+                target: TargetEndpoint {
+                    scheme: "wss".to_owned(),
+                    host: "ws.example.com".to_owned(),
+                    port: 443,
+                },
+                head_text: "GET /ws HTTP/1.1\nHost: ws.example.com".to_owned(),
+                saved_messages: Vec::new(),
+            },
+        );
+        ws_state.active_session_id = 42;
+        for i in 0..MAX_WS_REPEATER_FRAMES {
+            ws_state.push_frame_untrimmed(
+                i as i64,
+                floatsuite_core::ws_wire::WsDirection::ServerToClient,
+                floatsuite_core::ws_wire::WsOpcode::Text,
+                b"ok".to_vec(),
+            );
+        }
+        app.ws_repeaters.insert(ws_tab_id, ws_state);
+        for i in 0..50 {
+            app.backend
+                .inject_event_for_test(BackendEvent::WsSessionMessage {
+                    tab_id: ws_tab_id,
+                    session_id: 42,
+                    direction: floatsuite_core::ws_wire::WsDirection::ServerToClient,
+                    opcode: floatsuite_core::ws_wire::WsOpcode::Text,
+                    payload: format!("burst-{i}").into_bytes(),
+                    timestamp_ms: (MAX_WS_REPEATER_FRAMES + i) as i64,
+                });
+        }
+        app.poll_backend();
+        let ws = app.ws_repeaters.get(&ws_tab_id).expect("ws tab");
+        assert_eq!(ws.frames.len(), MAX_WS_REPEATER_FRAMES);
+        assert_eq!(ws.frames.last().map(|f| f.seq), Some(MAX_WS_REPEATER_FRAMES + 50));
+
+        // 2) Repeater streaming in Pretty mode formats response only ONCE per burst.
+        app.new_repeater_tab();
+        let rep_id = *app.repeaters.keys().next().expect("repeater tab");
+        {
+            let rep = app.repeaters.get_mut(&rep_id).expect("rep");
+            rep.active_send_id = 99;
+            rep.view_mode = PayloadViewMode::Pretty;
+            rep.preview_format_count = 0;
+        }
+        app.backend
+            .inject_event_for_test(BackendEvent::RepeaterStreamHead {
+                tab_id: rep_id,
+                send_id: 99,
+                header: floatsuite_core::repeater::StreamingResponseHeader {
+                    status_code: 200,
+                    raw_head: b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n".to_vec(),
+                    content_type: Some("text/plain".to_owned()),
+                    content_encoding: None,
+                    content_length: None,
+                    is_chunked: true,
+                    is_upgrade_101: false,
+                    is_sse: false,
+                },
+                elapsed_ms: 10,
+            });
+        app.poll_backend();
+        let formats_after_head = app.repeaters[&rep_id].preview_format_count;
+
+        for i in 0..30u64 {
+            app.backend
+                .inject_event_for_test(BackendEvent::RepeaterStreamChunk {
+                    tab_id: rep_id,
+                    send_id: 99,
+                    chunk: format!("line-{i}\n").into_bytes(),
+                    events: Vec::new(),
+                    elapsed_ms: 20 + i,
+                });
+        }
+        app.poll_backend();
+        let rep = &app.repeaters[&rep_id];
+        assert_eq!(
+            rep.preview_format_count,
+            formats_after_head + 1,
+            "30 streaming chunks in one drain batch must format the response view only once"
+        );
+        assert!(rep.resp_view_text.contains("line-0"));
+        assert!(rep.resp_view_text.contains("line-29"));
+    }
+
+    #[test]
+    fn incremental_ai_token_cache_matches_full_estimate_during_streaming() {
+        let mut cached = CachedTokenCount::default();
+        let mut text = String::new();
+        let chunks = [
+            "Hello world! ",
+            "这是一段中文流式输出，",
+            "including JSON {\"key\": 12345} ",
+            "and emojis 🚀✨🔥 ",
+            "more ASCII tokens for buffer growth.",
+        ];
+        for rep in 0..20 {
+            let piece = chunks[rep % chunks.len()];
+            text.push_str(piece);
+            assert_eq!(
+                cached.update(&text),
+                estimate_tokens(&text),
+                "incremental token cache diverged at step {rep}"
+            );
+        }
+        // Replacing content (non-append edit) must fall back cleanly to exact full recount.
+        let replaced = "Completely replaced 中文 text!".to_owned();
+        assert_eq!(cached.update(&replaced), estimate_tokens(&replaced));
+        assert_eq!(cached.update(""), 0);
+    }
+
+    #[test]
+    fn fuzz_filter_zero_alloc_matches_payload_status_note_error() {
+        let mut fuzz = RepeaterFuzzState::default();
+        fuzz.results.push(floatsuite_core::fuzzer::FuzzResultItem {
+            index: 1,
+            payloads: vec!["AdminPanel".to_owned()],
+            position_index: Some(0),
+            status_code: 200,
+            response_len: 100,
+            word_count: 10,
+            line_count: 5,
+            duration_ms: 12,
+            grep_matched: false,
+            error: None,
+            note: "interesting".to_owned(),
+            request_raw: Vec::new(),
+            response: None,
+        });
+        fuzz.results.push(floatsuite_core::fuzzer::FuzzResultItem {
+            index: 2,
+            payloads: vec!["guest".to_owned()],
+            position_index: Some(0),
+            status_code: 503,
+            response_len: 50,
+            word_count: 5,
+            line_count: 2,
+            duration_ms: 25,
+            grep_matched: false,
+            error: Some("ConnectionRefused".to_owned()),
+            note: String::new(),
+            request_raw: Vec::new(),
+            response: None,
+        });
+
+        fuzz.filter_search = "adminpanel".to_owned();
+        assert_eq!(fuzz.filtered_sorted_indices(), vec![0]);
+
+        fuzz.filter_search = "503".to_owned();
+        assert_eq!(fuzz.filtered_sorted_indices(), vec![1]);
+
+        fuzz.filter_search = "connectionrefused".to_owned();
+        assert_eq!(fuzz.filtered_sorted_indices(), vec![1]);
+
+        fuzz.filter_search = "INTEREST".to_owned();
+        assert_eq!(fuzz.filtered_sorted_indices(), vec![0]);
     }
 }
