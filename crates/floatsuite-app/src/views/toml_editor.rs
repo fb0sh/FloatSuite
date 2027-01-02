@@ -1131,40 +1131,39 @@ fn show_layout_group(
                         } => {
                             let cur_val = get_value_by_path(table, target)
                                 .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_owned();
-                            let matched = options.iter().any(|o| o.value == cur_val);
-                            let custom_sentinel = "__custom__".to_owned();
-                            let mut picked = if matched {
-                                cur_val
-                            } else if custom_label.is_some() {
-                                custom_sentinel.clone()
+                                .unwrap_or("");
+                            let custom_idx = options.len();
+                            let matched_idx = options.iter().position(|o| o.value == cur_val);
+                            let mut picked_idx = matched_idx.unwrap_or(if custom_label.is_some() {
+                                custom_idx
                             } else {
-                                String::new()
-                            };
+                                usize::MAX
+                            });
                             ui.column().w_fill().gap(5).children(|ui| {
                                 if let Some(lbl) = label.as_deref() {
                                     ui.text(lbl).text_size(11.5).muted();
                                 }
                                 let aria = label.as_deref().unwrap_or(target.as_str());
                                 let changed = ui
-                                    .segmented(&mut picked)
+                                    .segmented(&mut picked_idx)
                                     .small()
                                     .aria_label(aria)
                                     .children(|seg| {
-                                        for opt in options {
-                                            seg.item(opt.value.clone(), opt.label.as_str())
+                                        for (idx, opt) in options.iter().enumerate() {
+                                            seg.item(idx, opt.label.as_str())
                                                 .disabled(force_readonly);
                                         }
                                         if let Some(cl) = custom_label.as_deref() {
-                                            seg.item(custom_sentinel.clone(), cl)
-                                                .disabled(force_readonly);
+                                            seg.item(custom_idx, cl).disabled(force_readonly);
                                         }
                                     });
-                                if changed && !force_readonly && picked != custom_sentinel {
+                                if changed
+                                    && !force_readonly
+                                    && let Some(opt) = options.get(picked_idx)
+                                {
                                     mutations.push(TomlMutation::SetPath {
                                         path: target.clone(),
-                                        value: Value::String(picked),
+                                        value: Value::String(opt.value.clone()),
                                         create_missing: true,
                                     });
                                     out.immediate_commit = true;
@@ -1789,20 +1788,24 @@ fn show_generic_field(
                                             .unwrap_or(s.as_str());
                                         ui.badge(label).tone(cpui::Tone::Neutral);
                                     } else {
-                                        let mut cur = s.clone();
+                                        let mut cur_idx = options
+                                            .iter()
+                                            .position(|o| o.value == *s)
+                                            .unwrap_or(usize::MAX);
                                         if ui
-                                            .segmented(&mut cur)
+                                            .segmented(&mut cur_idx)
                                             .small()
                                             .aria_label(format_args!("TOML {full_id}"))
                                             .children(|seg| {
-                                                for opt in options {
-                                                    seg.item(opt.value.clone(), opt.label.as_str());
+                                                for (idx, opt) in options.iter().enumerate() {
+                                                    seg.item(idx, opt.label.as_str());
                                                 }
                                             })
+                                            && let Some(opt) = options.get(cur_idx)
                                         {
                                             mutations.push(TomlMutation::SetPath {
                                                 path: full_id.to_owned(),
-                                                value: Value::String(cur),
+                                                value: Value::String(opt.value.clone()),
                                                 create_missing: false,
                                             });
                                             field_changed = true;
@@ -1821,13 +1824,11 @@ fn show_generic_field(
                                 field_meta.map(|f| f.presets.as_slice()).filter(|p| !p.is_empty())
                                 && !readonly
                             {
-                                let custom_sentinel = "__custom__".to_owned();
-                                let matched = presets.iter().any(|o| o.value == *s);
-                                let mut picked = if matched {
-                                    s.clone()
-                                } else {
-                                    custom_sentinel.clone()
-                                };
+                                let custom_idx = presets.len();
+                                let mut picked_idx = presets
+                                    .iter()
+                                    .position(|o| o.value == *s)
+                                    .unwrap_or(custom_idx);
                                 let preset_lbl = field_meta
                                     .and_then(|f| f.presets_label.as_deref())
                                     .unwrap_or("快捷预设");
@@ -1837,19 +1838,22 @@ fn show_generic_field(
                                 ui.column().w_fill().gap(4).children(|ui| {
                                     ui.text(preset_lbl).text_size(11.5).muted();
                                     let changed = ui
-                                        .segmented(&mut picked)
+                                        .segmented(&mut picked_idx)
                                         .small()
                                         .aria_label(format_args!("TOML {full_id} 预设"))
                                         .children(|seg| {
-                                            for opt in presets {
-                                                seg.item(opt.value.clone(), opt.label.as_str());
+                                            for (idx, opt) in presets.iter().enumerate() {
+                                                seg.item(idx, opt.label.as_str());
                                             }
-                                            seg.item(custom_sentinel.clone(), custom_lbl);
+                                            seg.item(custom_idx, custom_lbl);
                                         });
-                                    if changed && picked != custom_sentinel && *s != picked {
+                                    if changed
+                                        && let Some(opt) = presets.get(picked_idx)
+                                        && *s != opt.value
+                                    {
                                         mutations.push(TomlMutation::SetPath {
                                             path: full_id.to_owned(),
-                                            value: Value::String(picked),
+                                            value: Value::String(opt.value.clone()),
                                             create_missing: false,
                                         });
                                         field_changed = true;
@@ -2091,20 +2095,24 @@ fn show_generic_field(
                                             ui.badge(label).tone(cpui::Tone::Neutral);
                                         });
                                     } else {
-                                        let mut cur = s.clone();
+                                        let mut cur_idx = options
+                                            .iter()
+                                            .position(|o| o.value == *s)
+                                            .unwrap_or(usize::MAX);
                                         if ui
-                                            .segmented(&mut cur)
+                                            .segmented(&mut cur_idx)
                                             .small()
                                             .aria_label(format_args!("TOML {full_id}"))
                                             .children(|seg| {
-                                                for opt in options {
-                                                    seg.item(opt.value.clone(), opt.label.as_str());
+                                                for (idx, opt) in options.iter().enumerate() {
+                                                    seg.item(idx, opt.label.as_str());
                                                 }
                                             })
+                                            && let Some(opt) = options.get(cur_idx)
                                         {
                                             mutations.push(TomlMutation::SetPath {
                                                 path: full_id.to_owned(),
-                                                value: Value::String(cur),
+                                                value: Value::String(opt.value.clone()),
                                                 create_missing: false,
                                             });
                                             field_changed = true;

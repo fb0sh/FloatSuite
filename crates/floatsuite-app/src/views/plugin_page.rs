@@ -1127,12 +1127,18 @@ fn show_default_plugin_overview(
                 .items_stretch()
                 .gap(10)
                 .children(|ui| {
-                show_stat_card(ui, "累计命中", &info.hits.to_string(), None, PluginUiTone::Accent);
-                show_stat_card(ui, "平均耗时", &format!("{avg_us} µs"), None, PluginUiTone::Default);
+                show_stat_card(ui, "累计命中", info.hits, None, PluginUiTone::Accent);
+                show_stat_card(
+                    ui,
+                    "平均耗时",
+                    format_args!("{avg_us} µs"),
+                    None,
+                    PluginUiTone::Default,
+                );
                 show_stat_card(
                     ui,
                     "右键动作",
-                    &info.manifest.actions.len().to_string(),
+                    info.manifest.actions.len(),
                     None,
                     PluginUiTone::Default,
                 );
@@ -1303,7 +1309,7 @@ fn show_default_plugin_overview(
 fn show_stat_card(
     ui: &mut Ui<'_>,
     label: &str,
-    value: &str,
+    value: impl std::fmt::Display,
     hint: Option<&str>,
     tone: PluginUiTone,
 ) {
@@ -3990,7 +3996,13 @@ fn render_node_table(
                         )
                     },
                 );
-            let current_sort = current_sort_ref.cloned();
+            let current_sort_col: Option<(usize, bool)> =
+                current_sort_ref.and_then(|(k, asc)| {
+                    columns
+                        .iter()
+                        .position(|c| c.key == *k)
+                        .map(|idx| (idx, *asc))
+                });
             let has_actions = max_row_actions > 0;
             let has_manual_actions_col = columns
                 .iter()
@@ -4091,9 +4103,9 @@ fn render_node_table(
                                     };
                                     cell.children(|ui| {
                                         if col.sortable {
-                                            let arrow = match current_sort.as_ref() {
-                                                Some((k, true)) if k == &col.key => " ▲",
-                                                Some((k, false)) if k == &col.key => " ▼",
+                                            let arrow = match current_sort_col {
+                                                Some((idx, true)) if idx == col_idx => " ▲",
+                                                Some((idx, false)) if idx == col_idx => " ▼",
                                                 _ => "",
                                             };
                                             if ui
@@ -8087,19 +8099,26 @@ fn render_plugin_bar_chart_node(
                                     }
                                 });
                             if show_values {
-                                let disp = item.display.clone().unwrap_or_else(|| {
-                                    if item.value.fract().abs() < 1e-6 {
-                                        format!("{:.0}", item.value)
-                                    } else {
-                                        format!("{:.1}", item.value)
-                                    }
-                                });
                                 ui.row().w(52).justify_end().children(|ui| {
-                                    ui.text(disp.as_str())
-                                        .text_size(11.5)
-                                        .mono()
-                                        .tabular_nums(true)
-                                        .muted();
+                                    if let Some(disp) = item.display.as_deref() {
+                                        ui.text(disp)
+                                            .text_size(11.5)
+                                            .mono()
+                                            .tabular_nums(true)
+                                            .muted();
+                                    } else if item.value.fract().abs() < 1e-6 {
+                                        ui.text(format_args!("{:.0}", item.value))
+                                            .text_size(11.5)
+                                            .mono()
+                                            .tabular_nums(true)
+                                            .muted();
+                                    } else {
+                                        ui.text(format_args!("{:.1}", item.value))
+                                            .text_size(11.5)
+                                            .mono()
+                                            .tabular_nums(true)
+                                            .muted();
+                                    }
                                 });
                             }
                         });

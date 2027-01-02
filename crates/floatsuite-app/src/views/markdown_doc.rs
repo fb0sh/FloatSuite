@@ -1564,23 +1564,19 @@ fn render_heading_block(
                         } else {
                             IconName::ChevronDown
                         };
-                        let label = if folded {
-                            format!("展开标题第 {start_line} 行")
-                        } else {
-                            format!("折叠标题第 {start_line} 行")
-                        };
+                        let action_verb = if folded { "展开" } else { "折叠" };
                         let mut chev_theme = ui.theme();
                         chev_theme.control_height_sm = 20.0;
                         chev_theme.font_size_sm = 12.0;
                         chev_theme.foreground = colors.dim;
                         ui.with_theme(chev_theme, |ui| {
                             let btn = ui
-                                .button(label.as_str())
+                                .button(format_args!("{action_verb}标题第 {start_line} 行"))
                                 .icon(icon)
                                 .icon_only()
                                 .small()
                                 .ghost()
-                                .aria_label(label.as_str())
+                                .aria_label(format_args!("{action_verb}标题第 {start_line} 行"))
                                 .tooltip(if folded {
                                     "展开此节（Alt+点击 全展开）"
                                 } else {

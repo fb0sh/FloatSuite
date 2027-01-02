@@ -632,16 +632,14 @@ fn render_history_packet_actions(
     if let Some(ds) = show_downstream_forward_menu(ui, downstreams) {
         *action = Some(HistoryAction::ForwardToDownstream(row_id, ds));
     }
-    let site_label = if capture_targets.len() > 1 {
-        format!("收录到 Site ({} 条)", capture_targets.len())
+    let site_clicked = if capture_targets.len() > 1 {
+        ui.menu_item(format_args!("收录到 Site ({} 条)", capture_targets.len()))
+            .icon(IconName::Globe)
+            .clicked()
     } else {
-        "收录到 Site".to_owned()
+        ui.menu_item("收录到 Site").icon(IconName::Globe).clicked()
     };
-    if ui
-        .menu_item(site_label)
-        .icon(IconName::Globe)
-        .clicked()
-    {
+    if site_clicked {
         *action = Some(HistoryAction::CaptureToSite(capture_targets.to_vec()));
     }
     if ui
@@ -674,11 +672,6 @@ fn render_row_context_menu(
         } else {
             vec![row_id]
         };
-        let delete_label = if delete_targets.len() > 1 {
-            format!("删除 ({} 条)", delete_targets.len())
-        } else {
-            "删除".to_owned()
-        };
         render_history_packet_actions(ui, row_id, &delete_targets, downstreams, action);
         if let Some(inv) = show_plugin_menu_items(ui, ActionTarget::History, plugin_actions, false, true)
         {
@@ -696,12 +689,15 @@ fn render_row_context_menu(
             *action = Some(HistoryAction::AiAction { row_id, ai });
         }
         ui.menu_separator();
-        if ui
-            .menu_item(delete_label)
-            .icon(IconName::Trash)
-            .danger()
-            .clicked()
-        {
+        let delete_clicked = if delete_targets.len() > 1 {
+            ui.menu_item(format_args!("删除 ({} 条)", delete_targets.len()))
+                .icon(IconName::Trash)
+                .danger()
+                .clicked()
+        } else {
+            ui.menu_item("删除").icon(IconName::Trash).danger().clicked()
+        };
+        if delete_clicked {
             *action = Some(HistoryAction::DeleteRows(delete_targets));
         }
     });

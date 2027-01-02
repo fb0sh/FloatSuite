@@ -314,25 +314,30 @@ pub fn show_site_node_view(app: &mut FloatSuiteApp, tab_id: u64, ui: &mut Ui<'_>
                         } else {
                             snap.direct_children.len()
                         };
-                        let label = if count > 0 {
-                            format!("子层级 ({count})")
+                        if count > 0 {
+                            render_section_tab(
+                                ui,
+                                format_args!("子层级 ({count})"),
+                                st.section == SiteViewSection::Children,
+                                is_dark,
+                                SiteViewSection::Children,
+                                &mut action,
+                            );
                         } else {
-                            "子层级".to_owned()
-                        };
-                        render_section_tab(
-                            ui,
-                            label,
-                            st.section == SiteViewSection::Children,
-                            is_dark,
-                            SiteViewSection::Children,
-                            &mut action,
-                        );
+                            render_section_tab(
+                                ui,
+                                "子层级",
+                                st.section == SiteViewSection::Children,
+                                is_dark,
+                                SiteViewSection::Children,
+                                &mut action,
+                            );
+                        }
                     }
                     if has_own_endpoint {
-                        let label = format!("请求与响应 ({})", snap.own_methods.len());
                         render_section_tab(
                             ui,
-                            label,
+                            format_args!("请求与响应 ({})", snap.own_methods.len()),
                             st.section == SiteViewSection::Endpoint,
                             is_dark,
                             SiteViewSection::Endpoint,
@@ -342,32 +347,38 @@ pub fn show_site_node_view(app: &mut FloatSuiteApp, tab_id: u64, ui: &mut Ui<'_>
                     if history_count > 0 {
                         render_section_tab(
                             ui,
-                            format!("历史 ({history_count})"),
+                            format_args!("历史 ({history_count})"),
                             st.section == SiteViewSection::History,
                             is_dark,
                             SiteViewSection::History,
                             &mut action,
                         );
                     }
-                    let issue_label = if issue_count > 0 {
-                        format!("发现 ({issue_count})")
+                    if issue_count > 0 {
+                        render_section_tab(
+                            ui,
+                            format_args!("发现 ({issue_count})"),
+                            st.section == SiteViewSection::Issues,
+                            is_dark,
+                            SiteViewSection::Issues,
+                            &mut action,
+                        );
                     } else {
-                        "发现".to_owned()
-                    };
-                    render_section_tab(
-                        ui,
-                        issue_label,
-                        st.section == SiteViewSection::Issues,
-                        is_dark,
-                        SiteViewSection::Issues,
-                        &mut action,
-                    );
+                        render_section_tab(
+                            ui,
+                            "发现",
+                            st.section == SiteViewSection::Issues,
+                            is_dark,
+                            SiteViewSection::Issues,
+                            &mut action,
+                        );
+                    }
                     let notes_label = if st.notes_dirty {
-                        "笔记 •".to_owned()
+                        "笔记 •"
                     } else if has_notes {
-                        "笔记 ✓".to_owned()
+                        "笔记 ✓"
                     } else {
-                        "笔记".to_owned()
+                        "笔记"
                     };
                     render_section_tab(
                         ui,
@@ -377,19 +388,25 @@ pub fn show_site_node_view(app: &mut FloatSuiteApp, tab_id: u64, ui: &mut Ui<'_>
                         SiteViewSection::Notes,
                         &mut action,
                     );
-                    let files_label = if extra_count > 0 {
-                        format!("其他文件 ({extra_count})")
+                    if extra_count > 0 {
+                        render_section_tab(
+                            ui,
+                            format_args!("其他文件 ({extra_count})"),
+                            st.section == SiteViewSection::Files,
+                            is_dark,
+                            SiteViewSection::Files,
+                            &mut action,
+                        );
                     } else {
-                        "其他文件".to_owned()
-                    };
-                    render_section_tab(
-                        ui,
-                        files_label,
-                        st.section == SiteViewSection::Files,
-                        is_dark,
-                        SiteViewSection::Files,
-                        &mut action,
-                    );
+                        render_section_tab(
+                            ui,
+                            "其他文件",
+                            st.section == SiteViewSection::Files,
+                            is_dark,
+                            SiteViewSection::Files,
+                            &mut action,
+                        );
+                    }
 
                     if loading {
                         ui.text("同步中…").text_size(11.0).muted();
@@ -581,7 +598,7 @@ pub fn show_site_node_view(app: &mut FloatSuiteApp, tab_id: u64, ui: &mut Ui<'_>
 
 fn render_section_tab(
     ui: &mut Ui<'_>,
-    label: String,
+    label: impl std::fmt::Display,
     active: bool,
     is_dark: bool,
     target: SiteViewSection,
@@ -597,11 +614,11 @@ fn render_section_tab(
                 let mut active_t = ui.theme();
                 active_t.foreground = t.accent;
                 ui.with_theme(active_t, |ui| {
-                    if ui.button(label.as_str()).small().ghost().clicked() {
+                    if ui.button(label).small().ghost().clicked() {
                         *action = Some(SiteAction::SelectSection(target));
                     }
                 });
-            } else if ui.button(label.as_str()).small().ghost().clicked() {
+            } else if ui.button(label).small().ghost().clicked() {
                 *action = Some(SiteAction::SelectSection(target));
             }
         });
@@ -833,14 +850,15 @@ fn show_children_section(
         .children(|ui| {
             // Direct child folders section
             if child_len > 0 {
-                let heading = match snap.kind {
-                    SiteNodeKind::Root => format!("站点 / Host ({child_len})"),
-                    SiteNodeKind::Host { .. } => format!("端口 ({child_len})"),
-                    SiteNodeKind::Port { .. } | SiteNodeKind::Path { .. } => {
-                        format!("直接子路径 ({child_len})")
-                    }
+                let heading_prefix = match snap.kind {
+                    SiteNodeKind::Root => "站点 / Host",
+                    SiteNodeKind::Host { .. } => "端口",
+                    SiteNodeKind::Port { .. } | SiteNodeKind::Path { .. } => "直接子路径",
                 };
-                ui.text(heading).text_size(11.5).font_semibold().muted();
+                ui.text(format_args!("{heading_prefix} ({child_len})"))
+                    .text_size(11.5)
+                    .font_semibold()
+                    .muted();
                 let mut scroll = ui.scroll().w_fill().min_w(0);
                 if ep_len == 0 {
                     scroll = scroll.h(Sizing::Grow(1.0)).min_h(0);
@@ -931,16 +949,32 @@ fn render_child_folder_row(
         SiteNodeKind::Root => IconName::Globe,
         _ => IconName::Folder,
     };
-    let display_name = match parent_kind {
-        SiteNodeKind::Host { .. } => {
-            if let Some(scheme) = child.scheme.as_deref() {
-                format!("{scheme} :{}", child.name)
-            } else {
-                format!(":{}", child.name)
+    struct ChildDisplayName<'a> {
+        parent_kind: &'a SiteNodeKind,
+        scheme: Option<&'a str>,
+        name: &'a str,
+    }
+    impl std::fmt::Display for ChildDisplayName<'_> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self.parent_kind {
+                SiteNodeKind::Host { .. } => {
+                    if let Some(scheme) = self.scheme {
+                        write!(f, "{scheme} :{}", self.name)
+                    } else {
+                        write!(f, ":{}", self.name)
+                    }
+                }
+                SiteNodeKind::Port { .. } | SiteNodeKind::Path { .. } => {
+                    write!(f, "/{}", self.name)
+                }
+                SiteNodeKind::Root => f.write_str(self.name),
             }
         }
-        SiteNodeKind::Port { .. } | SiteNodeKind::Path { .. } => format!("/{}", child.name),
-        SiteNodeKind::Root => child.name.clone(),
+    }
+    let display_name = ChildDisplayName {
+        parent_kind,
+        scheme: child.scheme.as_deref(),
+        name: child.name.as_str(),
     };
     let mut clicked = false;
     ui.key(("site_child", &child.path), |ui| {
@@ -969,7 +1003,7 @@ fn render_child_folder_row(
                             .items_center()
                             .overflow_hidden()
                             .children(|ui| {
-                                ui.text(display_name.as_str())
+                                ui.text(display_name)
                                     .text_size(12.5)
                                     .mono()
                                     .truncate();
@@ -1028,10 +1062,26 @@ fn render_endpoint_row(
     action: &mut Option<SiteAction>,
 ) {
     let t = ui.theme();
-    let display_target = if show_host {
-        format!("{}:{}{}", ep.host, ep.port, ep.url_path)
-    } else {
-        ep.url_path.clone()
+    struct EndpointTargetDisplay<'a> {
+        show_host: bool,
+        host: &'a str,
+        port: u16,
+        url_path: &'a str,
+    }
+    impl std::fmt::Display for EndpointTargetDisplay<'_> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            if self.show_host {
+                write!(f, "{}:{}{}", self.host, self.port, self.url_path)
+            } else {
+                f.write_str(self.url_path)
+            }
+        }
+    }
+    let display_target = EndpointTargetDisplay {
+        show_host,
+        host: ep.host.as_str(),
+        port: ep.port,
+        url_path: ep.url_path.as_str(),
     };
     let mut clicked = false;
     ui.key(("site_ep", &ep.dir_path), |ui| {
@@ -1062,7 +1112,7 @@ fn render_endpoint_row(
                             .items_center()
                             .overflow_hidden()
                             .children(|ui| {
-                                ui.text(display_target.as_str())
+                                ui.text(format_args!("{display_target}"))
                                     .text_size(12.0)
                                     .mono()
                                     .truncate();
@@ -1086,7 +1136,7 @@ fn render_endpoint_row(
                                 .tone(status_tone(ep.status_code));
                         }
                         if ep.response_len > 0 {
-                            ui.text(format_byte_size(ep.response_len))
+                            ui.text(ByteSizeDisplay(ep.response_len))
                                 .text_size(11.0)
                                 .muted()
                                 .tabular_nums(true);
@@ -1101,7 +1151,7 @@ fn render_endpoint_row(
                 let hit = ui
                     .canvas(Sizing::FILL, Sizing::FILL)
                     .aria_role(Role::Button)
-                    .aria_label(format_args!("打开端点 {}", display_target))
+                    .aria_label(format_args!("打开端点 {display_target}"))
                     .paint(|_| {});
                 if hit.clicked() {
                     clicked = true;
@@ -1288,7 +1338,7 @@ fn show_endpoint_section(
                     .tabular_nums(true);
             }
             if sample.meta.response_len > 0 {
-                ui.text(format_byte_size(sample.meta.response_len))
+                ui.text(ByteSizeDisplay(sample.meta.response_len))
                     .text_size(11.5)
                     .muted()
                     .tabular_nums(true);
@@ -1670,11 +1720,6 @@ fn show_history_section(
                                     .text_size(11.5)
                                     .font_semibold()
                                     .mono();
-                                let path_q = if row.query.is_empty() {
-                                    row.path.clone()
-                                } else {
-                                    format!("{}?{}", row.path, row.query)
-                                };
                                 ui.row()
                                     .w(Sizing::Grow(1.0))
                                     .h_fill()
@@ -1682,14 +1727,21 @@ fn show_history_section(
                                     .items_center()
                                     .overflow_hidden()
                                     .children(|ui| {
-                                        ui.text(path_q)
-                                            .text_size(12.0)
-                                            .mono()
-                                            .truncate();
+                                        if row.query.is_empty() {
+                                            ui.text(row.path.as_str())
+                                                .text_size(12.0)
+                                                .mono()
+                                                .truncate();
+                                        } else {
+                                            ui.text(format_args!("{}?{}", row.path, row.query))
+                                                .text_size(12.0)
+                                                .mono()
+                                                .truncate();
+                                        }
                                     });
                                 ui.badge(format_args!("{}", row.status_code))
                                     .tone(status_tone(row.status_code));
-                                ui.text(format_byte_size(row.response_len))
+                                ui.text(ByteSizeDisplay(row.response_len))
                                     .text_size(11.0)
                                     .muted()
                                     .tabular_nums(true);
@@ -1981,7 +2033,7 @@ fn show_extra_files_section(
                                     ui.icon(icon).size(14).text_color(t.muted_foreground);
                                     ui.text(f.name.as_str()).text_size(12.5).mono();
                                     ui.spacer();
-                                    ui.text(format_byte_size(f.size_bytes as usize))
+                                    ui.text(ByteSizeDisplay(f.size_bytes as usize))
                                         .text_size(11.0)
                                         .muted()
                                         .tabular_nums(true);
@@ -2004,12 +2056,16 @@ fn show_extra_files_section(
     });
 }
 
-fn format_byte_size(bytes: usize) -> String {
-    if bytes >= 1024 * 1024 {
-        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
-    } else if bytes >= 1024 {
-        format!("{:.1} KiB", bytes as f64 / 1024.0)
-    } else {
-        format!("{bytes} B")
+struct ByteSizeDisplay(usize);
+
+impl std::fmt::Display for ByteSizeDisplay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0 >= 1024 * 1024 {
+            write!(f, "{:.1} MiB", self.0 as f64 / (1024.0 * 1024.0))
+        } else if self.0 >= 1024 {
+            write!(f, "{:.1} KiB", self.0 as f64 / 1024.0)
+        } else {
+            write!(f, "{} B", self.0)
+        }
     }
 }

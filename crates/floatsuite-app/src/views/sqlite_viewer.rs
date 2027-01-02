@@ -25,8 +25,18 @@ struct SqliteRowDetailCache {
 #[derive(Debug, Default)]
 struct SqliteTableDisplayCache {
     key: (u64, u64, u64, usize, usize, usize),
-    col_widths: Vec<f32>,
+    col_widths: Arc<[f32]>,
     rows: Arc<Vec<Vec<(String, bool)>>>,
+}
+
+#[derive(Default)]
+struct SqlitePathLabelCache {
+    path: std::path::PathBuf,
+    ws_root: Option<std::path::PathBuf>,
+    scope_prefix: Option<Arc<str>>,
+    display_name: Arc<str>,
+    full_path_tip: Arc<str>,
+    initialized: bool,
 }
 
 /// Builds a compact single-line preview of a cell value by scanning at most 121 chars.
@@ -175,30 +185,55 @@ pub fn show_sqlite_viewer(
         ..
     } = db;
 
-    let (scope_prefix, display_name) = if let Ok(rel) = path.strip_prefix(global_root) {
-        let parent = rel
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| format!("~/.floatsuite/{} /", p.display()))
-            .unwrap_or_else(|| "~/.floatsuite /".to_owned());
-        let fname = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| title.to_owned());
-        (Some(parent), fname)
-    } else if let Some(rel) = ws_root.and_then(|root| path.strip_prefix(root).ok()) {
-        let parent = rel
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| format!("{} /", p.display()));
-        let fname = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| title.to_owned());
-        (parent, fname)
-    } else {
-        (None, title.to_owned())
-    };
+    let (scope_prefix, display_name, full_path_tip): (Option<Arc<str>>, Arc<str>, Arc<str>) = ui
+        .local_mut(
+            ("sqlite_path_lbl", db_id),
+            SqlitePathLabelCache::default,
+            |cache| {
+                if !cache.initialized
+                    || cache.path.as_path() != path.as_path()
+                    || cache.ws_root.as_deref() != ws_root
+                {
+                    let (scope, fname) = if let Ok(rel) = path.strip_prefix(global_root) {
+                        let parent = rel
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .map(|p| Arc::<str>::from(format!("~/.floatsuite/{} /", p.display())))
+                            .unwrap_or_else(|| Arc::<str>::from("~/.floatsuite /"));
+                        let fname = path
+                            .file_name()
+                            .map(|n| Arc::<str>::from(n.to_string_lossy()))
+                            .unwrap_or_else(|| Arc::<str>::from(title));
+                        (Some(parent), fname)
+                    } else if let Some(rel) = ws_root.and_then(|root| path.strip_prefix(root).ok())
+                    {
+                        let parent = rel
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .map(|p| Arc::<str>::from(format!("{} /", p.display())));
+                        let fname = path
+                            .file_name()
+                            .map(|n| Arc::<str>::from(n.to_string_lossy()))
+                            .unwrap_or_else(|| Arc::<str>::from(title));
+                        (parent, fname)
+                    } else {
+                        (None, Arc::<str>::from(title))
+                    };
+                    cache.path.clear();
+                    cache.path.push(path.as_path());
+                    cache.ws_root = ws_root.map(std::path::Path::to_path_buf);
+                    cache.scope_prefix = scope;
+                    cache.display_name = fname;
+                    cache.full_path_tip = Arc::<str>::from(path.display().to_string());
+                    cache.initialized = true;
+                }
+                (
+                    cache.scope_prefix.as_ref().map(Arc::clone),
+                    Arc::clone(&cache.display_name),
+                    Arc::clone(&cache.full_path_tip),
+                )
+            },
+        );
 
     let loading = *schema_loading || *page_loading;
     let mode = *mode;
@@ -222,7 +257,6 @@ pub fn show_sqlite_viewer(
             .overflow_hidden()
             .bg(t.background)
             .children(|ui| {
-                let full_path_tip = path.display().to_string();
                 ui.row()
                     .w_fill()
                     .min_w(0)
@@ -249,14 +283,14 @@ pub fn show_sqlite_viewer(
                                                 .text_size(12.0)
                                                 .muted()
                                                 .truncate()
-                                                .tooltip(full_path_tip.as_str());
+                                                .tooltip(full_path_tip.as_ref());
                                         });
                                 }
                                 ui.row().min_w(0).overflow_hidden().children(|ui| {
-                                    ui.text(display_name.as_str())
+                                    ui.text(display_name.as_ref())
                                         .text_size(12.5)
                                         .truncate()
-                                        .tooltip(full_path_tip.as_str());
+                                        .tooltip(full_path_tip.as_ref());
                                 });
                             });
                         if show_top_badges {
@@ -420,12 +454,16 @@ pub fn show_sqlite_viewer(
                 .children(|ui| {
                     ui.column().w_fill().gap(4).children(|ui| {
                         if !user_tables.is_empty() {
-                            let heading = if system_tables.is_empty() {
-                                format!("表与视图 ({})", user_tables.len())
+                            let heading_label = if system_tables.is_empty() {
+                                "表与视图"
                             } else {
-                                format!("数据表 ({})", user_tables.len())
+                                "数据表"
                             };
-                            ui.text(heading).text_size(11.0).muted().mx(6).my(2);
+                            ui.text(format_args!("{heading_label} ({})", user_tables.len()))
+                                .text_size(11.0)
+                                .muted()
+                                .mx(6)
+                                .my(2);
                             for tbl in &user_tables {
                                 render_table_list_item(
                                     ui,
@@ -1264,11 +1302,11 @@ fn render_sqlite_rows_table(
                         }
                     }
                 }
-                cache.col_widths = col_widths;
+                cache.col_widths = Arc::from(col_widths);
                 cache.rows = Arc::new(built_rows);
                 cache.key = cache_key;
             }
-            (cache.col_widths.clone(), Arc::clone(&cache.rows))
+            (Arc::clone(&cache.col_widths), Arc::clone(&cache.rows))
         },
     );
 
@@ -1281,15 +1319,10 @@ fn render_sqlite_rows_table(
     let natural_cols_sum: f32 = base_col_widths.iter().sum();
     let natural_w =
         H_PAD + ROW_NUM_W + natural_cols_sum + (page.columns.len() as f32) * COL_GAP;
-    let mut eff_widths = base_col_widths;
-    let table_w = if natural_w < avail_w && !eff_widths.is_empty() {
-        let extra = (avail_w - natural_w) / (eff_widths.len() as f32);
-        for w in &mut eff_widths {
-            *w += extra;
-        }
-        avail_w
+    let (col_extra, table_w) = if natural_w < avail_w && !base_col_widths.is_empty() {
+        ((avail_w - natural_w) / (base_col_widths.len() as f32), avail_w)
     } else {
-        natural_w.max(avail_w)
+        (0.0, natural_w.max(avail_w))
     };
 
     if page.rows.is_empty() {
@@ -1312,7 +1345,7 @@ fn render_sqlite_rows_table(
                                 ui.text("#").text_size(11.0).muted();
                             });
                             for (ci, col) in page.columns.iter().enumerate() {
-                                let cw = eff_widths.get(ci).copied().unwrap_or(110.0);
+                                let cw = base_col_widths.get(ci).copied().unwrap_or(110.0) + col_extra;
                                 ui.row().w(cw).min_w(0).overflow_hidden().children(|ui| {
                                     ui.text(col.as_str())
                                         .text_size(11.5)
@@ -1362,7 +1395,7 @@ fn render_sqlite_rows_table(
                                 ui.text("#").text_size(11.0).muted();
                             });
                             for (ci, col) in page.columns.iter().enumerate() {
-                                let cw = eff_widths.get(ci).copied().unwrap_or(110.0);
+                                let cw = base_col_widths.get(ci).copied().unwrap_or(110.0) + col_extra;
                                 ui.row().w(cw).min_w(0).overflow_hidden().children(|ui| {
                                     ui.text(col.as_str())
                                         .text_size(11.5)
@@ -1402,8 +1435,11 @@ fn render_sqlite_rows_table(
                                         for (ci, (compact, muted_cell)) in
                                             row_cells.iter().enumerate()
                                         {
-                                            let cw =
-                                                eff_widths.get(ci).copied().unwrap_or(110.0);
+                                            let cw = base_col_widths
+                                                .get(ci)
+                                                .copied()
+                                                .unwrap_or(110.0)
+                                                + col_extra;
                                             ui.row()
                                                 .w(cw)
                                                 .min_w(0)

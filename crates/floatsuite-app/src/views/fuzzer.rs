@@ -37,7 +37,12 @@ use crate::views::{
 
 /// Minimal accent-tinted stage tab used in the right zone of the Fuzz bar so it never competes
 /// visually with the left `[重放 | Fuzz]` mode segmented control.
-fn show_stage_tab_button(ui: &mut Ui<'_>, label: &str, active: bool, aria: &str) -> bool {
+fn show_stage_tab_button(
+    ui: &mut Ui<'_>,
+    label: impl std::fmt::Display,
+    active: bool,
+    aria: &str,
+) -> bool {
     let t = ui.theme();
     let is_dark = t.is_dark();
     let active_bg = t.accent.alpha(if is_dark { 0.16 } else { 0.10 });
@@ -83,13 +88,24 @@ enum FuzzViewAction {
     },
 }
 
-fn format_bytes(bytes: usize) -> String {
-    if bytes >= 1024 * 1024 {
-        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
-    } else if bytes >= 1024 {
-        format!("{:.1} KiB", bytes as f64 / 1024.0)
-    } else {
-        format!("{bytes} B")
+struct ByteSizeDisplay(usize);
+
+impl std::fmt::Display for ByteSizeDisplay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0 >= 1024 * 1024 {
+            write!(f, "{:.1} MiB", self.0 as f64 / (1024.0 * 1024.0))
+        } else if self.0 >= 1024 {
+            write!(f, "{:.1} KiB", self.0 as f64 / 1024.0)
+        } else {
+            write!(f, "{} B", self.0)
+        }
+    }
+}
+
+fn truncate_str_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &s[..byte_idx],
+        None => s,
     }
 }
 
@@ -243,16 +259,8 @@ pub fn show_repeater_fuzzer_view(
     let is_paused = fuzz_status == FuzzRunStatus::Paused;
     let is_active = is_running || is_paused;
     let results_count = rep.fuzz.results.len();
-    let results_stage_label = if is_active && rep.fuzz.total_requests > 0 {
-        format!(
-            "结果 {}/{}",
-            rep.fuzz.completed_requests, rep.fuzz.total_requests
-        )
-    } else if results_count > 0 {
-        format!("结果 ({results_count})")
-    } else {
-        "结果".to_owned()
-    };
+    let completed_requests = rep.fuzz.completed_requests;
+    let total_requests = rep.fuzz.total_requests;
 
     ui.column().fill().min_w(0).bg(t.background).children(|ui| {
         // Scheme A aligned with Repeater bar:
@@ -568,11 +576,6 @@ pub fn show_repeater_fuzzer_view(
                         if is_active {
                             ui.progress(ratio).w(64);
                         }
-                        let rps = if rep.fuzz.elapsed_secs > 0.05 && done > 0 {
-                            format!(" · {:.0} req/s", done as f64 / rep.fuzz.elapsed_secs)
-                        } else {
-                            String::new()
-                        };
                         let state_tag = match fuzz_status {
                             FuzzRunStatus::Running => "运行中",
                             FuzzRunStatus::Paused => "已暂停",
@@ -580,10 +583,20 @@ pub fn show_repeater_fuzzer_view(
                             FuzzRunStatus::Stopped => "已停止",
                             FuzzRunStatus::Idle => "",
                         };
-                        ui.text(format_args!("{state_tag} {done}/{total}{rps}"))
+                        if rep.fuzz.elapsed_secs > 0.05 && done > 0 {
+                            let rps_val = done as f64 / rep.fuzz.elapsed_secs;
+                            ui.text(format_args!(
+                                "{state_tag} {done}/{total} · {rps_val:.0} req/s"
+                            ))
                             .text_size(11.5)
                             .muted()
                             .tabular_nums(true);
+                        } else {
+                            ui.text(format_args!("{state_tag} {done}/{total}"))
+                                .text_size(11.5)
+                                .muted()
+                                .tabular_nums(true);
+                        }
                     });
                 }
 
@@ -597,12 +610,29 @@ pub fn show_repeater_fuzzer_view(
                     ) {
                         rep.fuzz.stage = FuzzViewStage::Config;
                     }
-                    if show_stage_tab_button(
-                        ui,
-                        results_stage_label.as_str(),
-                        rep.fuzz.stage == FuzzViewStage::Results,
-                        "Fuzz 结果视图",
-                    ) {
+                    let results_clicked = if is_active && total_requests > 0 {
+                        show_stage_tab_button(
+                            ui,
+                            format_args!("结果 {completed_requests}/{total_requests}"),
+                            rep.fuzz.stage == FuzzViewStage::Results,
+                            "Fuzz 结果视图",
+                        )
+                    } else if results_count > 0 {
+                        show_stage_tab_button(
+                            ui,
+                            format_args!("结果 ({results_count})"),
+                            rep.fuzz.stage == FuzzViewStage::Results,
+                            "Fuzz 结果视图",
+                        )
+                    } else {
+                        show_stage_tab_button(
+                            ui,
+                            "结果",
+                            rep.fuzz.stage == FuzzViewStage::Results,
+                            "Fuzz 结果视图",
+                        )
+                    };
+                    if results_clicked {
                         rep.fuzz.stage = FuzzViewStage::Results;
                     }
                 });
@@ -1991,11 +2021,11 @@ pub fn show_repeater_fuzzer_view(
                                                                 .muted()
                                                                 .tabular_nums(true);
                                                             if !payload.is_empty() {
-                                                                let short: String = payload
-                                                                    .chars()
-                                                                    .take(payload_cap)
-                                                                    .collect();
-                                                                ui.badge(short.as_str())
+                                                                let short = truncate_str_chars(
+                                                                    payload,
+                                                                    payload_cap,
+                                                                );
+                                                                ui.badge(short)
                                                                     .tone(Tone::Neutral);
                                                             }
                                                         }
@@ -2138,7 +2168,7 @@ pub fn show_repeater_fuzzer_view(
                                                             if resp_hdr_w >= 390.0 {
                                                                 ui.text(format_args!(
                                                                     "{dur}ms · {}",
-                                                                    format_bytes(len)
+                                                                    ByteSizeDisplay(len)
                                                                 ))
                                                                 .text_size(11.0)
                                                                 .muted()

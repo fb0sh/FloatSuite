@@ -15,7 +15,7 @@
 //!    - Left Pane: full-height JavaScript editor (`脚本` | `前置签名`) + virtualized V8 popup
 //!    - Right Pane: segmented `Output` | `History (N)` with cached wrapping & 54px virtual list
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -574,11 +574,15 @@ fn one_line_preview(raw: &str, max_chars: usize) -> String {
     truncate_chars(first, max_chars)
 }
 
-fn format_byte_size(bytes: usize) -> String {
-    if bytes >= 1024 {
-        format!("{:.1} KB", (bytes as f64) / 1024.0)
-    } else {
-        format!("{bytes} B")
+struct ByteSizeKbDisplay(usize);
+
+impl std::fmt::Display for ByteSizeKbDisplay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0 >= 1024 {
+            write!(f, "{:.1} KB", (self.0 as f64) / 1024.0)
+        } else {
+            write!(f, "{} B", self.0)
+        }
     }
 }
 
@@ -1723,13 +1727,28 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         app.browser_console.cached_distinct_sources = seen;
         app.browser_console.cached_distinct_sources_rev = app.browser_console.entries_rev;
     }
-    let distinct_sources = app.browser_console.cached_distinct_sources.clone();
+    let mut distinct_sources_buf = [BrowserConsoleSource::Manual; 8];
+    let distinct_sources_len = app
+        .browser_console
+        .cached_distinct_sources
+        .len()
+        .min(distinct_sources_buf.len());
+    distinct_sources_buf[..distinct_sources_len].copy_from_slice(
+        &app.browser_console.cached_distinct_sources[..distinct_sources_len],
+    );
+    let distinct_sources = &distinct_sources_buf[..distinct_sources_len];
     let show_source_filter = distinct_sources.len() > 1 || source_filter.is_some();
 
     let selected_entry_idx: Option<usize> = app
         .browser_console
         .selected_entry_id
-        .and_then(|id| app.browser_console.entries.iter().position(|e| e.id == id))
+        .and_then(|id| {
+            app.browser_console
+                .entries
+                .binary_search_by_key(&id, |e| e.id)
+                .ok()
+                .or_else(|| app.browser_console.entries.iter().position(|e| e.id == id))
+        })
         .or_else(|| app.browser_console.entries.len().checked_sub(1));
 
     let mut action: Option<ConsoleAction> = None;
@@ -2474,19 +2493,23 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                 action = Some(ConsoleAction::ClearFilterText);
                             }
 
-                            let src_label = match source_filter {
-                                None => "所有来源 ▾".to_owned(),
-                                Some(s) => format!("{} ▾", s.label()),
+                            let src_btn = match source_filter {
+                                None => ui
+                                    .button("所有来源 ▾")
+                                    .ghost()
+                                    .small()
+                                    .aria_label("按来源筛选控制台")
+                                    .response(),
+                                Some(s) => ui
+                                    .button(format_args!("{} ▾", s.label()))
+                                    .ghost()
+                                    .small()
+                                    .aria_label("按来源筛选控制台")
+                                    .response(),
                             };
-                            let src_btn = ui
-                                .button(&src_label)
-                                .ghost()
-                                .small()
-                                .aria_label("按来源筛选控制台")
-                                .response();
                             ui.dropdown_menu(&src_btn).children(|ui| {
                                 let all_prefix = if source_filter.is_none() { "● " } else { "" };
-                                if ui.menu_item(format!("{all_prefix}所有来源")).clicked() {
+                                if ui.menu_item(format_args!("{all_prefix}所有来源")).clicked() {
                                     action = Some(ConsoleAction::SetFilter(None));
                                 }
                                 ui.menu_separator();
@@ -2501,7 +2524,7 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                 ] {
                                     let pfx = if source_filter == Some(src) { "● " } else { "" };
                                     if ui
-                                        .menu_item(format!("{pfx}{}", src.label()))
+                                        .menu_item(format_args!("{pfx}{}", src.label()))
                                         .clicked()
                                     {
                                         action = Some(ConsoleAction::SetFilter(Some(src)));
@@ -2840,12 +2863,11 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                     .items_center()
                                                     .children(|ui| {
                                                         if let Some(jt) = &entry.jump_target {
-                                                            let jump_btn_label = format!(
-                                                                "{} ↗",
-                                                                entry.source_label
-                                                            );
                                                             if ui
-                                                                .button(&jump_btn_label)
+                                                                .button(format_args!(
+                                                                    "{} ↗",
+                                                                    entry.source_label
+                                                                ))
                                                                 .outline()
                                                                 .small()
                                                                 .aria_label(format_args!(
@@ -2867,7 +2889,7 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                                 .tone(source_tone(entry.source));
                                                         }
                                                         if entry.elapsed_ms > 0 {
-                                                            ui.text(format!(
+                                                            ui.text(format_args!(
                                                                 "{}ms",
                                                                 entry.elapsed_ms
                                                             ))
@@ -3012,40 +3034,54 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                                     && is_large)
                                                                     || entry.detail_text.is_some()
                                                                 {
-                                                                    let toggle_label = if expanded {
-                                                                        if entry
+                                                                    let toggle_clicked = if expanded {
+                                                                        let lbl = if entry
                                                                             .detail_text
                                                                             .is_some()
                                                                         {
-                                                                            "▾ 收起详情".to_owned()
+                                                                            "▾ 收起详情"
                                                                         } else {
-                                                                            "▾ 收起输出".to_owned()
-                                                                        }
+                                                                            "▾ 收起输出"
+                                                                        };
+                                                                        ui.button(lbl)
+                                                                            .ghost()
+                                                                            .small()
+                                                                            .aria_label(
+                                                                                format_args!(
+                                                                                    "切换第 {entry_id} 条输出展开"
+                                                                                ),
+                                                                            )
+                                                                            .clicked()
                                                                     } else if entry
                                                                         .detail_text
                                                                         .is_some()
                                                                     {
-                                                                        "▸ 展开详情（请求 / 响应）"
-                                                                            .to_owned()
-                                                                    } else {
-                                                                        format!(
-                                                                            "▸ 展开全部 ({})",
-                                                                            format_byte_size(
-                                                                                entry
-                                                                                    .result_text
-                                                                                    .len()
-                                                                            )
+                                                                        ui.button(
+                                                                            "▸ 展开详情（请求 / 响应）",
                                                                         )
-                                                                    };
-                                                                    if ui
-                                                                        .button(&toggle_label)
                                                                         .ghost()
                                                                         .small()
                                                                         .aria_label(format_args!(
                                                                             "切换第 {entry_id} 条输出展开"
                                                                         ))
                                                                         .clicked()
-                                                                    {
+                                                                    } else {
+                                                                        ui.button(format_args!(
+                                                                            "▸ 展开全部 ({})",
+                                                                            ByteSizeKbDisplay(
+                                                                                entry
+                                                                                    .result_text
+                                                                                    .len()
+                                                                            )
+                                                                        ))
+                                                                        .ghost()
+                                                                        .small()
+                                                                        .aria_label(format_args!(
+                                                                            "切换第 {entry_id} 条输出展开"
+                                                                        ))
+                                                                        .clicked()
+                                                                    };
+                                                                    if toggle_clicked {
                                                                         action = Some(
                                                                             ConsoleAction::ToggleExpandEntry(
                                                                                 entry_id,
@@ -3130,7 +3166,7 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                         .pr(12)
                                                         .pb(4)
                                                         .children(|ui| {
-                                                            ui.text(format!("[Dialog] {dlg}"))
+                                                            ui.text(format_args!("[Dialog] {dlg}"))
                                                                 .font(FontKind::Mono)
                                                                 .text_size(11.5)
                                                                 .text_color(t.warning);
@@ -4357,7 +4393,7 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                             action =
                                                                 Some(ConsoleAction::SetFilter(None));
                                                         }
-                                                        for src in &distinct_sources {
+                                                        for src in distinct_sources {
                                                             let active =
                                                                 source_filter == Some(*src);
                                                             let btn = if active {
@@ -4440,12 +4476,46 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                         let entry =
                                                             &app.browser_console.entries[entry_idx];
                                                         let is_sel = cur_sel_id == Some(entry.id);
-                                                        let code_preview = one_line_preview(
-                                                            &entry.code_or_summary,
-                                                            72,
+                                                        let (code_preview, res_preview): (
+                                                            Arc<str>,
+                                                            Arc<str>,
+                                                        ) = ui.local_mut(
+                                                            "bc_hist_preview_cache",
+                                                            HashMap::<u64, (Arc<str>, Arc<str>)>::new,
+                                                            |cache| {
+                                                                if let Some((cp, rp)) =
+                                                                    cache.get(&entry.id)
+                                                                {
+                                                                    return (
+                                                                        Arc::clone(cp),
+                                                                        Arc::clone(rp),
+                                                                    );
+                                                                }
+                                                                if cache.len() >= 512 {
+                                                                    cache.clear();
+                                                                }
+                                                                let cp: Arc<str> = Arc::from(
+                                                                    one_line_preview(
+                                                                        &entry.code_or_summary,
+                                                                        72,
+                                                                    ),
+                                                                );
+                                                                let rp: Arc<str> = Arc::from(
+                                                                    one_line_preview(
+                                                                        &entry.result_text,
+                                                                        84,
+                                                                    ),
+                                                                );
+                                                                cache.insert(
+                                                                    entry.id,
+                                                                    (
+                                                                        Arc::clone(&cp),
+                                                                        Arc::clone(&rp),
+                                                                    ),
+                                                                );
+                                                                (cp, rp)
+                                                            },
                                                         );
-                                                        let res_preview =
-                                                            one_line_preview(&entry.result_text, 84);
                                                         let val_col = result_value_color(
                                                             &t,
                                                             &entry.value_type,
@@ -4488,13 +4558,13 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                                                         .tone(source_tone(
                                                                                             entry.source,
                                                                                         ));
-                                                                                        ui.text(&code_preview)
+                                                                                        ui.text(code_preview.as_ref())
                                                                                             .font(FontKind::Mono)
                                                                                             .text_size(11.5)
                                                                                             .truncate();
                                                                                         ui.spacer();
                                                                                         if entry.elapsed_ms > 0 {
-                                                                                            ui.text(format!(
+                                                                                            ui.text(format_args!(
                                                                                                 "{}ms",
                                                                                                 entry.elapsed_ms
                                                                                             ))

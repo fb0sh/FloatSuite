@@ -348,23 +348,30 @@ fn render_host_slot(
                     .items_center()
                     .children(|ui| {
                         ui.icon(IconName::Info).size(13).text_color(t.accent);
-                        let mut parts = vec![format!("{} · {}", info.provider, info.name)];
-                        if let Some(ctx) = info.limit_context {
-                            parts.push(format!("上下文 {}", format_token_count(ctx)));
+                        struct ModelInfoSummaryDisplay<'a>(&'a crate::backend::AiModelInfo);
+                        impl std::fmt::Display for ModelInfoSummaryDisplay<'_> {
+                            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                                let info = self.0;
+                                write!(f, "{} · {}", info.provider, info.name)?;
+                                if let Some(ctx) = info.limit_context {
+                                    write!(f, " · 上下文 {}", format_token_count(ctx))?;
+                                }
+                                if let Some(out) = info.limit_output {
+                                    write!(f, " · 输出 {}", format_token_count(out))?;
+                                }
+                                if let (Some(c_in), Some(c_out)) = (info.cost_input, info.cost_output) {
+                                    write!(f, " · ${c_in:.2}/${c_out:.2}/1M")?;
+                                }
+                                if info.reasoning {
+                                    f.write_str(" · 推理")?;
+                                }
+                                if info.tool_call {
+                                    f.write_str(" · 工具调用")?;
+                                }
+                                Ok(())
+                            }
                         }
-                        if let Some(out) = info.limit_output {
-                            parts.push(format!("输出 {}", format_token_count(out)));
-                        }
-                        if let (Some(c_in), Some(c_out)) = (info.cost_input, info.cost_output) {
-                            parts.push(format!("${c_in:.2}/${c_out:.2}/1M"));
-                        }
-                        if info.reasoning {
-                            parts.push("推理".to_owned());
-                        }
-                        if info.tool_call {
-                            parts.push("工具调用".to_owned());
-                        }
-                        ui.text(format_args!("{}", parts.join(" · ")))
+                        ui.text(ModelInfoSummaryDisplay(info))
                             .text_size(11.5)
                             .tabular_nums(true)
                             .muted()

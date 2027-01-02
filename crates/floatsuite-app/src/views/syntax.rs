@@ -173,11 +173,11 @@ pub fn highlight_line(lang: SyntaxLang, line: &str, out: &mut Vec<HighlightSpan>
     match lang {
         SyntaxLang::Toml => highlight_toml(line, out),
         SyntaxLang::Json => highlight_json(line, out),
-        SyntaxLang::JavaScript => highlight_code(line, JS_KEYWORDS, JS_BUILTINS, "//", out),
-        SyntaxLang::Rust => highlight_code(line, RUST_KEYWORDS, RUST_TYPES, "//", out),
-        SyntaxLang::Python => highlight_code(line, PY_KEYWORDS, PY_BUILTINS, "#", out),
+        SyntaxLang::JavaScript => highlight_code(line, is_js_keyword, is_js_builtin, "//", out),
+        SyntaxLang::Rust => highlight_code(line, is_rust_keyword, is_rust_type, "//", out),
+        SyntaxLang::Python => highlight_code(line, is_py_keyword, is_py_builtin, "#", out),
         SyntaxLang::Yaml => highlight_yaml(line, out),
-        SyntaxLang::Shell => highlight_code(line, SH_KEYWORDS, &[], "#", out),
+        SyntaxLang::Shell => highlight_code(line, is_sh_keyword, is_no_builtin, "#", out),
         SyntaxLang::Markdown => highlight_markdown(line, out),
         SyntaxLang::Html => highlight_html(line, out),
         SyntaxLang::Css => highlight_css(line, out),
@@ -383,9 +383,21 @@ fn highlight_json(line: &str, out: &mut Vec<HighlightSpan>) {
             push_span(out, i..end, kind);
             i = end;
         } else {
-            let next = next_char_boundary(line, i);
-            push_span(out, i..next, TokenKind::Normal);
-            i = next;
+            let run_start = i;
+            i = next_char_boundary(line, i);
+            while i < bytes.len() {
+                let nb = bytes[i];
+                if nb == b'"'
+                    || (nb == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/')
+                    || nb.is_ascii_digit()
+                    || (nb == b'-' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit())
+                    || nb.is_ascii_alphabetic()
+                {
+                    break;
+                }
+                i = next_char_boundary(line, i);
+            }
+            push_span(out, run_start..i, TokenKind::Normal);
         }
     }
 }
@@ -420,22 +432,37 @@ fn highlight_value_expr(line: &str, start: usize, comment_ch: Option<u8>, out: &
             push_span(out, i..end, kind);
             i = end;
         } else {
-            let next = next_char_boundary(line, i);
-            push_span(out, i..next, TokenKind::Normal);
-            i = next;
+            let run_start = i;
+            i = next_char_boundary(line, i);
+            while i < bytes.len() {
+                let nb = bytes[i];
+                if comment_ch == Some(nb)
+                    || nb == b'"'
+                    || nb == b'\''
+                    || nb.is_ascii_digit()
+                    || (nb == b'-' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit())
+                    || nb.is_ascii_alphabetic()
+                    || nb == b'_'
+                {
+                    break;
+                }
+                i = next_char_boundary(line, i);
+            }
+            push_span(out, run_start..i, TokenKind::Normal);
         }
     }
 }
 
 fn highlight_code(
     line: &str,
-    keywords: &[&str],
-    types_or_builtins: &[&str],
+    is_keyword: fn(&str) -> bool,
+    is_type_or_builtin: fn(&str) -> bool,
     line_comment: &str,
     out: &mut Vec<HighlightSpan>,
 ) {
     let bytes = line.as_bytes();
     let lc = line_comment.as_bytes();
+    let lc0 = lc.first().copied();
     let mut i = 0;
     while i < bytes.len() {
         if !lc.is_empty() && bytes[i..].starts_with(lc) {
@@ -458,9 +485,9 @@ fn highlight_code(
         } else if b.is_ascii_alphabetic() || b == b'_' {
             let end = scan_ident(bytes, i);
             let word = &line[i..end];
-            let kind = if keywords.contains(&word) {
+            let kind = if is_keyword(word) {
                 TokenKind::Keyword
-            } else if types_or_builtins.contains(&word) {
+            } else if is_type_or_builtin(word) {
                 TokenKind::Type
             } else if end < bytes.len() && bytes[end] == b'(' {
                 TokenKind::Function
@@ -470,9 +497,26 @@ fn highlight_code(
             push_span(out, i..end, kind);
             i = end;
         } else {
-            let next = next_char_boundary(line, i);
-            push_span(out, i..next, TokenKind::Normal);
-            i = next;
+            let run_start = i;
+            i = next_char_boundary(line, i);
+            while i < bytes.len() {
+                let nb = bytes[i];
+                if lc0 == Some(nb) && bytes[i..].starts_with(lc) {
+                    break;
+                }
+                if nb == b'"'
+                    || nb == b'\''
+                    || nb == b'`'
+                    || nb.is_ascii_digit()
+                    || nb.is_ascii_alphabetic()
+                    || nb == b'_'
+                    || (nb == b'@' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_alphabetic())
+                {
+                    break;
+                }
+                i = next_char_boundary(line, i);
+            }
+            push_span(out, run_start..i, TokenKind::Normal);
         }
     }
 }
@@ -495,9 +539,9 @@ fn highlight_markdown(line: &str, out: &mut Vec<HighlightSpan>) {
             push_span(out, i..end, TokenKind::String);
             i = end;
         } else {
-            let next = next_char_boundary(line, i);
-            push_span(out, i..next, TokenKind::Normal);
-            i = next;
+            let next_bt = line[i..].find('`').map(|p| i + p).unwrap_or(bytes.len());
+            push_span(out, i..next_bt, TokenKind::Normal);
+            i = next_bt;
         }
     }
 }
@@ -575,7 +619,6 @@ fn highlight_http(line: &str, out: &mut Vec<HighlightSpan>) {
     if let Some(colon) = line.find(':') {
         let header = &line[..colon];
         if !header.is_empty()
-            && !header.bytes().any(|b| b.is_ascii_whitespace())
             && header
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
@@ -793,37 +836,225 @@ fn next_char_boundary(s: &str, idx: usize) -> usize {
     i.min(s.len())
 }
 
-const JS_KEYWORDS: &[&str] = &[
-    "export", "import", "from", "default", "const", "let", "var", "function", "return", "if",
-    "else", "for", "while", "do", "switch", "case", "break", "continue", "try", "catch",
-    "finally", "throw", "new", "typeof", "instanceof", "in", "of", "async", "await", "class",
-    "extends", "true", "false", "null", "undefined", "this",
-];
-const JS_BUILTINS: &[&str] = &[
-    "fs", "console", "JSON", "Math", "Object", "Array", "String", "Number", "Boolean", "RegExp",
-    "Date", "Uint8Array", "Map", "Set", "Promise", "Error",
-];
-const RUST_KEYWORDS: &[&str] = &[
-    "fn", "let", "mut", "pub", "struct", "enum", "impl", "trait", "for", "in", "while", "loop",
-    "if", "else", "match", "return", "use", "mod", "crate", "super", "self", "Self", "const",
-    "static", "type", "where", "async", "await", "move", "ref", "true", "false", "as", "unsafe",
-];
-const RUST_TYPES: &[&str] = &[
-    "String", "Vec", "Option", "Result", "Some", "None", "Ok", "Err", "Path", "PathBuf", "Box",
-    "Arc", "u8", "u16", "u32", "u64", "usize", "i32", "i64", "f32", "f64", "bool", "str",
-];
-const PY_KEYWORDS: &[&str] = &[
-    "def", "class", "return", "if", "elif", "else", "for", "while", "in", "not", "and", "or",
-    "import", "from", "as", "try", "except", "finally", "raise", "with", "yield", "lambda",
-    "pass", "break", "continue", "True", "False", "None", "async", "await",
-];
-const PY_BUILTINS: &[&str] = &[
-    "print", "len", "range", "dict", "list", "set", "str", "int", "float", "bytes", "open",
-];
-const SH_KEYWORDS: &[&str] = &[
-    "if", "then", "else", "elif", "fi", "for", "do", "done", "while", "case", "esac", "export",
-    "local", "function", "return", "echo", "cd", "set", "exit",
-];
+#[inline]
+fn is_no_builtin(_word: &str) -> bool {
+    false
+}
+
+#[inline]
+fn is_js_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "export"
+            | "import"
+            | "from"
+            | "default"
+            | "const"
+            | "let"
+            | "var"
+            | "function"
+            | "return"
+            | "if"
+            | "else"
+            | "for"
+            | "while"
+            | "do"
+            | "switch"
+            | "case"
+            | "break"
+            | "continue"
+            | "try"
+            | "catch"
+            | "finally"
+            | "throw"
+            | "new"
+            | "typeof"
+            | "instanceof"
+            | "in"
+            | "of"
+            | "async"
+            | "await"
+            | "class"
+            | "extends"
+            | "true"
+            | "false"
+            | "null"
+            | "undefined"
+            | "this"
+    )
+}
+
+#[inline]
+fn is_js_builtin(word: &str) -> bool {
+    matches!(
+        word,
+        "fs" | "console"
+            | "JSON"
+            | "Math"
+            | "Object"
+            | "Array"
+            | "String"
+            | "Number"
+            | "Boolean"
+            | "RegExp"
+            | "Date"
+            | "Uint8Array"
+            | "Map"
+            | "Set"
+            | "Promise"
+            | "Error"
+    )
+}
+
+#[inline]
+fn is_rust_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "fn" | "let"
+            | "mut"
+            | "pub"
+            | "struct"
+            | "enum"
+            | "impl"
+            | "trait"
+            | "for"
+            | "in"
+            | "while"
+            | "loop"
+            | "if"
+            | "else"
+            | "match"
+            | "return"
+            | "use"
+            | "mod"
+            | "crate"
+            | "super"
+            | "self"
+            | "Self"
+            | "const"
+            | "static"
+            | "type"
+            | "where"
+            | "async"
+            | "await"
+            | "move"
+            | "ref"
+            | "true"
+            | "false"
+            | "as"
+            | "unsafe"
+    )
+}
+
+#[inline]
+fn is_rust_type(word: &str) -> bool {
+    matches!(
+        word,
+        "String"
+            | "Vec"
+            | "Option"
+            | "Result"
+            | "Some"
+            | "None"
+            | "Ok"
+            | "Err"
+            | "Path"
+            | "PathBuf"
+            | "Box"
+            | "Arc"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "usize"
+            | "i32"
+            | "i64"
+            | "f32"
+            | "f64"
+            | "bool"
+            | "str"
+    )
+}
+
+#[inline]
+fn is_py_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "def"
+            | "class"
+            | "return"
+            | "if"
+            | "elif"
+            | "else"
+            | "for"
+            | "while"
+            | "in"
+            | "not"
+            | "and"
+            | "or"
+            | "import"
+            | "from"
+            | "as"
+            | "try"
+            | "except"
+            | "finally"
+            | "raise"
+            | "with"
+            | "yield"
+            | "lambda"
+            | "pass"
+            | "break"
+            | "continue"
+            | "True"
+            | "False"
+            | "None"
+            | "async"
+            | "await"
+    )
+}
+
+#[inline]
+fn is_py_builtin(word: &str) -> bool {
+    matches!(
+        word,
+        "print"
+            | "len"
+            | "range"
+            | "dict"
+            | "list"
+            | "set"
+            | "str"
+            | "int"
+            | "float"
+            | "bytes"
+            | "open"
+    )
+}
+
+#[inline]
+fn is_sh_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "if" | "then"
+            | "else"
+            | "elif"
+            | "fi"
+            | "for"
+            | "do"
+            | "done"
+            | "while"
+            | "case"
+            | "esac"
+            | "export"
+            | "local"
+            | "function"
+            | "return"
+            | "echo"
+            | "cd"
+            | "set"
+            | "exit"
+    )
+}
 
 #[cfg(test)]
 mod tests {

@@ -1394,9 +1394,10 @@ fn render_merged_prose_blocks<B: std::ops::Deref<Target = CachedMdBlock>>(
                                     });
                                 }
                                 MdListKind::Ordered(marker) => {
-                                    rt.text(format!("{marker} "))
+                                    rt.text(marker)
                                         .tabular_nums(true)
                                         .text_color(muted_color);
+                                    rt.text(" ").text_color(muted_color);
                                 }
                             }
                             emit_inline_nodes(

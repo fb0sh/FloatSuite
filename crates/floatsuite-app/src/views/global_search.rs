@@ -744,18 +744,16 @@ pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             HistorySearchSection::Request => "Req",
                             HistorySearchSection::Response => "Res",
                         };
-                        let label_prefix = format!("#{} {}", hit.id, sec_tag);
-                        let aria = format!(
-                            "History #{} {} {}{} {}",
-                            hit.id, hit.method, hit.host, hit.path, hit.preview
-                        );
                         if show_snippet_hit_row(
                             ui,
                             ("gs_hist", hit.id, hi),
-                            &label_prefix,
+                            format_args!("#{} {}", hit.id, sec_tag),
                             &hit.preview,
                             hit.highlight.clone(),
-                            &aria,
+                            format_args!(
+                                "History #{} {} {}{} {}",
+                                hit.id, hit.method, hit.host, hit.path, hit.preview
+                            ),
                             match_hl_bg,
                             row_hover_bg,
                         ) {
@@ -765,15 +763,13 @@ pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     FlatSearchRow::ProxyHit(pi) => {
                         let hit = &app.global_search.proxy_hits[pi];
                         let tag = if hit.is_response { "Res" } else { "Req" };
-                        let label_prefix = format!("#{} {tag}", hit.id);
-                        let aria = format!("Proxy {} {}", hit.target_label, hit.preview);
                         if show_snippet_hit_row(
                             ui,
                             ("gs_proxy", hit.id, pi),
-                            &label_prefix,
+                            format_args!("#{} {tag}", hit.id),
                             &hit.preview,
                             hit.highlight.clone(),
-                            &aria,
+                            format_args!("Proxy {} {}", hit.target_label, hit.preview),
                             match_hl_bg,
                             row_hover_bg,
                         ) {
@@ -782,9 +778,6 @@ pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     }
                     FlatSearchRow::SqliteHit(si) => {
                         let hit = &app.global_search.sqlite_hits[si];
-                        let label_prefix = format!("{}.{}", hit.table, hit.column);
-                        let aria =
-                            format!("数据 {}.{} {}", hit.table, hit.column, hit.preview);
                         let stable_key = (
                             "gs_sql",
                             &hit.db_path,
@@ -797,10 +790,10 @@ pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         if show_snippet_hit_row(
                             ui,
                             stable_key,
-                            &label_prefix,
+                            format_args!("{}.{}", hit.table, hit.column),
                             &hit.preview,
                             hit.highlight.clone(),
-                            &aria,
+                            format_args!("数据 {}.{} {}", hit.table, hit.column, hit.preview),
                             match_hl_bg,
                             row_hover_bg,
                         ) {
@@ -809,7 +802,6 @@ pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     }
                     FlatSearchRow::PluginHit(pi) => {
                         let hit = &app.global_search.plugin_hits[pi];
-                        let aria = format!("插件 {} {}", hit.title, hit.snippet);
                         let stable_key = (
                             "gs_plug",
                             hit.plugin_id.as_str(),
@@ -823,10 +815,10 @@ pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         if show_snippet_hit_row(
                             ui,
                             stable_key,
-                            &hit.title,
+                            hit.title.as_str(),
                             &hit.snippet,
                             hit.highlight.clone(),
-                            &aria,
+                            format_args!("插件 {} {}", hit.title, hit.snippet),
                             match_hl_bg,
                             row_hover_bg,
                         ) {
@@ -1114,10 +1106,10 @@ pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 fn show_snippet_hit_row<K: std::hash::Hash>(
     ui: &mut Ui<'_>,
     key: K,
-    tag_prefix: &str,
+    tag_prefix: impl std::fmt::Display,
     preview: &str,
     highlight: std::ops::Range<usize>,
-    aria_label: &str,
+    aria_label: impl std::fmt::Display,
     match_hl_bg: Color,
     row_hover_bg: Color,
 ) -> bool {

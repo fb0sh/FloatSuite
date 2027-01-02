@@ -452,7 +452,7 @@ pub fn show_rich_file_preview(
                                         .button(lbl)
                                         .small()
                                         .ghost()
-                                        .aria_label(format!("图片缩放 {lbl}"))
+                                        .aria_label(format_args!("图片缩放 {lbl}"))
                                         .clicked()
                                     {
                                         preview.image_zoom = z;

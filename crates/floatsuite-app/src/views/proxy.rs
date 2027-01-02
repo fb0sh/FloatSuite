@@ -1,6 +1,9 @@
 //! Burp-style `stream.proxy` Intercept view and reusable `@slot:proxy.*` visual settings
 //! renderers embedded directly inside `~/.floatsuite/config/proxy.toml` (and `设置 -> 代理与 TLS`).
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use cpui::{Color, FileDialog, IconName, Tone, Ui};
 use floatsuite_core::http_wire::{MAX_INLINE_EDIT_BYTES, RequestBody};
 use floatsuite_core::proxy_rules::{
@@ -591,21 +594,19 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         })
                         .filter(|s| !s.is_empty())
                         .unwrap_or_default();
-                    let pill_label = if tab_short.is_empty() {
-                        format!("● {eng}")
+                    let btn = if tab_short.is_empty() {
+                        ui.button(format_args!("● {eng}"))
                     } else {
-                        format!("● {eng} · {tab_short}")
+                        ui.button(format_args!("● {eng} · {tab_short}"))
                     };
-                    let tip = format!(
-                        "Browser Console 已连接（{}）· 点击打开 console.browser",
-                        app.browser_console.cdp_http_url
-                    );
-                    if ui
-                        .button(pill_label)
+                    if btn
                         .small()
                         .outline()
                         .aria_label("已连接 Browser Console")
-                        .tooltip(tip)
+                        .tooltip(format_args!(
+                            "Browser Console 已连接（{}）· 点击打开 console.browser",
+                            app.browser_console.cdp_http_url
+                        ))
                         .clicked()
                     {
                         open_browser_console = true;
@@ -613,13 +614,12 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 }
 
                 with_chrome_icons(ui, |ui| {
-                    let settings_btn_label = if active_rules_count > 0 {
-                        format!("代理设置 ({active_rules_count})")
+                    let settings_btn = if active_rules_count > 0 {
+                        ui.button(format_args!("代理设置 ({active_rules_count})"))
                     } else {
-                        "代理设置".to_owned()
+                        ui.button("代理设置")
                     };
-                    let settings_btn = ui
-                        .button(settings_btn_label)
+                    let settings_btn = settings_btn
                         .icon(IconName::Settings)
                         .small()
                         .ghost()
@@ -826,18 +826,31 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                 let is_selected = selected_id == Some(req_id);
                                 let is_response = req.direction == InterceptDirection::Response;
                                 let is_ws = req.direction.is_ws();
-                                let (method_or_status, url) = extract_method_and_url(req);
-                                let row_ext = if is_response || is_ws {
-                                    None
-                                } else {
-                                    let path = req
-                                        .head_text
-                                        .lines()
-                                        .next()
-                                        .and_then(|l| l.split_whitespace().nth(1))
-                                        .unwrap_or("/");
-                                    extract_path_extension(path)
+                                let row_fp = ProxyQueueRowFp {
+                                    head_ptr: req.head_text.as_ptr() as usize,
+                                    head_len: req.head_text.len(),
+                                    status_code: req.status_code,
+                                    wire_len: req.original_wire.len(),
                                 };
+                                let (method_or_status, url): (Arc<str>, Arc<str>) = ui.local_mut(
+                                    "proxy_queue_row_cache",
+                                    HashMap::<u64, (ProxyQueueRowFp, Arc<str>, Arc<str>)>::new,
+                                    |cache| {
+                                        if let Some((fp, m, u)) = cache.get(&req_id)
+                                            && *fp == row_fp
+                                        {
+                                            return (Arc::clone(m), Arc::clone(u));
+                                        }
+                                        if cache.len() >= 512 {
+                                            cache.clear();
+                                        }
+                                        let (m, u) = extract_method_and_url(req);
+                                        let m: Arc<str> = Arc::from(m);
+                                        let u: Arc<str> = Arc::from(u);
+                                        cache.insert(req_id, (row_fp, Arc::clone(&m), Arc::clone(&u)));
+                                        (m, u)
+                                    },
+                                );
                                 let row_can_toggle_method = !is_response
                                     && !is_ws
                                     && if editor_req_id == Some(req_id) {
@@ -858,7 +871,7 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                 } else {
                                     "HTTP"
                                 };
-                                let time_label = format_time_hms(req.received_at_ms);
+                                let received_at_ms = req.received_at_ms;
                                 let length = req.original_wire.len();
                                 let col_color = if is_ws {
                                     match req.direction {
@@ -900,7 +913,7 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                         .children_with_response(|ui| {
                                             if show_time {
                                                 ui.row().w(74).children(|ui| {
-                                                    ui.text(time_label)
+                                                    ui.text(TimeHmsDisplay(received_at_ms))
                                                         .text_size(11.5)
                                                         .mono()
                                                         .muted()
@@ -937,7 +950,7 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                 }
                                             });
                                             ui.row().w(66).children(|ui| {
-                                                ui.text(method_or_status)
+                                                ui.text(method_or_status.as_ref())
                                                     .text_size(11.5)
                                                     .mono()
                                                     .text_color(col_color);
@@ -947,7 +960,7 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                 .min_w(0)
                                                 .overflow_hidden()
                                                 .children(|ui| {
-                                                    ui.text(url)
+                                                    ui.text(url.as_ref())
                                                         .text_size(12.0)
                                                         .mono()
                                                         .truncate();
@@ -971,16 +984,27 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
                                     // Unified Burp-style right-click context menu shared across
                                     // the queue row and every Request/Response/Hex/Binary pane.
-                                    let row_meta = ProxyMenuMeta {
-                                        req_id,
-                                        is_response,
-                                        is_ws,
-                                        ext: row_ext.as_deref(),
-                                        can_toggle_method: row_can_toggle_method,
-                                        downstreams: &downstream_menu,
-                                    };
                                     ui.context_menu(&resp).children(|ui| {
                                         queue_menu_open = true;
+                                        let row_ext = if is_response || is_ws {
+                                            None
+                                        } else {
+                                            let path = req
+                                                .head_text
+                                                .lines()
+                                                .next()
+                                                .and_then(|l| l.split_whitespace().nth(1))
+                                                .unwrap_or("/");
+                                            extract_path_extension(path)
+                                        };
+                                        let row_meta = ProxyMenuMeta {
+                                            req_id,
+                                            is_response,
+                                            is_ws,
+                                            ext: row_ext.as_deref(),
+                                            can_toggle_method: row_can_toggle_method,
+                                            downstreams: &downstream_menu,
+                                        };
                                         render_proxy_item_menu_items(ui, &row_meta, &mut row_action);
                                         if !is_ws {
                                             let row_plugin_target = if is_response {
@@ -1881,7 +1905,7 @@ pub(crate) fn show_downstream_forward_menu(
     let mut picked: Option<Option<String>> = None;
     if let Some(def) = snap.default_name.as_deref() {
         if ui
-            .menu_item(format!("发送到下游 · {def}"))
+            .menu_item(format_args!("发送到下游 · {def}"))
             .icon(IconName::ExternalLink)
             .clicked()
         {
@@ -1892,12 +1916,12 @@ pub(crate) fn show_downstream_forward_menu(
                 .icon(IconName::ExternalLink)
                 .children(|ui| {
                     for (name, addr) in &snap.enabled {
-                        let label = if name.eq_ignore_ascii_case(def) {
-                            format!("{name}（默认） · {addr}")
+                        let clicked = if name.eq_ignore_ascii_case(def) {
+                            ui.menu_item(format_args!("{name}（默认） · {addr}")).clicked()
                         } else {
-                            format!("{name} · {addr}")
+                            ui.menu_item(format_args!("{name} · {addr}")).clicked()
                         };
-                        if ui.menu_item(label).clicked() {
+                        if clicked {
                             picked = Some(Some(name.clone()));
                         }
                     }
@@ -1908,7 +1932,7 @@ pub(crate) fn show_downstream_forward_menu(
             .icon(IconName::ExternalLink)
             .children(|ui| {
                 for (name, addr) in &snap.enabled {
-                    if ui.menu_item(format!("{name} · {addr}")).clicked() {
+                    if ui.menu_item(format_args!("{name} · {addr}")).clicked() {
                         picked = Some(Some(name.clone()));
                     }
                 }
@@ -2624,13 +2648,40 @@ pub(crate) fn show_proxy_host_overrides_slot(
     });
 }
 
-fn format_wire_bytes(bytes: usize) -> String {
-    if bytes >= 1024 * 1024 {
-        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
-    } else if bytes >= 1024 {
-        format!("{:.1} KiB", bytes as f64 / 1024.0)
-    } else {
-        format!("{bytes} B")
+struct WireBytesDisplay(usize);
+
+impl std::fmt::Display for WireBytesDisplay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0 >= 1024 * 1024 {
+            write!(f, "{:.1} MiB", self.0 as f64 / (1024.0 * 1024.0))
+        } else if self.0 >= 1024 {
+            write!(f, "{:.1} KiB", self.0 as f64 / 1024.0)
+        } else {
+            write!(f, "{} B", self.0)
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ProxyQueueRowFp {
+    head_ptr: usize,
+    head_len: usize,
+    status_code: Option<u16>,
+    wire_len: usize,
+}
+
+struct TimeHmsDisplay(i64);
+
+impl std::fmt::Display for TimeHmsDisplay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0 <= 0 {
+            return f.write_str("--:--:--");
+        }
+        let total_secs = (self.0 / 1000).rem_euclid(86_400);
+        let h = total_secs / 3600;
+        let m = (total_secs % 3600) / 60;
+        let s = total_secs % 60;
+        write!(f, "{h:02}:{m:02}:{s:02}")
     }
 }
 
@@ -2693,7 +2744,7 @@ fn render_proxy_item_menu_items(
         }
         if let Some(ext) = meta.ext
             && ui
-                .menu_item(format!("Don't intercept → .{ext} 后缀"))
+                .menu_item(format_args!("Don't intercept → .{ext} 后缀"))
                 .icon(IconName::Filter)
                 .clicked()
         {
@@ -3045,7 +3096,7 @@ fn show_intercept_request_pane(
                             ui.badge(format_args!("{code}")).tone(status_tone(code));
                         }
                         if show_wire_len {
-                            ui.text(format_wire_bytes(wire_len))
+                            ui.text(WireBytesDisplay(wire_len))
                                 .text_size(11.0)
                                 .muted()
                                 .tabular_nums(true);
@@ -3738,17 +3789,6 @@ fn extract_method_and_url(req: &InterceptedRequest) -> (String, String) {
         )
     };
     (method, url)
-}
-
-fn format_time_hms(ts_ms: i64) -> String {
-    if ts_ms <= 0 {
-        return "--:--:--".to_owned();
-    }
-    let total_secs = (ts_ms / 1000).rem_euclid(86_400);
-    let h = total_secs / 3600;
-    let m = (total_secs % 3600) / 60;
-    let s = total_secs % 60;
-    format!("{h:02}:{m:02}:{s:02}")
 }
 
 fn method_color(method: &str, t: cpui::Theme) -> Color {

@@ -944,6 +944,7 @@ fn show_code_canvas_core(
 
                 let base_font = Font::mono(EDITOR_FONT_SIZE);
                 let char_w = p.measure(base_font, "M").max(FALLBACK_CHAR_W);
+                let digit_w = p.measure(base_font, "0").max(FALLBACK_CHAR_W);
                 let line_h = EDITOR_LINE_HEIGHT;
                 measured_metrics = Some((char_w, line_h));
 
@@ -1228,7 +1229,7 @@ fn show_code_canvas_core(
                     }
 
                     let num_str = fmt_usize_stack(line_idx + 1, &mut num_buf);
-                    let num_w = p.measure(base_font, num_str);
+                    let num_w = (num_str.len() as f32) * digit_w;
                     let num_x = (gutter_w - GUTTER_RIGHT_PAD - num_w).max(GUTTER_LEFT_PAD * 0.5);
                     let num_color = if line_idx == cursor_line_idx {
                         gutter_active_fg
@@ -2189,35 +2190,96 @@ fn show_code_canvas_core(
         *slot = undo_coalesce;
     });
 
+    let need_center = file.pending_center_caret;
+    let need_reveal_find = file.find.pending_reveal_current || find_out.navigated;
+    let need_scroll_caret = file.pending_scroll_to_caret;
+    let need_caret_scroll = vh > 0.0
+        && vw > 0.0
+        && (need_center || need_reveal_find || need_scroll_caret || moved);
+
     if edited {
         file.find.cache_valid = false;
-        ui.local_mut(cache_key, EditorDocCacheSlot::default, |slot| {
-            slot.valid = false;
-        });
         let now_dirty = file.content != file.saved_content;
         if now_dirty != file.dirty {
             file.dirty = now_dirty;
             dirty_update = Some(now_dirty);
         }
-    }
-
-    let need_center = file.pending_center_caret;
-    let need_reveal_find = file.find.pending_reveal_current || find_out.navigated;
-    let need_scroll_caret = file.pending_scroll_to_caret;
-    if vh > 0.0 && vw > 0.0 && (need_center || need_reveal_find || need_scroll_caret || moved) {
+        if need_caret_scroll {
+            // Re-scan once for caret scrolling and immediately warm `EditorDocCacheSlot` with the
+            // resulting layout snapshot so the follow-up convergence pass does ZERO redundant full
+            // document scan.
+            let (fresh_starts, fresh_max_units, fresh_crlf) = scan_document_layout(&file.content);
+            file.pending_center_caret = false;
+            file.find.pending_reveal_current = false;
+            file.pending_scroll_to_caret = false;
+            if need_center {
+                center_caret_in_viewport(
+                    file,
+                    &fresh_starts,
+                    fresh_max_units,
+                    vw,
+                    vh,
+                    char_w,
+                    line_h,
+                );
+            } else if need_reveal_find && file.find.open {
+                reveal_match_with_occlusion(
+                    file,
+                    &fresh_starts,
+                    fresh_max_units,
+                    vw,
+                    vh,
+                    char_w,
+                    line_h,
+                );
+            } else {
+                ensure_caret_visible(
+                    file,
+                    &fresh_starts,
+                    fresh_max_units,
+                    vw,
+                    vh,
+                    char_w,
+                    line_h,
+                );
+            }
+            let fresh_fp = ContentFingerprint::compute(&file.content, 0, 0);
+            let fresh_http_body = if is_http_message {
+                detect_http_body_section(&file.content)
+            } else {
+                (usize::MAX, SyntaxLang::Plain)
+            };
+            let fresh_fuzz = if is_http_message {
+                find_fuzz_marker_ranges(&file.content)
+            } else {
+                Vec::new()
+            };
+            ui.local_mut(cache_key, EditorDocCacheSlot::default, |slot| {
+                slot.fp = fresh_fp;
+                slot.path_hash = path_hash;
+                slot.is_http_message = is_http_message;
+                slot.valid = true;
+                slot.rev = slot.rev.wrapping_add(1);
+                slot.snapshot = Some(Arc::new(EditorDocSnapshot {
+                    line_starts: fresh_starts,
+                    max_line_units: fresh_max_units,
+                    has_crlf: fresh_crlf,
+                    lang,
+                    http_body_section: fresh_http_body,
+                    fuzz_marker_ranges: fresh_fuzz,
+                    line_spans: Mutex::new(HashMap::with_capacity(64)),
+                }));
+            });
+        } else {
+            ui.local_mut(cache_key, EditorDocCacheSlot::default, |slot| {
+                slot.valid = false;
+            });
+        }
+    } else if need_caret_scroll {
         file.pending_center_caret = false;
         file.find.pending_reveal_current = false;
         file.pending_scroll_to_caret = false;
-        if edited {
-            let (fresh_starts, fresh_max_units, _) = scan_document_layout(&file.content);
-            if need_center {
-                center_caret_in_viewport(file, &fresh_starts, fresh_max_units, vw, vh, char_w, line_h);
-            } else if need_reveal_find && file.find.open {
-                reveal_match_with_occlusion(file, &fresh_starts, fresh_max_units, vw, vh, char_w, line_h);
-            } else {
-                ensure_caret_visible(file, &fresh_starts, fresh_max_units, vw, vh, char_w, line_h);
-            }
-        } else if need_center {
+        if need_center {
             center_caret_in_viewport(file, line_starts, max_line_units, vw, vh, char_w, line_h);
         } else if need_reveal_find && file.find.open {
             reveal_match_with_occlusion(file, line_starts, max_line_units, vw, vh, char_w, line_h);

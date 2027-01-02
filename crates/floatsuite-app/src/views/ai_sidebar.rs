@@ -1048,7 +1048,7 @@ fn show_ai_surface(
                                                     ui.icon(IconName::Sparkle)
                                                         .size(10.5)
                                                         .text_color(t.accent);
-                                                    ui.text(format!("{skill_count} 技能"))
+                                                    ui.text(format_args!("{skill_count} 技能"))
                                                         .text_size(10.5)
                                                         .muted();
                                                 });
@@ -1065,7 +1065,7 @@ fn show_ai_surface(
                                                     ui.icon(IconName::Plug)
                                                         .size(10.5)
                                                         .text_color(t.accent);
-                                                    ui.text(format!("{mcp_count} MCP"))
+                                                    ui.text(format_args!("{mcp_count} MCP"))
                                                         .text_size(10.5)
                                                         .muted();
                                                 });
@@ -1393,16 +1393,10 @@ fn show_ai_surface(
                                         .when(show_compact_divider, |c| c.gap(msg_gap))
                                         .children(|ui| {
                             if show_compact_divider {
-                                let (chev, label) = if compact_earlier_expanded {
-                                    (
-                                        IconName::ChevronDown,
-                                        format!("收起较早消息（{earlier_count} 条）"),
-                                    )
+                                let chev = if compact_earlier_expanded {
+                                    IconName::ChevronDown
                                 } else {
-                                    (
-                                        IconName::ChevronRight,
-                                        format!("已压缩 {earlier_count} 条较早消息 · 展开查看"),
-                                    )
+                                    IconName::ChevronRight
                                 };
                                 ui.row()
                                     .w_fill()
@@ -1411,14 +1405,26 @@ fn show_ai_surface(
                                     .items_center()
                                     .children(|ui| {
                                         ui.row().w_fill().h(1).bg(t.border);
-                                        if ui
-                                            .button(format_args!("{label}"))
+                                        let clicked = if compact_earlier_expanded {
+                                            ui.button(format_args!(
+                                                "收起较早消息（{earlier_count} 条）"
+                                            ))
                                             .icon(chev)
                                             .small()
                                             .ghost()
                                             .aria_label("切换已压缩较早消息")
                                             .clicked()
-                                        {
+                                        } else {
+                                            ui.button(format_args!(
+                                                "已压缩 {earlier_count} 条较早消息 · 展开查看"
+                                            ))
+                                            .icon(chev)
+                                            .small()
+                                            .ghost()
+                                            .aria_label("切换已压缩较早消息")
+                                            .clicked()
+                                        };
+                                        if clicked {
                                             action = Some(AiSidebarAction::ToggleCompactEarlier);
                                         }
                                         ui.row().w_fill().h(1).bg(t.border);
@@ -1431,16 +1437,10 @@ fn show_ai_surface(
                                     } else {
                                         IconName::ChevronRight
                                     };
-                                    let toggle_label = if msg.compact_expanded {
-                                        format!(
-                                            "上下文摘要（已压缩 {} 条） · 收起",
-                                            msg.compacted_count
-                                        )
+                                    let toggle_suffix = if msg.compact_expanded {
+                                        "收起"
                                     } else {
-                                        format!(
-                                            "上下文摘要（已压缩 {} 条） · 点击展开",
-                                            msg.compacted_count
-                                        )
+                                        "点击展开"
                                     };
                                     ui.column()
                                         .w_fill()
@@ -1461,7 +1461,10 @@ fn show_ai_surface(
                                                         .size(12)
                                                         .text_color(t.accent);
                                                     if ui
-                                                        .button(format_args!("{toggle_label}"))
+                                                        .button(format_args!(
+                                                            "上下文摘要（已压缩 {} 条） · {toggle_suffix}",
+                                                            msg.compacted_count
+                                                        ))
                                                         .icon(chev)
                                                         .small()
                                                         .ghost()
@@ -4746,45 +4749,101 @@ fn tool_call_live_phrase(name: &str) -> &'static str {
     }
 }
 
-fn summarize_agent_trace_header(
+/// Zero-allocation formatter for the collapsed/expanded agent execution trace header.
+enum AgentTraceHeaderDisplay {
+    Live {
+        phrase: &'static str,
+        done_count: usize,
+    },
+    Summary {
+        thinking_secs: Option<f32>,
+        phrases: [&'static str; 3],
+        phrase_len: usize,
+        overflow: bool,
+    },
+}
+
+impl std::fmt::Display for AgentTraceHeaderDisplay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::Live { phrase, done_count } => {
+                if done_count > 0 {
+                    write!(f, "{phrase}（已完成 {done_count} 步）")
+                } else {
+                    f.write_str(phrase)
+                }
+            }
+            Self::Summary {
+                thinking_secs,
+                phrases,
+                phrase_len,
+                overflow,
+            } => {
+                if let Some(secs) = thinking_secs {
+                    write!(f, "已思考 ({secs:.1}s)，")?;
+                }
+                for (i, p) in phrases[..phrase_len].iter().enumerate() {
+                    if i > 0 {
+                        f.write_str("，")?;
+                    }
+                    f.write_str(p)?;
+                }
+                if overflow {
+                    f.write_str("等")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+fn summarize_agent_trace_header_display(
     has_reasoning: bool,
     thinking_secs: Option<f32>,
     tool_calls: &[AiToolCallStep],
     is_streaming: bool,
-) -> String {
+) -> AgentTraceHeaderDisplay {
     if is_streaming
         && let Some(running) = tool_calls.iter().rev().find(|tc| !tc.done)
     {
         let done_count = tool_calls.iter().filter(|tc| tc.done).count();
-        let live = tool_call_live_phrase(&running.name);
-        return if done_count > 0 {
-            format!("{live}（已完成 {done_count} 步）")
-        } else {
-            live.to_owned()
+        return AgentTraceHeaderDisplay::Live {
+            phrase: tool_call_live_phrase(&running.name),
+            done_count,
         };
     }
 
-    let mut phrases: Vec<&'static str> = Vec::new();
+    let mut phrases = [""; 3];
+    let mut phrase_len = 0usize;
+    let mut overflow = false;
     for tc in tool_calls {
         let p = tool_call_past_phrase(&tc.name);
-        if !phrases.contains(&p) {
-            phrases.push(p);
+        if phrases[..phrase_len].contains(&p) {
+            continue;
+        }
+        if phrase_len < 3 {
+            phrases[phrase_len] = p;
+            phrase_len += 1;
+        } else {
+            overflow = true;
+            break;
         }
     }
 
-    let overflow = phrases.len() > 3;
-    let shown = &phrases[..phrases.len().min(3)];
-    let joined = shown.join("，");
-    let suffix = if overflow { "等" } else { "" };
-    if has_reasoning {
-        if let Some(secs) = thinking_secs {
-            format!("已思考 ({secs:.1}s)，{joined}{suffix}")
-        } else {
-            format!("{joined}{suffix}")
-        }
-    } else {
-        format!("{joined}{suffix}")
+    AgentTraceHeaderDisplay::Summary {
+        thinking_secs: has_reasoning.then_some(thinking_secs).flatten(),
+        phrases,
+        phrase_len,
+        overflow,
     }
+}
+
+#[derive(Default)]
+struct ReasoningPreviewCache {
+    msg_id: u64,
+    len: usize,
+    ptr: usize,
+    preview: Arc<str>,
 }
 
 /// Computes a smooth 0..1 open reveal factor whenever a disclosure transitions from closed to
@@ -4833,24 +4892,32 @@ fn show_quiet_reasoning_block(
     } else {
         IconName::ChevronRight
     };
-    let header_text = if is_thinking_live {
-        "正在思考…".to_owned()
-    } else if let Some(secs) = thinking_secs {
-        format!("思考过程 ({secs:.1}s)")
-    } else {
-        "思考过程".to_owned()
-    };
     let mut header_theme = t;
     header_theme.foreground = t.muted_foreground;
     ui.with_theme(header_theme, |ui| {
-        if ui
-            .button(format_args!("{header_text}"))
-            .icon(chev)
-            .small()
-            .ghost()
-            .aria_label("切换思考过程")
-            .clicked()
-        {
+        let clicked = if is_thinking_live {
+            ui.button("正在思考…")
+                .icon(chev)
+                .small()
+                .ghost()
+                .aria_label("切换思考过程")
+                .clicked()
+        } else if let Some(secs) = thinking_secs {
+            ui.button(format_args!("思考过程 ({secs:.1}s)"))
+                .icon(chev)
+                .small()
+                .ghost()
+                .aria_label("切换思考过程")
+                .clicked()
+        } else {
+            ui.button("思考过程")
+                .icon(chev)
+                .small()
+                .ghost()
+                .aria_label("切换思考过程")
+                .clicked()
+        };
+        if clicked {
             *action = Some(AiSidebarAction::ToggleReasoning(msg_id));
         }
     });
@@ -4927,8 +4994,12 @@ fn show_agent_execution_trace(
     let has_live_tool = tool_calls.iter().any(|tc| !tc.done);
     let any_failed = tool_calls.iter().any(|tc| tc.done && !tc.ok);
 
-    let header_text =
-        summarize_agent_trace_header(has_reasoning, thinking_secs, tool_calls, is_streaming);
+    let header_text = summarize_agent_trace_header_display(
+        has_reasoning,
+        thinking_secs,
+        tool_calls,
+        is_streaming,
+    );
     let chev = if expanded {
         IconName::ChevronDown
     } else {
@@ -5018,11 +5089,21 @@ fn show_agent_execution_trace(
                     let is_last = row_cursor + 1 == total_rows;
                     row_cursor += 1;
                     let is_thinking_live = is_streaming && !has_content && !has_live_tool;
-                    let preview = single_line_preview(reasoning, 96);
-                    let think_label = match thinking_secs {
-                        Some(secs) => format!("思考 ({secs:.1}s)"),
-                        None => "思考".to_owned(),
-                    };
+                    let r_len = reasoning.len();
+                    let r_ptr = reasoning.as_ptr() as usize;
+                    let preview: Arc<str> = ui.local_mut(
+                        ("ai_trace_reason_preview", msg_id),
+                        ReasoningPreviewCache::default,
+                        |cache| {
+                            if cache.msg_id != msg_id || cache.len != r_len || cache.ptr != r_ptr {
+                                cache.msg_id = msg_id;
+                                cache.len = r_len;
+                                cache.ptr = r_ptr;
+                                cache.preview = Arc::from(single_line_preview(reasoning, 96));
+                            }
+                            Arc::clone(&cache.preview)
+                        },
+                    );
                     let hover_bg = t.muted.alpha(if is_dark { 0.45 } else { 0.55 });
                     let line_col = t.border_strong.alpha(0.65);
                     let dot_col = if is_thinking_live {
@@ -5062,12 +5143,18 @@ fn show_agent_execution_trace(
                                 } else {
                                     t.muted_foreground
                                 });
-                            ui.text(think_label.as_str()).text_size(12.0).muted();
+                            if let Some(secs) = thinking_secs {
+                                ui.text(format_args!("思考 ({secs:.1}s)"))
+                                    .text_size(12.0)
+                                    .muted();
+                            } else {
+                                ui.text("思考").text_size(12.0).muted();
+                            }
                             ui.text("·")
                                 .text_size(12.0)
                                 .text_color(t.muted_foreground.alpha(0.65));
                             ui.row().w_fill().min_w(0).overflow_hidden().children(|ui| {
-                                ui.text(preview.as_str())
+                                ui.text(preview.as_ref())
                                     .text_size(12.0)
                                     .muted()
                                     .truncate();
@@ -5242,15 +5329,17 @@ fn show_trace_tool_row(
 
             ui.row().w_fill().min_w(0).overflow_hidden().children(|ui| {
                 if failed && !tc.output_preview.trim().is_empty() {
-                    let err_line = if target.is_empty() {
-                        tc.output_preview.clone()
+                    if target.is_empty() {
+                        ui.text(tc.output_preview.as_str())
+                            .text_size(11.5)
+                            .text_color(t.danger)
+                            .truncate();
                     } else {
-                        format!("{target} — {}", tc.output_preview)
-                    };
-                    ui.text(err_line.as_str())
-                        .text_size(11.5)
-                        .text_color(t.danger)
-                        .truncate();
+                        ui.text(format_args!("{target} — {}", tc.output_preview))
+                            .text_size(11.5)
+                            .text_color(t.danger)
+                            .truncate();
+                    }
                 } else if !target.is_empty() {
                     ui.row()
                         .max_w(360)

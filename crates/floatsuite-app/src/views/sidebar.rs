@@ -2657,12 +2657,9 @@ fn render_trailing_badge_in_card(
             .left(local_x)
             .top(local_y)
             .children(|ui| {
-                let aria_text = text.as_str();
-                let aria_name = item_name.as_str();
-                let label_for_measure = item_name.clone();
                 ui.canvas(shield_w, shield_h)
                     .pointer_events_none()
-                    .aria_label(format_args!("角标 {aria_name}: {aria_text}"))
+                    .aria_label(format_args!("角标 {item_name}: {text}"))
                     .paint(move |p| {
                         // Only paint the soft fade + backdrop when the row label actually extends
                         // near the badge slot; otherwise leave the canvas transparent so native
@@ -2674,7 +2671,7 @@ fn render_trailing_badge_in_card(
                             + (label_font_size + 2.0)
                             + 6.0;
                         let label_end_x =
-                            label_start_x + p.measure(Font::ui(label_font_size), &label_for_measure);
+                            label_start_x + p.measure(Font::ui(label_font_size), &item_name);
                         let pill_left_x = win_x + fade_w;
                         if label_end_x > pill_left_x - 4.0 {
                             let steps = 8usize;

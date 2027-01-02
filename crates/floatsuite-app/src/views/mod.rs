@@ -4200,7 +4200,7 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                     }
                                     ui.spacer();
                                     if out_ok && !out_text.is_empty() {
-                                        ui.text(format!("{} B", out_text.len()))
+                                        ui.text(format_args!("{} B", out_text.len()))
                                             .text_size(11)
                                             .tabular_nums(true)
                                             .text_color(t.muted_foreground);

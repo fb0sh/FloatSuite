@@ -11,6 +11,7 @@
 //!   wheel-to-arrow translation, full Ctrl+A..Z, word-editing chords, and F1..F12
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use cpui::accesskit::Role;
 use cpui::{Color, CursorIcon, Font, FontWeight, IconName, Key, KeyCode, Rect, Sizing, Ui};
@@ -242,10 +243,16 @@ pub fn show_terminal_pane(
     let pointer_now = ui.pointer();
     let line_h_now = term.last_cell_metrics.1.max(1.0);
     let now_elapsed = ui.elapsed();
-    let prev_scroll_frame = term.scroll_last_frame.replace(now_elapsed);
-    let dt_secs = prev_scroll_frame
-        .map(|prev| now_elapsed.saturating_sub(prev).as_secs_f32())
-        .unwrap_or(1.0 / 60.0);
+    // Only advance `dt_secs` when the frame clock actually progressed so cpui's same-frame
+    // multi-pass convergence (identical `ui.elapsed()`) never double-steps smooth wheel easing.
+    let same_frame_pass = term.scroll_last_frame == Some(now_elapsed);
+    let dt_secs = if same_frame_pass {
+        0.0
+    } else {
+        let prev = term.scroll_last_frame.replace(now_elapsed);
+        prev.map(|p| now_elapsed.saturating_sub(p).as_secs_f32())
+            .unwrap_or(1.0 / 60.0)
+    };
 
     let (init_sb_len, init_alt, init_mouse_rep, init_mouse_sgr, init_app_cursor, init_exited, init_rows, init_cols) =
         term.cached_snapshot
@@ -331,9 +338,11 @@ pub fn show_terminal_pane(
             if !is_notched || !ui.theme().motion_effects.scroll {
                 term.scroll_px = term.scroll_target_px;
             } else {
-                step_smooth_scroll(&mut term.scroll_px, term.scroll_target_px, dt_secs);
+                if !same_frame_pass {
+                    step_smooth_scroll(&mut term.scroll_px, term.scroll_target_px, dt_secs);
+                }
                 if (term.scroll_target_px - term.scroll_px).abs() > 0.25 {
-                    ui.request_repaint();
+                    ui.request_repaint_after(Duration::from_millis(16));
                 }
             }
             if term.scroll_px > 0.0 {
@@ -347,9 +356,15 @@ pub fn show_terminal_pane(
         term.scroll_target_px = term.scroll_target_px.clamp(0.0, max_scroll_px);
         term.scroll_px = term.scroll_px.clamp(0.0, max_scroll_px);
         if (term.scroll_target_px - term.scroll_px).abs() > 0.25 {
-            step_smooth_scroll(&mut term.scroll_px, term.scroll_target_px, dt_secs);
-            if (term.scroll_target_px - term.scroll_px).abs() > 0.25 {
-                ui.request_repaint();
+            if !ui.theme().motion_effects.scroll {
+                term.scroll_px = term.scroll_target_px;
+            } else {
+                if !same_frame_pass {
+                    step_smooth_scroll(&mut term.scroll_px, term.scroll_target_px, dt_secs);
+                }
+                if (term.scroll_target_px - term.scroll_px).abs() > 0.25 {
+                    ui.request_repaint_after(Duration::from_millis(16));
+                }
             }
         }
     } else {
