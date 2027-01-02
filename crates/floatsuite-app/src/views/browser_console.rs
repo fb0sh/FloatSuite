@@ -3338,9 +3338,14 @@ pub fn show_browser_console_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                 ui.text(hint).text_size(10.0).muted();
                                             });
 
-                                        for idx in win_start..win_end {
-                                            let item =
-                                                &app.browser_console.completion_memo_items[idx];
+                                        for (idx, item) in app
+                                            .browser_console
+                                            .completion_memo_items
+                                            .iter()
+                                            .enumerate()
+                                            .take(win_end)
+                                            .skip(win_start)
+                                        {
                                             render_completion_row(
                                                 ui,
                                                 item,

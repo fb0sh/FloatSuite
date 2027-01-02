@@ -12662,8 +12662,7 @@ impl FloatSuiteApp {
         let mut cache = self.ai.token_cache.borrow_mut();
 
         let mut history_tokens = 0u64;
-        let mut accumulate_msg = |idx: usize| {
-            let msg = &self.ai.messages[idx];
+        let mut accumulate_msg = |msg: &AiChatMessage| {
             let body = if msg.role == AiRole::User && !msg.wire_content.is_empty() {
                 msg.wire_content.as_str()
             } else {
@@ -12687,18 +12686,18 @@ impl FloatSuiteApp {
         };
         match self.latest_compact_index() {
             Some(cidx) => {
-                accumulate_msg(cidx);
+                accumulate_msg(&self.ai.messages[cidx]);
                 let tail_start = (cidx + 1).max(self.ai.messages.len().saturating_sub(24));
-                for idx in tail_start..self.ai.messages.len() {
-                    if self.ai.messages[idx].role != AiRole::Compact {
-                        accumulate_msg(idx);
+                for msg in &self.ai.messages[tail_start..] {
+                    if msg.role != AiRole::Compact {
+                        accumulate_msg(msg);
                     }
                 }
             }
             None => {
                 let start = self.ai.messages.len().saturating_sub(24);
-                for idx in start..self.ai.messages.len() {
-                    accumulate_msg(idx);
+                for msg in &self.ai.messages[start..] {
+                    accumulate_msg(msg);
                 }
             }
         }
