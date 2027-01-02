@@ -1,5 +1,20 @@
 # Changelog
 
+<!-- semifold:release version=0.2.6 -->
+## v0.2.6
+
+### New Features
+
+- **AI 无限退避重试与实时报错倒计时**：远端/网关/流中途截断等错误（如 `the reply ended before it was complete`）改为按 `1s → 3s → 5s → 10s → 15s → 30s → 1m → 2m → 3m → 3m …` 无限重试直到恢复或点击「停止」；界面实时展示第 N 次重试倒计时、完整报错原因与「立即重试」按钮。
+
+### Dependencies
+
+- Update floatsuite-core to 0.2.6.
+- Update floatsuite-plugin to 0.2.6.
+- Update floatsuite-proxy to 0.2.6.
+- Update floatsuite-terminal to 0.2.6.
+<!-- semifold:release:end -->
+
 <!-- semifold:release version=0.2.5 -->
 ## v0.2.5
 
