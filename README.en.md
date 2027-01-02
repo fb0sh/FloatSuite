@@ -17,6 +17,7 @@
   <a href="https://github.com/DEEIX-AI/cpui"><img alt="Built with CPUI" src="https://img.shields.io/badge/Built%20with-CPUI-6e40c9" /></a>
   <img alt="Rust" src="https://img.shields.io/badge/Rust-2024-b7410e" />
   <img alt="Platforms" src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Linux%20%7C%20Windows-555" />
+  <a href="#license"><img alt="License" src="https://img.shields.io/badge/License-GPL--3.0%20%7C%20Commercial-2ea44f" /></a>
 </p>
 
 <p align="center">
@@ -289,3 +290,10 @@ The interface is written in Rust and rendered on the CPU by [CPUI](https://githu
 - [CPUI Agent Handbook](docs/guides/cpui-agent-handbook.md)
 - [CPUI Evaluation & Platform Notes](docs/research/cpui-evaluation.md)
 - [CPUI](https://github.com/DEEIX-AI/cpui) · [Winc](https://github.com/DEEIX-AI/winc) · [Rust](https://www.rust-lang.org)
+
+## License
+
+FloatSuite is dual-licensed under **GPL-3.0 + Commercial License**:
+
+- **Open Source License**: Licensed under the [GNU General Public License v3.0 (`GPL-3.0-only`)](./LICENSE), free for personal, security research, and open-source use/modification/redistribution under GPL-3.0 terms.
+- **Commercial License**: For closed-source integration, OEM / white-label distribution, or any commercial use case that cannot comply with GPL-3.0 copyleft requirements, see [LICENSE-COMMERCIAL.md](./LICENSE-COMMERCIAL.md) and contact `fb0sh@outlook.com`.

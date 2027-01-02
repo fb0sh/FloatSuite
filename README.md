@@ -17,6 +17,7 @@
   <a href="https://github.com/DEEIX-AI/cpui"><img alt="Built with CPUI" src="https://img.shields.io/badge/Built%20with-CPUI-6e40c9" /></a>
   <img alt="Rust" src="https://img.shields.io/badge/Rust-2024-b7410e" />
   <img alt="Platforms" src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Linux%20%7C%20Windows-555" />
+  <a href="#许可证--license"><img alt="License" src="https://img.shields.io/badge/License-GPL--3.0%20%7C%20Commercial-2ea44f" /></a>
 </p>
 
 <p align="center">
@@ -289,3 +290,10 @@ cargo test
 - [CPUI Agent 开发手册](docs/guides/cpui-agent-handbook.md)
 - [CPUI 选型与平台边界调研](docs/research/cpui-evaluation.md)
 - [CPUI](https://github.com/DEEIX-AI/cpui) · [Winc](https://github.com/DEEIX-AI/winc) · [Rust](https://www.rust-lang.org)
+
+## 许可证 / License
+
+FloatSuite 采用 **GPL-3.0 + Commercial License（商业授权）双协议**：
+
+- **开源协议**：遵循 [GNU General Public License v3.0（GPL-3.0-only）](./LICENSE)，可供个人、研究及遵循 GPL-3.0 条款的开源项目免费使用、修改与分发。
+- **商业授权**：如需将 FloatSuite 或其衍生作品用于闭源集成、OEM / 白标发行或其他无法满足 GPL-3.0 开源义务的商业场景，请查阅 [商业授权说明（LICENSE-COMMERCIAL.md）](./LICENSE-COMMERCIAL.md) 并联系 `fb0sh@outlook.com` 获取商业授权。

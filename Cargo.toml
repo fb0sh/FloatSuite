@@ -12,6 +12,9 @@ members = [
 version = "0.2.2"
 edition = "2024"
 rust-version = "1.89"
+# Dual-licensed under GPL-3.0-only OR Commercial License (see LICENSE and LICENSE-COMMERCIAL.md).
+license = "GPL-3.0-only"
+repository = "https://github.com/fb0sh/FloatSuite"
 
 [workspace.dependencies]
 aes = "0.8"
