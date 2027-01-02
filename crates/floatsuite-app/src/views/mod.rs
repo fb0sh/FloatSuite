@@ -3401,6 +3401,10 @@ enum StatusBarAction {
     QuickCodecClear,
     QuickCodecCopy(String),
     OpenSettings(SettingsSection),
+    UpdatePrimaryAction,
+    CancelUpdateDownload,
+    OpenReleaseNotes,
+    OpenUpdateReleasePage(String),
     ExportCa(CaExportFormat),
     OpenHistoryTab,
     RefreshHistory,
@@ -4307,6 +4311,189 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     });
                 });
 
+                // Winc-style unobtrusive app update pill: completely hidden until a newer version
+                // is discovered, then advances in place: 更新 vX.Y.Z -> 下载中 xx% -> 重启以更新.
+                match &app.updater.status {
+                    crate::state::AppUpdateStatus::Available(rel) => {
+                        let ver = rel.version.clone();
+                        let html_url = rel.html_url.clone();
+                        let can_self = app.updater.delivery.can_self_replace()
+                            && !rel.asset_sha256.is_empty();
+                        let tip = if can_self {
+                            format!("发现新版本 FloatSuite v{ver}，点击开始下载并校验更新")
+                        } else {
+                            format!("发现新版本 FloatSuite v{ver}，点击打开 GitHub Releases 下载页")
+                        };
+                        let up_btn = ui
+                            .row()
+                            .h(22)
+                            .items_center()
+                            .rounded(5)
+                            .bg(t.accent.alpha(if is_dark { 0.22 } else { 0.13 }))
+                            .children(|ui| {
+                                ui.with_theme(active_footer_theme, |ui| {
+                                    ui.button(format_args!("更新 v{ver}"))
+                                        .icon(IconName::Download)
+                                        .ghost()
+                                        .small()
+                                        .aria_label("状态栏更新按钮")
+                                        .tooltip(tip)
+                                        .response()
+                                })
+                            });
+                        if up_btn.clicked() {
+                            action = Some(StatusBarAction::UpdatePrimaryAction);
+                        }
+                        ui.context_menu(&up_btn).children(|ui| {
+                            status_menu_open = true;
+                            ui.with_theme(t, |ui| {
+                                let primary_lbl = if can_self {
+                                    format!("下载并更新至 v{ver}")
+                                } else {
+                                    format!("打开 v{ver} 下载页")
+                                };
+                                if ui.menu_item(primary_lbl).icon(IconName::Download).clicked() {
+                                    action = Some(StatusBarAction::UpdatePrimaryAction);
+                                }
+                                if ui
+                                    .menu_item("在浏览器打开 Release 页面")
+                                    .icon(IconName::ExternalLink)
+                                    .clicked()
+                                {
+                                    action = Some(StatusBarAction::OpenUpdateReleasePage(html_url));
+                                }
+                                ui.menu_separator();
+                                if ui.menu_item("关于与更新设置").icon(IconName::Settings).clicked() {
+                                    action =
+                                        Some(StatusBarAction::OpenSettings(SettingsSection::Updates));
+                                }
+                            });
+                        });
+                    }
+                    crate::state::AppUpdateStatus::Downloading { release, stage, .. } => {
+                        let ver = release.version.clone();
+                        let label = match app.updater.download_percent() {
+                            Some(pct) => format!("下载中 {pct}%"),
+                            None => "下载中...".to_owned(),
+                        };
+                        let tip = format!("正在更新至 v{ver}：{stage}（点击查看详情，右键可取消）");
+                        let up_btn = ui
+                            .row()
+                            .h(22)
+                            .items_center()
+                            .rounded(5)
+                            .bg(t.accent.alpha(if is_dark { 0.18 } else { 0.10 }))
+                            .tabular_nums(true)
+                            .children(|ui| {
+                                ui.with_theme(active_footer_theme, |ui| {
+                                    ui.button(label)
+                                        .icon(IconName::Download)
+                                        .ghost()
+                                        .small()
+                                        .aria_label("状态栏更新按钮")
+                                        .tooltip(tip)
+                                        .response()
+                                })
+                            });
+                        if up_btn.clicked() {
+                            action = Some(StatusBarAction::UpdatePrimaryAction);
+                        }
+                        ui.context_menu(&up_btn).children(|ui| {
+                            status_menu_open = true;
+                            ui.with_theme(t, |ui| {
+                                if ui.menu_item("查看下载详情").icon(IconName::Settings).clicked() {
+                                    action =
+                                        Some(StatusBarAction::OpenSettings(SettingsSection::Updates));
+                                }
+                                if ui.menu_item("取消下载").icon(IconName::Close).clicked() {
+                                    action = Some(StatusBarAction::CancelUpdateDownload);
+                                }
+                            });
+                        });
+                    }
+                    crate::state::AppUpdateStatus::ReadyToRestart { release, .. } => {
+                        let ver = release.version.clone();
+                        let up_btn = ui
+                            .row()
+                            .h(22)
+                            .items_center()
+                            .rounded(5)
+                            .bg(t.success.alpha(if is_dark { 0.24 } else { 0.15 }))
+                            .children(|ui| {
+                                ui.with_theme(active_footer_theme, |ui| {
+                                    ui.button("重启以更新")
+                                        .icon(IconName::Refresh)
+                                        .ghost()
+                                        .small()
+                                        .aria_label("状态栏更新按钮")
+                                        .tooltip(format_args!(
+                                            "FloatSuite v{ver} 已通过 SHA-256 校验，点击重启以应用更新"
+                                        ))
+                                        .response()
+                                })
+                            });
+                        if up_btn.clicked() {
+                            action = Some(StatusBarAction::UpdatePrimaryAction);
+                        }
+                        ui.context_menu(&up_btn).children(|ui| {
+                            status_menu_open = true;
+                            ui.with_theme(t, |ui| {
+                                if ui
+                                    .menu_item(format_args!("立即重启应用 v{ver}"))
+                                    .icon(IconName::Refresh)
+                                    .clicked()
+                                {
+                                    action = Some(StatusBarAction::UpdatePrimaryAction);
+                                }
+                                if ui.menu_item("关于与更新设置").icon(IconName::Settings).clicked() {
+                                    action =
+                                        Some(StatusBarAction::OpenSettings(SettingsSection::Updates));
+                                }
+                            });
+                        });
+                    }
+                    crate::state::AppUpdateStatus::Failed { release, error, .. } => {
+                        let ver = release.version.clone();
+                        let tip = format!("更新至 v{ver} 失败：{error}（点击重试）");
+                        let up_btn = ui
+                            .row()
+                            .h(22)
+                            .items_center()
+                            .rounded(5)
+                            .bg(t.danger.alpha(if is_dark { 0.22 } else { 0.13 }))
+                            .children(|ui| {
+                                ui.with_theme(active_footer_theme, |ui| {
+                                    ui.button("更新失败 · 重试")
+                                        .icon(IconName::Refresh)
+                                        .ghost()
+                                        .small()
+                                        .aria_label("状态栏更新按钮")
+                                        .tooltip(tip)
+                                        .response()
+                                })
+                            });
+                        if up_btn.clicked() {
+                            action = Some(StatusBarAction::UpdatePrimaryAction);
+                        }
+                        ui.context_menu(&up_btn).children(|ui| {
+                            status_menu_open = true;
+                            ui.with_theme(t, |ui| {
+                                if ui.menu_item("重试更新").icon(IconName::Refresh).clicked() {
+                                    action = Some(StatusBarAction::UpdatePrimaryAction);
+                                }
+                                if ui.menu_item("关于与更新设置").icon(IconName::Settings).clicked() {
+                                    action =
+                                        Some(StatusBarAction::OpenSettings(SettingsSection::Updates));
+                                }
+                            });
+                        });
+                    }
+                    crate::state::AppUpdateStatus::Idle
+                    | crate::state::AppUpdateStatus::Checking { .. }
+                    | crate::state::AppUpdateStatus::UpToDate
+                    | crate::state::AppUpdateStatus::CheckFailed(_) => {}
+                }
+
                 let ca_btn = ui
                     .button("CA 证书")
                     .icon(IconName::Shield)
@@ -4585,6 +4772,13 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         if ui.menu_item("插件管理").icon(IconName::Plug).clicked() {
                             action = Some(StatusBarAction::OpenSettings(SettingsSection::Plugins));
                         }
+                        ui.menu_separator();
+                        if ui.menu_item("关于与更新").icon(IconName::Refresh).clicked() {
+                            action = Some(StatusBarAction::OpenSettings(SettingsSection::Updates));
+                        }
+                        if ui.menu_item("查看更新日志").icon(IconName::FileText).clicked() {
+                            action = Some(StatusBarAction::OpenReleaseNotes);
+                        }
                     });
                 });
 
@@ -4784,6 +4978,10 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 app.status_message = Some("已复制编解码结果到剪贴板".to_owned());
             }
             StatusBarAction::OpenSettings(section) => app.open_settings_tab(section),
+            StatusBarAction::UpdatePrimaryAction => app.trigger_status_bar_update_action(),
+            StatusBarAction::CancelUpdateDownload => app.cancel_update_download(),
+            StatusBarAction::OpenReleaseNotes => app.open_release_notes_tab(),
+            StatusBarAction::OpenUpdateReleasePage(url) => app.open_external_url(&url),
             StatusBarAction::ExportCa(format) => {
                 app.pending_ca_export_format = Some(format);
                 let dialog = match format {

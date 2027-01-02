@@ -1079,6 +1079,88 @@ pub enum SettingsSection {
     Browser,
     Workbench,
     Plugins,
+    Updates,
+}
+
+/// Live state machine for FloatSuite's Winc-UI / Magpie-engine self-updater.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum AppUpdateStatus {
+    /// No check has completed in this session yet (or dismissed).
+    #[default]
+    Idle,
+    /// Checking GitHub Releases in the background.
+    Checking { manual: bool },
+    /// Current version is already up to date.
+    UpToDate,
+    /// Checking for updates failed (only surfaced prominently on manual checks).
+    CheckFailed(String),
+    /// A strictly newer version is available for download / open-in-browser.
+    Available(Box<floatsuite_core::updater::ReleaseInfo>),
+    /// Downloading, verifying SHA-256, and staging the release archive.
+    Downloading {
+        release: Box<floatsuite_core::updater::ReleaseInfo>,
+        downloaded: u64,
+        total: Option<u64>,
+        stage: String,
+    },
+    /// Download verified & staged next to the install target; clicking restart swaps & relaunches.
+    ReadyToRestart {
+        release: Box<floatsuite_core::updater::ReleaseInfo>,
+        staged: Box<floatsuite_core::updater::StagedUpdate>,
+    },
+    /// Download, verification, or swap failed (retains `used_mirror` to offer direct GitHub retry).
+    Failed {
+        release: Box<floatsuite_core::updater::ReleaseInfo>,
+        error: String,
+        used_mirror: Option<String>,
+    },
+}
+
+/// App-level self-updater state shared by the bottom status bar pill and Settings → 关于与更新.
+#[derive(Debug, Clone)]
+pub struct AppUpdaterState {
+    pub status: AppUpdateStatus,
+    pub delivery: floatsuite_core::updater::UpdateDelivery,
+    pub check_seq: u64,
+    pub download_seq: u64,
+    pub download_cancel: Option<Arc<AtomicBool>>,
+    pub next_auto_check_at: Option<Instant>,
+    pub startup_check_pending: bool,
+    pub pending_quit: bool,
+}
+
+impl Default for AppUpdaterState {
+    fn default() -> Self {
+        Self {
+            status: AppUpdateStatus::Idle,
+            delivery: floatsuite_core::updater::UpdateDelivery::DownloadOnly {
+                reason: "尚未检测安装方式".to_owned(),
+            },
+            check_seq: 0,
+            download_seq: 0,
+            download_cancel: None,
+            next_auto_check_at: None,
+            startup_check_pending: false,
+            pending_quit: false,
+        }
+    }
+}
+
+impl AppUpdaterState {
+    /// Returns the download percentage `0..=100` when downloading with a known total size.
+    pub fn download_percent(&self) -> Option<u8> {
+        if let AppUpdateStatus::Downloading {
+            downloaded,
+            total: Some(total),
+            ..
+        } = &self.status
+            && *total > 0
+        {
+            let pct = (*downloaded).min(*total).saturating_mul(100) / *total;
+            return Some(u8::try_from(pct).unwrap_or(100));
+        }
+        None
+    }
 }
 
 /// Metadata for a single tab displayed in the unified tab bar.
@@ -5283,6 +5365,7 @@ pub struct FloatSuiteApp {
     pub plugin_diff_modal_seq: u64,
     pub plugin_diff_modal_open_pending: bool,
     last_plugin_tick_poll: Instant,
+    pub updater: AppUpdaterState,
     pub pending_fuzz_wordlist_target: Option<(u64, usize)>,
     last_session_fingerprint: u64,
     session_dirty_since: Option<Instant>,
@@ -5329,6 +5412,7 @@ impl FloatSuiteApp {
         }
         app.refresh_detected_browsers();
         app.maybe_open_release_notes_on_startup();
+        app.init_live_updater_on_startup();
         app
     }
 
@@ -5399,6 +5483,7 @@ impl FloatSuiteApp {
                     dir.proxy_config_path(),
                     dir.plugins_config_path(),
                     dir.browser_config_path(),
+                    dir.updates_config_path(),
                     dir.workbench_config_path(),
                     dir.ai_config_path(),
                 ] {
@@ -5594,6 +5679,7 @@ impl FloatSuiteApp {
             plugin_diff_modal_seq: 0,
             plugin_diff_modal_open_pending: false,
             last_plugin_tick_poll: Instant::now(),
+            updater: AppUpdaterState::default(),
             pending_fuzz_wordlist_target: None,
             last_session_fingerprint: 0,
             session_dirty_since: None,
@@ -6237,6 +6323,7 @@ impl FloatSuiteApp {
                         SettingsSection::Browser => "browser",
                         SettingsSection::Workbench => "workbench",
                         SettingsSection::Plugins => "plugins",
+                        SettingsSection::Updates => "updates",
                     }
                     .to_owned(),
                 }),
@@ -6670,6 +6757,7 @@ impl FloatSuiteApp {
                         "browser" => SettingsSection::Browser,
                         "workbench" => SettingsSection::Workbench,
                         "plugins" => SettingsSection::Plugins,
+                        "updates" | "about" => SettingsSection::Updates,
                         _ => SettingsSection::Ai,
                     };
                     self.open_settings_tab(sec);
@@ -10095,11 +10183,364 @@ impl FloatSuiteApp {
         let state = floatsuite_core::release_notes::ReleaseNotesState::load(
             self.backend.config_dir(),
         );
+        let upgraded_from = state.last_seen_version.clone();
         if state.should_auto_open(ver) {
             self.open_release_notes_tab();
+            if let Some(prev) = upgraded_from
+                && floatsuite_core::updater::is_newer_version(ver, &prev)
+            {
+                self.pending_toasts.push_back((
+                    format!("FloatSuite 已更新至 v{ver}（由 v{prev} 升级）"),
+                    cpui::Tone::Success,
+                ));
+            }
             true
         } else {
             false
+        }
+    }
+
+    /// Initializes the Winc-UI / Magpie-engine updater on live desktop startup:
+    /// cleans up any leftover `.retired` / `.old` files from a prior self-update, detects install
+    /// delivery mode, and schedules the 5-second delayed initial check if `auto_check` is enabled.
+    pub fn init_live_updater_on_startup(&mut self) {
+        if let Ok(exe) = std::env::current_exe() {
+            floatsuite_core::updater::cleanup_retired_artifacts(&exe);
+            self.updater.delivery = floatsuite_core::updater::detect_delivery_for_exe(&exe);
+        } else {
+            self.updater.delivery = floatsuite_core::updater::detect_current_delivery();
+        }
+        if self.global_dir.config.updates.auto_check {
+            self.updater.startup_check_pending = true;
+            self.updater.next_auto_check_at =
+                Some(Instant::now() + floatsuite_core::updater::STARTUP_CHECK_DELAY);
+            self.backend
+                .schedule_wake_after(floatsuite_core::updater::STARTUP_CHECK_DELAY);
+        }
+    }
+
+    /// Periodically driven from `process_backend_events` (zero polling in `App::ui`):
+    /// fires the initial 5s delayed check and subsequent interval checks (clamped to 10-minute
+    /// sleep-resume checks matching Winc's `CHECK_POLL`).
+    pub fn poll_scheduled_update_check(&mut self) {
+        if self.headless_test || !self.global_dir.config.updates.auto_check {
+            return;
+        }
+        let Some(due_at) = self.updater.next_auto_check_at else {
+            return;
+        };
+        let now = Instant::now();
+        if now < due_at {
+            return;
+        }
+        let interval_secs = self.global_dir.config.updates.interval_secs();
+        let persisted = floatsuite_core::updater::UpdateCheckState::load(self.backend.config_dir());
+        let is_busy = matches!(
+            self.updater.status,
+            AppUpdateStatus::Checking { .. }
+                | AppUpdateStatus::Downloading { .. }
+                | AppUpdateStatus::ReadyToRestart { .. }
+        );
+        self.updater.startup_check_pending = false;
+
+        if !is_busy && persisted.is_check_due(interval_secs) {
+            self.start_update_check(false);
+        }
+
+        // Schedule next clock-check wake in at most 10 minutes (handles laptop sleep/wake cleanly).
+        let poll_wait = Duration::from_secs(interval_secs.min(600));
+        self.updater.next_auto_check_at = Some(now + poll_wait);
+        self.backend.schedule_wake_after(poll_wait);
+    }
+
+    /// Triggers an asynchronous update check against GitHub Releases (with 302 rate-limit fallback).
+    pub fn start_update_check(&mut self, manual: bool) {
+        if matches!(
+            self.updater.status,
+            AppUpdateStatus::Checking { .. } | AppUpdateStatus::Downloading { .. }
+        ) {
+            return;
+        }
+        let cfg = self.global_dir.config.updates.normalized();
+        if let Err(err) = floatsuite_core::updater::validate_mirror_url(&cfg.mirror_url) {
+            self.updater.status = AppUpdateStatus::CheckFailed(err.clone());
+            if manual {
+                self.set_status_message(err);
+            }
+            return;
+        }
+        if let Err(err) = floatsuite_core::updater::validate_update_proxy(&cfg.update_proxy) {
+            self.updater.status = AppUpdateStatus::CheckFailed(err.clone());
+            if manual {
+                self.set_status_message(err);
+            }
+            return;
+        }
+        if matches!(
+            self.updater.delivery,
+            floatsuite_core::updater::UpdateDelivery::DownloadOnly { ref reason }
+            if reason == "尚未检测安装方式"
+        ) {
+            self.updater.delivery = floatsuite_core::updater::detect_current_delivery();
+        }
+        self.updater.check_seq = self.updater.check_seq.wrapping_add(1);
+        let check_id = self.updater.check_seq;
+        self.updater.status = AppUpdateStatus::Checking { manual };
+        let proxy_rules = self.proxy.rules.clone();
+        self.backend.check_for_updates(
+            check_id,
+            env!("CARGO_PKG_VERSION").to_owned(),
+            cfg,
+            proxy_rules,
+            manual,
+        );
+    }
+
+    fn handle_app_update_check_finished(
+        &mut self,
+        manual: bool,
+        result: Result<Option<floatsuite_core::updater::ReleaseInfo>, String>,
+    ) {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        match result {
+            Ok(Some(release)) => {
+                let mut persisted =
+                    floatsuite_core::updater::UpdateCheckState::load(self.backend.config_dir());
+                persisted.last_check_epoch_secs = now_secs;
+                persisted.last_seen_remote_version = Some(release.version.clone());
+                let _ = persisted.save(self.backend.config_dir());
+
+                let ver = release.version.clone();
+                let auto_dl = !manual
+                    && self.global_dir.config.updates.mode
+                        == floatsuite_core::updater::UpdateMode::Download
+                    && self.updater.delivery.can_self_replace()
+                    && !release.asset_sha256.is_empty();
+                self.updater.status = AppUpdateStatus::Available(Box::new(release));
+                if auto_dl {
+                    self.start_update_download(false);
+                } else if manual {
+                    self.set_status_message(format!("发现新版本 v{ver}"));
+                }
+            }
+            Ok(None) => {
+                let mut persisted =
+                    floatsuite_core::updater::UpdateCheckState::load(self.backend.config_dir());
+                persisted.last_check_epoch_secs = now_secs;
+                let _ = persisted.save(self.backend.config_dir());
+                self.updater.status = AppUpdateStatus::UpToDate;
+                if manual {
+                    self.set_status_message(format!(
+                        "当前已是最新版本 v{}",
+                        env!("CARGO_PKG_VERSION")
+                    ));
+                }
+            }
+            Err(err) => {
+                if manual {
+                    self.updater.status = AppUpdateStatus::CheckFailed(err.clone());
+                    self.set_status_message(format!("检查更新失败：{err}"));
+                } else {
+                    // Silent background check failure stays unobtrusive (Winc pattern).
+                    self.updater.status = AppUpdateStatus::Idle;
+                }
+            }
+        }
+    }
+
+    /// Starts downloading & verifying the available release archive (or opens the GitHub Release
+    /// page when running in `DownloadOnly` mode).
+    pub fn start_update_download(&mut self, bypass_mirror: bool) {
+        let release = match &self.updater.status {
+            AppUpdateStatus::Available(r) | AppUpdateStatus::Failed { release: r, .. } => {
+                (**r).clone()
+            }
+            _ => return,
+        };
+        let target = match &self.updater.delivery {
+            floatsuite_core::updater::UpdateDelivery::SelfReplace(t)
+                if !release.asset_sha256.is_empty() =>
+            {
+                t.clone()
+            }
+            _ => {
+                self.open_external_url(&release.html_url);
+                return;
+            }
+        };
+        self.updater.download_seq = self.updater.download_seq.wrapping_add(1);
+        let download_id = self.updater.download_seq;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.updater.download_cancel = Some(Arc::clone(&cancel));
+        let total = release.asset_size;
+        self.updater.status = AppUpdateStatus::Downloading {
+            release: Box::new(release.clone()),
+            downloaded: 0,
+            total,
+            stage: "正在准备下载...".to_owned(),
+        };
+        let cfg = self.global_dir.config.updates.normalized();
+        let proxy_rules = self.proxy.rules.clone();
+        self.backend.download_app_update(
+            download_id,
+            release,
+            target,
+            cfg,
+            proxy_rules,
+            bypass_mirror,
+            cancel,
+        );
+    }
+
+    /// Cancels an active update download and restores `Available` status so the user can retry later.
+    pub fn cancel_update_download(&mut self) {
+        if let Some(flag) = self.updater.download_cancel.take() {
+            flag.store(true, Ordering::Release);
+        }
+        if let AppUpdateStatus::Downloading { release, .. } = self.updater.status.clone() {
+            self.updater.status = AppUpdateStatus::Available(release);
+            self.set_status_message("已取消更新下载");
+        }
+    }
+
+    fn handle_app_update_download_finished(
+        &mut self,
+        result: Result<
+            floatsuite_core::updater::StagedUpdate,
+            floatsuite_core::updater::UpdateDownloadError,
+        >,
+    ) {
+        self.updater.download_cancel = None;
+        let release = match &self.updater.status {
+            AppUpdateStatus::Downloading { release, .. } => (**release).clone(),
+            _ => return,
+        };
+        match result {
+            Ok(staged) => {
+                let ver = release.version.clone();
+                self.updater.status = AppUpdateStatus::ReadyToRestart {
+                    release: Box::new(release),
+                    staged: Box::new(staged),
+                };
+                self.pending_toasts.push_back((
+                    format!("FloatSuite v{ver} 已校验就绪，点击「重启以更新」生效"),
+                    cpui::Tone::Success,
+                ));
+            }
+            Err(err) if err.cancelled => {
+                self.updater.status = AppUpdateStatus::Available(Box::new(release));
+            }
+            Err(err) => {
+                let msg = err.message.clone();
+                self.updater.status = AppUpdateStatus::Failed {
+                    release: Box::new(release),
+                    error: msg.clone(),
+                    used_mirror: err.used_mirror,
+                };
+                self.set_status_message(format!("更新下载失败：{msg}"));
+            }
+        }
+    }
+
+    /// Atomically swaps the verified staged update into place, spawns the detached post-exit
+    /// relaunch helper, and requests graceful app exit.
+    pub fn restart_to_apply_update(&mut self) {
+        let (release, staged) = match &self.updater.status {
+            AppUpdateStatus::ReadyToRestart { release, staged } => {
+                ((**release).clone(), (**staged).clone())
+            }
+            _ => return,
+        };
+        self.flush_all_running_ai_sessions_sync();
+        self.save_workspace_session_sync();
+        match floatsuite_core::updater::apply_staged_and_schedule_relaunch(
+            &staged,
+            self.global_dir.root(),
+        ) {
+            Ok(()) => {
+                self.updater.pending_quit = true;
+                self.set_status_message(format!(
+                    "正在重启以应用 FloatSuite v{}...",
+                    release.version
+                ));
+            }
+            Err(err) => {
+                self.updater.status = AppUpdateStatus::Failed {
+                    release: Box::new(release),
+                    error: err.clone(),
+                    used_mirror: None,
+                };
+                self.set_status_message(format!("应用更新失败：{err}"));
+            }
+        }
+    }
+
+    /// Unified primary click handler shared by the bottom status bar update pill and Settings → 关于与更新.
+    pub fn trigger_status_bar_update_action(&mut self) {
+        match &self.updater.status {
+            AppUpdateStatus::Available(r) => {
+                if self.updater.delivery.can_self_replace() && !r.asset_sha256.is_empty() {
+                    self.start_update_download(false);
+                } else {
+                    let url = r.html_url.clone();
+                    self.open_external_url(&url);
+                }
+            }
+            AppUpdateStatus::Downloading { .. } => {
+                self.open_settings_tab(SettingsSection::Updates);
+            }
+            AppUpdateStatus::ReadyToRestart { .. } => {
+                self.restart_to_apply_update();
+            }
+            AppUpdateStatus::Failed { .. } => {
+                self.start_update_download(false);
+            }
+            AppUpdateStatus::Idle | AppUpdateStatus::UpToDate | AppUpdateStatus::CheckFailed(_) => {
+                self.start_update_check(true);
+            }
+            AppUpdateStatus::Checking { .. } => {}
+        }
+    }
+
+    /// Copies concise version + platform diagnostics to clipboard (Winc About page convenience).
+    pub fn copy_version_diagnostics(&mut self, ui: &mut cpui::Ui<'_>) {
+        let ver = env!("CARGO_PKG_VERSION");
+        let os = std::env::consts::OS;
+        let arch = std::env::consts::ARCH;
+        let delivery = if self.updater.delivery.can_self_replace() {
+            "self-update"
+        } else {
+            "download-only"
+        };
+        let report = format!("FloatSuite v{ver} ({os}/{arch}, {delivery})");
+        self.clipboard.write_text(ui, &report);
+        self.set_status_message(format!("已复制版本信息：{report}"));
+    }
+
+    /// Opens an `http(s)://` URL in the user's OS default browser (no-op in headless tests).
+    pub fn open_external_url(&mut self, url: &str) {
+        let trimmed = url.trim();
+        if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+            return;
+        }
+        if self.headless_test {
+            self.set_status_message(format!("打开下载页：{trimmed}"));
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        let res = std::process::Command::new("open").arg(trimmed).spawn();
+        #[cfg(target_os = "windows")]
+        let res = std::process::Command::new("cmd")
+            .args(["/C", "start", "", trimmed])
+            .spawn();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let res = std::process::Command::new("xdg-open").arg(trimmed).spawn();
+        match res {
+            Ok(_) => self.set_status_message(format!("已在浏览器打开 {trimmed}")),
+            Err(err) => self.set_status_message(format!("无法打开浏览器：{err}")),
         }
     }
 
@@ -10555,11 +10996,12 @@ impl FloatSuiteApp {
             SettingsSection::Browser => self.global_dir.browser_config_path(),
             SettingsSection::Workbench => self.global_dir.workbench_config_path(),
             SettingsSection::Plugins => self.global_dir.plugins_config_path(),
+            SettingsSection::Updates => self.global_dir.updates_config_path(),
         })
     }
 
     /// Returns which built-in Settings section owns `path` if it is one of
-    /// `~/.floatsuite/config/{ai,proxy,browser,workbench,plugins}.toml`.
+    /// `~/.floatsuite/config/{ai,proxy,browser,workbench,plugins,updates}.toml`.
     pub fn settings_section_for_path(&self, path: &Path) -> Option<SettingsSection> {
         if path == self.global_dir.ai_config_path() {
             Some(SettingsSection::Ai)
@@ -10571,6 +11013,8 @@ impl FloatSuiteApp {
             Some(SettingsSection::Workbench)
         } else if path == self.global_dir.plugins_config_path() {
             Some(SettingsSection::Plugins)
+        } else if path == self.global_dir.updates_config_path() {
+            Some(SettingsSection::Updates)
         } else {
             None
         }
@@ -10596,6 +11040,10 @@ impl FloatSuiteApp {
             (
                 SettingsSection::Plugins,
                 self.global_dir.plugins_config_path(),
+            ),
+            (
+                SettingsSection::Updates,
+                self.global_dir.updates_config_path(),
             ),
         ];
         for (sec, path) in &builtins {
@@ -10899,6 +11347,15 @@ impl FloatSuiteApp {
             self.backend
                 .apply_plugin_runtime_config(next.plugin_runtime.clone());
         }
+        if prev.updates != next.updates && !self.headless_test {
+            if next.updates.auto_check {
+                let wait = Duration::from_secs(next.updates.interval_secs().min(600));
+                self.updater.next_auto_check_at = Some(Instant::now() + wait);
+                self.backend.schedule_wake_after(wait);
+            } else {
+                self.updater.next_auto_check_at = None;
+            }
+        }
         let default_bc = floatsuite_core::workspace::BrowserConsoleWorkspaceFile::default();
         self.browser_console.tunnel_running = false;
         self.browser_console.tunnel_starting = false;
@@ -10979,6 +11436,12 @@ impl FloatSuiteApp {
                     .reset_plugins_config_file()
                     .map_err(|err| format!("重置 plugins.toml 失败: {err}"))?,
                 "插件配置已恢复默认",
+            ),
+            SettingsSection::Updates => (
+                self.global_dir
+                    .reset_updates_config_file()
+                    .map_err(|err| format!("重置 updates.toml 失败: {err}"))?,
+                "更新配置已恢复默认",
             ),
         };
 
@@ -15034,6 +15497,7 @@ impl FloatSuiteApp {
             "proxy" => SettingsSection::Proxy,
             "browser" | "moli" => SettingsSection::Browser,
             "plugins" | "plugin" => SettingsSection::Plugins,
+            "updates" | "update" | "about" => SettingsSection::Updates,
             _ => SettingsSection::Workbench,
         }
     }
@@ -24778,6 +25242,46 @@ impl FloatSuiteApp {
                         }
                     }
                 }
+                BackendEvent::AppUpdateCheckFinished {
+                    check_id,
+                    manual,
+                    result,
+                } => {
+                    if check_id != self.updater.check_seq {
+                        continue;
+                    }
+                    self.handle_app_update_check_finished(manual, result);
+                }
+                BackendEvent::AppUpdateDownloadProgress {
+                    download_id,
+                    downloaded,
+                    total,
+                    stage,
+                } => {
+                    if download_id != self.updater.download_seq {
+                        continue;
+                    }
+                    if let AppUpdateStatus::Downloading {
+                        downloaded: d,
+                        total: t,
+                        stage: s,
+                        ..
+                    } = &mut self.updater.status
+                    {
+                        *d = downloaded;
+                        *t = total;
+                        *s = stage;
+                    }
+                }
+                BackendEvent::AppUpdateDownloadFinished {
+                    download_id,
+                    result,
+                } => {
+                    if download_id != self.updater.download_seq {
+                        continue;
+                    }
+                    self.handle_app_update_download_finished(result);
+                }
                 BackendEvent::PluginStoreIndexFetched {
                     request_id,
                     result,
@@ -25765,6 +26269,7 @@ impl FloatSuiteApp {
         }
 
         self.tick_status_message_timeout();
+        self.poll_scheduled_update_check();
         if self.workspace_trusted
             && self.last_plugin_tick_poll.elapsed() >= std::time::Duration::from_secs(5)
         {
@@ -25922,6 +26427,13 @@ impl App for FloatSuiteApp {
             self.waker_installed = true;
         }
         self.process_backend_events();
+        if self.updater.pending_quit {
+            self.flush_all_running_ai_sessions_sync();
+            self.save_workspace_session_sync();
+            self.backend.close_workspace();
+            app.quit();
+            return;
+        }
         if app.windows().is_empty() {
             app.quit();
         }

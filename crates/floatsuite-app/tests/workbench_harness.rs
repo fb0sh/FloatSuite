@@ -3213,6 +3213,8 @@ fn toml_visual_editor_edits_config_and_generic_files_with_source_toggle_and_hot_
     assert!(h.find(Role::MultilineTextInput, "文件内容 proxy.toml").is_some());
 
     // 2) Generic project `.mise.toml` (without `[_meta]`) still opens in Visual mode with `[tools]` section & Add Key support.
+    h.app.tree_expanded.remove(&h.app.global_dir.root);
+    h.frame();
     h.click(Role::TreeItem, ".mise.toml");
     assert!(h.find(Role::Label, "[tools]").is_some());
     assert!(h.find(Role::TextInput, "TOML tools.rust").is_some());

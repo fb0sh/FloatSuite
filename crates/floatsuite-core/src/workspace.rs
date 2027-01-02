@@ -33,6 +33,7 @@ const AGENTS_MD_FILENAME: &str = "AGENTS.md";
 const PROXY_CONFIG_FILENAME: &str = "proxy.toml";
 const PLUGINS_CONFIG_FILENAME: &str = "plugins.toml";
 const BROWSER_CONFIG_FILENAME: &str = "browser.toml";
+const UPDATES_CONFIG_FILENAME: &str = "updates.toml";
 const WORKBENCH_CONFIG_FILENAME: &str = "workbench.toml";
 const AI_CONFIG_FILENAME: &str = "ai.toml";
 
@@ -367,6 +368,94 @@ hidden = true
 
 [layout.fields.moli_release_base_url]
 hidden = true
+"#;
+
+const DEFAULT_UPDATES_META_TOML: &str = r#"
+[meta]
+title = "关于与更新"
+subtitle = "Winc 风格自动检查 · Magpie 风格断点续传与原子更新"
+description = "查看当前版本与更新日志，配置后台检查策略、更新通道、GitHub 下载镜像与独立更新代理。"
+icon = "refresh"
+locked = true
+auto_save = true
+
+[layout]
+columns = 1
+group_order = ["about", "strategy", "network"]
+
+[layout.groups.about]
+title = "关于 FloatSuite 与软件更新"
+items = ["@slot:updates.about_and_status"]
+
+[layout.groups.strategy]
+title = "自动更新策略"
+description = "默认仅提醒（点击状态栏或上方按钮后才下载），也可切换为后台静默下载就绪后提示重启"
+items = ["auto_check", "mode", "check_interval", "channel"]
+
+[layout.groups.network]
+title = "下载加速与独立代理"
+description = "仅用于软件更新检查与下载；镜像仅加速拉包，SHA-256 始终严格核对官方清单"
+collapsible = true
+collapsed = false
+items = ["mirror_url", "update_proxy"]
+
+[layout.fields.auto_check]
+label = "启动与定时自动检查更新"
+description = "启动 5 秒后首次静默检查，随后按所选周期定时检查"
+widget = "switch"
+locked = true
+default = true
+
+[layout.fields.mode]
+label = "发现新版本时的动作"
+description = "仅提醒：在底部状态栏亮出轻提示，点击才下载；自动下载：后台下载并校验完成后直接提示重启"
+widget = "segmented"
+options = [
+  "仅提醒 | notify",
+  "后台自动下载 | download",
+]
+locked = true
+default = "notify"
+
+[layout.fields.check_interval]
+label = "后台检查周期"
+description = "两次自动检查之间的最小间隔"
+widget = "segmented"
+options = [
+  "30 分钟 | 30m",
+  "1 小时 | 1h",
+  "6 小时 | 6h",
+  "24 小时 | 24h",
+]
+locked = true
+default = "6h"
+
+[layout.fields.channel]
+label = "更新通道"
+description = "稳定版仅跟踪正式 Release；预发布通道同时接收 Beta / RC 版本"
+widget = "segmented"
+options = [
+  "稳定版 | stable",
+  "含预发布 | prerelease",
+]
+locked = true
+default = "stable"
+
+[layout.fields.mirror_url]
+label = "GitHub 下载镜像前缀（可选）"
+description = "例如 https://gh-proxy.com/ ；留空直连 GitHub（镜像修改任意字节都会被 SHA-256 拒装）"
+placeholder = "https://gh-proxy.com/"
+widget = "text"
+locked = true
+default = ""
+
+[layout.fields.update_proxy]
+label = "独立更新代理（可选）"
+description = "支持 http:// / https:// / socks5:// 或 direct（强制直连）；留空继承全局上游代理规则"
+placeholder = "http://127.0.0.1:7890"
+widget = "text"
+locked = true
+default = ""
 "#;
 
 const DEFAULT_WORKBENCH_META_TOML: &str = r#"
@@ -1157,6 +1246,8 @@ pub struct WorkspaceConfig {
     pub keymap_preset: String,
     #[serde(default)]
     pub browser: crate::browser::BrowserFileConfig,
+    #[serde(default)]
+    pub updates: crate::updater::UpdatesFileConfig,
     #[serde(default = "default_ai_base_url")]
     pub ai_base_url: String,
     #[serde(default)]
@@ -1194,6 +1285,7 @@ impl Default for WorkspaceConfig {
             plugin_runtime: PluginRuntimeConfig::default(),
             keymap_preset: default_keymap_preset(),
             browser: crate::browser::BrowserFileConfig::default(),
+            updates: crate::updater::UpdatesFileConfig::default(),
             ai_base_url: default_ai_base_url(),
             ai_api_key: String::new(),
             ai_model: default_ai_model(),
@@ -1253,6 +1345,10 @@ impl WorkspaceConfig {
         self.browser.clone()
     }
 
+    fn updates_file(&self) -> crate::updater::UpdatesFileConfig {
+        self.updates.normalized()
+    }
+
     fn ai_file(&self) -> AiFileConfig {
         AiFileConfig {
             base_url: self.ai_base_url.clone(),
@@ -1274,6 +1370,7 @@ impl WorkspaceConfig {
         plugins: PluginsFileConfig,
         workbench: WorkbenchFileConfig,
         browser: crate::browser::BrowserFileConfig,
+        updates: crate::updater::UpdatesFileConfig,
         ai: AiFileConfig,
     ) -> Self {
         let effective_browser = if browser == crate::browser::BrowserFileConfig::default()
@@ -1298,6 +1395,7 @@ impl WorkspaceConfig {
             plugin_runtime: plugins.runtime.normalized(),
             keymap_preset: workbench.keymap_preset,
             browser: effective_browser,
+            updates: updates.normalized(),
             ai_base_url: ai.base_url,
             ai_api_key: ai.api_key,
             ai_model: ai.model,
@@ -1363,6 +1461,7 @@ impl WorkspaceConfig {
             } else {
                 workspace.browser.clone()
             },
+            updates: global.updates.normalized(),
             ai_base_url: pick_str(&workspace.ai_base_url, &global.ai_base_url, &def.ai_base_url),
             ai_api_key: if workspace.ai_api_key.trim().is_empty() {
                 global.ai_api_key.clone()
@@ -1506,6 +1605,7 @@ impl GlobalConfigDir {
         let proxy_path = cfg_dir.join(PROXY_CONFIG_FILENAME);
         let plugins_path = cfg_dir.join(PLUGINS_CONFIG_FILENAME);
         let browser_path = cfg_dir.join(BROWSER_CONFIG_FILENAME);
+        let updates_path = cfg_dir.join(UPDATES_CONFIG_FILENAME);
         let workbench_path = cfg_dir.join(WORKBENCH_CONFIG_FILENAME);
         let ai_path = cfg_dir.join(AI_CONFIG_FILENAME);
 
@@ -1530,8 +1630,10 @@ impl GlobalConfigDir {
         } else {
             read_or_create_toml_with_meta(&browser_path, DEFAULT_BROWSER_META_TOML)?
         };
+        let updates: crate::updater::UpdatesFileConfig =
+            read_or_create_toml_with_meta(&updates_path, DEFAULT_UPDATES_META_TOML)?;
         let ai: AiFileConfig = read_or_create_toml_with_meta(&ai_path, DEFAULT_AI_META_TOML)?;
-        let config = WorkspaceConfig::from_parts(proxy, plugins, workbench, browser, ai);
+        let config = WorkspaceConfig::from_parts(proxy, plugins, workbench, browser, updates, ai);
 
         Ok(Self { root, config })
     }
@@ -1662,6 +1764,11 @@ impl GlobalConfigDir {
         self.config_dir().join(BROWSER_CONFIG_FILENAME)
     }
 
+    /// Returns the path to `<global_root>/config/updates.toml`.
+    pub fn updates_config_path(&self) -> PathBuf {
+        self.config_dir().join(UPDATES_CONFIG_FILENAME)
+    }
+
     /// Returns the path to `<global_root>/config/workbench.toml`.
     pub fn workbench_config_path(&self) -> PathBuf {
         self.config_dir().join(WORKBENCH_CONFIG_FILENAME)
@@ -1698,6 +1805,7 @@ impl GlobalConfigDir {
             self.proxy_config_path(),
             self.plugins_config_path(),
             self.browser_config_path(),
+            self.updates_config_path(),
             self.workbench_config_path(),
             self.ai_config_path(),
         ]
@@ -1711,8 +1819,10 @@ impl GlobalConfigDir {
         let workbench: WorkbenchFileConfig = read_or_default_toml(&self.workbench_config_path())?;
         let browser: crate::browser::BrowserFileConfig =
             read_or_default_toml(&self.browser_config_path())?;
+        let updates: crate::updater::UpdatesFileConfig =
+            read_or_default_toml(&self.updates_config_path())?;
         let ai: AiFileConfig = read_or_default_toml(&self.ai_config_path())?;
-        let next = WorkspaceConfig::from_parts(proxy, plugins, workbench, browser, ai);
+        let next = WorkspaceConfig::from_parts(proxy, plugins, workbench, browser, updates, ai);
         self.config = next.clone();
         Ok(next)
     }
@@ -1724,6 +1834,7 @@ impl GlobalConfigDir {
             self.proxy_config_path(),
             self.plugins_config_path(),
             self.browser_config_path(),
+            self.updates_config_path(),
             self.workbench_config_path(),
             self.ai_config_path(),
         ] {
@@ -1774,6 +1885,19 @@ impl GlobalConfigDir {
         let serialized = serialize_toml_with_meta(
             &self.config.browser_file(),
             DEFAULT_BROWSER_META_TOML,
+            Some(&path),
+        )?;
+        atomic_write(&path, serialized.as_bytes())?;
+        Ok(())
+    }
+
+    /// Persists `<global_root>/config/updates.toml` atomically.
+    pub fn save_updates_config(&self) -> Result<(), WorkspaceError> {
+        fs::create_dir_all(self.config_dir())?;
+        let path = self.updates_config_path();
+        let serialized = serialize_toml_with_meta(
+            &self.config.updates_file(),
+            DEFAULT_UPDATES_META_TOML,
             Some(&path),
         )?;
         atomic_write(&path, serialized.as_bytes())?;
@@ -1836,6 +1960,19 @@ impl GlobalConfigDir {
         let serialized = serialize_toml_with_meta(
             &crate::browser::BrowserFileConfig::default(),
             DEFAULT_BROWSER_META_TOML,
+            None,
+        )?;
+        atomic_write(&path, serialized.as_bytes())?;
+        Ok(path)
+    }
+
+    /// Resets `<global_root>/config/updates.toml` on disk to its factory defaults.
+    pub fn reset_updates_config_file(&self) -> Result<PathBuf, WorkspaceError> {
+        fs::create_dir_all(self.config_dir())?;
+        let path = self.updates_config_path();
+        let serialized = serialize_toml_with_meta(
+            &crate::updater::UpdatesFileConfig::default(),
+            DEFAULT_UPDATES_META_TOML,
             None,
         )?;
         atomic_write(&path, serialized.as_bytes())?;
@@ -2329,7 +2466,14 @@ impl Workspace {
         let browser: crate::browser::BrowserFileConfig =
             read_or_default_toml(&self.browser_config_path())?;
         let ai: AiFileConfig = read_or_default_toml(&self.ai_config_path())?;
-        let next = WorkspaceConfig::from_parts(proxy, plugins, workbench, browser, ai);
+        let next = WorkspaceConfig::from_parts(
+            proxy,
+            plugins,
+            workbench,
+            browser,
+            crate::updater::UpdatesFileConfig::default(),
+            ai,
+        );
         self.config = next.clone();
         Ok(next)
     }
@@ -4401,6 +4545,7 @@ mod tests {
                 BROWSER_CONFIG_FILENAME.to_string(),
                 PLUGINS_CONFIG_FILENAME.to_string(),
                 PROXY_CONFIG_FILENAME.to_string(),
+                UPDATES_CONFIG_FILENAME.to_string(),
                 WORKBENCH_CONFIG_FILENAME.to_string(),
             ]
         );
@@ -5134,6 +5279,7 @@ items = ["@slot:workbench.browser"]
             plugin_runtime: PluginRuntimeConfig::default(),
             keymap_preset: "idea".to_owned(),
             browser: crate::browser::BrowserFileConfig::default(),
+            updates: crate::updater::UpdatesFileConfig::default(),
             ai_base_url: "https://api.deepseek.com/v1".to_owned(),
             ai_api_key: "sk-global-key".to_owned(),
             ai_model: "deepseek-reasoner".to_owned(),

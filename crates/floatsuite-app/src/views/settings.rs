@@ -73,6 +73,19 @@ struct HostSlotSnapshot {
     moli_download_stage: String,
     browser_status_notice: Option<String>,
     browser_last_error: Option<String>,
+    update_status: crate::state::AppUpdateStatus,
+    update_delivery: floatsuite_core::updater::UpdateDelivery,
+    update_percent: Option<u8>,
+}
+
+enum UpdatesSettingsAction {
+    CheckNow,
+    Download { bypass_mirror: bool },
+    CancelDownload,
+    RestartNow,
+    OpenReleasePage(String),
+    OpenReleaseNotes,
+    CopyVersionInfo,
 }
 
 enum BrowserSettingsAction {
@@ -98,6 +111,7 @@ struct HostSlotEvents {
     trust_workspace: bool,
     proxy_action: Option<ProxySettingsAction>,
     browser_action: Option<BrowserSettingsAction>,
+    updates_action: Option<UpdatesSettingsAction>,
     refresh_ai_info: bool,
     ai_profiles_updated: Option<Vec<AiModelProfile>>,
     save_doc: bool,
@@ -299,6 +313,23 @@ fn capture_host_snapshot(
         },
         browser_last_error: if include_browser {
             app.browser.last_error.clone()
+        } else {
+            None
+        },
+        update_status: if doc_section == Some(SettingsSection::Updates) {
+            app.updater.status.clone()
+        } else {
+            crate::state::AppUpdateStatus::Idle
+        },
+        update_delivery: if doc_section == Some(SettingsSection::Updates) {
+            app.updater.delivery.clone()
+        } else {
+            floatsuite_core::updater::UpdateDelivery::DownloadOnly {
+                reason: String::new(),
+            }
+        },
+        update_percent: if doc_section == Some(SettingsSection::Updates) {
+            app.updater.download_percent()
         } else {
             None
         },
@@ -931,8 +962,372 @@ fn render_host_slot(
                 });
             }
         }
+        "updates.about_and_status" => {
+            show_updates_about_slot(snap, events, ui);
+        }
         _ => {}
     }
+}
+
+fn show_updates_about_slot(
+    snap: &HostSlotSnapshot,
+    events: &mut HostSlotEvents,
+    ui: &mut Ui<'_>,
+) {
+    use crate::state::AppUpdateStatus;
+
+    let t = ui.theme();
+    let is_dark = snap.is_dark;
+    let cur_ver = env!("CARGO_PKG_VERSION");
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    let border_col = t.border.alpha(if is_dark { 0.55 } else { 0.7 });
+
+    ui.column().w_fill().gap(12).children(|ui| {
+        // 1) Winc-style flat About identity row (directly on t.background, no gray header bar)
+        ui.row()
+            .w_fill()
+            .gap(10)
+            .items_center()
+            .flex_wrap()
+            .children(|ui| {
+                ui.column().w_fill().min_w(200).gap(2).children(|ui| {
+                    ui.row().gap(8).items_center().children(|ui| {
+                        ui.text("FloatSuite")
+                            .text_size(15)
+                            .font_semibold()
+                            .text_color(t.foreground);
+                        ui.badge(format_args!("v{cur_ver}"));
+                    });
+                    let delivery_hint = match &snap.update_delivery {
+                        floatsuite_core::updater::UpdateDelivery::SelfReplace(target) => {
+                            format!("{os}/{arch} · 支持应用内原子更新（{}）", target.path().display())
+                        }
+                        floatsuite_core::updater::UpdateDelivery::DownloadOnly { reason } => {
+                            format!("{os}/{arch} · {reason}")
+                        }
+                    };
+                    ui.text(delivery_hint)
+                        .text_size(11.5)
+                        .muted()
+                        .truncate();
+                });
+                ui.row().gap(6).items_center().children(|ui| {
+                    if ui
+                        .button("复制版本信息")
+                        .icon(IconName::Copy)
+                        .small()
+                        .ghost()
+                        .aria_label("复制版本信息")
+                        .clicked()
+                    {
+                        events.updates_action = Some(UpdatesSettingsAction::CopyVersionInfo);
+                    }
+                    if ui
+                        .button("查看更新日志")
+                        .icon(IconName::FileText)
+                        .small()
+                        .outline()
+                        .aria_label("打开更新日志")
+                        .clicked()
+                    {
+                        events.updates_action = Some(UpdatesSettingsAction::OpenReleaseNotes);
+                    }
+                });
+            });
+
+        // Subtle hairline separator
+        ui.row().w_fill().h(1).bg(border_col);
+
+        // 2) Software update live status & action row (shared state machine with status bar)
+        let can_self_replace = snap.update_delivery.can_self_replace();
+        ui.row()
+            .w_fill()
+            .gap(10)
+            .items_center()
+            .flex_wrap()
+            .children(|ui| {
+                ui.column().w_fill().min_w(220).gap(4).children(|ui| {
+                    match &snap.update_status {
+                        AppUpdateStatus::Idle => {
+                            ui.text("软件更新")
+                                .text_size(13)
+                                .font_medium()
+                                .text_color(t.foreground);
+                            ui.text("来源：GitHub Releases（fb0sh/FloatSuite）· 严格校验 SHA256SUMS.txt")
+                                .text_size(11.5)
+                                .muted();
+                        }
+                        AppUpdateStatus::Checking { .. } => {
+                            ui.text("正在检查更新...")
+                                .text_size(13)
+                                .font_medium()
+                                .text_color(t.accent);
+                            ui.text("正在查询 GitHub Releases（若遇 API 限流将自动回退直连重定向）")
+                                .text_size(11.5)
+                                .muted();
+                        }
+                        AppUpdateStatus::UpToDate => {
+                            ui.text(format_args!("当前已是最新版本（v{cur_ver}）"))
+                                .text_size(13)
+                                .font_medium()
+                                .text_color(t.success);
+                            ui.text("无需更新；可随时手动重新检查或切换预发布通道")
+                                .text_size(11.5)
+                                .muted();
+                        }
+                        AppUpdateStatus::CheckFailed(err) => {
+                            ui.text("检查更新失败")
+                                .text_size(13)
+                                .font_medium()
+                                .text_color(t.danger);
+                            ui.text(err.as_str()).text_size(11.5).muted();
+                        }
+                        AppUpdateStatus::Available(rel) => {
+                            let tag_kind = if rel.prerelease { "（预发布）" } else { "" };
+                            ui.text(format_args!("发现新版本 v{}{tag_kind}", rel.version))
+                                .text_size(13)
+                                .font_semibold()
+                                .text_color(t.accent);
+                            let sub = if can_self_replace && !rel.asset_sha256.is_empty() {
+                                format!(
+                                    "更新包：{} · 支持断点续传与 SHA-256 校验",
+                                    rel.asset_name
+                                )
+                            } else {
+                                format!("点击右侧按钮在浏览器中打开发布页下载 v{}", rel.version)
+                            };
+                            ui.text(sub).text_size(11.5).muted();
+                        }
+                        AppUpdateStatus::Downloading {
+                            release,
+                            downloaded,
+                            total,
+                            stage,
+                        } => {
+                            let pct_str = snap
+                                .update_percent
+                                .map(|p| format!(" {p}%"))
+                                .unwrap_or_default();
+                            ui.text(format_args!("正在更新至 v{}{pct_str}", release.version))
+                                .text_size(13)
+                                .font_semibold()
+                                .text_color(t.accent);
+                            let size_label = match total {
+                                Some(tot) if *tot > 0 => format!(
+                                    "{stage}（{:.1} MB / {:.1} MB）",
+                                    *downloaded as f64 / (1024.0 * 1024.0),
+                                    *tot as f64 / (1024.0 * 1024.0)
+                                ),
+                                _ => format!(
+                                    "{stage}（已下载 {:.1} MB）",
+                                    *downloaded as f64 / (1024.0 * 1024.0)
+                                ),
+                            };
+                            ui.text(size_label)
+                                .text_size(11.5)
+                                .muted()
+                                .tabular_nums(true);
+                            let ratio: Option<f64> = total
+                                .filter(|&tot| tot > 0)
+                                .map(|tot| (*downloaded as f64 / tot as f64).clamp(0.0, 1.0));
+                            ui.progress(ratio).w_fill();
+                        }
+                        AppUpdateStatus::ReadyToRestart { release, .. } => {
+                            ui.text(format_args!("v{} 已下载并校验就绪", release.version))
+                                .text_size(13)
+                                .font_semibold()
+                                .text_color(t.success);
+                            ui.text("点击「重启以更新」将原子替换程序并自动重新启动 FloatSuite")
+                                .text_size(11.5)
+                                .muted();
+                        }
+                        AppUpdateStatus::Failed {
+                            release,
+                            error,
+                            used_mirror,
+                        } => {
+                            ui.text(format_args!("更新至 v{} 失败", release.version))
+                                .text_size(13)
+                                .font_semibold()
+                                .text_color(t.danger);
+                            let hint = if let Some(m) = used_mirror {
+                                format!("{error}（当前经镜像 {m}，可尝试直连 GitHub）")
+                            } else {
+                                error.clone()
+                            };
+                            ui.text(hint).text_size(11.5).muted();
+                        }
+                    }
+                });
+
+                ui.row().gap(6).items_center().children(|ui| {
+                    match &snap.update_status {
+                        AppUpdateStatus::Idle
+                        | AppUpdateStatus::UpToDate
+                        | AppUpdateStatus::CheckFailed(_) => {
+                            if ui
+                                .button("检查更新")
+                                .icon(IconName::Refresh)
+                                .small()
+                                .primary()
+                                .aria_label("立即检查更新")
+                                .clicked()
+                            {
+                                events.updates_action = Some(UpdatesSettingsAction::CheckNow);
+                            }
+                        }
+                        AppUpdateStatus::Checking { .. } => {
+                            ui.button("检查中...")
+                                .icon(IconName::Refresh)
+                                .small()
+                                .outline()
+                                .disabled(true)
+                                .aria_label("正在检查更新");
+                        }
+                        AppUpdateStatus::Available(rel) => {
+                            if can_self_replace && !rel.asset_sha256.is_empty() {
+                                if ui
+                                    .button(format_args!("更新到 v{}", rel.version))
+                                    .icon(IconName::Download)
+                                    .small()
+                                    .primary()
+                                    .aria_label("立即更新")
+                                    .clicked()
+                                {
+                                    events.updates_action = Some(UpdatesSettingsAction::Download {
+                                        bypass_mirror: false,
+                                    });
+                                }
+                                if ui
+                                    .button("发布页")
+                                    .icon(IconName::ExternalLink)
+                                    .small()
+                                    .ghost()
+                                    .aria_label("打开更新发布页")
+                                    .clicked()
+                                {
+                                    events.updates_action = Some(
+                                        UpdatesSettingsAction::OpenReleasePage(
+                                            rel.html_url.clone(),
+                                        ),
+                                    );
+                                }
+                            } else if ui
+                                .button("打开下载页")
+                                .icon(IconName::ExternalLink)
+                                .small()
+                                .primary()
+                                .aria_label("打开下载页")
+                                .clicked()
+                            {
+                                events.updates_action = Some(
+                                    UpdatesSettingsAction::OpenReleasePage(rel.html_url.clone()),
+                                );
+                            }
+                        }
+                        AppUpdateStatus::Downloading { .. } => {
+                            if ui
+                                .button("取消下载")
+                                .icon(IconName::Close)
+                                .small()
+                                .outline()
+                                .aria_label("取消更新下载")
+                                .clicked()
+                            {
+                                events.updates_action = Some(UpdatesSettingsAction::CancelDownload);
+                            }
+                        }
+                        AppUpdateStatus::ReadyToRestart { .. } => {
+                            if ui
+                                .button("重启以更新")
+                                .icon(IconName::Refresh)
+                                .small()
+                                .primary()
+                                .aria_label("重启以应用更新")
+                                .clicked()
+                            {
+                                events.updates_action = Some(UpdatesSettingsAction::RestartNow);
+                            }
+                        }
+                        AppUpdateStatus::Failed {
+                            release,
+                            used_mirror,
+                            ..
+                        } => {
+                            if ui
+                                .button("重试")
+                                .icon(IconName::Refresh)
+                                .small()
+                                .primary()
+                                .aria_label("重试更新下载")
+                                .clicked()
+                            {
+                                events.updates_action = Some(UpdatesSettingsAction::Download {
+                                    bypass_mirror: false,
+                                });
+                            }
+                            if used_mirror.is_some()
+                                && ui
+                                    .button("直连 GitHub")
+                                    .icon(IconName::Globe)
+                                    .small()
+                                    .outline()
+                                    .aria_label("直连 GitHub 重试")
+                                    .clicked()
+                            {
+                                events.updates_action = Some(UpdatesSettingsAction::Download {
+                                    bypass_mirror: true,
+                                });
+                            }
+                            if ui
+                                .button("发布页")
+                                .icon(IconName::ExternalLink)
+                                .small()
+                                .ghost()
+                                .aria_label("打开更新发布页")
+                                .clicked()
+                            {
+                                events.updates_action = Some(
+                                    UpdatesSettingsAction::OpenReleasePage(
+                                        release.html_url.clone(),
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                });
+            });
+
+        // 3) Compact release-notes excerpt when a newer remote release carries Markdown notes
+        let remote_notes = match &snap.update_status {
+            AppUpdateStatus::Available(r)
+            | AppUpdateStatus::Downloading { release: r, .. }
+            | AppUpdateStatus::ReadyToRestart { release: r, .. }
+            | AppUpdateStatus::Failed { release: r, .. }
+                if !r.notes.trim().is_empty() =>
+            {
+                Some((r.version.as_str(), r.notes.as_str()))
+            }
+            _ => None,
+        };
+        if let Some((ver, notes)) = remote_notes {
+            let preview: String = notes.lines().take(12).collect::<Vec<_>>().join("\n");
+            ui.column()
+                .w_fill()
+                .p(10)
+                .gap(4)
+                .rounded(8)
+                .border(1.0, border_col)
+                .children(|ui| {
+                    ui.text(format_args!("v{ver} 更新说明"))
+                        .text_size(12)
+                        .font_semibold()
+                        .text_color(t.foreground);
+                    ui.text(preview).text_size(11.5).muted();
+                });
+        }
+    });
 }
 
 fn apply_host_outcomes(
@@ -1062,6 +1457,19 @@ fn apply_host_outcomes(
             BrowserSettingsAction::DownloadMoli => app.start_moli_download(),
             BrowserSettingsAction::CancelMoliDownload => app.cancel_moli_download(),
             BrowserSettingsAction::UninstallMoli => app.uninstall_managed_moli(),
+        }
+    }
+    if let Some(up_act) = slot_events.updates_action {
+        match up_act {
+            UpdatesSettingsAction::CheckNow => app.start_update_check(true),
+            UpdatesSettingsAction::Download { bypass_mirror } => {
+                app.start_update_download(bypass_mirror);
+            }
+            UpdatesSettingsAction::CancelDownload => app.cancel_update_download(),
+            UpdatesSettingsAction::RestartNow => app.restart_to_apply_update(),
+            UpdatesSettingsAction::OpenReleasePage(url) => app.open_external_url(&url),
+            UpdatesSettingsAction::OpenReleaseNotes => app.open_release_notes_tab(),
+            UpdatesSettingsAction::CopyVersionInfo => app.copy_version_diagnostics(ui),
         }
     }
     if let Some(updated_profiles) = slot_events.ai_profiles_updated {
@@ -1551,6 +1959,7 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             Some(SettingsSection::Browser) => IconName::Globe,
             Some(SettingsSection::Workbench) => IconName::Settings,
             Some(SettingsSection::Plugins) => IconName::Plug,
+            Some(SettingsSection::Updates) => IconName::Refresh,
             None => IconName::FileConfig,
         };
         let meta = cached.as_ref().map(|c| c.meta.as_ref()).filter(|m| m.present);

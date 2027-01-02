@@ -18,6 +18,7 @@ pub mod site;
 pub mod sqlite_viewer;
 pub mod sse;
 pub mod storage;
+pub mod updater;
 pub mod upstream;
 pub mod workspace;
 pub mod ws_file;

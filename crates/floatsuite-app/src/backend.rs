@@ -757,6 +757,24 @@ pub enum BackendEvent {
     MoliDownloadFinished {
         result: Result<floatsuite_core::browser::MoliInstallResult, String>,
     },
+    /// Background or manual app self-update check finished.
+    AppUpdateCheckFinished {
+        check_id: u64,
+        manual: bool,
+        result: Result<Option<floatsuite_core::updater::ReleaseInfo>, String>,
+    },
+    /// Progress update while downloading & verifying a FloatSuite release archive.
+    AppUpdateDownloadProgress {
+        download_id: u64,
+        downloaded: u64,
+        total: Option<u64>,
+        stage: String,
+    },
+    /// Downloading, SHA-256 verification, and staging of a FloatSuite release completed.
+    AppUpdateDownloadFinished {
+        download_id: u64,
+        result: Result<floatsuite_core::updater::StagedUpdate, floatsuite_core::updater::UpdateDownloadError>,
+    },
     /// Fetching the remote (or cached) Plugin Registry `index.json` completed.
     PluginStoreIndexFetched {
         request_id: u64,
@@ -5279,6 +5297,83 @@ impl BackendBridge {
             let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::MoliDownloadFinished {
                 result,
             }));
+            wake();
+        });
+    }
+
+    /// Asynchronously checks GitHub Releases (with 302 fallback on rate limit) for a newer
+    /// FloatSuite version.
+    pub fn check_for_updates(
+        &self,
+        check_id: u64,
+        current_version: String,
+        cfg: floatsuite_core::updater::UpdatesFileConfig,
+        proxy_rules: floatsuite_core::proxy_rules::ProxyRuntimeRules,
+        manual: bool,
+    ) {
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn(async move {
+            let result = floatsuite_core::updater::fetch_latest_release(
+                &current_version,
+                &cfg,
+                &proxy_rules,
+            )
+            .await;
+            let _ = event_tx.send(RawBackendEvent::Other(
+                BackendEvent::AppUpdateCheckFinished {
+                    check_id,
+                    manual,
+                    result,
+                },
+            ));
+            wake();
+        });
+    }
+
+    /// Asynchronously downloads, SHA-256 verifies, and stages `release` beside `target`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn download_app_update(
+        &self,
+        download_id: u64,
+        release: floatsuite_core::updater::ReleaseInfo,
+        target: floatsuite_core::updater::InstallTarget,
+        cfg: floatsuite_core::updater::UpdatesFileConfig,
+        proxy_rules: floatsuite_core::proxy_rules::ProxyRuntimeRules,
+        bypass_mirror: bool,
+        cancel: Arc<AtomicBool>,
+    ) {
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn(async move {
+            let tx_prog = event_tx.clone();
+            let wake_prog = wake.clone();
+            let result = floatsuite_core::updater::download_and_stage_update(
+                &release,
+                &target,
+                &cfg,
+                &proxy_rules,
+                bypass_mirror,
+                cancel,
+                move |downloaded, total, stage| {
+                    let _ = tx_prog.send(RawBackendEvent::Other(
+                        BackendEvent::AppUpdateDownloadProgress {
+                            download_id,
+                            downloaded,
+                            total,
+                            stage: stage.to_owned(),
+                        },
+                    ));
+                    wake_prog();
+                },
+            )
+            .await;
+            let _ = event_tx.send(RawBackendEvent::Other(
+                BackendEvent::AppUpdateDownloadFinished {
+                    download_id,
+                    result,
+                },
+            ));
             wake();
         });
     }

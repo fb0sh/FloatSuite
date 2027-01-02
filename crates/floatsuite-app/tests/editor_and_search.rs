@@ -2207,3 +2207,157 @@ fn plugin_diff_modal_ws_repeater_handoff_and_ws_store_badge() {
         "Plugin Store card must render 'WebSocket' badge for ws capability"
     );
 }
+
+#[test]
+fn winc_magpie_updater_status_bar_about_settings_and_state_transitions() {
+    use floatsuite_app::state::{AppUpdateStatus, SettingsSection, TabKind};
+    use floatsuite_core::updater::{
+        InstallTarget, ReleaseInfo, StagedUpdate, UpdateChannel, UpdateDelivery, UpdateMode,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("ws");
+    fs::create_dir_all(&root).expect("mkdir ws");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 900),
+        FloatSuiteApp::new_headless_for_test(Some(root)),
+    );
+    h.app.trust_current_workspace();
+    h.frame();
+
+    // 1) Factory defaults: auto_check = true, mode = Notify (仅提醒), channel = Stable, interval = 6h
+    assert!(h.app.global_dir.config.updates.auto_check);
+    assert_eq!(h.app.global_dir.config.updates.mode, UpdateMode::Notify);
+    assert_eq!(h.app.global_dir.config.updates.channel, UpdateChannel::Stable);
+    assert_eq!(h.app.global_dir.config.updates.check_interval, "6h");
+
+    // 2) Status bar update pill is completely hidden when Idle / UpToDate (Winc restraint)
+    assert!(
+        h.find(Role::Button, "状态栏更新按钮").is_none(),
+        "status bar update pill must remain hidden when Idle"
+    );
+
+    // 3) Settings -> 关于与更新 renders About card, version copy, release notes, and TOML controls
+    h.app.open_settings_tab(SettingsSection::Updates);
+    h.frame();
+    assert!(
+        h.find(Role::Button, "立即检查更新").is_some(),
+        "Settings -> 关于与更新 must render '立即检查更新' button"
+    );
+    assert!(
+        h.find(Role::Button, "复制版本信息").is_some(),
+        "Settings -> 关于与更新 must render '复制版本信息' button"
+    );
+    h.click(Role::Button, "复制版本信息");
+    h.frame();
+    assert!(
+        h.app
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("FloatSuite v")),
+        "clicking 复制版本信息 must populate status message with version info, got {:?}",
+        h.app.status_message
+    );
+
+    // Clicking "打开更新日志" opens singleton TabKind::ReleaseNotes
+    h.click(Role::Button, "打开更新日志");
+    h.frame();
+    let active_kind = h.app.active_tab_id.and_then(|id| {
+        h.app.tabs.iter().find(|t| t.id == id).map(|t| t.kind)
+    });
+    assert_eq!(active_kind, Some(TabKind::ReleaseNotes));
+
+    // Switch back to Settings -> 关于与更新 and test full Winc/Magpie update state transitions
+    h.app.open_settings_tab(SettingsSection::Updates);
+    let fake_bin = tmp.path().join("floatsuite");
+    fs::write(&fake_bin, b"old").unwrap();
+    h.app.updater.delivery = UpdateDelivery::SelfReplace(InstallTarget::StandaloneBinary(fake_bin.clone()));
+
+    let release = ReleaseInfo {
+        version: "9.9.9".to_owned(),
+        tag: "v9.9.9".to_owned(),
+        prerelease: false,
+        notes: "### Highlights\n- Winc + Magpie self-update".to_owned(),
+        html_url: "https://github.com/fb0sh/FloatSuite/releases/tag/v9.9.9".to_owned(),
+        asset_name: "floatsuite-linux-x86_64.tar.gz".to_owned(),
+        asset_url: "https://github.com/fb0sh/FloatSuite/releases/download/v9.9.9/floatsuite-linux-x86_64.tar.gz".to_owned(),
+        asset_sha256: "a".repeat(64),
+        asset_size: Some(10_000_000),
+        published_at: None,
+    };
+
+    // 4) Available -> lights up subtle status bar pill & About "立即更新" button
+    h.app.updater.status = AppUpdateStatus::Available(Box::new(release.clone()));
+    h.frame();
+    assert!(
+        h.find(Role::Button, "状态栏更新按钮").is_some(),
+        "status bar must render update pill when a new version is available"
+    );
+    assert!(
+        h.find(Role::Button, "立即更新").is_some(),
+        "About card must render '立即更新' button when SelfReplace delivery is available"
+    );
+
+    // 5) Downloading -> displays progress & cancel returns cleanly to Available
+    let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    h.app.updater.download_cancel = Some(std::sync::Arc::clone(&cancel_flag));
+    h.app.updater.status = AppUpdateStatus::Downloading {
+        release: Box::new(release.clone()),
+        downloaded: 4_200_000,
+        total: Some(10_000_000),
+        stage: "正在下载更新包...".to_owned(),
+    };
+    h.frame();
+    assert_eq!(h.app.updater.download_percent(), Some(42));
+    assert!(
+        h.find(Role::Button, "取消更新下载").is_some(),
+        "About card must render '取消更新下载' button while downloading"
+    );
+    h.click(Role::Button, "取消更新下载");
+    h.frame();
+    assert!(
+        cancel_flag.load(std::sync::atomic::Ordering::Acquire),
+        "cancelling download must trip cancellation flag"
+    );
+    assert!(
+        matches!(h.app.updater.status, AppUpdateStatus::Available(_)),
+        "cancelling download must revert status cleanly to Available"
+    );
+
+    // 6) Mirror failure -> surfaces both 重试 and 直连 GitHub 重试
+    h.app.updater.status = AppUpdateStatus::Failed {
+        release: Box::new(release.clone()),
+        error: "镜像文件校验不匹配".to_owned(),
+        used_mirror: Some("https://mirror.example/".to_owned()),
+    };
+    h.frame();
+    assert!(
+        h.find(Role::Button, "重试更新下载").is_some(),
+        "Failed state must offer 重试 button"
+    );
+    assert!(
+        h.find(Role::Button, "直连 GitHub 重试").is_some(),
+        "Mirror failure must offer one-click '直连 GitHub 重试' button"
+    );
+
+    // 7) ReadyToRestart -> surfaces '重启以应用更新' in About & status bar pill
+    h.app.updater.status = AppUpdateStatus::ReadyToRestart {
+        release: Box::new(release),
+        staged: Box::new(StagedUpdate {
+            version: "9.9.9".to_owned(),
+            target: InstallTarget::StandaloneBinary(fake_bin),
+            staging_dir: tmp.path().join(".floatsuite-update"),
+            staged_payload: tmp.path().join(".floatsuite-update/floatsuite.new"),
+        }),
+    };
+    h.frame();
+    assert!(
+        h.find(Role::Button, "重启以应用更新").is_some(),
+        "ReadyToRestart must render '重启以应用更新' button"
+    );
+    assert!(
+        h.find(Role::Button, "状态栏更新按钮").is_some(),
+        "ReadyToRestart must keep status bar restart pill visible"
+    );
+}
