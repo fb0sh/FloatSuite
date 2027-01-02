@@ -373,8 +373,8 @@ hidden = true
 const DEFAULT_UPDATES_META_TOML: &str = r#"
 [meta]
 title = "关于与更新"
-subtitle = "Winc 风格自动检查 · Magpie 风格断点续传与原子更新"
-description = "查看当前版本与更新日志，配置后台检查策略、更新通道、GitHub 下载镜像与独立更新代理。"
+subtitle = "版本信息、GPL-3.0 / 商业授权、Root CA 证书与软件更新"
+description = "查看当前版本、许可协议、本地 Root CA 证书指纹与更新日志，手动或自动检查更新并配置镜像与独立代理。"
 icon = "refresh"
 locked = true
 auto_save = true
@@ -384,7 +384,7 @@ columns = 1
 group_order = ["about", "strategy", "network"]
 
 [layout.groups.about]
-title = "关于 FloatSuite 与软件更新"
+title = "关于 FloatSuite"
 items = ["@slot:updates.about_and_status"]
 
 [layout.groups.strategy]

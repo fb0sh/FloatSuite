@@ -48,6 +48,7 @@ struct HostSlotSnapshot<'a> {
     is_standalone: bool,
     is_dark: bool,
     ca_cert_path: &'a str,
+    ca_cert_sha256: Option<&'a str>,
     theme_mode: ThemeMode,
     ai_test_status: &'a AiConnectionTestStatus,
     ai_active_model: &'a str,
@@ -95,6 +96,8 @@ enum UpdatesSettingsAction {
     OpenReleasePage(String),
     OpenReleaseNotes,
     CopyVersionInfo,
+    CopyContactEmail,
+    CopyCaFingerprint(String),
 }
 
 enum BrowserSettingsAction {
@@ -194,6 +197,7 @@ fn cached_merged_ai_models(
 #[allow(clippy::too_many_arguments)]
 fn capture_host_snapshot<'a>(
     ca_cert_path: &'a str,
+    ca_cert_sha256: Option<&'a str>,
     theme_mode: ThemeMode,
     doc_section: Option<SettingsSection>,
     doc_path: &Path,
@@ -224,6 +228,7 @@ fn capture_host_snapshot<'a>(
         is_standalone,
         is_dark,
         ca_cert_path,
+        ca_cert_sha256,
         theme_mode,
         ai_test_status: &ai.settings_draft.test_status,
         ai_active_model: global_cfg.ai_model.as_str(),
@@ -916,12 +921,13 @@ fn show_updates_about_slot(
             .flex_wrap()
             .children(|ui| {
                 ui.column().w_fill().min_w(200).gap(2).children(|ui| {
-                    ui.row().gap(8).items_center().children(|ui| {
+                    ui.row().gap(8).items_center().flex_wrap().children(|ui| {
                         ui.text("FloatSuite")
                             .text_size(15)
                             .font_semibold()
                             .text_color(t.foreground);
                         ui.badge(format_args!("v{cur_ver}"));
+                        ui.badge("GPL-3.0 + Commercial");
                     });
                     match snap.update_delivery {
                         floatsuite_core::updater::UpdateDelivery::SelfReplace(target) => {
@@ -1170,6 +1176,16 @@ fn show_updates_about_slot(
                                     UpdatesSettingsAction::OpenReleasePage(rel.html_url.clone()),
                                 );
                             }
+                            if ui
+                                .button("重新检查")
+                                .icon(IconName::Refresh)
+                                .small()
+                                .ghost()
+                                .aria_label("立即检查更新")
+                                .clicked()
+                            {
+                                events.updates_action = Some(UpdatesSettingsAction::CheckNow);
+                            }
                         }
                         AppUpdateStatus::Downloading { .. } => {
                             if ui
@@ -1302,6 +1318,151 @@ fn show_updates_about_slot(
                     }
                 });
         }
+
+        // Subtle hairline separator
+        ui.row().w_fill().h(1).bg(border_col);
+
+        // 4) License & Commercial Authorization card (flat Winc layout, zero gray bars)
+        ui.row()
+            .w_fill()
+            .gap(10)
+            .items_start()
+            .flex_wrap()
+            .children(|ui| {
+                ui.column().w_fill().min_w(220).gap(4).children(|ui| {
+                    ui.row().gap(6).items_center().flex_wrap().children(|ui| {
+                        ui.text("许可协议与商业授权")
+                            .text_size(13)
+                            .font_medium()
+                            .text_color(t.foreground);
+                        ui.badge("GPL-3.0-only");
+                        ui.badge("Commercial License");
+                    });
+                    ui.text("Copyright © 2026-present fb0sh · GitHub: fb0sh/FloatSuite")
+                        .text_size(11.5)
+                        .muted();
+                    ui.text("个人、安全研究及遵循 GNU GPL v3.0 的开源衍生可免费使用；闭源集成、OEM/白标发行或企业商业用途须另行获取书面商业授权（fb0sh@outlook.com）。")
+                        .text_size(11.5)
+                        .muted();
+                });
+                ui.row().gap(6).items_center().flex_wrap().children(|ui| {
+                    if ui
+                        .button("GitHub 仓库")
+                        .icon(IconName::ExternalLink)
+                        .small()
+                        .ghost()
+                        .aria_label("打开 GitHub 仓库")
+                        .clicked()
+                    {
+                        events.updates_action = Some(UpdatesSettingsAction::OpenReleasePage(
+                            "https://github.com/fb0sh/FloatSuite".to_owned(),
+                        ));
+                    }
+                    if ui
+                        .button("GPL-3.0")
+                        .icon(IconName::FileText)
+                        .small()
+                        .ghost()
+                        .aria_label("查看 GPL-3.0 协议")
+                        .clicked()
+                    {
+                        events.updates_action = Some(UpdatesSettingsAction::OpenReleasePage(
+                            "https://github.com/fb0sh/FloatSuite/blob/main/LICENSE".to_owned(),
+                        ));
+                    }
+                    if ui
+                        .button("商业授权")
+                        .icon(IconName::Shield)
+                        .small()
+                        .outline()
+                        .aria_label("查看商业授权说明")
+                        .clicked()
+                    {
+                        events.updates_action = Some(UpdatesSettingsAction::OpenReleasePage(
+                            "https://github.com/fb0sh/FloatSuite/blob/main/LICENSE-COMMERCIAL.md"
+                                .to_owned(),
+                        ));
+                    }
+                    if ui
+                        .button("复制邮箱")
+                        .icon(IconName::Copy)
+                        .small()
+                        .ghost()
+                        .aria_label("复制商业授权联系邮箱")
+                        .clicked()
+                    {
+                        events.updates_action = Some(UpdatesSettingsAction::CopyContactEmail);
+                    }
+                });
+            });
+
+        // Subtle hairline separator
+        ui.row().w_fill().h(1).bg(border_col);
+
+        // 5) Local HTTPS MITM Root CA certificate info (cached in memory, zero disk IO in ui)
+        ui.row()
+            .w_fill()
+            .gap(10)
+            .items_start()
+            .flex_wrap()
+            .children(|ui| {
+                ui.column().w_fill().min_w(220).gap(4).children(|ui| {
+                    ui.row().gap(6).items_center().flex_wrap().children(|ui| {
+                        ui.text("本地 HTTPS Root CA 证书")
+                            .text_size(13)
+                            .font_medium()
+                            .text_color(t.foreground);
+                        if snap.ca_cert_sha256.is_some() {
+                            ui.badge("已生成");
+                        } else {
+                            ui.badge("未生成");
+                        }
+                    });
+                    ui.text("主体：CN=FloatSuite Local Root CA · O=FloatSuite（ECDSA P-256）")
+                        .text_size(11.5)
+                        .muted();
+                    ui.text(format_args!("路径：{}", snap.ca_cert_path))
+                        .text_size(11.0)
+                        .mono()
+                        .muted()
+                        .truncate();
+                    if let Some(fp) = snap.ca_cert_sha256 {
+                        ui.text(format_args!("SHA-256：{fp}"))
+                            .text_size(10.5)
+                            .mono()
+                            .muted()
+                            .truncate();
+                    } else {
+                        ui.text("首次启动代理或点击右侧「导出 CA 证书」时将在本地自动生成。")
+                            .text_size(11.5)
+                            .muted();
+                    }
+                });
+                ui.row().gap(6).items_center().flex_wrap().children(|ui| {
+                    if let Some(fp) = snap.ca_cert_sha256
+                        && ui
+                            .button("复制指纹")
+                            .icon(IconName::Copy)
+                            .small()
+                            .ghost()
+                            .aria_label("复制 Root CA 指纹")
+                            .clicked()
+                    {
+                        events.updates_action =
+                            Some(UpdatesSettingsAction::CopyCaFingerprint(fp.to_owned()));
+                    }
+                    if ui
+                        .button("导出 CA 证书")
+                        .icon(IconName::Download)
+                        .small()
+                        .outline()
+                        .aria_label("从关于页导出 CA 证书")
+                        .clicked()
+                    {
+                        events.export_ca = true;
+                    }
+                });
+            });
     });
 }
 
@@ -1445,6 +1606,12 @@ fn apply_host_outcomes(
             UpdatesSettingsAction::OpenReleasePage(url) => app.open_external_url(&url),
             UpdatesSettingsAction::OpenReleaseNotes => app.open_release_notes_tab(),
             UpdatesSettingsAction::CopyVersionInfo => app.copy_version_diagnostics(ui),
+            UpdatesSettingsAction::CopyContactEmail => {
+                app.copy_about_text(ui, "商业授权联系邮箱", "fb0sh@outlook.com");
+            }
+            UpdatesSettingsAction::CopyCaFingerprint(fp) => {
+                app.copy_about_text(ui, "Root CA SHA-256 指纹", &fp);
+            }
         }
     }
     if let Some(updated_profiles) = slot_events.ai_profiles_updated {
@@ -2272,6 +2439,7 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     let has_workspace = app.workspace.is_some();
                     let snap = capture_host_snapshot(
                         app.ca_cert_display.as_str(),
+                        app.backend.ca_cert_sha256(),
                         app.theme_mode,
                         doc_section,
                         path,
@@ -2487,6 +2655,7 @@ pub fn show_standalone_config_toml_tab(
     let has_workspace = app.workspace.is_some();
     let snap = capture_host_snapshot(
         app.ca_cert_display.as_str(),
+        app.backend.ca_cert_sha256(),
         app.theme_mode,
         doc_section,
         &doc_path,

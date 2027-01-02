@@ -2255,8 +2255,61 @@ fn winc_magpie_updater_status_bar_about_settings_and_state_transitions() {
         h.app
             .status_message
             .as_deref()
-            .is_some_and(|m| m.contains("FloatSuite v")),
-        "clicking 复制版本信息 must populate status message with version info, got {:?}",
+            .is_some_and(|m| m.contains("FloatSuite v") && m.contains("GPL-3.0-only")),
+        "clicking 复制版本信息 must populate status message with version + license info, got {:?}",
+        h.app.status_message
+    );
+
+    // About page renders dual-license controls (GPL-3.0 + Commercial) and Root CA certificate section.
+    assert!(
+        h.find(Role::Button, "查看 GPL-3.0 协议").is_some(),
+        "About page must render GPL-3.0 license link button"
+    );
+    assert!(
+        h.find(Role::Button, "查看商业授权说明").is_some(),
+        "About page must render Commercial License button"
+    );
+    assert!(
+        h.find(Role::Button, "复制商业授权联系邮箱").is_some(),
+        "About page must render copy commercial contact email button"
+    );
+    assert!(
+        h.find(Role::Button, "从关于页导出 CA 证书").is_some(),
+        "About page must render Export CA Certificate button"
+    );
+    h.click(Role::Button, "复制商业授权联系邮箱");
+    h.frame();
+    assert!(
+        h.app
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("fb0sh@outlook.com")),
+        "clicking 复制邮箱 must copy commercial contact email, got {:?}",
+        h.app.status_message
+    );
+
+    // Generating the local Root CA populates the cached SHA-256 fingerprint and reveals "复制 Root CA 指纹".
+    h.app.backend.ensure_ca().expect("generate local root CA");
+    h.frame();
+    let expected_fp = h
+        .app
+        .backend
+        .ca_cert_sha256()
+        .expect("CA SHA-256 fingerprint cached after ensure_ca")
+        .to_owned();
+    assert_eq!(expected_fp.split(':').count(), 32);
+    assert!(
+        h.find(Role::Button, "复制 Root CA 指纹").is_some(),
+        "About page must reveal Copy Root CA Fingerprint button once CA exists"
+    );
+    h.click(Role::Button, "复制 Root CA 指纹");
+    h.frame();
+    assert!(
+        h.app
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains(&expected_fp)),
+        "clicking 复制指纹 must copy cached SHA-256 fingerprint, got {:?}",
         h.app.status_message
     );
 

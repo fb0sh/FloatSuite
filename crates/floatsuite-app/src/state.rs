@@ -10551,9 +10551,16 @@ impl FloatSuiteApp {
         } else {
             "download-only"
         };
-        let report = format!("FloatSuite v{ver} ({os}/{arch}, {delivery})");
+        let report =
+            format!("FloatSuite v{ver} ({os}/{arch}, {delivery}, GPL-3.0-only + Commercial)");
         self.clipboard.write_text(ui, &report);
         self.set_status_message(format!("已复制版本信息：{report}"));
+    }
+
+    /// Copies a short About-page field (e.g. commercial contact email or CA SHA-256 fingerprint).
+    pub fn copy_about_text(&mut self, ui: &mut cpui::Ui<'_>, label: &str, text: &str) {
+        self.clipboard.write_text(ui, text);
+        self.set_status_message(format!("已复制{label}：{text}"));
     }
 
     /// Opens an `http(s)://` URL in the user's OS default browser (no-op in headless tests).

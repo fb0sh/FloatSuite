@@ -14,6 +14,7 @@ use rcgen::{
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use time::{Duration, OffsetDateTime};
 
@@ -222,6 +223,11 @@ impl CaAuthority {
         &self.ca_cert_der
     }
 
+    /// Returns the uppercase colon-separated SHA-256 fingerprint of the Root CA certificate.
+    pub fn ca_cert_sha256(&self) -> String {
+        ca_cert_sha256_colon_hex(&self.ca_cert_der)
+    }
+
     /// Writes the Root CA certificate in PEM format to `dest`.
     pub fn export_pem(&self, dest: &Path) -> Result<(), CaError> {
         write_with_parent(dest, self.ca_cert_pem.as_bytes())
@@ -403,6 +409,28 @@ fn normalize_host_and_san(host: &str) -> Result<(String, SanType), CaError> {
     let dns = Ia5String::try_from(lowered.clone())
         .map_err(|_| CaError::InvalidHost(host.to_string()))?;
     Ok((lowered, SanType::DnsName(dns)))
+}
+
+/// Formats the SHA-256 fingerprint of a DER-encoded X.509 certificate as uppercase
+/// colon-separated hex pairs (e.g. `AA:BB:CC:...`).
+pub fn ca_cert_sha256_colon_hex(der: &[u8]) -> String {
+    let digest = Sha256::digest(der);
+    let mut out = String::with_capacity(digest.len() * 3 - 1);
+    for (idx, b) in digest.iter().enumerate() {
+        if idx > 0 {
+            out.push(':');
+        }
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{b:02X}"));
+    }
+    out
+}
+
+/// Reads an existing PEM Root CA file from disk (without generating one) and returns its
+/// colon-separated SHA-256 fingerprint, or `None` if not yet generated or unreadable.
+pub fn read_existing_ca_sha256_fingerprint(ca_cert_path: &Path) -> Option<String> {
+    let pem = fs::read(ca_cert_path).ok()?;
+    let der = CertificateDer::from_pem_slice(&pem).ok()?;
+    Some(ca_cert_sha256_colon_hex(der.as_ref()))
 }
 
 fn write_with_parent(dest: &Path, bytes: &[u8]) -> Result<(), CaError> {

@@ -39,7 +39,8 @@ Open any local folder as a project workspace. Traffic captures, interception que
 | `.floatsuite/stream.proxy` | Real-time MITM proxy listener and request/response interception queue |
 | `.floatsuite/history.flow` | SQLite WAL traffic capture history with full-text search |
 | `.floatsuite/console.browser` | Out-of-band CDP Browser Console, pre-sign hooks, and Browser Tunnel config |
-| `.floatsuite/requests/*.http` | Plain-text Repeater & Fuzzer requests (lossless Base64 for binary bodies) |
+| `.floatsuite/requests/*.http` | Plain-text Repeater & Fuzzer requests (live SSE streaming; lossless Base64 for binary bodies) |
+| `.floatsuite/requests/*.ws` | Plain-text WebSocket replay files (handshake headers, saved frames, live bidirectional client) |
 | `.floatsuite/site/` | Auto-populated Site Map organized by host and path |
 | `.floatsuite/plugins/*.plugin/` | Workspace QuickJS-NG plugin packages |
 | `.floatsuite/data/<plugin-id>/` | Per-plugin isolated data directory and SQLite databases |
@@ -49,16 +50,16 @@ Open any local folder as a project workspace. Traffic captures, interception que
 
 | Area | Capabilities |
 | --- | --- |
-| Proxy | Local HTTP/HTTPS MITM with auto-generated Root CA (one-click PEM/DER export) and LRU-cached dynamic leaf certificates; bidirectional request/response intercept queue, Match & Replace, HTTP/SOCKS5 upstream & downstream proxies, TLS pass-through, custom host overrides, streaming passthrough for payloads over `10 MiB`, and transparent `101` upgrade tunnels |
-| History | SQLite WAL capture store, virtualized high-throughput table, async indexed filtering, full-text search across decompressed payloads, Site Map tree, multi-select actions, and one-click send to Repeater, Diff, AI, or plugins |
-| Repeater & Fuzzer | Plain-text `.http` editing with Raw / Pretty / Hex views and response history stepping; switch per-request between native HTTP, Browser Fetch, and Browser XHR; multi-threaded Fuzzer (`Sniper`, `Battering Ram`, `Pitchfork`, `Cluster Bomb`) supporting native concurrency, browser `Fetch`/`XHR`, and CDP DOM-XSS probing |
+| Proxy | Local HTTP/HTTPS MITM with auto-generated Root CA (one-click PEM/DER export) and LRU-cached dynamic leaf certificates; bidirectional HTTP & **frame-level WebSocket intercept** (modify/forward/drop), **zero-buffer SSE live passthrough**, Match & Replace, HTTP/SOCKS5 upstream & downstream proxies, TLS pass-through, custom host overrides, streaming passthrough for payloads over `10 MiB`, and transparent `101` upgrade tunnels |
+| History | SQLite WAL capture store, virtualized high-throughput table, async indexed filtering, full-text search across decompressed payloads, **SSE event inspector** and **WebSocket frame history** (filter by direction/opcode/keyword), Site Map tree, multi-select actions, and one-click send to Repeater, WS Repeater, Diff, AI, or plugins |
+| Repeater & Fuzzer | Plain-text `.http` editing with Raw / Pretty / Hex and on-demand **live SSE event stream / AI aggregated views** plus response history stepping; switch per-request between native HTTP, Browser Fetch, and Browser XHR; companion `.ws` **interactive WebSocket Repeater**; multi-threaded Fuzzer (`Sniper`, `Battering Ram`, `Pitchfork`, `Cluster Bomb`) supporting native concurrency, browser `Fetch`/`XHR`, and CDP DOM-XSS probing |
 | Browser Console | Out-of-band Chrome DevTools Protocol (CDP) control over local Chrome / Edge / Brave or on-demand headless Moli — zero page injection, zero in-page WebSocket, zero CSP rewriting; Console mode (DevTools-style live V8 completion, collapsible object tree, history) and Split mode (Winc JS editor + Output/History + workspace pre-sign hooks) |
 | Browser Tunnel | Dedicated local proxy (`127.0.0.1:8081`) or main-proxy header trigger (`X-FloatSuite-Browser: fetch\|xhr`) that relays external `curl`, Python, or CLI HTTP/HTTPS traffic directly through the real browser's `window.fetch` / `XMLHttpRequest` with live cookies, TLS fingerprint, and optional pre-sign hooks |
-| AI Agent | OpenAI / Anthropic / DeepSeek compatible assistant with streaming reasoning strip, calibrated `tok/s` and prompt-cache hit-rate stats, 22 built-in tools (workspace read/edit/write, cross-platform `run_shell`, traffic search, Repeater/Fuzzer/Proxy/Browser Console control, `check_plugin`), Skills, `AGENTS.md`, and stdio / Streamable HTTP MCP servers |
-| Plugins | Embedded QuickJS-NG runtime (zero Node.js dependency) with `onRequest`, `onResponse`, `onAction`, background tasks, declarative native UI (`ui.table`, `ui.drawer`, `ui.dialog`, `ui.split`, forms), workspace-isolated `floatsuite.data` & cross-workspace persistent `floatsuite.home` (both with native SQLite), `fs.crypto` / `http` / `browser` / `ai` / `workspace`, plus intentionally open (use-with-caution, toggleable in Settings) `floatsuite.exec` / `shell` APIs; ships with 4 built-in plugins (`codec`, `framework-fingerprint`, `vuln-scan`, `js-backend-mapper`) |
+| AI Agent | OpenAI / Anthropic / DeepSeek compatible assistant (auto-matching the user's language) with streaming reasoning strip, calibrated `tok/s` and prompt-cache hit-rate stats, 22 built-in tools (workspace read/edit/write, cross-platform `run_shell`, traffic search, Repeater/Fuzzer/Proxy/Browser Console control, `check_plugin`), Skills, `AGENTS.md`, and stdio / Streamable HTTP MCP servers |
+| Plugins | Embedded QuickJS-NG runtime (zero Node.js dependency) with `onRequest`, `onResponse`, `onWsMessage`, `onAction`, background tasks & lifecycle hooks, declarative native UI (`ui.table`, `ui.drawer`, `ui.dialog`, `ui.split`, forms), workspace-isolated `floatsuite.data` & cross-workspace persistent `floatsuite.home` (both with native SQLite), `crypto` (AES/RSA/SM2·3·4/TOTP) / `http` (with SSE) / `ws` / `archive` / `dialog` / `diff` / `browser` / `ai` / `Buffer` shims, plus intentionally open (use-with-caution, toggleable in Settings) `floatsuite.exec` / `shell` APIs; ships with 4 built-in plugins (`codec`, `framework-fingerprint`, `vuln-scan`, `js-backend-mapper`) |
 | Editor & Preview | Borderless Winc code editor (multi-language syntax highlighting, find/replace, undo/redo), bidirectional visual/source `.toml` configuration editor, read-only SQLite browser (`TabKind::Database`), and rich previews (images, CSV, Markdown, binary hex) |
 | Terminal | Integrated `portable-pty` + `vt100` terminal available both as a collapsible bottom dock and as first-class main tabs, with multi-tab support, maximize/promote, and keybinding arbitration |
-| Interface | Winc-inspired light and dark themes, flat tab bar with drag-reordering and pinning, collapsible `6px` invisible splitters, unified Settings tab, and dual keymap presets (VS Code & IntelliJ IDEA) |
+| Self-Update & UI | Winc-inspired light and dark themes, flat tab bar with drag-reordering and pinning, collapsible `6px` invisible splitters, dual keymap presets (VS Code & IntelliJ IDEA); built-in **cross-platform in-app self-updater** (automatic & manual GitHub Releases check, 302 rate-limit fallback, `Range` resumable download, optional mirror & proxy, strict `SHA256SUMS.txt` verification, atomic in-place swap) and About & Updates page |
 
 ### Browser Console & Browser Tunnel
 
@@ -121,6 +122,27 @@ All replay and fuzzing requests are stored as readable, version-controllable pla
 | Fuzzer Template Markers (`§payload§`) & Payloads | Fuzzer Results, Grep & Anomaly Filtering |
 | --- | --- |
 | ![Fuzzer Config — Payload Markers, Attack Modes & AI Wordlist](./assets/screenshots/fuzzer-config.png) | ![Fuzzer Results — Concurrent Browser XHR Fuzzing & Anomaly Filtering](./assets/screenshots/fuzzer.png) |
+
+### Native SSE Streaming & Burp-Style WebSocket Suite
+
+Built for streaming LLM/SSE endpoints (`text/event-stream`) and real-time WebSocket workflows, FloatSuite brings **proxy interception, SQLite frame history, and interactive replay** into the same file-first workspace:
+
+- **Native SSE Streaming**: Proxy forwards SSE chunks immediately with zero buffering even while capturing or intercepting; Repeater reveals an on-demand `SSE` tab only when a response streams SSE, offering per-event timelines, filters, and an **aggregated view** that reconstructs streamed LLM content and reasoning.
+- **Burp-Style WebSocket Suite**: Intercept, edit, forward, or drop live `ws://` / `wss://` frames in Proxy, query persisted `WS Frame History` in SQLite (by direction, opcode, session, or keyword), and interact directly with live sockets via plain-text `.floatsuite/requests/*.ws` files.
+
+<p align="center">
+  <img src="./assets/screenshots/sse-live-streaming.png" alt="SSE Live Streaming — Real-Time Event Stream & Token Arrival in Repeater" width="100%" />
+</p>
+
+| SSE Per-Event Timeline & Filters | SSE Aggregated Stream Output |
+| --- | --- |
+| ![SSE Repeater Events — Per-Event Stream & Filters](./assets/screenshots/sse-repeater-events.png) | ![SSE Aggregated View — Reconstructed Stream Output](./assets/screenshots/sse-repeater-aggregated.png) |
+| **Proxy WebSocket Frame Intercept (Modify / Forward / Drop)** | **WebSocket Frame History (Direction / Opcode / Search)** |
+| ![Proxy WebSocket Intercept — Frame-Level Modify & Drop](./assets/screenshots/proxy-ws-intercept.png) | ![WebSocket Frame History — Indexed Search & Inspection](./assets/screenshots/ws-history.png) |
+
+<p align="center">
+  <img src="./assets/screenshots/ws-repeater.png" alt="WebSocket Repeater (.ws) — Interactive Bidirectional Frame Client" width="100%" />
+</p>
 
 ### Built-in Plugins
 
@@ -232,6 +254,8 @@ install -Dm755 floatsuite ~/.local/bin/floatsuite
 mkdir -p ~/.local/share
 cp -R share/. ~/.local/share/
 ```
+
+- **In-App Self-Updater**: Official builds include an in-app updater in **Settings → About & Updates** with both manual checks and configurable background checks (notify-only by default). Downloads support `Range` resume, optional HTTPS mirrors and dedicated update proxies, strict verification against official `SHA256SUMS.txt`, and atomic in-place replacement + relaunch on macOS, Linux, and Windows.
 
 ### Proxy & HTTPS Setup
 

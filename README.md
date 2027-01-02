@@ -39,7 +39,8 @@ FloatSuite 是以 Rust 和纯 CPU 光栅化界面库 [CPUI](https://github.com/D
 | `.floatsuite/stream.proxy` | 实时 MITM 代理监听与请求/响应双向拦截队列 |
 | `.floatsuite/history.flow` | SQLite WAL 抓包历史库，支持解压载荷全文检索 |
 | `.floatsuite/console.browser` | 带外 CDP 浏览器控制台、前置签名脚本与 Browser Tunnel 配置 |
-| `.floatsuite/requests/*.http` | 纯文本 Repeater 与 Fuzzer 请求文件（二进制 Body 自动 Base64 无损保存） |
+| `.floatsuite/requests/*.http` | 纯文本 Repeater 与 Fuzzer 请求文件（支持原生 SSE 流式响应，二进制 Body 自动 Base64 无损保存） |
+| `.floatsuite/requests/*.ws` | 文本化 WebSocket 重放文件（握手头、预设帧列表、实时双向收发） |
 | `.floatsuite/site/` | 按 Host / 路径自动沉淀的站点资产树（Site Map） |
 | `.floatsuite/plugins/*.plugin/` | 工作区 QuickJS-NG 插件包 |
 | `.floatsuite/data/<plugin-id>/` | 插件隔离的数据目录与独立 SQLite 数据库 |
@@ -49,16 +50,16 @@ FloatSuite 是以 Rust 和纯 CPU 光栅化界面库 [CPUI](https://github.com/D
 
 | 方面 | 能力 |
 | --- | --- |
-| Proxy | 本地 HTTP/HTTPS MITM，自动签发本地 Root CA（一键导出 PEM/DER）与 LRU 缓存叶证书；请求/响应双向拦截队列、Match & Replace、HTTP/SOCKS5 上游与多下游代理、TLS 透传、自定义 Hosts、`> 10 MiB` 大报文流式透传与 `101` 协议升级透明隧道 |
-| History | SQLite WAL 存储、虚拟化高吞吐流量表、异步索引筛选、解压载荷全文搜索、Site Map 资产树、多选批量操作，一键发送至 Repeater、对比、AI 或插件动作 |
-| Repeater & Fuzzer | 纯文本 `.http` 编辑，支持 Raw / Pretty / Hex 视图与响应历史翻页；按请求切换原生 HTTP、Browser Fetch 与 Browser XHR 发包；内置多线程 Fuzzer（`Sniper` / `Battering Ram` / `Pitchfork` / `Cluster Bomb`），支持原生并发、浏览器 `Fetch`/`XHR` 与 CDP DOM-XSS 探测 |
+| Proxy | 本地 HTTP/HTTPS MITM，自动签发本地 Root CA（一键导出 PEM/DER）与 LRU 缓存叶证书；请求/响应与 **WebSocket 帧级双向拦截**（修改/放行/丢弃）、**SSE 零缓冲逐块实时透传**、Match & Replace、HTTP/SOCKS5 上游与多下游代理、TLS 透传、自定义 Hosts、`> 10 MiB` 大报文流式透传与 `101` 协议升级透明隧道 |
+| History | SQLite WAL 存储、虚拟化高吞吐流量表、异步索引筛选、解压载荷全文搜索、**SSE 事件流检视**与 **WS 帧历史**（按方向/Opcode/关键词检索）、Site Map 资产树、多选批量操作，一键发送至 Repeater、WS 重放、对比、AI 或插件动作 |
+| Repeater & Fuzzer | 纯文本 `.http` 编辑，支持 Raw / Pretty / Hex 与按需 **SSE 实时事件流 / AI 聚合视图**、响应历史翻页；按请求切换原生 HTTP、Browser Fetch 与 Browser XHR 发包；配套 `.ws` **WebSocket 交互式重放客户端**；内置多线程 Fuzzer（`Sniper` / `Battering Ram` / `Pitchfork` / `Cluster Bomb`），支持原生并发、浏览器 `Fetch`/`XHR` 与 CDP DOM-XSS 探测 |
 | Browser Console | 基于 Chrome DevTools Protocol（CDP）的带外浏览器控制台，直连本机 Chrome / Edge / Brave 或按需下载的轻量化 Moli 无头引擎——零页面注入、零页面内 WebSocket、零改写 CSP；提供控制台模式（实时 V8 补全、可折叠对象树、历史回放）与分栏模式（Winc JS 编辑器 + Output/History + 工作区前置签名钩子） |
 | Browser Tunnel | 独立本地隧道端口（`127.0.0.1:8081`）或主代理触发头（`X-FloatSuite-Browser: fetch\|xhr`），将外部 `curl`、Python 或 CLI 发出的 HTTP/HTTPS 请求直接转交真实浏览器原生 `window.fetch` / `XMLHttpRequest` 执行，自动复用登录态、TLS 指纹与前置签名逻辑 |
-| AI Agent | 兼容 OpenAI / Anthropic / DeepSeek 接口的侧栏 AI 助手，支持流式思维链滚动条、校准 `tok/s` 速率与提示词缓存命中率统计；内置 22 个工具（工作区文件读写、跨平台 `run_shell`、流量检索、Repeater/Fuzzer/Proxy/Browser Console 联动、`check_plugin`），支持 Skills、`AGENTS.md` 与 stdio / Streamable HTTP MCP |
-| 插件系统 | 嵌入式 QuickJS-NG 引擎（零 Node.js 依赖），支持 `onRequest` / `onResponse` / `onAction` / 后台任务、声明式原生 UI（`ui.table` / `ui.drawer` / `ui.dialog` / `ui.split` / 表单）、项目隔离 `floatsuite.data` 与跨工作区插件家目录 `floatsuite.home`（均支持独立 SQLite）、`fs.crypto` / `http` / `browser` / `ai` / `workspace` 以及故意开放并标记「慎用」可热开关管控的 `floatsuite.exec` / `shell` 原生 API；开箱内置 4 款插件（`codec`、`framework-fingerprint`、`vuln-scan`、`js-backend-mapper`） |
+| AI Agent | 兼容 OpenAI / Anthropic / DeepSeek 接口的侧栏 AI 助手（自动适配用户常用语言），支持流式思维链滚动条、校准 `tok/s` 速率与提示词缓存命中率统计；内置 22 个工具（工作区文件读写、跨平台 `run_shell`、流量检索、Repeater/Fuzzer/Proxy/Browser Console 联动、`check_plugin`），支持 Skills、`AGENTS.md` 与 stdio / Streamable HTTP MCP |
+| 插件系统 | 嵌入式 QuickJS-NG 引擎（零 Node.js 依赖），支持 `onRequest` / `onResponse` / `onWsMessage` / `onAction` / 后台任务与生命周期钩子、声明式原生 UI（`ui.table` / `ui.drawer` / `ui.dialog` / `ui.split` / 表单）、项目隔离 `floatsuite.data` 与跨工作区插件家目录 `floatsuite.home`（均支持独立 SQLite）、`crypto`（含国密 SM2/3/4、RSA、TOTP）/ `http`（含 SSE）/ `ws` / `archive` / `dialog` / `diff` / `browser` / `ai` / `Buffer` 垫片，以及故意开放并标记「慎用」可热开关管控的 `floatsuite.exec` / `shell` 原生 API；开箱内置 4 款插件（`codec`、`framework-fingerprint`、`vuln-scan`、`js-backend-mapper`） |
 | 编辑器与检视 | Winc 无边框代码编辑器（多语言语法高亮、查找替换、撤销重做）、`.toml` 双向可视化表单/源码编辑器、只读 SQLite 浏览器（`TabKind::Database`），以及图片、CSV、Markdown、二进制 Hex 预览 |
 | 终端 | 基于 `portable-pty` + `vt100` 的集成终端，同时支持可折叠底部停靠面板与右侧主区多标签页，支持最大化/提升为标签页与快捷键仲裁 |
-| 界面与键位 | Winc 风格浅色与深色主题、支持拖拽重排与固定的扁平标签栏、`6px` 隐形折叠分隔条、统一设置页，以及 VS Code / IntelliJ IDEA 双键位预设 |
+| 自更新与界面 | Winc 风格浅色/深色主题、可拖拽重排与固定的扁平标签栏、`6px` 隐形折叠分隔条、VS Code / IntelliJ IDEA 双键位预设；内置**跨平台应用内自更新**（GitHub Releases 自动与手动检查、限流 302 兜底、`Range` 断点续传、镜像与独立代理、`SHA256SUMS.txt` 严格校验及三端原子替换）与「关于与更新」页 |
 
 ### 核心特色：Browser Console & Browser Tunnel
 
@@ -121,6 +122,27 @@ curl -k -x http://127.0.0.1:8080 \
 | Fuzzer 模板标点（`§payload§`）与载荷配置 | Fuzzer 并发结果表、Grep 与异常筛选 |
 | --- | --- |
 | ![Fuzzer Config — Payload Markers, Attack Modes & AI Wordlist](./assets/screenshots/fuzzer-config.png) | ![Fuzzer Results — Concurrent Browser XHR Fuzzing & Anomaly Filtering](./assets/screenshots/fuzzer.png) |
+
+### 原生 SSE 流式调试 & Burp 风格 WebSocket 套件
+
+面向 AI 流式接口（`text/event-stream`）与实时双向 WebSocket 业务，FloatSuite 将 **Proxy 拦截、SQLite 帧历史与交互式重放** 统一纳入同一文件优先工作流：
+
+- **原生 SSE 实时流式调试**：Proxy 在抓包与响应拦截开启时仍以零缓冲逐块实时透传 SSE；Repeater 仅在响应为 SSE 时按需浮现 `SSE` 检视页，支持逐条事件流、实时耗时、事件筛选以及面向大模型流式接口的 **内容/思维链聚合预览**。
+- **Burp 风格 WebSocket 全链路**：支持 `ws://` / `wss://` 帧级双向拦截（改写文本/Hex 载荷、放行、丢弃）、SQLite 持久化 `WS 帧历史`（按方向、Opcode、关键词与会话检索），以及纯文本 `.floatsuite/requests/*.ws` 实时收发客户端，支持一键从历史或拦截队列发往 WS 重放。
+
+<p align="center">
+  <img src="./assets/screenshots/sse-live-streaming.png" alt="SSE Live Streaming — Real-Time Event Stream & Token Arrival in Repeater" width="100%" />
+</p>
+
+| SSE 事件流明细与筛选 | SSE 聚合视图（大模型内容与思维链） |
+| --- | --- |
+| ![SSE Repeater Events — Per-Event Stream & Filters](./assets/screenshots/sse-repeater-events.png) | ![SSE Aggregated View — Reconstructed Stream Output](./assets/screenshots/sse-repeater-aggregated.png) |
+| **Proxy WebSocket 帧级双向拦截（改包 / 放行 / 丢弃）** | **WS 帧历史（方向 / Opcode / 关键词检索）** |
+| ![Proxy WebSocket Intercept — Frame-Level Modify & Drop](./assets/screenshots/proxy-ws-intercept.png) | ![WebSocket Frame History — Indexed Search & Inspection](./assets/screenshots/ws-history.png) |
+
+<p align="center">
+  <img src="./assets/screenshots/ws-repeater.png" alt="WebSocket Repeater (.ws) — Interactive Bidirectional Frame Client" width="100%" />
+</p>
 
 ### 内置插件
 
@@ -232,6 +254,8 @@ install -Dm755 floatsuite ~/.local/bin/floatsuite
 mkdir -p ~/.local/share
 cp -R share/. ~/.local/share/
 ```
+
+- **应用内自更新**：安装正式发布包后，可在 **设置 → 关于与更新** 手动检查更新或配置自动检查周期（默认仅在底部状态栏轻量提醒，点击后再下载）。支持 `Range` 断点续传、可选 HTTPS 下载镜像与独立更新代理，所有安装包均严格核对官方 `SHA256SUMS.txt` 后在 macOS / Linux / Windows 原地原子替换并重启。
 
 ### 配置代理与 HTTPS 解密
 

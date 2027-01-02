@@ -4706,6 +4706,7 @@ pub struct BackendBridge {
     plugin_dialog_rx: Receiver<PendingPluginDialog>,
     waker: Arc<Mutex<Option<Waker>>>,
     ca: Option<Arc<CaAuthority>>,
+    ca_cert_sha256: Option<String>,
     history_store: Option<Arc<HistoryStore>>,
     workspace_chat_dir: Option<PathBuf>,
     proxy_actor_tx: mpsc::UnboundedSender<ProxyActorCmd>,
@@ -4837,6 +4838,9 @@ impl BackendBridge {
             })));
         }
         let (plugin_dialog_tx, plugin_dialog_rx) = unbounded();
+        let ca_cert_sha256 = floatsuite_core::ca::read_existing_ca_sha256_fingerprint(
+            &config_dir.join("ca").join(CA_CERT_FILENAME),
+        );
         let mut bridge = Self {
             runtime,
             config_dir,
@@ -4847,6 +4851,7 @@ impl BackendBridge {
             plugin_dialog_rx,
             waker,
             ca: None,
+            ca_cert_sha256,
             history_store: None,
             workspace_chat_dir: None,
             proxy_actor_tx,
@@ -6641,15 +6646,24 @@ impl BackendBridge {
         self.config_dir.join("ca").join(CA_CERT_FILENAME)
     }
 
+    /// Returns the cached SHA-256 fingerprint of the global Root CA if already generated.
+    pub fn ca_cert_sha256(&self) -> Option<&str> {
+        self.ca_cert_sha256.as_deref()
+    }
+
     /// Loads or generates the global Root CA lazily and caches it in memory.
     pub fn ensure_ca(&mut self) -> Result<Arc<CaAuthority>, String> {
         if let Some(ca) = &self.ca {
+            if self.ca_cert_sha256.is_none() {
+                self.ca_cert_sha256 = Some(ca.ca_cert_sha256());
+            }
             return Ok(Arc::clone(ca));
         }
         let ca_dir = self.config_dir.join("ca");
         let ca = CaAuthority::load_or_generate(&ca_dir)
             .map(Arc::new)
             .map_err(|err| format!("加载/生成 CA 证书失败: {err}"))?;
+        self.ca_cert_sha256 = Some(ca.ca_cert_sha256());
         self.ca = Some(Arc::clone(&ca));
         Ok(ca)
     }
